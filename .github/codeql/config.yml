@@ -1,0 +1,4 @@
+# Test fixtures are programs the bundler reads, not code that ships. They hold patterns on purpose
+# (unused variables, odd globals), so scanning them only produces alerts about the fixtures.
+paths-ignore:
+  - tests/**
