@@ -10,7 +10,9 @@
 //   - bytes and map may grow by at most 0.05% of the cell, gzip by 0.2% (the `tolerance` of the file): that absorbs nothing but a
 //     rounding, so a change that adds even a few hundred bytes to a large bundle is named. A cell that gets smaller passes and is
 //     noted: run with --update to keep the gain, so the next regression is measured from it.
-//   - peak memory may grow by at most `rssPercent` (10%). It is the median of --runs (3) builds of the same input; on one machine the
+//   - peak memory fails when it grows by more than `rssPercent` (10%) and also by more than `rssFloorKb` (1536 KB). The floor is for
+//     builds that need only some 10 MB: 10% of that is less than what one binary measures differently from one machine or run to
+//     another (the system's caching of the program file alone moved a figure by some 2 MB on one machine). It is the median of --runs (3) builds of the same input; on one machine the
 //     runs agree to well under 1%, and the margin is for the difference between the machine that wrote the baseline and a shared CI
 //     runner (kernel, libc, page size). The process is limited to the first four CPUs (taskset), the count of a hosted runner,
 //     because the bundler starts a worker per CPU and its memory depends on how many.
@@ -32,7 +34,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BASELINE = join(root, 'tests', 'baseline.json');
 export const WORKLOADS = ['react', 'rxjs', 'lodash', 'three', 'ts5'];
 export const MODES = { plain: [], min: ['--minify'], 'min-map': ['--minify', '--sourcemap'] };
-export const DEFAULT_TOLERANCE = { bytes: 0.0005, gzip: 0.002, map: 0.0005, rssPercent: 10 };
+export const DEFAULT_TOLERANCE = { bytes: 0.0005, gzip: 0.002, map: 0.0005, rssPercent: 10, rssFloorKb: 1536 };
 const CPUS = 4;
 
 /** The peak resident set in KB from the output of `time -f %M -o FILE`: the last line, when it is a number. */
@@ -62,7 +64,8 @@ export function compareCell(cell, was, now, tolerance = DEFAULT_TOLERANCE) {
     if (b == null && metric === 'rssKb') continue;
     if (a == null || b == null) { rows.push({ cell, metric, was: a, now: b, change: null, state: 'regressed', note: a == null ? 'not in the baseline' : 'not measured' }); continue; }
     const change = (b - a) / a;
-    rows.push({ cell, metric, was: a, now: b, change, state: change > limit ? 'regressed' : change < -limit ? 'improved' : 'ok' });
+    const floor = metric === 'rssKb' ? tolerance.rssFloorKb ?? 0 : 0;
+    rows.push({ cell, metric, was: a, now: b, change, state: change > limit && b - a > floor ? 'regressed' : change < -limit ? 'improved' : 'ok' });
   }
   return rows;
 }
