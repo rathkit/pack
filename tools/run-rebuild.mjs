@@ -58,7 +58,11 @@ for (const name of names) {
           const cold = spawnSync(bin, ['bundle', entry, '--outfile', fresh, ...flags], { cwd: dir, env, encoding: 'utf8' });
           if (cold.status !== 0) continue;
           compared++;
-          if (readFileSync(out, 'utf8') !== readFileSync(fresh, 'utf8')) {
+          // One save can be built twice (the file read while it is only half written, then again), so the first round is not
+          // always the last: what is asked is that the output becomes that of a fresh build. A stale one never does.
+          const want = readFileSync(fresh, 'utf8');
+          for (let t = 0; t < 250 && readFileSync(out, 'utf8') !== want; t++) await sleep(20);
+          if (readFileSync(out, 'utf8') !== want) {
             failed++;
             console.log(`FAIL ${name} ${flags.join(' ')}: after changing ${file} the rebuilt output is not that of a fresh build`);
           }

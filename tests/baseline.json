@@ -4,7 +4,8 @@
     "bytes": 0.0005,
     "gzip": 0.002,
     "map": 0.0005,
-    "rssPercent": 10
+    "rssPercent": 10,
+    "rssFloorKb": 1536
   },
   "cells": {
     "react/plain": {

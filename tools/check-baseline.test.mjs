@@ -31,6 +31,17 @@ test("a figure within its tolerance is ok, a smaller one is noted, a bigger one 
   assert.equal(states({ bytes: 100000, gzip: 30000, rssKb: 40000 }).rssKb, "improved");
 });
 
+test("memory of a small build fails only past both the percentage and the floor", () => {
+  const small = { bytes: 100000, gzip: 30000, rssKb: 9616 };
+  const state = (rssKb, tolerance) => compareCell("x/plain", small, { ...small, rssKb }, tolerance).find((r) => r.metric === "rssKb").state;
+  // 10% of 9616 is 961 KB, less than the floor of 1536 KB: the floor decides
+  assert.equal(state(10924), "ok");
+  assert.equal(state(9616 + 1536), "ok");
+  assert.equal(state(9616 + 1537), "regressed");
+  // on a big build the percentage is the larger of the two (see the test above); without a floor it decides alone
+  assert.equal(state(10924, { ...DEFAULT_TOLERANCE, rssFloorKb: 0 }), "regressed");
+});
+
 test("memory that was not measured is skipped, any other missing figure fails", () => {
   const rows = compareCell("x/min", was, { bytes: 100000, gzip: 30000 });
   assert.deepEqual(rows.map((r) => [r.metric, r.state]), [["bytes", "ok"], ["gzip", "ok"]]);
