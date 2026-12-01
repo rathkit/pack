@@ -24,6 +24,12 @@ const CASES: &[Case] = &[
         kept: &[],
     },
     Case {
+        name: "a branch or loop body whose only statement is an unused var keeps what follows out of it",
+        source: "function f(a, b) { if (b) { var u = a; } return 'KEPT_after'; }\nfunction g(a) { let r = ''; if (a) for (let i = 0; i < 2; i++) { if (a > i) { var v = a; } } else { r += 'e'; } return r + 'KEPT_g'; }\nfunction h(a) { while (a-- > 0) { var w = a; } return 'KEPT_h'; }\nconsole.log(f(1, 0), f(1, 1), g(0), g(2), h(2));",
+        gone: &[],
+        kept: &["KEPT_after", "KEPT_g", "KEPT_h"],
+    },
+    Case {
         name: "a name that is read stays",
         source: "function f() { const a = 'KEPT_a'; const b = 'GONE_b'; return a; }\nconsole.log(f());",
         gone: &["GONE_b"],

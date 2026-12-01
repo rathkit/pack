@@ -2078,7 +2078,8 @@ impl Ctx<'_> {
         match node.kind {
             // Not written, so there would be nothing left for the `if` or loop to run: its braces stay.
             NodeKind::ExprStmt(_) => !node.has(flags::DIRECTIVE) && !self.is_void_statement(s),
-            NodeKind::VarDecl { kind, .. } => kind == VarKind::Var,
+            // A declaration that is left out is not written either: the braces stay, or the `if` would take the next statement.
+            NodeKind::VarDecl { kind, .. } => kind == VarKind::Var && !self.removed.contains(&s),
             NodeKind::If { .. } | NodeKind::For { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } | NodeKind::While { .. } | NodeKind::DoWhile { .. } => true,
             NodeKind::Return(_) | NodeKind::Break(_) | NodeKind::Continue(_) | NodeKind::Throw(_) | NodeKind::Try { .. } | NodeKind::Switch { .. } | NodeKind::Debugger => true,
             _ => false,
