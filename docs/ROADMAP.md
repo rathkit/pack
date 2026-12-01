@@ -108,6 +108,9 @@ The Nx plugin: inferred tasks, executors, init, library builds, a repository of 
 - [ ] [9.10](https://github.com/rathkit/pack/issues/35) Nx version matrix in CI and cache-correctness tests `P0`
 - [ ] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
 - [ ] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
+- [ ] [4.7](https://github.com/rathkit/pack/issues/199) A short README, with the detail in pages under docs/ `P1`
+- [ ] [4.8](https://github.com/rathkit/pack/issues/200) An architecture page on how Pack gets its speed, memory use and size `P1`
+- [ ] [4.9](https://github.com/rathkit/pack/issues/201) Charts of the published benchmark results for the site `P1`
 
 ### 0.7.0-beta.0
 
@@ -120,6 +123,7 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 - [ ] [7.4](https://github.com/rathkit/pack/issues/40) React Router (Remix) builds and runs `P1`
 - [ ] [2.5](https://github.com/rathkit/pack/issues/41) Plugin host on Node versions older than 24 where possible `P1`
 - [ ] [1.7](https://github.com/rathkit/pack/issues/42) Dev server and HMR parity checklist: proxy, https, middleware, overlay, framework refresh `P1`
+- [ ] [4.10](https://github.com/rathkit/pack/issues/202) Make Pack easy for coding agents to pick up and use `P1`
 
 ### 0.8.0-beta.0
 
