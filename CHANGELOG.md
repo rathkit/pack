@@ -26,6 +26,11 @@ about stability.
 - A property written to an object that nothing that stays reads is not written: `vShow.getSSRProps = ...` where `vShow` is not used goes, with the object and what only the written values use. It holds for a function, a class without accessors, and an object, array or function a `const`, `let` or `var` is given and never assigned again, in the same module, at the top of the module or inside a function. Vue 94,524 to 89,684 bytes, d3 95,989 to 92,275, three.js 526,314 to 524,610.
 - A name inside a function that is written once and given a value that folds (`const mode = 'fast'`, `var h = null`) decides the conditions it is read in, and is left out when the folds were all its reads. A `var` of a literal that is read once is no longer written where it is read when the reader is a function declaration (it is there from the start and may run before the declaration does).
 - A parameter that is an object at every call (or passed nothing) has the properties that are the same in every call as values: `options?.representation` is `'date'` where every caller writes `{ representation: 'date' }`. Not for a parameter the function changes, returns or hands to code that is not followed. date-fns 27,745 to 27,297 bytes, d3 92,275 to 92,091.
+- A call of a function of another module that only makes a value is left out when nothing reads its result, as a call within one module already was, and so is a call of a function that only returns arithmetic on its parameters when every argument is a number or a string. On the benchmark's 1,500-module app the minified output goes from 82,280 to 116 bytes and the plain output from 129,032 to 174; the other fourteen workloads are unchanged.
+
+### Fixed
+
+- A call of a function that a direct `eval` in its module can replace is no longer left out: the output threw a `ReferenceError` or lost what the replacement did.
 
 ## 0.5.0-beta.0 - 2026-11-24
 

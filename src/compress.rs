@@ -356,7 +356,7 @@ pub(crate) struct Item {
 /// The names inside functions that could go when nothing reads them: found once, then asked about with `unused_from`.
 pub(crate) fn unused_items(source: &str, ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<Item> {
     use crate::semantic::SymbolKind;
-    let purity = crate::purity::Purity { source, ast, semantic: sem, defines: None, pure_calls: &[], functions: None, consts: None, world: None, depth: std::cell::Cell::new(0) };
+    let purity = crate::purity::Purity { source, ast, semantic: sem, defines: None, pure_calls: &[], functions: None, consts: None, world: None, depth: std::cell::Cell::new(0), primitives: Vec::new() };
     let mut items: Vec<Item> = Vec::new();
     for &n in &tree.order {
         let list = match ast[n].kind {
