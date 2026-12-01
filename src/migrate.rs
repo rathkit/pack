@@ -53,6 +53,10 @@ pub fn detect_with(dir: &Path, run_config: bool) -> Vec<Finding> {
     found.extend(rollup(dir, package.as_ref(), run_config));
     found.extend(package_entries(dir, package.as_ref()));
     found.extend(rspack(dir, package.as_ref()));
+    // These keep license comments unless told otherwise, and `rkp` does not.
+    for finding in found.iter_mut().filter(|f| ["esbuild", "webpack", "Rollup"].iter().any(|t| f.tool.eq_ignore_ascii_case(t))) {
+        finding.notes.push(format!("{} keeps license comments by default (in the output or in a file of their own); rkp leaves them out: add --legal-comments=eof or --legal-comments=linked to keep them", finding.tool));
+    }
     found
 }
 

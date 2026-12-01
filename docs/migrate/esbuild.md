@@ -22,6 +22,12 @@ rkp bundle src/main.js --bundle --outfile=dist/main.js --format=esm --minify --s
 when the program runs; the esbuild file is 787 bytes and the `rkp` file 361, on this one small program (not a benchmark: those are in
 [docs/benchmarks.md](../benchmarks.md)).
 
+## License comments
+
+`rkp` leaves license comments (`/*! ... */`, `//!`, `@license`, `@preserve`) out by default. esbuild keeps them. Many licenses ask
+for their notice to go with copies of the code, so for a build you give to others add `--legal-comments=eof` (after the code) or
+`--legal-comments=linked` (in `NAME.LEGAL.txt`), or ship the licenses another way.
+
 ## JavaScript API
 
 Before:

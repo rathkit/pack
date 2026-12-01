@@ -72,6 +72,12 @@ on this small program: not a benchmark, and not claimed to be smaller.)
 | `watch` / `rollup -w` | `--watch` |
 | `output.manualChunks` | not done (dynamic `import()` makes chunks with `--splitting`) |
 
+## License comments
+
+`rkp` leaves license comments (`/*! ... */`, `//!`, `@license`, `@preserve`) out by default. Rollup with its usual minifier keeps them. Many licenses ask
+for their notice to go with copies of the code, so for a build you give to others add `--legal-comments=eof` (after the code) or
+`--legal-comments=linked` (in `NAME.LEGAL.txt`), or ship the licenses another way.
+
 ## What is different
 
 - **`umd`, `amd` and `system`.** `--format=umd` is an error. Use `iife` with `--global-name` for a page, or write both `esm` and `cjs`.

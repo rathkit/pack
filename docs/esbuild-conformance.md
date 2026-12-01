@@ -70,7 +70,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--pure:NAME` | supported | | `pure` |
 | `--ignore-annotations` | gap | gap 5 | `gap-ignore-annotations` |
 | `--tree-shaking=true\|false` | supported | | `tree-shaking-false` |
-| `--legal-comments=none\|eof\|linked\|external` | supported | not `inline` | `legal-comments` |
+| `--legal-comments=none\|eof\|linked\|external` | partly | the default is `none` (esbuild: `eof` when bundling); not `inline` | `legal-comments` |
 | `--jsx=automatic\|transform` | supported | `transform` is `--jsx classic` here | `jsx-automatic`, `jsx-transform` |
 | `--jsx=preserve` | gap | gap 5 | `gap-jsx-preserve` |
 | `--jsx-factory=`, `--jsx-fragment=`, `--jsx-import-source=`, `--jsx-dev` | supported | | `jsx-transform`, `jsx-fragment`, `jsx-import-source`, `jsx-dev` |

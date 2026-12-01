@@ -60,9 +60,8 @@ rkp bundle src/main.ts --outfile dist/app.mjs
   bundle: a name that is not a path, and not made into one by an alias); `--resolve-extensions=.ts,.js`; `--jsx-dev` (JSX to `jsxDEV` of `<import source>/jsx-dev-runtime`, with the file, line and column of each element, as React's development
   builds want; `"jsx": "react-jsxdev"` in a tsconfig does the same); `--tsconfig-raw=JSON` (a tsconfig given as text, used in place of any
   file); `--inject:FILE` (what the file exports stands in for the globals of those names, in every module that uses one and does not
-  declare it; a file no module needs is not bundled); `--legal-comments=eof|none|linked|external` (the comments that say who wrote code and under what terms: `/*! ... */`, `@license`,
-  `@preserve`; minifying drops comments, so these are put after the code of the file that has them, each once (`eof`, the default), left
-  out, or put in `NAME.LEGAL.txt`, named at the end of the file or not); `--entry-names=[name]-[hash]` and `--chunk-names=[name]-[hash]` (templates for the names of the files of entries and of the rest; `[hash]`
+  declare it; a file no module needs is not bundled); `--legal-comments=none|eof|linked|external` (**license comments are left out by default**; see below. These are the comments that say who wrote code and under what terms: `/*! ... */`, `@license`,
+  `@preserve`; left out (`none`, the default), put after the code of the file that has them, each once (`eof`), or put in `NAME.LEGAL.txt`, named at the end of the file (`linked`) or not (`external`)); `--entry-names=[name]-[hash]` and `--chunk-names=[name]-[hash]` (templates for the names of the files of entries and of the rest; `[hash]`
   is a hash of what is in the file and in the files it loads, so a name changes when anything the file runs does, which is what
   caching by name needs; no directories in a name; one entry is named the same with and without `--splitting`: `[name]` is the entry's file name, and without a template the one file is `bundle.js` when there is no `--splitting`; several entries without `--splitting` share one file, so `[name]` is `bundle` there; `--outfile` names its file itself and ignores the entry template) and `--out-extension:.js=.mjs` (or `.css=`);
   `--pure:NAME` (calls of a name, or of a chain such as `styled.div`, and tagged templates of it, are free of effects, so an unused one
@@ -473,6 +472,11 @@ node tools/diff-real.mjs PROJECT              # real library workloads
 
 ## Known behavior worth knowing
 
+- **License comments are left out of the output by default.** Many licenses, MIT among them, ask for their notice to go with every
+  copy of the code. If you give what you build to others, keep the notices: `--legal-comments=eof` (after the code) or
+  `--legal-comments=linked` (in `NAME.LEGAL.txt`, named at the end of the file), or `legalComments` in the JavaScript API; or ship
+  the licenses of your dependencies another way. esbuild, Rollup and webpack keep them by default. In output that is not minified,
+  such a comment inside code that is copied stays.
 - Renaming a top-level function changes its `.name` (class names are preserved).
 - A module with a direct `eval` keeps all its declarations and imports, and gets its names first when modules declare the same one.
   Modules are still merged into one scope, so the code `eval` runs does not find an import under another name than the module that
