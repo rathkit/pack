@@ -1,6 +1,6 @@
 //! Legal comments: the ones that say who wrote a piece of code and under what terms it may be used (`/*! ... */`, `//! ...`, and any comment
-//! with `@license` or `@preserve` in it). Minifying drops comments, and a license that goes with the code must not go with them, so these are
-//! collected from the modules of a file and written where `--legal-comments` says.
+//! with `@license` or `@preserve` in it). They are left out unless `--legal-comments` asks for them; then they are collected from the modules
+//! of a file and written where it says.
 //!
 //! The lexer notes where they are as it reads a module (it passes every comment anyway), so finding them costs nothing extra and a marker in a
 //! string is not taken for a comment.
@@ -9,8 +9,10 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LegalComments {
     /// At the end of each file that holds the code they belong to.
-    #[default]
     Eof,
+    /// Left out. The default: many licenses ask for their notice to go with copies of the code, so a build that is given to others has to
+    /// choose one of the other three, or carry the notices some other way.
+    #[default]
     None,
     /// In a file of their own (`NAME.LEGAL.txt`), named in a comment at the end of the file.
     Linked,

@@ -51,6 +51,12 @@ all came from the config file (the command line has none of them). `mode: 'produ
 | `optimization.splitChunks.cacheGroups` | done with `--splitting`: `test`, `name`, `chunks`, `priority`, `minChunks`, `minSize` and `enforce` decide the chunks; webpack's implicit groups are not added (see `docs/webpack-conformance.md`) |
 | `optimization.splitChunks` size settings (`maxSize`), `runtimeChunk` | not done: no webpack runtime, chunks are not cut by size; dynamic `import()` makes chunks with `--splitting` and `--outdir` |
 
+## License comments
+
+`rkp` leaves license comments (`/*! ... */`, `//!`, `@license`, `@preserve`) out by default. webpack keeps them. Many licenses ask
+for their notice to go with copies of the code, so for a build you give to others add `--legal-comments=eof` (after the code) or
+`--legal-comments=linked` (in `NAME.LEGAL.txt`), or ship the licenses another way.
+
 ## What is different
 
 - **No config is needed for many projects.** Aliases from `tsconfig.json` `paths`, `.ts`, JSX, CSS (`import './a.css'`), images and

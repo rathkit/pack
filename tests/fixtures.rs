@@ -482,7 +482,7 @@ fn plain_output_leaves_out_comments_except_legal_ones_and_annotations() {
         "main.js",
         "/*! keep: license */\nimport { f } from './f.js';\n// a whole line\nexport const x = /* inline */ 1; // trailing\nfunction g() {\n  // inside\n  return /* a\n  b */ 5;\n}\nconst p = /* @__PURE__ */ f(/* webpackChunkName: \"c\" */ 1);\nconst q = 1/* tight */+2;\n/**\n * jsdoc\n */\nfunction h() { return x }\nconsole.log(x, g(), p, q, h());\n",
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--outfile", "out.mjs"]).output().expect("rkp starts");
+    let out = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--outfile", "out.mjs", "--legal-comments=eof"]).output().expect("rkp starts");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let code = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
     for gone in ["a whole line", "inline", "trailing", "inside", "tight", "jsdoc"] {
@@ -521,8 +521,12 @@ fn legal_comments_survive_minifying_where_they_are_told_to() {
             let _ = std::fs::remove_file(dir.join("out.mjs.LEGAL.txt"));
             build(&args)
         };
-        // By default the comments come after the code, each once, and the plain comment does not.
+        // By default they are left out.
         let (code, file) = with("");
+        assert!(!code.contains("lib-a") && !code.contains("@license") && !code.contains("Apache-2.0"), "{minify:?}: {code}");
+        assert!(file.is_none());
+        // With `eof` the comments come after the code, each once, and the plain comment does not.
+        let (code, file) = with("--legal-comments=eof");
         assert!(code.contains("/*! lib-a v1 (c) A. MIT */") && code.contains("@license B") && !code.contains("a plain comment"), "{minify:?}: {code}");
         assert_eq!(code.matches("lib-a v1").count(), 1, "{code}");
         assert!(file.is_none());
