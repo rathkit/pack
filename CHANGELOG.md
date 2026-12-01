@@ -31,6 +31,7 @@ about stability.
 ### Fixed
 
 - A call of a function that a direct `eval` in its module can replace is no longer left out: the output threw a `ReferenceError` or lost what the replacement did.
+- A module with a direct `eval` keeps the declarations and imports that only the evaluated code refers to (the output threw a `ReferenceError`), and its names are no longer the ones changed when another module declares the same name (the `eval` read the other module's value). The README says what `eval` still cannot find in a bundle.
 
 ## 0.5.0-beta.0 - 2026-11-24
 

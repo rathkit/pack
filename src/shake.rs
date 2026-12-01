@@ -254,6 +254,13 @@ impl Shaker<'_> {
                 self.work.push(Work::Part(id, index));
             }
         }
+        // A direct `eval` can name any of the imports.
+        if let Some(parsed) = module.parsed.as_ref().filter(|p| has_direct_eval(&p.semantic)) {
+            for entry in &module.record.imports {
+                debug_assert!(parsed.semantic.symbol(entry.local).scope == parsed.semantic.root_scope());
+                self.work.push(Work::Symbol(id, entry.local));
+            }
+        }
         // The classic JSX transform calls `React.createElement`, which the source never names.
         if let Some(parsed) = module.parsed.as_ref() {
             if parsed.ast.uses_jsx && !self.graph.jsx.automatic {
@@ -650,6 +657,11 @@ fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     consts
 }
 
+/// Whether the module calls `eval` directly anywhere: the code it runs can read and assign every name of the module.
+fn has_direct_eval(semantic: &crate::semantic::Semantic) -> bool {
+    semantic.scope(semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0
+}
+
 /// The function declarations of an ES module's top level, by the symbol they declare.
 fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
@@ -708,6 +720,8 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
     let mut stack = Vec::new();
     let fresh = fresh_values(ast, semantic, body);
     let cond = CondCtx { fresh: &fresh, purity: &purity, found: Default::default() };
+    // With a direct `eval` every statement stays, and so does every write inside a function.
+    let eval = has_direct_eval(semantic);
     for &stmt in ast.list(body) {
         match ast[stmt].kind {
             NodeKind::Import(_) | NodeKind::ExportAll { .. } => continue,
@@ -740,7 +754,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
             }
             _ => {}
         }
-        let uses_of = |root_node: NodeId, stack: &mut Vec<NodeId>| collect_uses(ast, semantic, root, defines, enums, id, root_node, stack, Some(&cond));
+        let uses_of = |root_node: NodeId, stack: &mut Vec<NodeId>| collect_uses(ast, semantic, root, defines, enums, id, root_node, stack, (!eval).then_some(&cond));
         // A `var`/`let`/`const` of several declarators is one part for each, so that an unused one can go while the others stay.
         if let NodeKind::VarDecl { decls, .. } = ast[declaration].kind {
             let list = ast.list(decls);
@@ -766,6 +780,9 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
         }
         let uses = uses_of(stmt, &mut stack);
         parts.push(Part { stmt, declares, uses, effects: !purity.statement_is_pure(stmt), default_value, declarator: None, on: None });
+    }
+    if eval {
+        parts.iter_mut().for_each(|p| p.effects = true);
     }
     let live = vec![false; parts.len()];
     let conditionals = cond.found.into_inner();

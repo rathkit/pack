@@ -3891,8 +3891,14 @@ impl Bundler<'_> {
         }
         let mut names: HashMap<Key, String> = HashMap::new();
         let mut taken: HashSet<String> = HashSet::new();
-        let entry_first = |k: &Key| matches!(k, Key::Symbol(m, _) if graph.entries.contains(m));
-        let order: Vec<&Key> = self.keys.iter().filter(|k| entry_first(k)).chain(self.keys.iter().filter(|k| !entry_first(k))).collect();
+        // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
+        let rank = |k: &Key| match k {
+            Key::Symbol(m, _) if graph.module(*m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0) => 0,
+            Key::Symbol(m, _) if graph.entries.contains(m) => 1,
+            _ => 2,
+        };
+        let mut order: Vec<&Key> = self.keys.iter().collect();
+        order.sort_by_cached_key(|k| rank(k));
         for key in order {
             let base = self.base_name(key);
             let refs = &self.key_refs[key];
