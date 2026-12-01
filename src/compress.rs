@@ -2512,7 +2512,7 @@ impl Ctx<'_> {
         match self.ast[n].kind {
             NodeKind::Ident(_) => self.sem.symbol_of(n).is_some_and(|s| {
                 let symbol = self.sem.symbol(s);
-                matches!(symbol.kind, crate::semantic::SymbolKind::Var | crate::semantic::SymbolKind::Function) && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0
+                matches!(symbol.kind, crate::semantic::SymbolKind::Var | crate::semantic::SymbolKind::Function | crate::semantic::SymbolKind::LexicalFunction) && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0
             }),
             NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => self.only_reads(arg),
             NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr, left, right } => self.only_reads(left) && self.only_reads(right),

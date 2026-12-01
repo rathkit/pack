@@ -39,3 +39,13 @@ fn what_the_condition_does_still_happens() {
     let source = "const o = { get g() { console.log('get'); return 1; } };\nfunction f() { console.log('call'); return true; }\nif (f() && false) console.log('no'); else console.log('yes');\nconsole.log(o.g || true ? 'a' : 'b');\nif (missing() && false) {}\nfunction missing() { console.log('missing'); }\ntry { if (later && false) {} console.log('no throw'); } catch (e) { console.log(e.name); }\nlet later = 1;\ntry { console.log(nowhere && false ? 1 : 2); } catch (e) { console.log(e.name); }\n";
     same_as_node("effects", source);
 }
+
+/// The branch alone would be emptied before the minifier runs, so this checks that the condition itself is gone from the minified output.
+#[test]
+fn a_condition_that_only_reads_var_and_function_names_goes_with_its_branch() {
+    let source = "globalThis.DEBUG = false;\nfunction helper() {}\nvar early = late && false ? 'dropped-a' : 'kept-a';\nvar late = 1;\nfunction run(n) {\n  var flag = n;\n  if (flag && false) console.log('dropped-b'); else console.log('kept-b');\n  console.log(!(helper || true) ? 'dropped-c' : 'kept-c');\n  if (n) if (helper && !true) console.log('dropped-d'); else console.log('kept-d'); else console.log('kept-e');\n}\nconsole.log(early);\nrun(1);\nrun(0);\n";
+    let [_, minified] = same_as_node("only-reads", source);
+    for gone in ["dropped-", "&&!1", "||!0", "&&false", "||true"] {
+        assert!(!minified.contains(gone), "`{gone}` is still in {minified}");
+    }
+}

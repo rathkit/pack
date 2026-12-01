@@ -423,11 +423,13 @@ impl Defines {
             NodeKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr), left, right } => {
                 // The truthiness that one side alone settles: `false` for `&&`, `true` for `||`.
                 let settles = op == BinOp::LogOr;
-                match (self.truth(ast, sem, left, depth + 1), self.truth(ast, sem, right, depth + 1)) {
-                    (Some(l), _) if l == settles => Some(settles),
-                    (_, Some(r)) if r == settles => Some(settles),
-                    (Some(_), Some(_)) => Some(!settles),
-                    _ => None,
+                let l = self.truth(ast, sem, left, depth + 1);
+                if l == Some(settles) {
+                    return l;
+                }
+                match self.truth(ast, sem, right, depth + 1) {
+                    Some(r) if r == settles => Some(r),
+                    r => l.and(r),
                 }
             }
             _ => None,

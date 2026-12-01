@@ -86,7 +86,7 @@ fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<(Props, HashS
     let NodeKind::Object(list) = ast[init].kind else { return None };
     let mut seen: HashSet<&str> = HashSet::new();
     let mut props = Props::new();
-    let mut callable = HashSet::new();
+    let mut values = Vec::new();
     for &p in ast.list(list) {
         let NodeKind::Property { key, value, kind: PropKind::Init | PropKind::Method } = ast[p].kind else { return None };
         if ast[p].has(flags::COMPUTED) {
@@ -99,15 +99,15 @@ fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<(Props, HashS
         if name == "__proto__" || !seen.insert(name) {
             return None;
         }
-        if ignores_receiver(ast, value) {
-            callable.insert(name.to_string());
-        }
+        values.push((name, value));
         if let Some(c) = Defines::default().eval(ast, sem, value).filter(replaceable) {
             if !ast[p].has(flags::SHORTHAND) {
                 props.insert(name.to_string(), c);
             }
         }
     }
+    // Looking through the functions is only worth it for an object that has a value to give.
+    let callable = if props.is_empty() { HashSet::new() } else { values.into_iter().filter(|&(_, v)| ignores_receiver(ast, v)).map(|(n, _)| n.to_string()).collect() };
     Some((props, callable))
 }
 
