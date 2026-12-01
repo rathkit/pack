@@ -233,6 +233,9 @@ struct Facts {
     names_inferred: Vec<NodeId>,
     /// Where `;` is an empty statement and must stay.
     empty_statements: HashSet<u32>,
+    /// Where a statement of a list ends with its own `}` (a block, a function or class declaration, a loop over a block): nothing is
+    /// needed after it to end it.
+    braced_ends: HashSet<u32>,
     /// Every labeled statement, with how many labeled statements it stands in (the label's new name comes from that).
     labels: Vec<(NodeId, usize)>,
     /// Every `break` and `continue` that names a label, with the labeled statement it leaves or continues.
@@ -325,6 +328,13 @@ impl Facts {
                 }
                 NodeKind::Empty => {
                     self.empty_statements.insert(n.span.start);
+                }
+                NodeKind::Program(list) | NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. } => {
+                    for &s in ast.list(list) {
+                        if ends_with_brace(ast, s) {
+                            self.braced_ends.insert(ast[s].span.end - 1);
+                        }
+                    }
                 }
                 NodeKind::ExportNamed(export) => {
                     let data = ast.export(export);
@@ -861,6 +871,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     let compact = options.whitespace || options.syntax;
     // A line break that stood for `;`, waiting for the next token that is written.
     let mut pending_asi = false;
+    // Where the last token written starts (`u32::MAX` when it is not one of the tokens).
+    let mut last_start = u32::MAX;
     // The token written last is a number made of digits only, which a `.` would join.
     let mut whole_number = false;
     // The token ranges being written, each with the next token, its end and whether a `)` closes it: the text, and inside it the values
@@ -951,7 +963,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             None => text.as_bytes(),
         };
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
-            if pending_asi && !matches!(last, b';' | b'{') && !matches!(action, Action::Semi | Action::KeptSemi) {
+            if pending_asi && !matches!(last, b';' | b'{' | b':') && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
                 out.push(';');
             } else if separator_needed(last, first, &out, whole_number) {
                 out.push(' ');
@@ -963,6 +975,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 out.push('(');
             }
             whole_number = false;
+            last_start = u32::MAX;
             frames.push((from, to, from, parens));
             continue;
         }
@@ -973,6 +986,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: tok.start, in_len: tok.end - tok.start });
         }
         out.push_str(&text);
+        last_start = tok.start;
     }
     if !compact {
         out.push_str(&source[prev_end as usize..]);
@@ -1345,6 +1359,18 @@ fn guard_pairs(a: &parser::Parsed, b: &parser::Parsed, test: NodeId, cons: NodeI
 }
 
 /// a statement list count as one declaration (the minifier joins them).
+/// Whether a statement ends with a `}` of its own rather than a `;` (or a line break standing for one).
+fn ends_with_brace(ast: &crate::ast::Ast, mut s: NodeId) -> bool {
+    loop {
+        match ast[s].kind {
+            NodeKind::If { cons, alt, .. } => s = alt.unwrap_or(cons),
+            NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::With { body, .. } | NodeKind::Labeled { body, .. } => s = body,
+            NodeKind::Block(_) | NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Switch { .. } | NodeKind::Try { .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, legacy: bool, inlined: &HashMap<NodeId, NodeId>, unused: &crate::compress::Unused, defines: &crate::define::Defines) -> Vec<Side> {
     let ast = &parsed.ast;
     if let Some(list) = &side.declarators {
@@ -1385,10 +1411,10 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
             run_kind = None;
             continue;
         }
-        // A declaration of names that are written where they are read, or that nothing reads: it is not there, and the statements around it are not joined.
+        // A declaration of names that are written where they are read, or that nothing reads: it is not there. The result side reads neighbors
+        // of one kind as one run whether or not the minifier joined them, so the original side does the same across the gap.
         if let (true, NodeKind::VarDecl { decls, .. }) = (original, ast[c].kind) {
             if ast.list(decls).iter().all(|d| inlined.contains_key(d) || unused.declarators.contains(d)) {
-                run_kind = None;
                 continue;
             }
         }

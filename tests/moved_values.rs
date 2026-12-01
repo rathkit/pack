@@ -107,3 +107,41 @@ fn an_eval_and_a_commonjs_module_big_enough_to_be_cut_still_work() {
     source.push_str("console.log([f0(1), f1999(1), f3999(1)].join());\n");
     same_as_node("big", &source);
 }
+
+/// `new net.Socket()` with `net` written as a call is `new (f().Socket)()`: written without the parentheses it would be `(new f().Socket)`.
+#[test]
+fn a_call_moved_into_what_new_is_applied_to_keeps_its_parentheses() {
+    let source = r#"
+const k = (v) => JSON.parse(JSON.stringify(v));
+const load = (name) => ({ Socket: class { constructor() { this.name = name; } }, make: () => ({ Inner: class { constructor() { this.tag = 'inner'; } } }) });
+function direct(x) { const net = load(x.n); const s = new net.Socket(); return s.name; }
+function deeper(x) { const net = load(x.n); const s = new (net.make().Inner)(); return s.tag; }
+function member(x) { const lib = { net: load(x.n) }; const s = new lib.net.Socket(); return s.name; }
+function called(x) { const mk = load(x.n).make; const s = new (mk()).Inner(); return s.tag; }
+console.log(direct(k({ n: 'a' })), deeper(k({ n: 'b' })), member(k({ n: 'c' })), called(k({ n: 'd' })));
+"#;
+    same_as_node("new-callee", source);
+}
+
+/// A declaration that goes leaves nothing behind where it stood, not even an empty statement after `case x:`.
+#[test]
+fn a_moved_declaration_at_the_start_of_a_case_leaves_no_empty_statement() {
+    let source = r#"
+const k = (v) => JSON.parse(JSON.stringify(v));
+function pick(x) {
+  let jump;
+  switch (x.kind) {
+    case 'a':
+      var latest = x.list.slice(-1)[0]
+      jump = String(latest) + '!'
+      break
+    default:
+      return 'none'
+  }
+  return jump;
+}
+console.log(pick(k({ kind: 'a', list: [1, 2] })), pick(k({ kind: 'z', list: [] })));
+"#;
+    let text = same_as_node("case-start", source);
+    assert!(!text.contains(":;"), "{text}");
+}

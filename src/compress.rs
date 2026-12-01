@@ -877,6 +877,24 @@ impl Ctx<'_> {
         wanted
     }
 
+    /// Whether `node` is a part of what a `new` is applied to: the callee itself, or the object of a member, the callee of a call or the
+    /// tag of a template inside it.
+    fn in_new_callee(&self, node: NodeId) -> bool {
+        let ast = self.ast;
+        let mut cur = node;
+        while let Some(parent) = self.parent[cur.index()] {
+            match ast[parent].kind {
+                NodeKind::New { callee, .. } if callee == cur => return true,
+                NodeKind::Member { object, .. } if object == cur => cur = parent,
+                NodeKind::Call { callee, .. } if callee == cur => cur = parent,
+                NodeKind::TaggedTemplate { tag, .. } if tag == cur => cur = parent,
+                NodeKind::Chain(inner) if inner == cur => cur = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// `let a = f(); g(a);` is `g(f());`: see `movable_values`.
     fn move_values(&mut self, tree: &Walk, mut gone: crate::fxhash::FastSet<NodeId>, unused: &Unused) -> Moves {
         let ast = self.ast;
@@ -901,9 +919,13 @@ impl Ctx<'_> {
             }
             // Anything but a name, a plain member or call, a string or an array is put in parentheses: what is written around the read
             // was decided for a name.
+            // Inside what `new` is applied to, a call that is written there ends the callee: `new (a().b)()` is not `new a().b()`.
+            let in_new_callee = self.in_new_callee(usage);
             let plain = match ast[init].kind {
-                NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
-                NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(init) && !self.parent[usage.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::New { callee, .. } if callee == usage)),
+                NodeKind::Ident(_) => true,
+                _ if in_new_callee => false,
+                NodeKind::Str(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
+                NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(init),
                 _ => false,
             };
             moves.to.insert(at, (from, to, !plain));
