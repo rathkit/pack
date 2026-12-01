@@ -474,6 +474,9 @@ node tools/diff-real.mjs PROJECT              # real library workloads
 ## Known behavior worth knowing
 
 - Renaming a top-level function changes its `.name` (class names are preserved).
+- A module with a direct `eval` keeps all its declarations and imports, and gets its names first when modules declare the same one.
+  Modules are still merged into one scope, so the code `eval` runs does not find an import under another name than the module that
+  declares it uses (`import { a as b }`, a default or namespace import), and two such modules that declare one name cannot both keep it.
 - A CommonJS module's namespace lists its enumerable keys at run time; Node derives names
   statically.
 - A file is an ES module if it needs module syntax to parse, is `.mjs`, or lives in a
