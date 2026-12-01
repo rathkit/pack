@@ -97,6 +97,10 @@ jobs:
       - run: node tools/test-npm-wrapper.mjs
       - run: node tools/check-promises.mjs
       - run: node tools/run-split.mjs
+      # Random programs built from what the minifier's rewrites touch, run as written and minified, must print the same. The seed is the run's
+      # number, so each push tries new programs; a failure names its seed (`node tools/fuzz-syntax.mjs --seed N` repeats it).
+      - if: matrix.baseline
+        run: node tools/fuzz-syntax.mjs --seed "$GITHUB_RUN_NUMBER" --programs 150
       - run: node tools/run-worstcase.mjs
       - run: node tools/run-writes.mjs
       - run: node tools/run-library.mjs

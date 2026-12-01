@@ -7,13 +7,17 @@
 //
 //   node tools/fuzz-syntax.mjs [--seed N] [--programs N] [--keep]
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const bin = process.env.RATHKIT_PACK_BIN ?? join(root, "target", "release", "rkp");
+if (!existsSync(bin)) {
+  console.error(`${bin} does not exist: build it (cargo build --release) or set RATHKIT_PACK_BIN`);
+  process.exit(2);
+}
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(name);
   return i < 0 ? fallback : Number(process.argv[i + 1]);
