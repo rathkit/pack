@@ -8,8 +8,8 @@
 //! A declaration is a candidate when it is `var`, `let` or `const` at the top of an ES module, names one plain binding that is written only by
 //! its initializer, and the initializer is an object literal of plain properties (no spread, accessor, computed key or `__proto__`, no key
 //! twice). It stays one when every reference to the name, here and through the imports that lead to it, is `name.prop` or `name["prop"]` read
-//! as a value: not assigned, updated or deleted, not called as `name.prop()` where the value would be called, and the name is not exported
-//! out of the bundle, read by `eval`, or reached by `with`.
+//! as a value: not assigned, updated or deleted, and the name is not exported out of the bundle, read by `eval`, or reached by `with`. A
+//! property may be called as `name.prop()` when it is a function written in the object that uses neither `this` nor `super`.
 //!
 //! The result is a table by module and symbol (the declaration's, and each import that leads to it) to the properties with a value that can be
 //! written in place of the read.
@@ -76,14 +76,17 @@ pub fn member_name_any<'a>(ast: &'a Ast, member: NodeId) -> Option<&'a str> {
 
 struct Candidate {
     props: Props,
+    /// The properties that may be called: functions written in the object that cannot reach it through their receiver.
+    callable: HashSet<String>,
     bad: bool,
 }
 
 /// The properties of the object literal `init` when it is plain, with the ones whose value is known.
-fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<Props> {
+fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<(Props, HashSet<String>)> {
     let NodeKind::Object(list) = ast[init].kind else { return None };
     let mut seen: HashSet<&str> = HashSet::new();
     let mut props = Props::new();
+    let mut values = Vec::new();
     for &p in ast.list(list) {
         let NodeKind::Property { key, value, kind: PropKind::Init | PropKind::Method } = ast[p].kind else { return None };
         if ast[p].has(flags::COMPUTED) {
@@ -96,13 +99,35 @@ fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<Props> {
         if name == "__proto__" || !seen.insert(name) {
             return None;
         }
+        values.push((name, value));
         if let Some(c) = Defines::default().eval(ast, sem, value).filter(replaceable) {
             if !ast[p].has(flags::SHORTHAND) {
                 props.insert(name.to_string(), c);
             }
         }
     }
-    Some(props)
+    // Looking through the functions is only worth it for an object that has a value to give.
+    let callable = if props.is_empty() { HashSet::new() } else { values.into_iter().filter(|&(_, v)| ignores_receiver(ast, v)).map(|(n, _)| n.to_string()).collect() };
+    Some((props, callable))
+}
+
+/// Whether `value` is a function that does the same whatever it is called on: an arrow function, or a function that mentions neither `this`
+/// nor `super` anywhere in it.
+fn ignores_receiver(ast: &Ast, value: NodeId) -> bool {
+    if !matches!(ast[value].kind, NodeKind::Function { .. }) {
+        return false;
+    }
+    if ast[value].has(flags::ARROW) {
+        return true;
+    }
+    let mut stack = vec![value];
+    while let Some(n) = stack.pop() {
+        if matches!(ast[n].kind, NodeKind::This | NodeKind::Super) {
+            return false;
+        }
+        ast.for_each_child(n, |child| stack.push(child));
+    }
+    true
 }
 
 /// The frozen objects of the bundle. Empty when there are none.
@@ -129,12 +154,12 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
                 if !matches!(s.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || s.writes != 1 || s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
                     continue;
                 }
-                let Some(props) = plain_object(ast, sem, init) else { continue };
+                let Some((props, callable)) = plain_object(ast, sem, init) else { continue };
                 if props.is_empty() {
                     continue;
                 }
                 by_symbol.insert((module.id, symbol), candidates.len());
-                candidates.push(Candidate { props, bad: false });
+                candidates.push(Candidate { props, callable, bad: false });
             }
         }
     }
@@ -202,7 +227,7 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             }
         }
     }
-    // Every reference must be a read of a property.
+    // Every reference must be a read of a property, or a call of one that cannot reach the object.
     for module in &graph.modules {
         let names = &local[module.id.index()];
         if names.is_empty() {
@@ -214,7 +239,7 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
         while let Some((n, parent, grand)) = stack.pop() {
             if matches!(ast[n].kind, NodeKind::Ident(_)) {
                 if let Some(&c) = sem.symbol_of(n).and_then(|s| names.get(&s)) {
-                    if !is_plain_read(ast, n, parent, grand) {
+                    if !is_plain_read(ast, n, parent, grand, &candidates[c].callable) {
                         candidates[c].bad = true;
                     }
                 }
@@ -233,8 +258,9 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
     Frozen { modules: tables.into_iter().map(Arc::new).collect() }
 }
 
-/// Whether the identifier `n` is read as `n.prop` where the property is only read: not assigned, updated, deleted or called.
-fn is_plain_read(ast: &Ast, n: NodeId, parent: Option<NodeId>, grand: Option<NodeId>) -> bool {
+/// Whether the identifier `n` is read as `n.prop` where the property is only read (not assigned, updated or deleted), or called where
+/// `callable` has it.
+fn is_plain_read(ast: &Ast, n: NodeId, parent: Option<NodeId>, grand: Option<NodeId>, callable: &HashSet<String>) -> bool {
     let Some(p) = parent else { return false };
     let NodeKind::Member { object, .. } = ast[p].kind else { return false };
     if object != n || member_name(ast, p).is_none() {
@@ -245,7 +271,8 @@ fn is_plain_read(ast: &Ast, n: NodeId, parent: Option<NodeId>, grand: Option<Nod
         NodeKind::Assign { target, .. } => target != p,
         NodeKind::Update { arg, .. } => arg != p,
         NodeKind::Unary { op: crate::ast::UnaryOp::Delete, arg } => arg != p,
-        NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee != p,
+        NodeKind::Call { callee, .. } => callee != p || member_name(ast, p).is_some_and(|name| callable.contains(name)),
+        NodeKind::New { callee, .. } => callee != p,
         NodeKind::TaggedTemplate { tag, .. } => tag != p,
         // `[config.a] = x`, `for (config.a of y)` and the like write the property.
         NodeKind::ArrayPattern(_) | NodeKind::ObjectPattern(_) | NodeKind::PatternProp { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } => false,

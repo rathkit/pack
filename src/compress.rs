@@ -2500,7 +2500,24 @@ impl Ctx<'_> {
         if let NodeKind::Bool(value) = self.ast[test].kind {
             return Some(value);
         }
-        self.defines.eval(self.ast, self.sem, test).map(|c| c.truthy())
+        if let Some(value) = self.defines.eval(self.ast, self.sem, test) {
+            return Some(value.truthy());
+        }
+        // The condition goes with the branch, so one that only its truthiness is known of has to do nothing when it runs.
+        self.defines.truthiness(self.ast, self.sem, test).filter(|_| self.only_reads(test))
+    }
+
+    /// Whether evaluating `n` can neither change anything nor throw: literals, `var` and function names, joined by `!`, `&&` and `||`.
+    fn only_reads(&self, n: NodeId) -> bool {
+        match self.ast[n].kind {
+            NodeKind::Ident(_) => self.sem.symbol_of(n).is_some_and(|s| {
+                let symbol = self.sem.symbol(s);
+                matches!(symbol.kind, crate::semantic::SymbolKind::Var | crate::semantic::SymbolKind::Function | crate::semantic::SymbolKind::LexicalFunction) && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0
+            }),
+            NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => self.only_reads(arg),
+            NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr, left, right } => self.only_reads(left) && self.only_reads(right),
+            _ => self.defines.eval(self.ast, self.sem, n).is_some(),
+        }
     }
 
     /// `if (true) a; else b;` is `a;`, and `if (false) a;` is nothing.

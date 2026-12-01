@@ -405,12 +405,43 @@ impl Defines {
         }
     }
 
+    /// Whether `node` is truthy every time or falsy every time. This is known for more than what has a known value: `x && false` is falsy
+    /// whatever `x` is. Evaluating `node` may still do something, so a caller that removes `node` itself has to check that.
+    pub fn truthiness(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<bool> {
+        self.truth(ast, sem, node, 0)
+    }
+
+    fn truth(&self, ast: &Ast, sem: &Semantic, node: NodeId, depth: u16) -> Option<bool> {
+        if depth > 40 {
+            return None;
+        }
+        if let Some(value) = self.eval(ast, sem, node) {
+            return Some(value.truthy());
+        }
+        match ast[node].kind {
+            NodeKind::Unary { op: UnaryOp::Not, arg } => self.truth(ast, sem, arg, depth + 1).map(|t| !t),
+            NodeKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr), left, right } => {
+                // The truthiness that one side alone settles: `false` for `&&`, `true` for `||`.
+                let settles = op == BinOp::LogOr;
+                let l = self.truth(ast, sem, left, depth + 1);
+                if l == Some(settles) {
+                    return l;
+                }
+                match self.truth(ast, sem, right, depth + 1) {
+                    Some(r) if r == settles => Some(r),
+                    r => l.and(r),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The part of `node` that can never run, when `node` is an `if`, a `?:` or a `&&`, `||`,
     /// `??` whose condition is a constant.
     pub fn dead_branch(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<Dead> {
         match ast[node].kind {
             NodeKind::If { test, cons, alt } => {
-                let taken = self.eval(ast, sem, test)?.truthy();
+                let taken = self.truthiness(ast, sem, test)?;
                 let dead = if taken { alt? } else { cons };
                 // A `var` in it would still be declared.
                 if crate::compress::var_escapes(ast, sem, dead) {
@@ -419,15 +450,14 @@ impl Defines {
                 Some(Dead { node: dead, replacement: "{}" })
             }
             NodeKind::Conditional { test, cons, alt } => {
-                let taken = self.eval(ast, sem, test)?.truthy();
+                let taken = self.truthiness(ast, sem, test)?;
                 Some(Dead { node: if taken { alt } else { cons }, replacement: "0" })
             }
             NodeKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish), left, right } => {
-                let l = self.eval(ast, sem, left)?;
                 let skips_right = match op {
-                    BinOp::LogAnd => !l.truthy(),
-                    BinOp::LogOr => l.truthy(),
-                    _ => !l.nullish(),
+                    BinOp::LogAnd => !self.truthiness(ast, sem, left)?,
+                    BinOp::LogOr => self.truthiness(ast, sem, left)?,
+                    _ => !self.eval(ast, sem, left)?.nullish(),
                 };
                 skips_right.then_some(Dead { node: right, replacement: "0" })
             }
