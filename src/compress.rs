@@ -53,6 +53,16 @@ pub(crate) struct Plan {
     pub closers: Vec<bool>,
     /// The names declared inside functions that the plan leaves out.
     pub unused: Unused,
+    /// Values written somewhere else than where they stand (see `movable_values`).
+    pub moves: Moves,
+}
+
+#[derive(Default)]
+pub(crate) struct Moves {
+    /// By the token that is written as the value: the value's tokens and whether it goes in parentheses.
+    pub to: crate::fxhash::FastMap<usize, (usize, usize, bool)>,
+    /// By the first token of a value that is written elsewhere: where it ends.
+    pub from: crate::fxhash::FastMap<usize, usize>,
 }
 
 /// `barriers` are source offsets (in order) where declarations on either side are not merged.
@@ -106,6 +116,229 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
     let symbol = sem.symbol(sym);
     let single = sym == used && symbol.reads == 1 && symbol.writes == 1 && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0 && sem.scope(symbol.scope).flags & crate::semantic::scope_flags::HAS_EVAL == 0;
     single.then_some(init)
+}
+
+/// `let a = f(); g(a);` is `g(f());`: declarations of a name inside a function that is read once, first thing in the statement that follows.
+/// The declarator (the last of its declaration) by the node that reads the name; the value is written there and the declarator is left out.
+///
+/// The value must be evaluated at the same point as before, as far as the program can tell: between the start of the next statement and the
+/// read there are only literals, function expressions and reads of locals that already have their value and keep it. The read is evaluated
+/// exactly once. A function or class is left alone (it would lose its name), and a method value is not called (it would get another `this`).
+///
+/// `gone`: declarators and statements that are not written for other reasons.
+pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+    let root = sem.root_scope();
+    let mut out = crate::fxhash::FastMap::default();
+    // The functions whose parameters can change through `arguments`.
+    let with_arguments: crate::fxhash::FastSet<crate::semantic::ScopeId> = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect();
+    for &n in &tree.order {
+        let list = match ast[n].kind {
+            NodeKind::Block(list) => list,
+            NodeKind::Case { body, .. } => body,
+            _ => continue,
+        };
+        for pair in ast.list(list).windows(2) {
+            let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { continue };
+            let decls = ast.list(decls);
+            let Some(&declarator) = decls.last() else { continue };
+            if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
+                continue;
+            }
+            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[declarator].kind else { continue };
+            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || matches!(ast[init].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) || defines.eval(ast, sem, init).is_some() {
+                continue;
+            }
+            let Some(sym) = sem.symbol_of(target) else { continue };
+            let symbol = sem.symbol(sym);
+            if symbol.scope == root || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+                continue;
+            }
+            // `let n = x; return n;` has its own rule (`inline_returned`).
+            if inline_returned(ast, sem, pair[0], pair[1]).is_some() {
+                continue;
+            }
+            let first = match ast[pair[1]].kind {
+                NodeKind::Return(Some(arg)) | NodeKind::Throw(arg) => arg,
+                NodeKind::ExprStmt(e) if !ast[pair[1]].has(flags::DIRECTIVE) => e,
+                NodeKind::If { test, .. } => test,
+                NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
+                    let Some(&d) = ast.list(decls).first() else { continue };
+                    let NodeKind::VarDeclarator { init: Some(i), .. } = ast[d].kind else { continue };
+                    if gone.contains(&d) {
+                        continue;
+                    }
+                    i
+                }
+                _ => continue,
+            };
+            let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[pair[0]].span.start, init };
+            if let Reached::Use(usage) = search.visit(first, 0) {
+                out.insert(declarator, usage);
+            }
+        }
+    }
+    out
+}
+
+/// How far the evaluation of an expression gets on the way to the read of a name.
+enum Reached {
+    /// The read, which nothing observable came before.
+    Use(NodeId),
+    /// All of the expression, which did nothing a value evaluated before it could notice.
+    Past,
+    /// Something that could.
+    Stop,
+}
+
+struct Search<'a> {
+    ast: &'a Ast,
+    sem: &'a Semantic,
+    tree: &'a Walk,
+    with_arguments: &'a crate::fxhash::FastSet<crate::semantic::ScopeId>,
+    sym: crate::semantic::SymbolId,
+    /// Where the declaration that is to be moved starts.
+    before: u32,
+    init: NodeId,
+}
+
+impl Search<'_> {
+    /// Whether reading `n` cannot throw and gives the same before the moved value is evaluated as after.
+    fn stable(&self, n: NodeId) -> bool {
+        use crate::semantic::{SymbolKind, symbol_flags};
+        let Some(s) = self.sem.symbol_of(n) else { return false };
+        let symbol = self.sem.symbol(s);
+        if symbol.flags & symbol_flags::DYNAMIC != 0 {
+            return false;
+        }
+        match symbol.kind {
+            // A parameter of a sloppy function can also change through `arguments`.
+            SymbolKind::Param => symbol.writes == 0 && !self.with_arguments.contains(&symbol.scope),
+            SymbolKind::Function | SymbolKind::LexicalFunction | SymbolKind::Import => symbol.writes == 0,
+            SymbolKind::Var | SymbolKind::Let | SymbolKind::Const => {
+                // Written once, by its own declaration, which is over before the moved one starts; a `case` can be entered past it.
+                let Some(target) = symbol.decl else { return false };
+                let Some(declarator) = self.tree.parent[target.index()] else { return false };
+                let NodeKind::VarDeclarator { target: t, init: Some(_) } = self.ast[declarator].kind else { return false };
+                let statement = self.tree.parent[declarator.index()];
+                symbol.writes == 1 && t == target && self.ast[declarator].span.end <= self.before && statement.and_then(|s| self.tree.parent[s.index()]).is_some_and(|o| !matches!(self.ast[o].kind, NodeKind::Case { .. }))
+            }
+            _ => false,
+        }
+    }
+
+    /// The read is `n` or in it, or nothing.
+    fn only(&self, n: NodeId, depth: u16) -> Reached {
+        match self.visit(n, depth) {
+            Reached::Past => Reached::Stop,
+            other => other,
+        }
+    }
+
+    /// `items` in the order they are evaluated.
+    fn each(&self, items: &[NodeId], depth: u16) -> Reached {
+        for &item in items {
+            let reached = match self.ast[item].kind {
+                NodeKind::Hole => Reached::Past,
+                // Spreading runs an iterator.
+                NodeKind::Spread(arg) => self.only(arg, depth),
+                _ => self.visit(item, depth),
+            };
+            if !matches!(reached, Reached::Past) {
+                return reached;
+            }
+        }
+        Reached::Past
+    }
+
+    fn visit(&self, n: NodeId, depth: u16) -> Reached {
+        use crate::ast::{AssignOp, BinOp, PropKind, UnaryOp};
+        use Reached::{Past, Stop, Use};
+        let ast = self.ast;
+        if depth > 40 {
+            return Stop;
+        }
+        let depth = depth + 1;
+        match ast[n].kind {
+            NodeKind::Ident(_) if self.sem.symbol_of(n) == Some(self.sym) => Use(n),
+            NodeKind::Ident(_) => if self.stable(n) { Past } else { Stop },
+            NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Null | NodeKind::Bool(_) | NodeKind::BigInt(_) | NodeKind::Regex | NodeKind::Function { .. } => Past,
+            NodeKind::Unary { op: UnaryOp::Not | UnaryOp::Typeof | UnaryOp::Void, arg } => self.visit(arg, depth),
+            NodeKind::Unary { op: UnaryOp::Delete, .. } => Stop,
+            // The other operators can run `valueOf`.
+            NodeKind::Unary { arg, .. } => self.only(arg, depth),
+            NodeKind::Binary { op: BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish, left, .. } => self.only(left, depth),
+            NodeKind::Binary { op, left, right } => match self.visit(left, depth) {
+                Past => match self.visit(right, depth) {
+                    Past if !matches!(op, BinOp::StrictEq | BinOp::StrictNe) => Stop,
+                    other => other,
+                },
+                other => other,
+            },
+            NodeKind::Conditional { test, .. } => self.only(test, depth),
+            NodeKind::Sequence(list) => self.each(ast.list(list), depth),
+            NodeKind::Assign { op: AssignOp::Assign, target, value } => match ast[target].kind {
+                NodeKind::Ident(_) | NodeKind::BindingIdent(_) if self.sem.symbol_of(target).is_some_and(|s| self.sem.symbol(s).flags & crate::semantic::symbol_flags::DYNAMIC == 0) => self.only(value, depth),
+                NodeKind::Member { object, prop } => match self.visit(object, depth) {
+                    Past if ast[target].has(flags::COMPUTED) => match self.visit(prop, depth) {
+                        Past => self.only(value, depth),
+                        other => other,
+                    },
+                    Past => self.only(value, depth),
+                    other => other,
+                },
+                _ => Stop,
+            },
+            NodeKind::Member { object, prop } => match self.visit(object, depth) {
+                Past if ast[n].has(flags::COMPUTED) => self.only(prop, depth),
+                Past => Stop,
+                other => other,
+            },
+            NodeKind::Call { callee, args } | NodeKind::New { callee, args } => {
+                if ast[n].has(flags::OPTIONAL) {
+                    return self.only(callee, depth);
+                }
+                // A method is looked up, which can run a getter, before its arguments are evaluated.
+                let reached = match ast[callee].kind {
+                    NodeKind::Member { .. } => self.only(callee, depth),
+                    _ => self.visit(callee, depth),
+                };
+                match reached {
+                    // Calling a method value by itself changes what `this` is.
+                    Use(usage) if usage == callee && matches!(ast[self.init].kind, NodeKind::Member { .. } | NodeKind::Chain(_)) => Stop,
+                    Past => match self.each(ast.list(args), depth) {
+                        Past => Stop,
+                        other => other,
+                    },
+                    other => other,
+                }
+            }
+            NodeKind::Array(list) => self.each(ast.list(list), depth),
+            NodeKind::Object(list) => {
+                for &p in ast.list(list) {
+                    let reached = match ast[p].kind {
+                        NodeKind::Spread(arg) => self.only(arg, depth),
+                        _ if ast[p].has(flags::COMPUTED) => Stop,
+                        // `{ a }` has no place to write a value.
+                        NodeKind::Property { value, .. } if ast[p].has(flags::SHORTHAND) => {
+                            if self.sem.symbol_of(value) != Some(self.sym) && self.stable(value) { Past } else { Stop }
+                        }
+                        NodeKind::Property { value, kind: PropKind::Init, .. } => self.visit(value, depth),
+                        NodeKind::Property { .. } => Past,
+                        _ => Stop,
+                    };
+                    if !matches!(reached, Past) {
+                        return reached;
+                    }
+                }
+                Past
+            }
+            // The first value is turned into a string before the second is evaluated.
+            NodeKind::Template { exprs, .. } => ast.list(exprs).first().map_or(Past, |&e| self.only(e, depth)),
+            NodeKind::Await(arg) | NodeKind::Yield(Some(arg)) => self.only(arg, depth),
+            _ => Stop,
+        }
+    }
 }
 
 /// Whether control never goes on past the statement `s`: it is a `return`, `throw`, `break` or `continue`, or a block that ends in one.
@@ -502,6 +735,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     if !wanted.is_empty() {
         ctx.drop_declarators(&wanted);
     }
+    let moves = ctx.move_values(shared.tree, wanted, &unused);
     for &n in &shared.tree.order {
         ctx.visit(n);
     }
@@ -562,7 +796,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves }, late)
 }
 
 struct Ctx<'a> {
@@ -641,6 +875,41 @@ impl Ctx<'_> {
         let wanted: crate::fxhash::FastSet<NodeId> = kept.iter().map(|&(d, _)| d).collect();
         let _ = &mut by_decl;
         wanted
+    }
+
+    /// `let a = f(); g(a);` is `g(f());`: see `movable_values`.
+    fn move_values(&mut self, tree: &Walk, mut gone: crate::fxhash::FastSet<NodeId>, unused: &Unused) -> Moves {
+        let ast = self.ast;
+        gone.extend(unused.declarators.iter().copied());
+        gone.extend(unused.statements.iter().copied());
+        let mut found: Vec<(NodeId, NodeId)> = movable_values(ast, self.sem, tree, &crate::define::Defines::default(), &gone).into_iter().collect();
+        found.sort_unstable_by_key(|&(d, _)| d.index());
+        let mut moves = Moves::default();
+        for (declarator, usage) in found {
+            let (Some(statement), NodeKind::VarDeclarator { init: Some(init), .. }) = (self.parent[declarator.index()], ast[declarator].kind) else { continue };
+            let NodeKind::VarDecl { decls, .. } = ast[statement].kind else { continue };
+            let (from, to) = (self.first_tok(ast[init].span.start), self.last_tok(ast[init].span.end) + 1);
+            let at = self.first_tok(ast[usage].span.start);
+            if ast.list(decls).len() == 1 {
+                self.dead.push((self.first_tok(ast[statement].span.start), from));
+                self.dead.push((to, self.last_tok(ast[statement].span.end) + 1));
+                self.removed.insert(statement);
+            } else {
+                let (start, end) = (self.first_tok(ast[declarator].span.start), self.last_tok(ast[declarator].span.end) + 1);
+                self.dead.push((start - 1, from));
+                self.dead.push((to, end));
+            }
+            // Anything but a name, a plain member or call, a string or an array is put in parentheses: what is written around the read
+            // was decided for a name.
+            let plain = match ast[init].kind {
+                NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
+                NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(init) && !self.parent[usage.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::New { callee, .. } if callee == usage)),
+                _ => false,
+            };
+            moves.to.insert(at, (from, to, !plain));
+            moves.from.insert(from, to);
+        }
+        moves
     }
 
     /// Names declared inside a function that nothing reads: see `unused_items`.
