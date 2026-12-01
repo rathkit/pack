@@ -87,6 +87,33 @@ const CASES: &[Case] = &[
         kept: &["KEPT_log"],
     },
     Case {
+        name: "calling a method that never uses `this` leaves the other properties known",
+        files: &[
+            ("provider.mjs", "export const provider = { delegate: undefined, now() { return (provider.delegate || Date).name; }, later: function (x) { const d = provider.delegate; return d ? ['GONE_delegate', d] : x; }, wrap: (x) => [x] };\n"),
+            ("main.mjs", "import { provider } from './provider.mjs';\nconsole.log(provider.now(), provider.later('KEPT_x'), provider.wrap(1));\n"),
+        ],
+        gone: &["GONE_delegate"],
+        kept: &["KEPT_x"],
+    },
+    Case {
+        name: "a method that reaches the object through `this` can write it",
+        files: &[
+            ("a.mjs", "export const a = { on: false, set() { this.on = true; } };\nexport const b = { on: false, set() { [1].forEach(() => { this.on = true; }); } };\nexport const c = { on: false, self() { return this; } };\n"),
+            ("main.mjs", "import { a, b, c } from './a.mjs';\na.set();\nb.set();\nc.self().on = true;\nconsole.log(a.on ? 'KEPT_a' : 'KEPT_na', b.on ? 'KEPT_b' : 'KEPT_nb', c.on ? 'KEPT_c' : 'KEPT_nc');\n"),
+        ],
+        gone: &[],
+        kept: &["KEPT_a", "KEPT_na", "KEPT_b", "KEPT_nb", "KEPT_c", "KEPT_nc"],
+    },
+    Case {
+        name: "a call of what the object did not write as a function can write it",
+        files: &[
+            ("a.mjs", "function turnOn() { this.on = true; }\nexport const a = { on: false, set: turnOn };\nexport const b = { on: false };\nexport const c = { on: false, Make: function () { this.made = 1; }, set() { return super.valueOf(); } };\n"),
+            ("main.mjs", "import { a, b, c } from './a.mjs';\na.set();\nb.__defineGetter__('on', () => true);\nc.set().on = true;\nnew c.Make();\nconsole.log(a.on ? 'KEPT_a' : 'KEPT_na', b.on ? 'KEPT_b' : 'KEPT_nb', c.on ? 'KEPT_c' : 'KEPT_nc');\n"),
+        ],
+        gone: &[],
+        kept: &["KEPT_a", "KEPT_na", "KEPT_b", "KEPT_nb", "KEPT_c", "KEPT_nc"],
+    },
+    Case {
         name: "a property read on the folded value behaves as it did",
         files: &[
             ("config.mjs", "export const config = { n: null, u: undefined, b: false };\n"),
