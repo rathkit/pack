@@ -20,6 +20,8 @@ pub struct World<'a> {
     pub linked: &'a crate::link::Linked,
     /// By module: the `const` declarations of its top level (see `Purity::consts`).
     pub consts: &'a [HashMap<SymbolId, NodeId>],
+    /// By module: the function declarations of its top level (see `Purity::functions`).
+    pub functions: &'a [HashMap<SymbolId, NodeId>],
 }
 
 /// Built-in globals whose mere mention cannot fail: they exist in every JavaScript
@@ -60,6 +62,8 @@ pub struct Purity<'a> {
     pub world: Option<(&'a World<'a>, crate::graph::ModuleId)>,
     /// How deep the check of a function body is (a body that calls functions checks those too).
     pub depth: Cell<u8>,
+    /// Inside a function that is called with numbers and strings only: its parameters, which are numbers or strings too (or `undefined`).
+    pub primitives: Vec<SymbolId>,
 }
 
 /// How many functions deep a call is followed.
@@ -179,32 +183,99 @@ impl Purity<'_> {
         }
     }
 
-    /// `f(x)` where `f` is a function declared at the top of this module (and never assigned) whose body only makes a value: it returns, or
-    /// declares names with initializers that only make values. Nothing else runs when the arguments are free of effects, so the call can go
-    /// when its result is not used. A function that is async or a generator, or has parameters that are not plain names, is not followed.
+    /// `f(x)` where `f` is a function (see `with_function`) whose body only makes a value: it returns, or declares names with initializers
+    /// that only make values. Nothing else runs when the arguments are free of effects, so the call can go when its result is not used. A
+    /// function that is async or a generator, or has parameters that are not plain names, is not followed.
     fn is_pure_function_call(&self, id: NodeId) -> bool {
         let ast = self.ast;
-        let Some(functions) = self.functions else { return false };
         let NodeKind::Call { callee, args } = ast[id].kind else { return false };
-        if ast[id].has(flags::OPTIONAL) || !matches!(ast[callee].kind, NodeKind::Ident(_)) || ast[callee].has(flags::PARENTHESIZED) {
+        if ast[id].has(flags::OPTIONAL) || !ast.list(args).iter().all(|&a| !matches!(ast[a].kind, NodeKind::Spread(_)) && self.expr_is_pure(a)) {
             return false;
         }
-        let Some(sym) = self.semantic.symbol_of(callee) else { return false };
-        let Some(&function) = functions.get(&sym) else { return false };
-        let symbol = self.semantic.symbol(sym);
-        if symbol.writes != 0 || symbol.flags & crate::semantic::symbol_flags::DYNAMIC != 0 {
+        self.with_function(callee, |at, function| at.function_makes_a_value(function)).unwrap_or(false)
+    }
+
+    /// `f(1, 'a')` where `f` is a function (see `with_function`) that does nothing but return a number or a string made of its parameters
+    /// and constants, and every argument is a number or a string. Arithmetic on such a parameter runs no code, so the call has no effect
+    /// and its value is a number or a string too.
+    fn is_primitive_call(&self, id: NodeId) -> bool {
+        let ast = self.ast;
+        let NodeKind::Call { callee, args } = ast[id].kind else { return false };
+        if ast[id].has(flags::OPTIONAL) || !ast.list(args).iter().all(|&a| !matches!(ast[a].kind, NodeKind::Spread(_)) && self.is_primitive(a)) {
             return false;
         }
-        if self.depth.get() >= CALL_DEPTH {
-            return false;
+        self.with_function(callee, |at, function| {
+            let ast = at.ast;
+            let NodeKind::Function { params, body, .. } = ast[function].kind else { return false };
+            if ast[function].has(flags::ASYNC) || ast[function].has(flags::GENERATOR) {
+                return false;
+            }
+            let mut primitives = Vec::new();
+            for &p in ast.list(params) {
+                let Some(sym) = matches!(ast[p].kind, NodeKind::BindingIdent(_)).then(|| at.semantic.symbol_of(p)).flatten() else { return false };
+                if at.semantic.symbol(sym).writes != 0 {
+                    return false;
+                }
+                primitives.push(sym);
+            }
+            let NodeKind::Block(list) = ast[body].kind else { return false };
+            // A declaration in the body could give a parameter's name another value, so there is nothing but the `return`.
+            let value = match ast.list(list) {
+                [] => None,
+                [only] => match ast[*only].kind {
+                    NodeKind::Return(value) => value,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            let at = Purity { primitives, depth: at.depth.clone(), ..*at };
+            value.is_none_or(|v| at.is_primitive(v))
+        })
+        .unwrap_or(false)
+    }
+
+    /// The function that `callee` names, and the analysis of the module that declares it: a function declaration at the top of this module,
+    /// or of another module when the name is imported. It must never be assigned, and calls are followed only so deep.
+    fn with_function<R>(&self, callee: NodeId, f: impl FnOnce(&Purity, NodeId) -> R) -> Option<R> {
+        let ast = self.ast;
+        if !matches!(ast[callee].kind, NodeKind::Ident(_)) || ast[callee].has(flags::PARENTHESIZED) || self.depth.get() >= CALL_DEPTH {
+            return None;
         }
-        if !ast.list(args).iter().all(|&a| !matches!(ast[a].kind, NodeKind::Spread(_)) && self.expr_is_pure(a)) {
-            return false;
+        let sym = self.semantic.symbol_of(callee)?;
+        let depth = Cell::new(self.depth.get() + 1);
+        // A direct `eval` anywhere in the module can give any name of it another value.
+        let unwritten = |semantic: &Semantic, sym: SymbolId| {
+            let symbol = semantic.symbol(sym);
+            let eval = semantic.scope(semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0;
+            !eval && symbol.writes == 0 && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0
+        };
+        if let Some(&function) = self.functions.and_then(|f| f.get(&sym)) {
+            let here = Purity { primitives: Vec::new(), depth, ..*self };
+            return unwritten(self.semantic, sym).then(|| f(&here, function));
         }
-        self.depth.set(self.depth.get() + 1);
-        let pure = self.function_makes_a_value(function);
-        self.depth.set(self.depth.get() - 1);
-        pure
+        let (world, module) = self.world?;
+        let crate::link::Binding::Symbol { module: other, symbol } = world.linked.binding(module, sym)? else { return None };
+        let function = *world.functions.get(other.index())?.get(symbol)?;
+        let there = Purity { depth, ..self.of_module(world, *other)? };
+        unwritten(there.semantic, *symbol).then(|| f(&there, function))
+    }
+
+    /// The analysis of another module of the bundle. What was worked out for this module alone (`defines`) does not go with it.
+    fn of_module<'b>(&'b self, world: &'b World<'b>, other: crate::graph::ModuleId) -> Option<Purity<'b>> {
+        let module = world.graph.module(other);
+        let parsed = module.parsed.as_ref()?;
+        Some(Purity {
+            source: &module.source,
+            ast: &parsed.ast,
+            semantic: &parsed.semantic,
+            defines: None,
+            pure_calls: self.pure_calls,
+            functions: Some(&world.functions[other.index()]),
+            consts: Some(&world.consts[other.index()]),
+            world: Some((world, other)),
+            depth: self.depth.clone(),
+            primitives: Vec::new(),
+        })
     }
 
     fn function_makes_a_value(&self, function: NodeId) -> bool {
@@ -370,8 +441,6 @@ impl Purity<'_> {
         (ast.atom(o) == "Math" && self.semantic.symbol_of(object).is_none()).then(|| ast.atom(p))
     }
 
-    /// A value that is certainly a number, string, boolean, null or similar, known without
-    /// running anything, so no `valueOf`/`toString` can be invoked on it.
     /// The initializer of the `const` that the name `sym` of this module stands for, and the analysis of the module that has it: this module for a
     /// name it declares, another for a name it imports.
     fn with_const<R>(&self, sym: SymbolId, f: impl FnOnce(&Purity, NodeId) -> R) -> Option<R> {
@@ -382,7 +451,7 @@ impl Purity<'_> {
         let crate::link::Binding::Symbol { module: other, symbol } = world.linked.binding(module, sym)? else { return None };
         let parsed = world.graph.module(*other).parsed.as_ref()?;
         let init = *world.consts.get(other.index())?.get(symbol)?;
-        let there = Purity { source: &world.graph.module(*other).source, ast: &parsed.ast, semantic: &parsed.semantic, defines: self.defines, pure_calls: self.pure_calls, functions: None, consts: Some(&world.consts[other.index()]), world: Some((world, *other)), depth: Cell::new(self.depth.get()) };
+        let there = Purity { source: &world.graph.module(*other).source, ast: &parsed.ast, semantic: &parsed.semantic, defines: self.defines, pure_calls: self.pure_calls, functions: None, consts: Some(&world.consts[other.index()]), world: Some((world, *other)), depth: self.depth.clone(), primitives: Vec::new() };
         Some(f(&there, init))
     }
 
@@ -431,6 +500,8 @@ impl Purity<'_> {
         .unwrap_or(false)
     }
 
+    /// A value that is certainly a number, string, boolean, null or similar, known without
+    /// running anything, so no `valueOf`/`toString` can be invoked on it.
     fn is_primitive(&self, id: NodeId) -> bool {
         let ast = self.ast;
         match ast[id].kind {
@@ -458,6 +529,7 @@ impl Purity<'_> {
             },
             // A name that nothing assigns, declared with `const` at the top of the module to a primitive.
             NodeKind::Ident(name) => match self.semantic.symbol_of(id) {
+                Some(sym) if self.primitives.contains(&sym) => true,
                 Some(sym) => self
                     .with_const(sym, |at, init| {
                         at.depth.get() < CALL_DEPTH && {
@@ -471,7 +543,9 @@ impl Purity<'_> {
                 None => matches!(ast.atom(name), "Infinity" | "NaN" | "undefined"),
             },
             // `Math.pow(2, 10)` and `Math.PI`: the global `Math` is not shadowed, and its numeric functions run no code on primitives.
-            NodeKind::Call { callee, args } => self.math_member(callee).is_some_and(|n| MATH_FUNCTIONS.contains(&n)) && !ast[id].has(flags::OPTIONAL) && ast.list(args).iter().all(|&a| !matches!(ast[a].kind, NodeKind::Spread(_)) && self.is_primitive(a)),
+            NodeKind::Call { callee, args } => {
+                (self.math_member(callee).is_some_and(|n| MATH_FUNCTIONS.contains(&n)) && !ast[id].has(flags::OPTIONAL) && ast.list(args).iter().all(|&a| !matches!(ast[a].kind, NodeKind::Spread(_)) && self.is_primitive(a))) || self.is_primitive_call(id)
+            }
             NodeKind::Member { .. } => self.math_member(id).is_some_and(|n| MATH_CONSTANTS.contains(&n)),
             _ => false,
         }
@@ -487,7 +561,7 @@ mod tests {
     fn pure(src: &str) -> bool {
         let parsed = parse(src, ParseOptions::new(true)).unwrap_or_else(|e| panic!("{}: {src}", e.message));
         let NodeKind::Program(body) = parsed.ast[parsed.ast.root].kind else { unreachable!() };
-        let analysis = Purity { source: src, ast: &parsed.ast, semantic: &parsed.semantic, defines: None, pure_calls: &[], functions: None, consts: None, world: None, depth: Cell::new(0) };
+        let analysis = Purity { source: src, ast: &parsed.ast, semantic: &parsed.semantic, defines: None, pure_calls: &[], functions: None, consts: None, world: None, depth: Cell::new(0), primitives: Vec::new() };
         analysis.statement_is_pure(parsed.ast.list(body)[0])
     }
 

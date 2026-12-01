@@ -138,9 +138,11 @@ pub fn shake(graph: &Graph, linked: &Linked) -> Shaken {
 /// `entry_exports` false: nobody reads what the entries export (an iife with no global name), so only their effects are kept.
 pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Shaken {
     let enums = EnumTable::build(graph);
-    // The `const` declarations of every module, so that a purity check can follow an imported name to its value.
-    let const_maps: Vec<HashMap<SymbolId, NodeId>> = if crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), |i| top_level_consts(graph, graph.modules[i].id)) } else { (0..graph.modules.len()).map(|i| top_level_consts(graph, graph.modules[i].id)).collect() };
-    let world = crate::purity::World { graph, linked, consts: &const_maps };
+    // The `const` and function declarations of every module, so that a purity check can follow an imported name to its value or its body.
+    let declared = |i: usize| (top_level_consts(graph, graph.modules[i].id), top_level_functions(graph, graph.modules[i].id));
+    let declared: Vec<_> = if crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
+    let (const_maps, function_maps): (Vec<_>, Vec<_>) = declared.into_iter().unzip();
+    let world = crate::purity::World { graph, linked, consts: &const_maps, functions: &function_maps };
     // Each module's parts depend on nothing the others make, so a big program is split up side by side. The map from a symbol to the
     // parts that declare it is made there too: it reads only that module's parts.
     let build = |i: usize| {
@@ -648,20 +650,14 @@ fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     consts
 }
 
-/// Splits an ES module's top level into parts. Other kinds of module have none.
-fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>, world: Option<&crate::purity::World>) -> ModuleShake {
+/// The function declarations of an ES module's top level, by the symbol they declare.
+fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
-    let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return ModuleShake::default() };
+    let mut functions = HashMap::new();
+    let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return functions };
     use crate::ast::NodeKind;
     let (ast, semantic) = (&parsed.ast, &parsed.semantic);
-    // Objects that nothing writes have the values of their properties here too: a branch they decide does not use what only it uses.
-    let own_defines = enums.map(|(_, l)| l.frozen(graph)).and_then(|f| f.of(id)).map(|table| graph.defines.with_frozen(table));
-    let defines = own_defines.as_ref().or(Some(&graph.defines)).filter(|d| !d.is_empty());
-    let root = semantic.root_scope();
-    let NodeKind::Program(body) = ast[ast.root].kind else { return ModuleShake::default() };
-    let mut functions = HashMap::new();
-    let own_consts;
-    let mut collected = HashMap::new();
+    let NodeKind::Program(body) = ast[ast.root].kind else { return functions };
     for &stmt in ast.list(body) {
         let declaration = match ast[stmt].kind {
             NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
@@ -675,6 +671,30 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
             }
         }
     }
+    functions
+}
+
+/// Splits an ES module's top level into parts. Other kinds of module have none.
+fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>, world: Option<&crate::purity::World>) -> ModuleShake {
+    let module = graph.module(id);
+    let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return ModuleShake::default() };
+    use crate::ast::NodeKind;
+    let (ast, semantic) = (&parsed.ast, &parsed.semantic);
+    // Objects that nothing writes have the values of their properties here too: a branch they decide does not use what only it uses.
+    let own_defines = enums.map(|(_, l)| l.frozen(graph)).and_then(|f| f.of(id)).map(|table| graph.defines.with_frozen(table));
+    let defines = own_defines.as_ref().or(Some(&graph.defines)).filter(|d| !d.is_empty());
+    let root = semantic.root_scope();
+    let NodeKind::Program(body) = ast[ast.root].kind else { return ModuleShake::default() };
+    let own_functions;
+    let functions = match world {
+        Some(w) => &w.functions[id.index()],
+        None => {
+            own_functions = top_level_functions(graph, id);
+            &own_functions
+        }
+    };
+    let own_consts;
+    let mut collected = HashMap::new();
     let consts = match world {
         Some(w) => &w.consts[id.index()],
         None => {
@@ -683,7 +703,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
             &own_consts
         }
     };
-    let purity = Purity { source: &module.source, ast, semantic, defines, pure_calls: &graph.pure_calls, functions: Some(&functions), consts: Some(consts), world: world.map(|w| (w, id)), depth: std::cell::Cell::new(0) };
+    let purity = Purity { source: &module.source, ast, semantic, defines, pure_calls: &graph.pure_calls, functions: Some(functions), consts: Some(consts), world: world.map(|w| (w, id)), depth: std::cell::Cell::new(0), primitives: Vec::new() };
     let mut parts = Vec::new();
     let mut stack = Vec::new();
     let fresh = fresh_values(ast, semantic, body);

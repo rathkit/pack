@@ -54,7 +54,7 @@ impl Run {
 #[test]
 fn unused_exports_are_dropped_and_used_ones_kept() {
     let r = run(&[
-        ("main.js", "import { used } from './lib.js'; used();"),
+        ("main.js", "import { used } from './lib.js'; use(used);"),
         ("lib.js", "export function used() { return helper(); } function helper() { return K; } const K = 1; export function unused() { return dead(); } function dead() {} export const alsoUnused = 2;"),
     ]);
     assert_eq!(r.live("lib.js"), ["used", "helper", "K"]);
@@ -79,7 +79,7 @@ fn statements_with_effects_stay_even_if_nothing_uses_them() {
 fn side_effects_false_drops_modules_imported_only_for_effects() {
     let files = |flag: &str| {
         vec![
-            ("main.js".to_string(), "import 'lib'; import { used } from 'lib2'; used();".to_string()),
+            ("main.js".to_string(), "import 'lib'; import { used } from 'lib2'; use(used);".to_string()),
             ("node_modules/lib/package.json".to_string(), format!(r#"{{"main": "i.js", "sideEffects": {flag}}}"#)),
             ("node_modules/lib/i.js".to_string(), "sideEffect();".to_string()),
             ("node_modules/lib2/package.json".to_string(), r#"{"main": "i.js", "sideEffects": false}"#.to_string()),
@@ -101,7 +101,7 @@ fn side_effects_false_drops_modules_imported_only_for_effects() {
 #[cfg(unix)] // in-memory files at /p/...: not absolute paths on Windows
 fn barrel_files_only_pull_in_what_is_used() {
     let r = run(&[
-        ("main.js", "import { a } from 'lib'; a();"),
+        ("main.js", "import { a } from 'lib'; use(a);"),
         ("node_modules/lib/package.json", r#"{"main": "index.js", "sideEffects": false}"#),
         ("node_modules/lib/index.js", "export { a } from './a.js'; export { b } from './b.js'; export * from './c.js';"),
         ("node_modules/lib/a.js", "export function a() {}"),
@@ -176,10 +176,19 @@ fn unused_import_bindings_do_not_keep_code() {
 #[test]
 fn a_function_used_only_inside_an_unused_function_is_dropped() {
     let r = run(&[
-        ("main.js", "import { a } from './lib.js'; a();"),
+        ("main.js", "import { a } from './lib.js'; use(a);"),
         ("lib.js", "export function a() {} export function b() { return c(); } function c() { return d; } const d = 1;"),
     ]);
     assert_eq!(r.live("lib.js"), ["a"]);
+}
+
+#[test]
+fn a_call_of_an_imported_function_that_only_makes_a_value_keeps_nothing() {
+    let r = run(&[
+        ("main.js", "import { make, run } from './lib.js'; make(); run();"),
+        ("lib.js", "export function make() { return [1]; } export function run() { register(); }"),
+    ]);
+    assert_eq!(r.live("lib.js"), ["run"]);
 }
 
 #[test]
