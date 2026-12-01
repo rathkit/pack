@@ -96,6 +96,35 @@ function statement(scope, depth, inLoop) {
       const n = name();
       return `${pick(["var", "let", "const"])} ${n} = ${pick(["{ k: a, m: () => b }", "[a, b]", "{ k: () => a }", "{ k: a }"])};\n  return ${n};`;
     },
+    // A value that is made, then read once by the statement after it (what the minifier writes where it is read): the order of what
+    // happens must stay, whether the read is first, after an effect, behind a short circuit, a callee, a method, or a getter.
+    () => {
+      const n = name();
+      const make = pick([sub(1), "a", "b", "(r += 'm', 1)", "[a, b]", "{ k: a }", "`t${a}`", "r.length", "({ get g() { r += 'G'; return 1; } }).g"]);
+      const user = pick([
+        `r += String(${n})`,
+        `r += String(${n} + b)`,
+        `r += String(b + ${n})`,
+        `r += String(b = 3, ${n})`,
+        `r += String((r += 'u'), ${n})`,
+        `r += String(a && ${n})`,
+        `r += String(a ? ${n} : 0)`,
+        `r += String(${n} && a)`,
+        `r += typeof ${n}`,
+        `r += String(${n}.length)`,
+        `r += String(typeof ${n} === "function" ? ${n}() : ${n})`,
+        `r += String([${n}, (a = b, 1)])`,
+        `r += String({ k: ${n}, m: (r += 'o', 1) })`,
+        `r += \`x\${${n}}y\${(b = 2)}\``,
+        `r += String(${n}), r += String(${n})`,
+        `${pick(["a", "b"])} = ${n}`,
+        `r += String(new C(${n}).v)`,
+      ]);
+      // A function is only called or measured: its text and its inferred name change with the names in the program.
+      const fn = chance(5);
+      if (fn) return `const ${n} = ${pick(["function () { return b; }", "(() => a)", "function* () {}", "class { m() {} }"])};\n  ${pick([`r += typeof ${n}`, `r += ${n}.length`, `r += String(${n} === ${n})`, `r += String(typeof ${n} === "function" && ${n}.length)`])};`;
+      return `${pick(["const", "let"])} ${n} = ${make};\n  ${user};`;
+    },
   ];
   if (depth > 0) {
     const body = () => block(scope, depth - 1, inLoop);
