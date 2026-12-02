@@ -951,7 +951,12 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             let next = tokens.get(j).map(|t| (j, t));
             let ends = match next {
                 None => !more_follows,
-                Some((j, t)) => t.is(Punct::RBrace) && plan.is_none_or(|p| p.actions[j] == Action::Keep),
+                // A `;` the plan wrote for a statement that became an expression (an arrow body: `e=>c?a:b`) goes before `)`, `]` and `,` too; the
+                // `;` of a `for (;;)` is a token of the source, and stays.
+                Some((j, t)) => {
+                    let kept = plan.is_none_or(|p| p.actions[j] == Action::Keep);
+                    kept && (t.is(Punct::RBrace) || (action == Action::Semi && (t.is(Punct::RParen) || t.is(Punct::RBracket) || t.is(Punct::Comma))))
+                }
             };
             if ends {
                 continue;
