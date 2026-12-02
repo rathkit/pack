@@ -1,0 +1,26 @@
+# Files of test-deps/node_modules that rkp --minify-verify does not accept today (tools/check-verify.mjs --update).
+.pnpm/@mdx-js+mdx@3.1.1_supports-color@10.2.2/node_modules/@mdx-js/mdx/lib/plugin/recma-document.js
+.pnpm/@npmcli+fs@6.0.0/node_modules/@npmcli/fs/lib/cp/polyfill.js
+.pnpm/@originjs+vite-plugin-federation@1.4.1/node_modules/@originjs/vite-plugin-federation/dist/index.js
+.pnpm/@originjs+vite-plugin-federation@1.4.1/node_modules/@originjs/vite-plugin-federation/dist/index.mjs
+.pnpm/@vue+reactivity@3.5.43/node_modules/@vue/reactivity/dist/reactivity.cjs.prod.js
+.pnpm/@vue+runtime-core@3.5.43/node_modules/@vue/runtime-core/dist/runtime-core.cjs.prod.js
+.pnpm/@webassemblyjs+wasm-parser@1.14.1/node_modules/@webassemblyjs/wasm-parser/esm/decoder.js
+.pnpm/@webassemblyjs+wasm-parser@1.14.1/node_modules/@webassemblyjs/wasm-parser/lib/decoder.js
+.pnpm/argparse@2.0.1/node_modules/argparse/argparse.js
+.pnpm/autoprefixer@10.6.2_postcss@8.5.31/node_modules/autoprefixer/lib/hacks/grid-utils.js
+.pnpm/babel-plugin-jsx-dom-expressions@0.40.14_@babel+core@7.29.7_supports-color@10.2.2_/node_modules/babel-plugin-jsx-dom-expressions/index.js
+.pnpm/bluebird@3.7.2/node_modules/bluebird/js/release/debuggability.js
+.pnpm/graphql-tag@2.12.7_graphql@17.1.0/node_modules/graphql-tag/lib/tests.cjs.js
+.pnpm/graphql-tag@2.12.7_graphql@17.1.0/node_modules/graphql-tag/lib/tests.js
+.pnpm/make-fetch-happen@16.0.1_supports-color@10.2.2/node_modules/make-fetch-happen/lib/cache/entry.js
+.pnpm/postcss@8.5.31/node_modules/postcss/lib/container.js
+.pnpm/sax@1.4.4/node_modules/sax/lib/sax.js
+.pnpm/sax@1.6.1/node_modules/sax/lib/sax.js
+.pnpm/ssri@14.0.0/node_modules/ssri/lib/index.js
+.pnpm/svgo@4.1.0/node_modules/svgo/dist/svgo-node.cjs
+.pnpm/three@0.186.1/node_modules/three/examples/jsm/loaders/HDRLoader.js
+.pnpm/undici@7.30.1/node_modules/undici/lib/web/fetch/body.js
+.pnpm/undici@7.30.1/node_modules/undici/lib/web/fetch/response.js
+.pnpm/undici@7.30.1/node_modules/undici/lib/web/webidl/index.js
+.pnpm/undici@7.30.1/node_modules/undici/lib/web/websocket/connection.js
