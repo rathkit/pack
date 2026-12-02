@@ -30,6 +30,12 @@ const CASES: &[Case] = &[
         kept: &["KEPT_after", "KEPT_g", "KEPT_h"],
     },
     Case {
+        name: "an object or array returned right after it is declared is returned, not dropped",
+        source: "function a(r) { var p = { a: r, b: () => r }; return p; }\nfunction b(r) { let q = [r, 'KEPT_q']; return q; }\nfunction c(r) { const m = new WeakMap(); var provider = { get: (o) => m.get(o), tag: r }; return provider; }\nconsole.log(a(1).a, a(2).b(), b(3)[1], c(4).tag, typeof c(5).get);",
+        gone: &[],
+        kept: &["KEPT_q"],
+    },
+    Case {
         name: "a name that is read stays",
         source: "function f() { const a = 'KEPT_a'; const b = 'GONE_b'; return a; }\nconsole.log(f());",
         gone: &["GONE_b"],

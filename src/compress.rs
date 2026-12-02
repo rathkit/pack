@@ -549,7 +549,8 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     // The reads the plan leaves out or writes as something else, of the names that could go.
     let late = (extra.declarators.is_empty() && extra.statements.is_empty() && !shared.items.is_empty()).then(|| {
-        let symbols: crate::fxhash::FastSet<crate::semantic::SymbolId> = shared.items.iter().map(|i| i.sym).collect();
+        // A declaration that became the `return` of its value is used: the read that went is the one it was written for.
+        let symbols: crate::fxhash::FastSet<crate::semantic::SymbolId> = shared.items.iter().filter(|i| !ctx.inlined.contains(&i.stmt)).map(|i| i.sym).collect();
         let mut gone: crate::fxhash::FastSet<NodeId> = Default::default();
         for &n in &shared.tree.order {
             if matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && sem.symbol_of(n).is_some_and(|s| symbols.contains(&s)) {
