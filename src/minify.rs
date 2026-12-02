@@ -233,6 +233,9 @@ struct Facts {
     names_inferred: Vec<NodeId>,
     /// Where `;` is an empty statement and must stay.
     empty_statements: HashSet<u32>,
+    /// Where a statement of a list ends with its own `}` (a block, a function or class declaration, a loop over a block): nothing is
+    /// needed after it to end it.
+    braced_ends: HashSet<u32>,
     /// Every labeled statement, with how many labeled statements it stands in (the label's new name comes from that).
     labels: Vec<(NodeId, usize)>,
     /// Every `break` and `continue` that names a label, with the labeled statement it leaves or continues.
@@ -325,6 +328,13 @@ impl Facts {
                 }
                 NodeKind::Empty => {
                     self.empty_statements.insert(n.span.start);
+                }
+                NodeKind::Program(list) | NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. } => {
+                    for &s in ast.list(list) {
+                        if ends_with_brace(ast, s) {
+                            self.braced_ends.insert(ast[s].span.end - 1);
+                        }
+                    }
                 }
                 NodeKind::ExportNamed(export) => {
                     let data = ast.export(export);
@@ -861,9 +871,33 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     let compact = options.whitespace || options.syntax;
     // A line break that stood for `;`, waiting for the next token that is written.
     let mut pending_asi = false;
+    // Where the last token written starts (`u32::MAX` when it is not one of the tokens).
+    let mut last_start = u32::MAX;
     // The token written last is a number made of digits only, which a `.` would join.
     let mut whole_number = false;
-    for (i, tok) in tokens.iter().enumerate() {
+    // The token ranges being written, each with the next token, its end and whether a `)` closes it: the text, and inside it the values
+    // that are written somewhere else than where they stand.
+    let moves = plan.map(|p| &p.moves);
+    let mut frames: Vec<(usize, usize, usize, bool)> = vec![(0, tokens.len(), usize::MAX, false)];
+    while let Some(&(i, end, own, close)) = frames.last() {
+        if i >= end {
+            frames.pop();
+            if close {
+                out.push(')');
+                whole_number = false;
+            }
+            continue;
+        }
+        let top = frames.len() - 1;
+        if i != own {
+            if let Some(&to) = moves.and_then(|m| m.from.get(&i)) {
+                frames[top].0 = to;
+                continue;
+            }
+        }
+        frames[top].0 = i + 1;
+        let tok = &tokens[i];
+        let moved = moves.and_then(|m| m.to.get(&i)).copied().filter(|_| plan.is_some_and(|p| p.actions[i] != Action::Skip));
         let action = plan.map_or(Action::Keep, |p| p.actions[i]);
         let text: Cow<str> = match action {
             Action::Text(id) => Cow::Borrowed(plan.map_or("", |p| p.texts[id as usize].as_str())),
@@ -906,7 +940,15 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             _ => false,
         };
         if is_semi {
-            let next = (i + 1..tokens.len()).find(|&j| plan.is_none_or(|p| p.actions[j] != Action::Skip)).map(|j| (j, &tokens[j]));
+            let mut j = i + 1;
+            while j < tokens.len() {
+                match moves.and_then(|m| m.from.get(&j)) {
+                    Some(&to) => j = to,
+                    None if plan.is_some_and(|p| p.actions[j] == Action::Skip) => j += 1,
+                    None => break,
+                }
+            }
+            let next = tokens.get(j).map(|t| (j, t));
             let ends = match next {
                 None => !more_follows,
                 Some((j, t)) => t.is(Punct::RBrace) && plan.is_none_or(|p| p.actions[j] == Action::Keep),
@@ -915,15 +957,28 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 continue;
             }
         }
-        let bytes = text.as_bytes();
+        let bytes: &[u8] = match moved {
+            Some((_, _, true)) => b"(",
+            Some((from, _, false)) => &source.as_bytes()[tokens[from].start as usize..tokens[from].end as usize],
+            None => text.as_bytes(),
+        };
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
-            if pending_asi && last != b';' && !matches!(action, Action::Semi | Action::KeptSemi) {
+            if pending_asi && !matches!(last, b';' | b'{' | b':') && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
                 out.push(';');
             } else if separator_needed(last, first, &out, whole_number) {
                 out.push(' ');
             }
         }
         pending_asi = false;
+        if let Some((from, to, parens)) = moved {
+            if parens {
+                out.push('(');
+            }
+            whole_number = false;
+            last_start = u32::MAX;
+            frames.push((from, to, from, parens));
+            continue;
+        }
         whole_number = tok.kind == Kind::Number && text.bytes().all(|b| b.is_ascii_digit());
         // Punctuation is found from the word before it; mapping every one of them makes a map
         // about 1.7 times as long as it needs to be.
@@ -931,6 +986,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: tok.start, in_len: tok.end - tok.start });
         }
         out.push_str(&text);
+        last_start = tok.start;
     }
     if !compact {
         out.push_str(&source[prev_end as usize..]);
@@ -1303,6 +1359,18 @@ fn guard_pairs(a: &parser::Parsed, b: &parser::Parsed, test: NodeId, cons: NodeI
 }
 
 /// a statement list count as one declaration (the minifier joins them).
+/// Whether a statement ends with a `}` of its own rather than a `;` (or a line break standing for one).
+fn ends_with_brace(ast: &crate::ast::Ast, mut s: NodeId) -> bool {
+    loop {
+        match ast[s].kind {
+            NodeKind::If { cons, alt, .. } => s = alt.unwrap_or(cons),
+            NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::With { body, .. } | NodeKind::Labeled { body, .. } => s = body,
+            NodeKind::Block(_) | NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Switch { .. } | NodeKind::Try { .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, legacy: bool, inlined: &HashMap<NodeId, NodeId>, unused: &crate::compress::Unused, defines: &crate::define::Defines) -> Vec<Side> {
     let ast = &parsed.ast;
     if let Some(list) = &side.declarators {
@@ -1343,10 +1411,10 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
             run_kind = None;
             continue;
         }
-        // A declaration of names that are written where they are read, or that nothing reads: it is not there, and the statements around it are not joined.
+        // A declaration of names that are written where they are read, or that nothing reads: it is not there. The result side reads neighbors
+        // of one kind as one run whether or not the minifier joined them, so the original side does the same across the gap.
         if let (true, NodeKind::VarDecl { decls, .. }) = (original, ast[c].kind) {
             if ast.list(decls).iter().all(|d| inlined.contains_key(d) || unused.declarators.contains(d)) {
-                run_kind = None;
                 continue;
             }
         }
@@ -1392,6 +1460,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
     let inlined: HashMap<NodeId, NodeId> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), false).into_iter().collect() } else { HashMap::default() };
     let inlined_uses: HashMap<NodeId, NodeId> = inlined.iter().map(|(&d, &u)| (u, d)).collect();
+    // Values written where the name that held them was read.
+    let mut inlined = inlined;
+    let mut moved: HashMap<NodeId, NodeId> = HashMap::default();
+    if syntax {
+        let mut gone: crate::fxhash::FastSet<NodeId> = inlined.keys().copied().collect();
+        gone.extend(unused.declarators.iter().chain(unused.statements.iter()).copied());
+        for (declarator, usage) in crate::compress::movable_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &crate::define::Defines::default(), &gone) {
+            let NodeKind::VarDeclarator { init: Some(init), .. } = a.ast[declarator].kind else { continue };
+            inlined.insert(declarator, usage);
+            moved.insert(usage, init);
+        }
+    }
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))) } else { crate::define::Defines::default() };
@@ -1423,6 +1503,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         sx = Side::node(if v { cons } else { alt });
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
+                    NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
                     _ => break,
                 }
             }
@@ -2135,10 +2216,23 @@ mod tests {
     }
 
     #[test]
+    fn a_value_read_once_first_thing_in_the_next_statement_is_written_there() {
+        assert_eq!(syntax("function f(a) { let c = g(); a(c); }"), "function f(a){a(g())}");
+        assert_eq!(syntax("function f(a) { var c = a.x; if (c) return 1; }"), "function f(a){if(a.x)return 1}");
+        // What is put there keeps its meaning among the operators around it.
+        assert_eq!(syntax("function f(a) { const c = a + 1; return c * 2; }"), "function f(a){return(a+1)*2}");
+        assert_eq!(syntax("function f(a) { const c = new Date; return c.getTime(); }"), "function f(a){return(new Date).getTime()}");
+        // Not past a read that could see it, not into a place that runs twice or not at all, and not a method that is then called.
+        assert_eq!(syntax("function f(a) { let c = g(); h(c); }"), "function f(a){let c=g();h(c)}");
+        assert_eq!(syntax("function f(a) { let c = g(); return a && c; }"), "function f(a){let c=g();return a&&c}");
+        assert_eq!(syntax("function f(a) { let c = a.m; return c(); }"), "function f(a){let c=a.m;return c()}");
+    }
+
+    #[test]
     fn a_name_that_is_only_returned_is_not_declared() {
         assert_eq!(syntax("function f(a) { let n = a.map(x => x + 1); return n; }"), "function f(a){return a.map(x=>x+1)}");
         assert_eq!(syntax("function f(a) { const n = a(); return n; }"), "function f(a){return a()}");
-        assert_eq!(syntax("function f(a) { var r = g(); var n = a(r); return n; }"), "function f(a){var r=g();return a(r)}");
+        assert_eq!(syntax("function f(a) { var r = g(); var n = a(r); return n; }"), "function f(a){return a(g())}");
         // Read twice, written again, used before, a function or class (which would lose its name), or something else in between: kept.
         assert_eq!(syntax("function f(a) { let n = a(); return n || n; }"), "function f(a){let n=a();return n||n}");
         assert_eq!(syntax("function f(a) { let n = a(); n = 2; return n; }"), "function f(a){let n=a();n=2;return n}");
@@ -2271,7 +2365,7 @@ mod tests {
         assert_eq!(syntax("function f(a, b) { for (const x of a) { if (!x) continue; b(x); b(x + 1); } }"), "function f(a,b){for(let x of a)x&&(b(x),b(x+1))}");
         assert_eq!(syntax("function f(a, b) { for (const x of a) { g(x); if (!x) continue; b(x); } }"), "function f(a,b){for(let x of a){g(x);x&&b(x)}}");
         // Not when something other than expressions follows, with a value, with a label, or where `return` would not be the end.
-        assert_eq!(syntax("function f(a, b) { if (a) return; let c = g(); b(c); }"), "function f(a,b){if(a)return;let c=g();b(c)}");
+        assert_eq!(syntax("function f(a, b) { if (a) return; let c = g(); b(c); b(c); }"), "function f(a,b){if(a)return;let c=g();b(c);b(c)}");
         assert_eq!(syntax("function f(a, b) { if (a) return 1; b(); }"), "function f(a,b){if(a)return 1;b()}");
         assert_eq!(syntax("function f(a, b) { for (const x of a) { if (x) return; b(x); } }"), "function f(a,b){for(let x of a){if(x)return;b(x)}}");
         assert_eq!(syntax("function f(a, b) { l: for (const x of a) { if (x) continue l; b(x); } }"), "function f(a,b){l:for(let x of a){if(x)continue l;b(x)}}");

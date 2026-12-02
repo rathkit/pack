@@ -96,6 +96,46 @@ function statement(scope, depth, inLoop) {
       const n = name();
       return `${pick(["var", "let", "const"])} ${n} = ${pick(["{ k: a, m: () => b }", "[a, b]", "{ k: () => a }", "{ k: a }"])};\n  return ${n};`;
     },
+    // A call that becomes the object of what `new` is applied to: `new (f().K)()`, never `new f().K()`.
+    () => {
+      const n = name();
+      const made = name();
+      return `const ${n} = ${pick(["mk(a)", "mk(b)", "(r += 'n', mk(a))"])};\n  const ${made} = new ${pick([`${n}.K`, `${n}.L.K`, `(${n}.L).K`])}();\n  r += String(${made}.v);`;
+    },
+    // A value that starts like a declaration, read at the start of a statement (`if (!n) f()` is `n || f()`).
+    () => {
+      const n = name();
+      return `${pick(["const", "let", "var"])} ${n} = ${pick(["(function () { return b; }(1))", "({ k: a }).k", "(class { static n = 4; }).n", "(function () { return a; })()", "(async function () { return 1; }).length"])};\n  if (${pick(["!", "", "!!"])}${n}) r += 'z'${pick([";", "\n"])}`;
+    },
+    // A value that is made, then read once by the statement after it (what the minifier writes where it is read): the order of what
+    // happens must stay, whether the read is first, after an effect, behind a short circuit, a callee, a method, or a getter.
+    () => {
+      const n = name();
+      const make = pick([sub(1), "a", "b", "(r += 'm', 1)", "[a, b]", "{ k: a }", "`t${a}`", "r.length", "({ get g() { r += 'G'; return 1; } }).g"]);
+      const user = pick([
+        `r += String(${n})`,
+        `r += String(${n} + b)`,
+        `r += String(b + ${n})`,
+        `r += String(b = 3, ${n})`,
+        `r += String((r += 'u'), ${n})`,
+        `r += String(a && ${n})`,
+        `r += String(a ? ${n} : 0)`,
+        `r += String(${n} && a)`,
+        `r += typeof ${n}`,
+        `r += String(${n}.length)`,
+        `r += String(typeof ${n} === "function" ? ${n}() : ${n})`,
+        `r += String([${n}, (a = b, 1)])`,
+        `r += String({ k: ${n}, m: (r += 'o', 1) })`,
+        `r += \`x\${${n}}y\${(b = 2)}\``,
+        `r += String(${n}), r += String(${n})`,
+        `${pick(["a", "b"])} = ${n}`,
+        `r += String(new C(${n}).v)`,
+      ]);
+      // A function is only called or measured: its text and its inferred name change with the names in the program.
+      const fn = chance(5);
+      if (fn) return `const ${n} = ${pick(["function () { return b; }", "(() => a)", "function* () {}", "class { m() {} }"])};\n  ${pick([`r += typeof ${n}`, `r += ${n}.length`, `r += String(${n} === ${n})`, `r += String(typeof ${n} === "function" && ${n}.length)`])};`;
+      return `${pick(["const", "let"])} ${n} = ${make};\n  ${user};`;
+    },
   ];
   if (depth > 0) {
     const body = () => block(scope, depth - 1, inLoop);
@@ -151,7 +191,7 @@ function program() {
     if (chance(2)) fns.push(`const g${f} = (a, b) => { return f${f}(a, b) };`);
     if (chance(3)) fns.push(`const h${f} = (a, b) => { return [f${f}(a, b), ${expr(scope, 2)}] };`);
   }
-  let out = `class C { constructor(v) { this.v = v; } get() { return this.v; } }\nconst show = (f, ...args) => { try { const r = f(...args); console.log(typeof r === "string" ? r : JSON.stringify(r)); } catch (e) { console.log("threw", e && e.constructor && e.constructor.name); } };\n`;
+  let out = `class C { constructor(v) { this.v = v; } get() { return this.v; } }\nconst mk = (v) => ({ K: class { constructor() { this.v = v; } }, L: { K: class { constructor() { this.v = v; } } } });\nconst show = (f, ...args) => { try { const r = f(...args); console.log(typeof r === "string" ? r : JSON.stringify(r)); } catch (e) { console.log("threw", e && e.constructor && e.constructor.name); } };\n`;
   out += fns.join("\n") + "\n";
   const names = fns.map((f) => /^(?:function|const) (\w+)/.exec(f)[1]);
   for (const n of names) for (const args of ["1, 0", "0, 2", "true, 3", "undefined, 1", '"x", 0']) out += `show(${n}, ${args});\n`;
