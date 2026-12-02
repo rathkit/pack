@@ -136,6 +136,15 @@ function statement(scope, depth, inLoop) {
       if (fn) return `const ${n} = ${pick(["function () { return b; }", "(() => a)", "function* () {}", "class { m() {} }"])};\n  ${pick([`r += typeof ${n}`, `r += ${n}.length`, `r += String(${n} === ${n})`, `r += String(typeof ${n} === "function" && ${n}.length)`])};`;
       return `${pick(["const", "let"])} ${n} = ${make};\n  ${user};`;
     },
+    // A block arrow whose statements end at a line break and that becomes an expression, as an argument, in brackets, or in a list.
+    () => {
+      const body = `{\n    if (n > 1) {\n      return ${pick(["n * 2", "a", "n"])}\n    } else {\n      return ${pick(["n", "b", "[n]"])}\n    }\n  }`;
+      return pick([
+        `r += String([1, 2, 3].map(n => ${body}))`,
+        `r += String([[1, 2, 3].map(n => ${body}), 0].length)`,
+        `r += String(Math.max(...[1, 2].map(n => ${body}), 0))`,
+      ]) + pick([";", "\n"]);
+    },
   ];
   if (depth > 0) {
     const body = () => block(scope, depth - 1, inLoop);
