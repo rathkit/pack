@@ -91,6 +91,11 @@ function statement(scope, depth, inLoop) {
     () => terminated(`r += String(${sub()}) + ","`),
     () => `return ${sub()};`,
     () => `return ${pick(["undefined", "void 0", sub()])};`,
+    // A value made and returned at once is returned where it is made, and what makes it is not left out as unread.
+    () => {
+      const n = name();
+      return `${pick(["var", "let", "const"])} ${n} = ${pick(["{ k: a, m: () => b }", "[a, b]", "{ k: () => a }", "{ k: a }"])};\n  return ${n};`;
+    },
   ];
   if (depth > 0) {
     const body = () => block(scope, depth - 1, inLoop);
