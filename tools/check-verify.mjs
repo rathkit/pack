@@ -82,7 +82,14 @@ const workers = Array.from({ length: 4 }, async () => {
 });
 await Promise.all(workers);
 
-const knownNames = new Set(existsSync(known) ? readFileSync(known, "utf8").split("\n").filter((l) => l && !l.startsWith("#")) : []);
+// Read, not checked first: the file may be missing (a first run), and checking and then reading is a race.
+let knownText = "";
+try {
+  knownText = readFileSync(known, "utf8");
+} catch (e) {
+  if (e.code !== "ENOENT") throw e;
+}
+const knownNames = new Set(knownText.split("\n").filter((l) => l && !l.startsWith("#")));
 const fresh = [...failures.keys()].filter((f) => !knownNames.has(f)).sort();
 const fixed = [...knownNames].filter((f) => !failures.has(f) && files.some((x) => relative(modules, x) === f)).sort();
 console.log(`${files.length} modules checked, ${failures.size} fail the check (${knownNames.size} known)`);
