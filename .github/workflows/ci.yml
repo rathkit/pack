@@ -101,6 +101,10 @@ jobs:
       # number, so each push tries new programs; a failure names its seed (`node tools/fuzz-syntax.mjs --seed N` repeats it).
       - if: matrix.baseline
         run: node tools/fuzz-syntax.mjs --seed "$GITHUB_RUN_NUMBER" --programs 150
+      # The minifier's own check of its trees (`rkp --minify-verify`) over the JavaScript files of test-deps, about 2,500 modules in 5 seconds: a file that
+      # fails and is not named in tests/verify-known.txt fails here. This found output that did not parse and a function that returned an undeclared name.
+      - if: matrix.baseline
+        run: node tools/check-verify.mjs
       - run: node tools/run-worstcase.mjs
       - run: node tools/run-writes.mjs
       - run: node tools/run-library.mjs
