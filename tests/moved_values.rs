@@ -145,3 +145,17 @@ console.log(pick(k({ kind: 'a', list: [1, 2] })), pick(k({ kind: 'z', list: [] }
     let text = same_as_node("case-start", source);
     assert!(!text.contains(":;"), "{text}");
 }
+
+/// A value that starts with `function`, `class` or `{` and is written where a statement starts (`if (!ok) f()` is `ok || f()`) needs parentheses.
+#[test]
+fn a_value_that_starts_like_a_declaration_keeps_parentheses_at_the_start_of_a_statement() {
+    let source = r#"
+const k = (v) => JSON.parse(JSON.stringify(v));
+function call(x) { var ok = (function () { return x.n > 1; }(1, 2)); if (!ok) { x.log.push('call-no'); } return x.log.join(); }
+function literal(x) { const o = ({ v: x.n }).v; if (o) x.log.push('literal'); return x.log.join(); }
+function klass(x) { let c = (class { static n = 4; }).n; if (!c) x.log.push('class-no'); else x.log.push('class-' + c); return x.log.join(); }
+function arrowed(x) { const t = (() => x.n)(); if (t > 1) x.log.push('arrow-big'); return x.log.join(); }
+console.log(call(k({ n: 1, log: [] })), call(k({ n: 3, log: [] })), literal(k({ n: 5, log: [] })), klass(k({ n: 1, log: [] })), arrowed(k({ n: 2, log: [] })));
+"#;
+    same_as_node("statement-start", source);
+}

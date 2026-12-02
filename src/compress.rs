@@ -921,9 +921,15 @@ impl Ctx<'_> {
             // was decided for a name.
             // Inside what `new` is applied to, a call that is written there ends the callee: `new (a().b)()` is not `new a().b()`.
             let in_new_callee = self.in_new_callee(usage);
+            // Where the read stands at the start of a statement (`if (!a) f()` is `a || f()`), a value that starts with `function`, `class` or `{`
+            // would be read as a declaration or a block.
+            let starts_a_declaration = {
+                let first = self.first_tok(ast[init].span.start);
+                matches!(self.text(first), "function" | "class" | "{" | "async")
+            };
             let plain = match ast[init].kind {
                 NodeKind::Ident(_) => true,
-                _ if in_new_callee => false,
+                _ if in_new_callee || starts_a_declaration => false,
                 NodeKind::Str(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
                 NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(init),
                 _ => false,

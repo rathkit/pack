@@ -102,6 +102,11 @@ function statement(scope, depth, inLoop) {
       const made = name();
       return `const ${n} = ${pick(["mk(a)", "mk(b)", "(r += 'n', mk(a))"])};\n  const ${made} = new ${pick([`${n}.K`, `${n}.L.K`, `(${n}.L).K`])}();\n  r += String(${made}.v);`;
     },
+    // A value that starts like a declaration, read at the start of a statement (`if (!n) f()` is `n || f()`).
+    () => {
+      const n = name();
+      return `${pick(["const", "let", "var"])} ${n} = ${pick(["(function () { return b; }(1))", "({ k: a }).k", "(class { static n = 4; }).n", "(function () { return a; })()", "(async function () { return 1; }).length"])};\n  if (${pick(["!", "", "!!"])}${n}) r += 'z'${pick([";", "\n"])}`;
+    },
     // A value that is made, then read once by the statement after it (what the minifier writes where it is read): the order of what
     // happens must stay, whether the read is first, after an effect, behind a short circuit, a callee, a method, or a getter.
     () => {
