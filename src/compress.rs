@@ -55,6 +55,8 @@ pub(crate) struct Plan {
     pub unused: Unused,
     /// Values written somewhere else than where they stand (see `movable_values`).
     pub moves: Moves,
+    /// The `return;` statements that end a function body and are not written.
+    pub dropped: Vec<NodeId>,
 }
 
 #[derive(Default)]
@@ -725,7 +727,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: bool, shared: &Shared, extra: &Unused) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default() };
+    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new() };
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
     let mut unused = unused_from(shared.items, ast, sem, &Default::default());
@@ -796,7 +798,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves, dropped: ctx.dropped }, late)
 }
 
 struct Ctx<'a> {
@@ -839,6 +841,8 @@ struct Ctx<'a> {
     consumed: crate::fxhash::FastSet<NodeId>,
     /// Statements that are all declarations of names written at their one use (see `inlinable_constants`).
     removed: crate::fxhash::FastSet<NodeId>,
+    /// The `return;` statements that end a function body and are not written (see `drop_trailing_return`).
+    dropped: Vec<NodeId>,
     texts: Vec<String>,
     text_index: crate::fxhash::FastMap<String, u32>,
 }
@@ -1317,6 +1321,9 @@ impl Ctx<'_> {
         self.inline_returned_values(items);
         self.merge_declarations(items);
         self.merge_returns(items);
+        if let Some(&last) = items.last() {
+            self.drop_trailing_return(owner, last);
+        }
         // A block of one statement may lose its braces (a loop body, a branch), and the statements must then stay one.
         let braces_stay = items.len() > 1 || matches!(self.ast[owner].kind, NodeKind::Program(_) | NodeKind::Case { .. }) || self.parent[owner.index()].is_some_and(|p| matches!(self.ast[p].kind, NodeKind::Function { .. }));
         for &s in items {
@@ -1324,6 +1331,32 @@ impl Ctx<'_> {
                 self.drop_else(s);
             }
         }
+    }
+
+    /// A `return;` that ends the body of a function does what the end of the body does: it is not written. Not when another rewrite took it.
+    fn drop_trailing_return(&mut self, owner: NodeId, last: NodeId) {
+        let ast = self.ast;
+        // `return;`, `return undefined;` and `return void 0;` (the last two are what `return_nothing` would shorten to the first).
+        let nothing = match ast[last].kind {
+            NodeKind::Return(None) => true,
+            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && self.is_nothing(arg),
+            _ => false,
+        };
+        let Some(function) = self.parent[owner.index()].filter(|&p| matches!(ast[p].kind, NodeKind::Function { .. })) else { return };
+        // The only statement of an arrow is its body (`() => undefined`): that is for the rewrite of arrows.
+        if !nothing || (ast[function].has(flags::ARROW) && matches!(ast[owner].kind, NodeKind::Block(l) if ast.list(l).len() == 1)) {
+            return;
+        }
+        if self.removed.contains(&last) || self.consumed.contains(&last) || self.done.contains(&last) || self.joined_ifs.contains(&last) {
+            return;
+        }
+        let (from, to) = (self.first_tok(ast[last].span.start), self.last_tok(ast[last].span.end) + 1);
+        if (from..to).any(|i| self.actions[i] != Action::Keep || self.locked[i]) {
+            return;
+        }
+        self.dead.push((from, to));
+        self.removed.insert(last);
+        self.dropped.push(last);
     }
 
     /// `if (a) return b; else c();` is `if (a) return b; c();` in a list of statements: when the first branch always leaves, the `else` is not

@@ -123,6 +123,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     });
     if let (Some(out), Some(plan)) = (unused_out, plan.as_ref()) {
         *out = plan.unused.clone();
+        out.statements.extend(plan.dropped.iter().copied());
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
@@ -968,7 +969,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             None => text.as_bytes(),
         };
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
-            if pending_asi && !matches!(last, b';' | b'{' | b':') && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
+            // A `;` is not needed before the `}` that ends a block.
+            if pending_asi && !matches!(last, b';' | b'{' | b':') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
                 out.push(';');
             } else if separator_needed(last, first, &out, whole_number) {
                 out.push(' ');
@@ -2381,7 +2383,7 @@ mod tests {
     fn returns_join() {
         assert_eq!(syntax("function f() { if (a) return 1; return 2 }"), "function f(){return a?1:2}");
         assert_eq!(syntax("function f() { if (a) { return 1 } else { return 2 } }"), "function f(){return a?1:2}");
-        assert_eq!(syntax("function f() { if (a) return 1; return }"), "function f(){if(a)return 1;return}");
+        assert_eq!(syntax("function f() { if (a) return 1; return }"), "function f(){if(a)return 1}");
     }
 
     #[test]
@@ -2454,7 +2456,7 @@ mod tests {
         assert_eq!(syntax("f = (a = 1) => { a(); return a }"), "f=(a=1)=>(a(),a)");
         assert_eq!(syntax("f = ([a]) => { a(); return a }"), "f=([a])=>(a(),a)");
         assert_eq!(syntax("f = (a) => { 'use strict'; a(); return a }"), "f=a=>{'use strict';a();return a}");
-        assert_eq!(syntax("f = (a) => { a(); return undefined }"), "f=a=>{a();return}");
+        assert_eq!(syntax("f = (a) => { a(); return undefined }"), "f=a=>{a()}");
         assert_eq!(syntax("f = (a) => { a()\n return { a } }"), "f=a=>{a();return{a}}");
     }
 
@@ -2481,7 +2483,7 @@ mod tests {
         assert_eq!(syntax("function f(a) { if (a) { false && g(); } else { h(); } }"), "function f(a){if(a){}else h()}");
         assert_eq!(syntax("function f(a) { while (a()) { null; } for (;;) { void 0 || 1; break } }"), "function f(a){while(a()){}for(;;){break}}");
         assert_eq!(syntax("function f() { if (a) if (true) return 1; else return 2; else return 3 }"), "function f(){if(a)return 1;else return 3}");
-        assert_eq!(syntax("function f() { return undefined; return void 0 }"), "function f(){return;return}");
+        assert_eq!(syntax("function f() { return undefined; return void 0 }"), "function f(){return}");
     }
 
     #[test]
