@@ -136,6 +136,12 @@ function statement(scope, depth, inLoop) {
       if (fn) return `const ${n} = ${pick(["function () { return b; }", "(() => a)", "function* () {}", "class { m() {} }"])};\n  ${pick([`r += typeof ${n}`, `r += ${n}.length`, `r += String(${n} === ${n})`, `r += String(typeof ${n} === "function" && ${n}.length)`])};`;
       return `${pick(["const", "let"])} ${n} = ${make};\n  ${user};`;
     },
+    // A function whose body ends with `return`, written with a `;` or a line break, called at once.
+    () => {
+      const call = pick(["(function (x) { BODY })(a)", "((x) => { BODY })(b)", "(function* (x) { BODY }).call(a).next()", "({ m(x) { BODY } }).m(a)"]);
+      const body = `r += String(x)${pick([";\n  ", "\n  "])}${pick(["", "if (x) r += 'i'\n  "])}return${pick([";", "\n  ", " undefined;", " void 0\n  ", " undefined\n  "])}`;
+      return call.replace("BODY", body) + pick([";", "\n"]);
+    },
     // A block arrow whose statements end at a line break and that becomes an expression, as an argument, in brackets, or in a list.
     () => {
       const body = `{\n    if (n > 1) {\n      return ${pick(["n * 2", "a", "n"])}\n    } else {\n      return ${pick(["n", "b", "[n]"])}\n    }\n  }`;
