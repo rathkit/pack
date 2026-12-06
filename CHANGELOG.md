@@ -37,6 +37,16 @@ about stability.
 - A call of a function that a direct `eval` in its module can replace is no longer left out: the output threw a `ReferenceError` or lost what the replacement did.
 - A module with a direct `eval` keeps the declarations and imports that only the evaluated code refers to (the output threw a `ReferenceError`), and its names are no longer the ones changed when another module declares the same name (the `eval` read the other module's value). The README says what `eval` still cannot find in a bundle.
 
+## 0.5.0-beta.1 - 2026-12-06
+
+A patch of 0.5.0-beta.0: one fix, nothing else.
+
+The corpus run of this version (run 47109279698) builds and checks 59 of the 63 projects, the same four as in 0.5.0-beta.0 and for the same reasons: `tanstack-query-basic` and `tanstack-query-simple` do not install (pnpm 11's supply-chain policy stops on `solid-js@1.9.20`), and the command `rkp migrate` prints for `preact` and `signals` does not build (their Vite configs use `__dirname` paths that migrate does not follow). No time benchmark was run for this patch, which changes the writing of one punctuation mark.
+
+### Fixed
+
+- The minifier wrote a `;` before a closing `)`, `]` or `,` where a block arrow function became an expression, so the output of some real code (postcss's `container.js`, and so postcss and autoprefixer) was not valid JavaScript (`SyntaxError: missing ) after argument list`).
+
 ## 0.5.0-beta.0 - 2026-11-24
 
 ### Changed
