@@ -97,7 +97,21 @@ Performance bars met: time, size and memory at or beyond the other benchmarked t
 
 ### 0.6.0-beta.0
 
-The Nx plugin: inferred tasks, executors, init, library builds, a repository of its own, tested against Nx versions.
+Best on every measure the site shows: Pack is first on every workload of every chart (build time, build memory, output size, compressed size, rebuilds, dev server start, hot update), from one published benchmark run. The measures where it is not first today each have an item with the workloads behind and by how much.
+
+- [ ] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
+- [ ] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
+- [ ] [3.19](https://github.com/rathkit/pack/issues/223) Size: first on every workload, minified and gzip `P0`
+- [ ] [3.20](https://github.com/rathkit/pack/issues/224) Size: a statement optimizer (inline single-use functions, track variable values, conditional forms) `P0`
+- [ ] [3.21](https://github.com/rathkit/pack/issues/225) Rebuild, plain: first on every workload `P0`
+- [ ] [3.22](https://github.com/rathkit/pack/issues/226) Rebuild, minified: first on tsapp500 `P0`
+- [ ] [3.23](https://github.com/rathkit/pack/issues/227) Dev server start: first on every workload `P0`
+- [ ] [3.24](https://github.com/rathkit/pack/issues/228) Hot update: first on every workload `P0`
+- [ ] [3.25](https://github.com/rathkit/pack/issues/229) Every chart on the site: Pack first on every workload, from one published run `P0`
+
+### 0.6.0-beta.1
+
+The Nx plugin and the docs for the site: inferred tasks, executors, init, library builds, a repository of its own, tested against Nx versions; a short README, an architecture page, charts.
 
 - [ ] [9.1](https://github.com/rathkit/pack/issues/29) Spike: an Nx workspace builds an app and a library with rkp through a custom executor `P0`
 - [ ] [9.2](https://github.com/rathkit/pack/issues/30) The rathkit/nx-plugin repository and the @rathkit/nx-plugin package *(maintainer)* `P0`
@@ -106,8 +120,6 @@ The Nx plugin: inferred tasks, executors, init, library builds, a repository of 
 - [ ] [9.5](https://github.com/rathkit/pack/issues/33) Nx init generator, so nx add @rathkit/nx-plugin works `P0`
 - [ ] [9.9](https://github.com/rathkit/pack/issues/34) Nx buildable and publishable libraries (library mode, declarations, exports) `P1`
 - [ ] [9.10](https://github.com/rathkit/pack/issues/35) Nx version matrix in CI and cache-correctness tests `P0`
-- [ ] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
-- [ ] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
 - [ ] [4.7](https://github.com/rathkit/pack/issues/199) A short README, with the detail in pages under docs/ `P1`
 - [ ] [4.8](https://github.com/rathkit/pack/issues/200) An architecture page on how Pack gets its speed, memory use and size `P1`
 - [ ] [4.9](https://github.com/rathkit/pack/issues/201) Charts of the published benchmark results for the site `P1`
