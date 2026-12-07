@@ -374,19 +374,21 @@ Against all the tools together Pack is behind in more cases than it leads: anoth
 gzip, in 7 of the 15 plain cases and 13 of the 15 minified cases. Leaving the 1,500-module app aside, the largest minified gap is
 14% (Svelte app, Rollup, gzip) and the largest plain gap 20% (Vue app, Vite).
 
-**Rebuild:** Pack's warm rebuild is 3.3 to 63.0 ms plain and 4.1 to 69.6 ms minified, and is faster than esbuild's, rolldown's,
-rspack's, Vite's, webpack's, Rollup's and Parcel 2's in every comparable case. Against Parcel 3, plain, Parcel 3 is faster on 13
-of the 14 comparable workloads (2.7 to 21.1 ms against Pack's 3.3 to 63.0); its plain output is not optimized or scope-hoisted and
-is 1.2 to 55 times the size of Pack's on those workloads. Minified, Pack is faster on 13 of the 14; Parcel 3 is faster on the
-500-module TypeScript app (15.2 against 20.3 ms). Some minified leads are small (the 1,500-module app 43.7 against 45.1 ms, the
-monorepo-style app 9.5 against 9.7 ms). On Linux Pack hears of a change through the kernel's file events; on macOS and Windows it
+**Rebuild:** Pack's warm rebuild is 3.0 to 69.9 ms plain and 4.4 to 67.5 ms minified, and is faster than esbuild's, rolldown's,
+rspack's, Vite's, webpack's and Rollup's in every comparable case, and than Parcel 2's in every one but the plain TypeScript
+compiler (Parcel 2 66.2 against Pack's 69.9 ms). Against Parcel 3, plain, Parcel 3 is faster on all 14 comparable workloads
+(2.7 to 25.2 ms against Pack's 3.0 to 69.9); its plain output is not optimized or scope-hoisted and
+is 1.2 to 55 times the size of Pack's on those workloads. Minified, Pack is faster on 12 of the 14; Parcel 3 is faster on the
+500-module TypeScript app (15.6 against 19.3 ms) and on date-fns (9.0 against 9.5 ms). Some minified leads are small (the
+monorepo-style app 10.1 against 10.2 ms, the 1,500-module app 42.6 against 44.6 ms). On Linux Pack hears of a change through the kernel's file events; on macOS and Windows it
 polls, so these figures say nothing about those systems.
 
-**Development server:** Pack started fastest on 8 of the 14 served workloads (on two of them by less than 1%); Parcel 3 was
-faster on rxjs, the 1,500-module app, the Preact app, the monorepo-style app, Zod and D3. Its HMR latency is 2.6 to 139.6 ms. It is
+**Development server:** Pack started fastest on 7 of the 14 served workloads; on the Solid app it tied with Parcel 3 (18.3 ms
+each, which is not a first place), and Parcel 3 was faster on rxjs, the 1,500-module app, the Preact app, the monorepo-style app,
+Zod and D3. Its HMR latency is 2.4 to 134.3 ms. It is
 lower than esbuild's (a live-reload signal, not HMR) and webpack's on all 14, and than rspack's on 13 (rspack is faster on the
-1,500-module app). It is higher than Vite's on all 14 (Vite 1.5 to 14.7 ms), than Parcel 3's on 11 of the 12 comparable ones and
-than Parcel 2's on 9 of 11. Vite does not bundle, so its start covers the modules of the page only because the measurement asks
+1,500-module app). It is higher than Vite's on all 14 (Vite 1.4 to 16.5 ms), than Parcel 3's on 10 of the 12 comparable ones and
+than Parcel 2's on 8 of 11. Vite does not bundle, so its start covers the modules of the page only because the measurement asks
 for all of them. None of this was run in a browser. The TypeScript compiler has no development-server figure for any tool, for the
 reason in the method.
 
@@ -405,9 +407,9 @@ more than 1%), with what is known about the reason and the issue that follows it
 | Output size, the 1,500-module app, all three modes | rspack and Rollup; rolldown by 4% minified | minified: 0.9 and 2.7 KB against 80 KB | dead code is kept: values and calls that nothing reads | [#190](https://github.com/rathkit/pack/issues/190) |
 | Output size, other workloads: 6 of 14 plain and 12 of 14 minified | Rollup, rolldown, rspack, webpack, Vite, Parcel 2 and 3, esbuild, by workload | minified up to 14%, plain up to 20% | not confirmed per case; likely dead code kept, functions inlined across modules and unused parameters removed | [#190](https://github.com/rathkit/pack/issues/190), [#126](https://github.com/rathkit/pack/issues/126), [#127](https://github.com/rathkit/pack/issues/127) |
 | Style sheets, minified alone (not in the tables above) | lightningcss, by up to 2% on 23 of 64 real files | declarations merged across rules; with no browser target, `inset`, `margin-inline` and two-value `overflow` | those shorthands are left out on purpose (support gaps) | [#23](https://github.com/rathkit/pack/issues/23) |
-| Warm rebuild, plain, 13 of 14 workloads | Parcel 3 | 0.6 to 45.6 ms less | partly different work (no optimizing or scope hoisting); not profiled | [#177](https://github.com/rathkit/pack/issues/177) |
-| Warm rebuild, minified, the 500-module TypeScript app | Parcel 3 | 15.2 against 20.3 ms | not established | [#177](https://github.com/rathkit/pack/issues/177) |
-| Peak memory in watch mode, plain, the 1,500-module app | Parcel 3 | 90 against 93 MB | not established | [#177](https://github.com/rathkit/pack/issues/177) |
-| HMR latency, all 14 served workloads | Vite (14), Parcel 3 (11), Parcel 2 (9), rspack (the 1,500-module app) | Vite 1.5 to 14.7 ms against Pack's 2.6 to 139.6 | not established | [#178](https://github.com/rathkit/pack/issues/178) |
-| Development server start, 6 of the 14 workloads | Parcel 3 | 0.7 to 90 ms less (most on the 1,500-module app: 212 against 302 ms) | not established; Parcel 3 has a persistent cache | [#179](https://github.com/rathkit/pack/issues/179) |
-| Development server memory, the 1,500-module app | Parcel 3 | 117 against 238 MB | not established | [#204](https://github.com/rathkit/pack/issues/204) |
+| Warm rebuild, plain, 14 of 14 workloads | Parcel 3 | 0.3 to 44.7 ms less | partly different work (no optimizing or scope hoisting); not profiled | [#177](https://github.com/rathkit/pack/issues/177) |
+| Warm rebuild, plain, the TypeScript compiler | Parcel 2 | 66.2 against 69.9 ms | not established | [#177](https://github.com/rathkit/pack/issues/177) |
+| Warm rebuild, minified, the 500-module TypeScript app and date-fns | Parcel 3 | 15.6 against 19.3 ms and 9.0 against 9.5 ms | not established | [#177](https://github.com/rathkit/pack/issues/177) |
+| HMR latency, all 14 served workloads | Vite (14), Parcel 3 (10), Parcel 2 (8), rspack (the 1,500-module app) | Vite 1.4 to 16.5 ms against Pack's 2.4 to 134.3 | not established | [#178](https://github.com/rathkit/pack/issues/178) |
+| Development server start, 6 of the 14 workloads | Parcel 3 | 0.7 to 92.6 ms less (most on the 1,500-module app: 213 against 306 ms); a tie on the Solid app | not established; Parcel 3 has a persistent cache | [#179](https://github.com/rathkit/pack/issues/179) |
+| Development server memory, the 1,500-module app | Parcel 3 | 113 against 239 MB | not established | [#204](https://github.com/rathkit/pack/issues/204) |
