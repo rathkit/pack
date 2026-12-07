@@ -12,7 +12,7 @@ Site: <https://rathkit.com>
 
 Measured on 15 workloads in three modes (45 cases: the TypeScript compiler, three.js, lodash-es, React, rxjs, date-fns, Zod, D3,
 Preact, Vue, Solid and Svelte apps, a monorepo-style TypeScript app, two generated apps; plain, minified, minified with a source map),
-with Pack 0.5.0-beta.0 against esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha):
+with Pack 0.5.0-beta.1 against esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha):
 
 - **Build:** in every comparable case (the other tool's output did what the others do) the whole command took less time and less peak
   memory than each other tool.
