@@ -2683,9 +2683,16 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         }
     }
     let mut began = std::time::SystemTime::now();
+    // The server listens already. A page asked for during the first build is answered with the build, not with the sources.
+    if let Some(state) = &job.serve {
+        state.hold_files();
+    }
     let mut outcome = run_tracked(&job);
-    if let (Some(state), Some(message)) = (&job.serve, &outcome.error) {
-        state.set_error(message);
+    if let Some(state) = &job.serve {
+        if let Some(message) = &outcome.error {
+            state.set_error(message);
+        }
+        state.open_gate();
     }
     let mut stamps: std::collections::HashMap<std::path::PathBuf, Stamp> = std::collections::HashMap::new();
     // A file seen for the first time is stamped as it was when the build began; if it changed after that, the next look rebuilds.
