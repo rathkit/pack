@@ -2746,7 +2746,8 @@ impl<'a> Bundler<'a> {
             let mut fork = this.scan_fork();
             fork.journal = Some(Vec::new());
             fork.scan(included[i]);
-            let clean = fork.errors.is_empty();
+            // Errors, temporaries and aliases are the bundle's and are numbered in order: such a module is scanned again below, in turn.
+            let clean = fork.errors.is_empty() && fork.temp_count == 0 && fork.temps.is_empty() && fork.alias_values.is_empty();
             let code = fork.code.remove(&included[i]);
             let journal = fork.journal.take().unwrap_or_default();
             let helpers = std::mem::take(&mut fork.helpers);
