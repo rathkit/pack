@@ -43,7 +43,8 @@ fn project(name: &str, replace: &[(&str, &str)]) -> Project {
         let text = replace.iter().find(|(f, _)| f == file).map_or(*text, |(_, t)| *t);
         std::fs::write(dir.join(file), text).unwrap();
     }
-    let dir = std::fs::canonicalize(&dir).unwrap();
+    // As the build names files (Windows: no `\\?\` prefix).
+    let dir = rathkit_pack::resolve::without_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
     let state = ServeState::new(dir.clone(), None);
     state.publish_modules(&full(&dir));
     Project { dir, state }
