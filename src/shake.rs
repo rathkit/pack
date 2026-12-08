@@ -142,7 +142,9 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
         let module = &graph.modules[i];
         module.memo.declared.get_or_init(|| crate::purity::Declared { consts: top_level_consts(graph, module.id), functions: top_level_functions(graph, module.id) })
     };
-    let declared: Vec<&crate::purity::Declared> = if crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
+    // In a rebuild almost every module has its tables already, and reading them costs less than starting threads.
+    let rebuild = graph.keeps_modules && graph.modules.iter().any(|m| m.memo.declared.get().is_some());
+    let declared: Vec<&crate::purity::Declared> = if !rebuild && crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
     let world = crate::purity::World { graph, linked, declared: &declared };
     // Each module's parts depend on nothing the others make, so a big program is split up side by side. The map from a symbol to the
     // parts that declare it is made there too: it reads only that module's parts.
