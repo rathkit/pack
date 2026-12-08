@@ -16,7 +16,9 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
-## Unreleased
+## 0.5.0-beta.2 - 2026-12-08
+
+A patch of 0.5.0-beta.1: one fix, nothing else.
 
 ### Fixed
 
