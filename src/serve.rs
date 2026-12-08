@@ -136,6 +136,11 @@ impl ServeState {
         sent
     }
 
+    /// Makes requests for pages and files wait until `open_gate` (or ten seconds), because there is no build to answer them from yet.
+    pub fn hold_files(&self) {
+        *self.gate.0.lock().unwrap() = true;
+    }
+
     pub fn open_gate(&self) {
         *self.gate.0.lock().unwrap() = false;
         self.gate.1.notify_all();
