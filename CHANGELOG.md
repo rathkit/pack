@@ -16,6 +16,12 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
+## Unreleased
+
+### Fixed
+
+- A build with more than 256 KB of source and a `--target` that rewrites syntax with temporary variables could write code that reads variables it never declares (`ReferenceError: __rk0 is not defined`). In every release since 0.4.0-beta.0.
+
 ## 0.5.0-beta.1 - 2026-12-02
 
 A patch of 0.5.0-beta.0: one fix, nothing else.
