@@ -12,7 +12,7 @@ Site: <https://rathkit.com>
 
 Measured on 15 workloads in three modes (45 cases: the TypeScript compiler, three.js, lodash-es, React, rxjs, date-fns, Zod, D3,
 Preact, Vue, Solid and Svelte apps, a monorepo-style TypeScript app, two generated apps; plain, minified, minified with a source map),
-with Pack 0.5.0-beta.0 against esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha):
+with Pack 0.5.0-beta.1 against esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha):
 
 - **Build:** in every comparable case (the other tool's output did what the others do) the whole command took less time and less peak
   memory than each other tool.
@@ -20,10 +20,10 @@ with Pack 0.5.0-beta.0 against esbuild, rolldown, rspack, Vite, webpack, Rollup,
   minified cases and 7 of the 15 plain ones. The largest gap is the generated 1,500-module app, mostly values nothing reads, where
   rspack and Rollup write 1 to 3 KB and Pack writes 80 KB. Against esbuild alone, Pack's minified output is smaller in every case
   (esbuild is smaller in two plain cases, React by gzip and Zod by size).
-- **Rebuild in watch mode:** faster than every tool but Parcel 3 in every comparable case. Parcel 3 is faster on 13 of 14 plain
-  workloads (without optimizing, writing larger output) and on 1 of 14 minified.
-- **Development server:** it started fastest on 8 of 14 workloads (Parcel 3 on the other 6). HMR latency is higher than Vite's on all
-  14, and on most workloads higher than Parcel's; the worst case is 140 ms on the 1,500-module app.
+- **Rebuild in watch mode:** faster than every tool but Parcel 3 in every comparable case, except plain TypeScript compiler against Parcel 2. Parcel 3 is faster on 14 of 14 plain
+  workloads (without optimizing, writing larger output) and on 2 of 14 minified.
+- **Development server:** it started fastest on 7 of 14 workloads (Parcel 3 on 6 and a tie on the other). HMR latency is higher than Vite's on all
+  14, and on most workloads higher than Parcel's; the worst case is 134 ms on the 1,500-module app.
 
 On Linux Pack hears of a change through the kernel's file events; macOS and Windows still poll. The type-check table has no figure
 for Pack's own checker yet. The method, the machine, the versions, every table and every case where another tool wins:
