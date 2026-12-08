@@ -1,0 +1,17 @@
+name: attribution
+
+# Refuses AI attribution lines. The check itself lives in rathkit/.github (no-ai-attribution.yml).
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  attribution:
+    uses: rathkit/.github/.github/workflows/no-ai-attribution.yml@main
