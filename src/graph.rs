@@ -300,6 +300,44 @@ pub fn build(cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
     }
 }
 
+/// The graph of one file of an ES module, with a stand-in for each module it imports, for a hot update that does not wait for
+/// the whole build. `is_esm` answers for the modules of the last build. `None` when the file alone does not tell: plugins or
+/// federation, a file that does not read or parse cleanly, anything but an ES module, or an import of what was not a module.
+pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn Fn(&Path) -> Option<bool>) -> Option<Graph> {
+    if options.plugins.is_some() || options.federation.is_some() {
+        return None;
+    }
+    // What the last build learned about the file system, while that is trusted: an entry with hundreds of imports is not looked up again.
+    let resolver = match &options.cache {
+        Some(cache) => Resolver::with_memo(Box::new(RealFs), options.resolve.clone(), cache.memo_for_build()),
+        None => Resolver::with_fs(Box::new(RealFs), options.resolve.clone()),
+    };
+    let state = (Mutex::new(Shared::default()), Condvar::new());
+    let context = Context { cwd, resolver: &resolver, options, state: &state, limit: 1 };
+    let Processed { mut module, targets, diagnostics } = context.process(0, path).ok()?;
+    if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
+        return None;
+    }
+    let mut stubs: Vec<Module> = Vec::new();
+    module.id = ModuleId(0);
+    module.edges = Vec::with_capacity(targets.len());
+    for target in targets {
+        let Target::Path(found) = target else { return None };
+        let esm = is_esm(&found)?;
+        let known = stubs.iter().position(|m| m.path == found);
+        let index = known.unwrap_or_else(|| {
+            let id = ModuleId(stubs.len() as u32 + 1);
+            let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
+            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, record: Default::default(), edges: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
+            stubs.len() - 1
+        });
+        module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
+    }
+    let mut modules = vec![module];
+    modules.append(&mut stubs);
+    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false })
+}
+
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
     let resolver = Arc::new(match &options.cache {
         Some(cache) => Resolver::with_memo(fs, options.resolve.clone(), cache.memo_for_build()),

@@ -35,6 +35,8 @@ pub struct ServeState {
     cors: Mutex<Vec<String>>,
     /// With `--hmr`: the text of every module of the last build, to find the ones a rebuild changed.
     modules: Mutex<Option<HashMap<String, String>>>,
+    /// With `--hmr`: the rest of what the last build said of each module, and whether any of them waits (top-level await).
+    shapes: Mutex<(HashMap<String, Shape>, bool)>,
     /// The update for the pages, made when the modules of a build were published.
     update: Mutex<Option<String>>,
     /// The modules of the last two builds, so that a file that was one (and may be gone) is known to be a module.
@@ -47,6 +49,36 @@ pub struct ServeState {
     early: Mutex<Early>,
     /// Closed while an update that is out is ahead of the files a page would load; files wait on it.
     gate: (Mutex<bool>, std::sync::Condvar),
+}
+
+/// A module of the last build without its code.
+#[derive(PartialEq)]
+struct Shape {
+    kind: &'static str,
+    shape: String,
+    deps: Vec<String>,
+    specs: Vec<(String, String)>,
+    refresh: bool,
+    esm: bool,
+}
+
+impl Shape {
+    fn of(m: &crate::bundle::HmrModule) -> Shape {
+        Shape { kind: m.kind, shape: m.shape.clone(), deps: m.deps.clone(), specs: m.specs.clone(), refresh: m.refresh, esm: m.esm }
+    }
+}
+
+/// The names with the bundler's own prefix that a module's code reads (helpers and externals are numbered across a build).
+fn own_names(code: &str) -> std::collections::HashSet<&str> {
+    code.match_indices("__rk").filter_map(|(at, _)| code[at..].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).next()).collect()
+}
+
+/// One module of an update message.
+fn update_entry(m: &crate::bundle::HmrModule) -> String {
+    let quote = crate::loader::quote;
+    let deps = m.deps.iter().map(|d| quote(d)).collect::<Vec<_>>().join(",");
+    let specs = m.specs.iter().map(|(s, t)| format!("{}:{}", quote(s), quote(t))).collect::<Vec<_>>().join(",");
+    format!("{}:{{\"kind\":{},\"code\":{},\"deps\":[{deps}],\"specs\":{{{specs}}},\"refresh\":{}}}", quote(&m.id), quote(m.kind), quote(&m.code), m.refresh)
 }
 
 /// The files a rebuild was started for.
@@ -66,7 +98,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()) })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -172,11 +204,7 @@ impl ServeState {
         let mut update = None;
         if let Some(before) = known.as_ref() {
             let mut entries = Vec::new();
-            for m in modules.iter().filter(|m| before.get(&m.id) != Some(&m.code)) {
-                let deps = m.deps.iter().map(|d| quote(d)).collect::<Vec<_>>().join(",");
-                let specs = m.specs.iter().map(|(s, t)| format!("{}:{}", quote(s), quote(t))).collect::<Vec<_>>().join(",");
-                entries.push(format!("{}:{{\"kind\":{},\"code\":{},\"deps\":[{deps}],\"specs\":{{{specs}}},\"refresh\":{}}}", quote(&m.id), quote(m.kind), quote(&m.code), m.refresh));
-            }
+            entries.extend(modules.iter().filter(|m| before.get(&m.id) != Some(&m.code)).map(update_entry));
             let removed: Vec<String> = before.keys().filter(|k| !next.contains_key(*k)).map(|k| quote(k)).collect();
             if !entries.is_empty() || !removed.is_empty() {
                 update = Some(format!("{{\"type\":\"hmr\",\"modules\":{{{}}},\"removed\":[{}]}}", entries.join(","), removed.join(",")));
@@ -188,7 +216,41 @@ impl ServeState {
         }
         *self.known_ids.lock().unwrap() = ids;
         *known = Some(next);
+        *self.shapes.lock().unwrap() = (modules.iter().map(|m| (m.id.clone(), Shape::of(m))).collect(), modules.iter().any(|m| m.code.starts_with("async ")));
         *self.update.lock().unwrap() = update;
+    }
+
+    /// Whether a file is an ES module of the last build; `None` when it is not one of its modules.
+    pub fn module_is_esm(&self, path: &Path) -> Option<bool> {
+        self.shapes.lock().unwrap().0.get(path.to_string_lossy().as_ref()).map(|s| s.esm)
+    }
+
+    /// Tells pages of changed modules before the build of them. Each must differ from the last build's only inside its own code:
+    /// the same imports and exports, nothing new that the build supplies, and no module of the program waiting (top-level await).
+    /// Otherwise nothing is done and the answer is false: the build tells the pages, as ever. The build that follows compares
+    /// with what was sent here, so if it made a module differently the pages are told again.
+    pub fn send_ahead(&self, fresh: &[crate::bundle::HmrModule]) -> bool {
+        let mut known = self.modules.lock().unwrap();
+        let Some(codes) = known.as_mut() else { return false };
+        let shapes = self.shapes.lock().unwrap();
+        let fits = |m: &crate::bundle::HmrModule| {
+            let Some(old) = codes.get(&m.id) else { return false };
+            shapes.0.get(&m.id) == Some(&Shape::of(m)) && !m.code.starts_with("async ") && own_names(&m.code).is_subset(&own_names(old))
+        };
+        if shapes.1 || fresh.is_empty() || !fresh.iter().all(fits) {
+            return false;
+        }
+        let entries: Vec<String> = fresh.iter().filter(|m| codes.get(&m.id) != Some(&m.code)).map(update_entry).collect();
+        if entries.is_empty() {
+            return false;
+        }
+        for m in fresh {
+            codes.insert(m.id.clone(), m.code.clone());
+        }
+        drop((known, shapes));
+        *self.gate.0.lock().unwrap() = true;
+        self.broadcast(&format!("{{\"type\":\"hmr\",\"modules\":{{{}}},\"removed\":[]}}", entries.join(",")));
+        true
     }
 
     /// Whether the build is a table of modules that pages can update.

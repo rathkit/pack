@@ -344,7 +344,7 @@ pub struct OutputFile {
 }
 
 /// The finished bundle.
-pub use registry::HmrModule;
+pub use registry::{HmrModule, hot_module};
 
 pub struct Output {
     /// The main file: the only one without splitting, otherwise the first entry's.

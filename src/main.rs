@@ -2820,7 +2820,8 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         for (path, _) in &changed {
             eprintln!("changed: {}", path.strip_prefix(&job.cwd).unwrap_or(path).display());
         }
-        if resolutions_dirty || changed.iter().any(|(p, e)| *e != "update" || p.extension().is_some_and(|x| x == "json")) {
+        let looked_again = resolutions_dirty || changed.iter().any(|(p, e)| *e != "update" || p.extension().is_some_and(|x| x == "json"));
+        if looked_again {
             resolutions_dirty = false;
             if let Some(cache) = &job.options.cache {
                 cache.forget_resolutions();
@@ -2853,6 +2854,13 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         began = std::time::SystemTime::now();
         if let Some(state) = &job.serve {
             state.rebuild_for(changed.iter().map(|(p, _)| p.clone()).collect(), suppressed);
+            if job.bundle_options.hmr && job.host.is_none() && !looked_again && !suppressed {
+                // A change inside a module (or a few) is sent now, from those files alone; the build follows.
+                let one = |path: &std::path::PathBuf| rathkit_pack::bundle::hot_module(&job.cwd, path, &job.options, &job.bundle_options, &|p| state.module_is_esm(p));
+                if let Some(fresh) = changed.iter().map(|(p, _)| one(p)).collect::<Option<Vec<_>>>() {
+                    state.send_ahead(&fresh);
+                }
+            }
         }
         // With file events every change was heard: a module whose file is not among those that changed is not looked at again.
         if let (Some(cache), Some(_)) = (&job.options.cache, &notifier) {
