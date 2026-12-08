@@ -115,6 +115,15 @@ struct Site {
     args: Vec<NodeId>,
 }
 
+/// The top-level statements of a module that tree shaking leaves out.
+fn dead_statements(shake: &crate::shake::ModuleShake) -> std::collections::HashSet<NodeId> {
+    if !shake.demand_known {
+        return Default::default();
+    }
+    let live: std::collections::HashSet<NodeId> = shake.parts.iter().zip(&shake.live).filter(|(_, l)| **l).map(|(part, _)| part.stmt).collect();
+    shake.parts.iter().map(|part| part.stmt).filter(|stmt| !live.contains(stmt)).collect()
+}
+
 /// The parameters of the bundle that have one value at every call. Empty when there is nothing to say.
 pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) -> ParamConsts {
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -123,7 +132,16 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { continue };
         let (ast, sem) = (&parsed.ast, &parsed.semantic);
         let NodeKind::Program(body) = ast[ast.root].kind else { continue };
+        // A function tree shaking left out is not written, so nothing it would be told matters.
+        let shake = &shaken.modules[module.id.index()];
+        if !shake.included {
+            continue;
+        }
+        let dead = dead_statements(shake);
         for &stmt in ast.list(body) {
+            if dead.contains(&stmt) {
+                continue;
+            }
             let declaration = match ast[stmt].kind {
                 NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
                 _ => stmt,
@@ -265,19 +283,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         if !shake.included {
             continue;
         }
-        let dead: std::collections::HashSet<NodeId> = if shake.demand_known {
-            let mut live: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-            let mut all: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-            for (part, &l) in shake.parts.iter().zip(&shake.live) {
-                all.insert(part.stmt);
-                if l {
-                    live.insert(part.stmt);
-                }
-            }
-            all.difference(&live).copied().collect()
-        } else {
-            Default::default()
-        };
+        let dead = dead_statements(shake);
         let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> = vec![(ast.root, None, None)];
         while let Some((n, parent, grand)) = stack.pop() {
             // A parameter that is used as a whole (passed on to code that is not a candidate, returned, written to) can be changed where the
