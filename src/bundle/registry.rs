@@ -88,7 +88,7 @@ impl Scanner<'_, '_> {
 impl Bundler<'_> {
     /// The lines that stand for a module's imports and exports: getters for what it exports (defined before anything runs, so a cycle sees
     /// them), then each import. An import of a module that waits (top-level await) is waited for.
-    fn registry_header(&mut self, module: &Module, asyncs: &HashSet<ModuleId>) -> String {
+    fn registry_header(&self, module: &Module, asyncs: &HashSet<ModuleId>) -> String {
         let graph = self.graph;
         let mut header = String::new();
         let mut getters = Vec::new();
@@ -126,7 +126,7 @@ impl Bundler<'_> {
                     }
                 }
                 Edge::External(spec) => {
-                    let n = self.registry_external(spec);
+                    let n = self.registry_externals.iter().position(|s| s == spec).expect("numbered before the modules are written");
                     let _ = write!(header, "var __rki{index} = __rkx{n};\n");
                 }
                 Edge::Unresolved => {}
@@ -162,75 +162,99 @@ impl Bundler<'_> {
         }
     }
 
-    /// The number a module of the table refers to an external module by: `__rkx0`, `__rkx1`, ...
-    pub(super) fn registry_external(&mut self, spec: &str) -> usize {
-        match self.registry_externals.iter().position(|s| s == spec) {
-            Some(n) => n,
-            None => {
-                self.registry_externals.push(spec.to_string());
-                self.registry_externals.len() - 1
+    /// Numbers the external modules the table imports (`__rkx0`, `__rkx1`, ...) in the order the modules import them.
+    fn number_registry_externals(&mut self) {
+        let graph = self.graph;
+        for module in &graph.modules {
+            if !self.included(module.id) || !matches!(self.code.get(&module.id), Some(Code::Registry(..))) {
+                continue;
+            }
+            for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+                if let (RequestKind::Static, Edge::External(spec)) = (request.kind, edge) {
+                    if !self.registry_externals.contains(spec) {
+                        self.registry_externals.push(spec.clone());
+                    }
+                }
             }
         }
+    }
+
+    /// One module of the table: its line of the script and what a hot update sends of it. `None` for a module that is not in it.
+    fn registry_module(&self, module: &Module, asyncs: &HashSet<ModuleId>, names: &HashMap<Key, String>) -> Option<(String, HmrModule)> {
+        let graph = self.graph;
+        if !self.included(module.id) {
+            return None;
+        }
+        let path = module.path.to_string_lossy().into_owned();
+        let mut is_refreshable = false;
+        let header = if matches!(self.code.get(&module.id), Some(Code::Registry(..))) { self.registry_header(module, &asyncs) } else { String::new() };
+        let code = self.code.get(&module.id)?;
+        // The temporaries of the module's rewrites for the target, declared where they are used.
+        let temps: Vec<&str> = self.temps.iter().filter(|(m, _)| *m == module.id).map(|(_, n)| n.as_str()).collect();
+        let declare = if temps.is_empty() { String::new() } else { format!("var {};\n", temps.join(", ")) };
+        let (kind, text) = match code {
+            Code::Registry(code, refresh) => {
+                let body: String = code.stmts.iter().map(|stmt| self.render_stmt(module.id, stmt, names) + "\n").collect();
+                let waits = asyncs.contains(&module.id);
+                let (before, after) = refresh.as_ref().map_or((String::new(), String::new()), |r| (r.prefix.clone(), format!("{}\n", r.suffix)));
+                is_refreshable = refresh.is_some();
+                ("esm", format!("{}function (exports, module, __r) {{\n\"use strict\";\n{declare}{before}{header}{body}{after}\n}}", if waits { "async " } else { "" }))
+            }
+            Code::Wrapped { edits, json, .. } => {
+                let body = if *json {
+                    let trimmed = module.source.trim();
+                    let from = (trimmed.as_ptr() as usize - module.source.as_ptr() as usize) as u32;
+                    let mut body = String::from("module.exports = ");
+                    self.copy(&mut body, module.id, from, from + trimmed.len() as u32);
+                    body.push(';');
+                    body
+                } else {
+                    let start = if module.source.starts_with("#!") { module.source.find('\n').unwrap_or(module.source.len()) as u32 } else { 0 };
+                    self.render(module.id, start, module.source.len() as u32, edits, names)
+                };
+                ("cjs", format!("function (exports, module, __r, require) {{\n{declare}{body}\n}}"))
+            }
+            Code::Esm(_) => return None,
+        };
+        let mut deps = Vec::new();
+        let mut specs = Vec::new();
+        for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+            if let Edge::Module(target) = edge {
+                let target_path = graph.module(*target).path.to_string_lossy().into_owned();
+                if matches!(request.kind, RequestKind::Static | RequestKind::Require) && !deps.contains(&target_path) {
+                    deps.push(target_path.clone());
+                }
+                if !specs.iter().any(|(s, _): &(String, String)| *s == request.specifier) {
+                    specs.push((request.specifier.clone(), target_path));
+                }
+            }
+        }
+        let list = deps.iter().map(|d| json_string(d)).collect::<Vec<_>>().join(", ");
+        let table = specs.iter().map(|(s, t)| format!("{}: {}", json_string(s), json_string(t))).collect::<Vec<_>>().join(", ");
+        let definition = format!("__r.def({}, {}, {text}, [{list}], {{ {table} }}{});\n", json_string(&path), json_string(kind), if is_refreshable { ", true" } else { "" });
+        Some((definition, HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm }))
     }
 
     /// The build as a table of modules. Returns the text of the one script, and the modules as a hot update sends them.
     pub(super) fn emit_registry(&mut self, names: &HashMap<Key, String>) -> (String, Vec<HmrModule>) {
         let graph = self.graph;
         let asyncs = self.registry_async_modules();
-        let mut modules = Vec::new();
-        let mut definitions = String::new();
-        for module in &graph.modules {
-            if !self.included(module.id) {
-                continue;
+        self.number_registry_externals();
+        let this = &*self;
+        let one = |i: usize| this.registry_module(&graph.modules[i], &asyncs, names);
+        let n = graph.modules.len();
+        // Each module is written from what the scans left, so a big program is written on several threads. A batch at a time is joined and
+        // freed, so that the table is not in memory twice over.
+        const BATCH: usize = 128;
+        let threaded = crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum());
+        let (mut definitions, mut modules) = (String::new(), Vec::new());
+        for from in (0..n).step_by(BATCH) {
+            let count = BATCH.min(n - from);
+            let written = if threaded { crate::par::map_with_stack(count, crate::par::DEEP_STACK, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
+            for (definition, module) in written.into_iter().flatten() {
+                definitions.push_str(&definition);
+                modules.push(module);
             }
-            let path = module.path.to_string_lossy().into_owned();
-            let mut is_refreshable = false;
-            let header = if matches!(self.code.get(&module.id), Some(Code::Registry(..))) { self.registry_header(module, &asyncs) } else { String::new() };
-            let Some(code) = self.code.get(&module.id) else { continue };
-            // The temporaries of the module's rewrites for the target, declared where they are used.
-            let temps: Vec<&str> = self.temps.iter().filter(|(m, _)| *m == module.id).map(|(_, n)| n.as_str()).collect();
-            let declare = if temps.is_empty() { String::new() } else { format!("var {};\n", temps.join(", ")) };
-            let (kind, text) = match code {
-                Code::Registry(code, refresh) => {
-                    let body: String = code.stmts.iter().map(|stmt| self.render_stmt(module.id, stmt, names) + "\n").collect();
-                    let waits = asyncs.contains(&module.id);
-                    let (before, after) = refresh.as_ref().map_or((String::new(), String::new()), |r| (r.prefix.clone(), format!("{}\n", r.suffix)));
-                    is_refreshable = refresh.is_some();
-                    ("esm", format!("{}function (exports, module, __r) {{\n\"use strict\";\n{declare}{before}{header}{body}{after}\n}}", if waits { "async " } else { "" }))
-                }
-                Code::Wrapped { edits, json, .. } => {
-                    let body = if *json {
-                        let trimmed = module.source.trim();
-                        let from = (trimmed.as_ptr() as usize - module.source.as_ptr() as usize) as u32;
-                        let mut body = String::from("module.exports = ");
-                        self.copy(&mut body, module.id, from, from + trimmed.len() as u32);
-                        body.push(';');
-                        body
-                    } else {
-                        let start = if module.source.starts_with("#!") { module.source.find('\n').unwrap_or(module.source.len()) as u32 } else { 0 };
-                        self.render(module.id, start, module.source.len() as u32, edits, names)
-                    };
-                    ("cjs", format!("function (exports, module, __r, require) {{\n{declare}{body}\n}}"))
-                }
-                Code::Esm(_) => continue,
-            };
-            let mut deps = Vec::new();
-            let mut specs = Vec::new();
-            for (request, edge) in module.record.requests.iter().zip(&module.edges) {
-                if let Edge::Module(target) = edge {
-                    let target_path = graph.module(*target).path.to_string_lossy().into_owned();
-                    if matches!(request.kind, RequestKind::Static | RequestKind::Require) && !deps.contains(&target_path) {
-                        deps.push(target_path.clone());
-                    }
-                    if !specs.iter().any(|(s, _): &(String, String)| *s == request.specifier) {
-                        specs.push((request.specifier.clone(), target_path));
-                    }
-                }
-            }
-            let list = deps.iter().map(|d| json_string(d)).collect::<Vec<_>>().join(", ");
-            let table = specs.iter().map(|(s, t)| format!("{}: {}", json_string(s), json_string(t))).collect::<Vec<_>>().join(", ");
-            let _ = write!(definitions, "__r.def({}, {}, {text}, [{list}], {{ {table} }}{});\n", json_string(&path), json_string(kind), if is_refreshable { ", true" } else { "" });
-            modules.push(HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm });
         }
         let mut out = String::new();
         // External modules are ES imports of the script itself; the table reads them as namespaces.

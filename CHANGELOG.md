@@ -20,9 +20,11 @@ about stability.
 
 ### Changed
 
+- `rkp serve --hmr` builds a large program on several threads (the scan, the module table and the parts tree shaking would cut), as a bundle does. The served script and source map are unchanged.
 - `rkp serve --hmr`: a change inside a module is sent to the page as soon as that module is built, before the rest of the build.
   A change to what the module imports or exports, a style sheet, a program that uses top-level await or a build with plugins
   waits for the build, as before.
+- A watch rebuild that shakes the tree keeps what it worked out for a large module while everything it can reach is unchanged, instead of splitting it into statements and checking them for effects again.
 - A watch rebuild keeps the scan of a large module that imports others while everything it can reach is unchanged (before, only a module with no imports kept it). In a browser build of the TypeScript compiler, whose Node built-ins are empty modules, 9 MB was scanned again on every save.
 - `rkp serve`: a page or file asked for during the first build is answered when the build is done. Before, the page came back naming the source file, which a browser could not run.
 - Minified strings are written with double quotes unless single quotes need fewer escapes, so a program has one kind of quote where it can. Same bytes, smaller when compressed.
