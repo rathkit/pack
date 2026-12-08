@@ -82,6 +82,10 @@ pub struct Memo {
     /// The parts tree shaking cuts the module into when nothing from outside it is known (`shake::keep_everything`), with the
     /// definitions of the build they were made under.
     pub parts: std::sync::OnceLock<(String, crate::shake::ModuleShake)>,
+    /// The parts tree shaking cut a large module into, with what was known of the modules it reaches (see `shake::shake_entries`).
+    pub shaken: Mutex<Option<crate::shake::Kept>>,
+    /// The module's top-level `const` and function declarations, which tree shaking follows imported names to.
+    pub declared: std::sync::OnceLock<crate::purity::Declared>,
 }
 
 pub struct ModuleNames {
@@ -230,6 +234,42 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Hashes every module `from` can reach through its imports: which it is, its file as it was read, and where its own imports go.
+    /// `also` adds what the caller knows of each.
+    pub(crate) fn hash_reach<H: std::hash::Hasher>(&self, from: ModuleId, h: &mut H, mut also: impl FnMut(ModuleId, &mut H)) {
+        use std::hash::Hash;
+        let hash_edges = |id: ModuleId, h: &mut H| {
+            for edge in &self.module(id).edges {
+                match edge {
+                    Edge::Module(id) => (0u8, id.index()).hash(h),
+                    Edge::External(spec) => (1u8, spec).hash(h),
+                    Edge::Unresolved => 2u8.hash(h),
+                }
+            }
+        };
+        hash_edges(from, h);
+        let mut seen = std::collections::HashSet::from([from]);
+        let mut next = vec![from];
+        while let Some(id) = next.pop() {
+            for edge in &self.module(id).edges {
+                let Edge::Module(target) = edge else { continue };
+                if !seen.insert(*target) {
+                    continue;
+                }
+                next.push(*target);
+                let reached = self.module(*target);
+                (target.index(), &reached.path, format!("{:?}", reached.kind)).hash(h);
+                // A file is as it was while its stamp is; a module with none (made in memory) is compared by its text.
+                match reached.stamp {
+                    Some(stamp) => stamp.hash(h),
+                    None => reached.source.hash(h),
+                }
+                also(*target, h);
+                hash_edges(*target, h);
+            }
+        }
+    }
+
     pub fn module(&self, id: ModuleId) -> &Module {
         &self.modules[id.index()]
     }

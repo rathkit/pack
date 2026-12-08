@@ -2852,32 +2852,7 @@ impl<'a> Bundler<'a> {
         }));
         params.sort_unstable();
         params.hash(&mut h);
-        let mut seen = HashSet::from([module.id]);
-        let mut next = vec![module.id];
-        while let Some(id) = next.pop() {
-            for edge in &self.graph.module(id).edges {
-                let Edge::Module(target) = edge else { continue };
-                if !seen.insert(*target) {
-                    continue;
-                }
-                next.push(*target);
-                let reached = self.graph.module(*target);
-                let left = &self.shaken.modules[target.index()];
-                (target.index(), &reached.path, format!("{:?}", reached.kind), left.included).hash(&mut h);
-                // A file is as it was while its stamp is; a module with none (made in memory) is compared by its text.
-                match reached.stamp {
-                    Some(stamp) => stamp.hash(&mut h),
-                    None => reached.source.hash(&mut h),
-                }
-                for other in &reached.edges {
-                    match other {
-                        Edge::Module(id) => (0u8, id.index()).hash(&mut h),
-                        Edge::External(spec) => (1u8, spec).hash(&mut h),
-                        Edge::Unresolved => 2u8.hash(&mut h),
-                    }
-                }
-            }
-        }
+        self.graph.hash_reach(module.id, &mut h, |target, h| self.shaken.modules[target.index()].included.hash(h));
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
             if let Some(table) = self.linked.frozen(self.graph).of(module.id) {

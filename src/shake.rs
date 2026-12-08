@@ -138,14 +138,22 @@ pub fn shake(graph: &Graph, linked: &Linked) -> Shaken {
 pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Shaken {
     let enums = EnumTable::build(graph);
     // The `const` and function declarations of every module, so that a purity check can follow an imported name to its value or its body.
-    let declared = |i: usize| (top_level_consts(graph, graph.modules[i].id), top_level_functions(graph, graph.modules[i].id));
-    let declared: Vec<_> = if crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
-    let (const_maps, function_maps): (Vec<_>, Vec<_>) = declared.into_iter().unzip();
-    let world = crate::purity::World { graph, linked, consts: &const_maps, functions: &function_maps };
+    let declared = |i: usize| {
+        let module = &graph.modules[i];
+        module.memo.declared.get_or_init(|| crate::purity::Declared { consts: top_level_consts(graph, module.id), functions: top_level_functions(graph, module.id) })
+    };
+    let declared: Vec<&crate::purity::Declared> = if crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
+    let world = crate::purity::World { graph, linked, declared: &declared };
     // Each module's parts depend on nothing the others make, so a big program is split up side by side. The map from a symbol to the
     // parts that declare it is made there too: it reads only that module's parts.
+    // A large module's parts are kept with it from a build to the next, for as long as everything they were made from is the same.
+    let settings = graph.keeps_modules.then(|| format!("{:?}", (&graph.defines, &graph.pure_calls)));
     let build = |i: usize| {
-        let module = build_parts(graph, graph.modules[i].id, Some((&enums, linked)), Some(&world));
+        let of_module = || build_parts(graph, graph.modules[i].id, Some((&enums, linked)), Some(&world));
+        let module = match &settings {
+            Some(settings) if graph.modules[i].source.len() >= KEEP_PARTS_BYTES => kept_parts(graph, linked, i, settings, of_module),
+            _ => of_module(),
+        };
         let by_symbol = parts_by_symbol(&module);
         (module, by_symbol)
     };
@@ -167,6 +175,39 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
         module.removed = module.conditionals.iter().zip(&module.conditional_live).filter(|(_, live)| !**live).map(|(c, _)| c.stmt).collect();
     }
     Shaken { modules, enums, frozen_folded: true }
+}
+
+/// A module of this size keeps its parts between rebuilds: the check walks all it can reach, which is worth it then.
+const KEEP_PARTS_BYTES: usize = 64 * 1024;
+
+/// How many modules kept the parts of the last build (for tests).
+pub static REUSED_PARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The parts of a module, and what they were made from besides its own text.
+pub struct Kept {
+    /// The build's settings and every module it reaches (`Graph::hash_reach`): a call or a constant it imports is followed there.
+    reach: u64,
+    /// The properties of objects nothing writes that it reads as values, which any module of the program can change.
+    frozen: Option<std::sync::Arc<crate::frozen::ModuleTable>>,
+    parts: ModuleShake,
+}
+
+fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: &str, build: impl FnOnce() -> ModuleShake) -> ModuleShake {
+    use std::hash::{Hash, Hasher};
+    let module = &graph.modules[i];
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    settings.hash(&mut h);
+    graph.hash_reach(module.id, &mut h, |_, _| {});
+    let reach = h.finish();
+    let frozen = linked.frozen(graph).of(module.id);
+    let mut kept = module.memo.shaken.lock().unwrap();
+    if let Some(k) = kept.as_ref().filter(|k| k.reach == reach && k.frozen.as_ref() == frozen) {
+        REUSED_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return k.parts.clone();
+    }
+    let parts = build();
+    *kept = Some(Kept { reach, frozen: frozen.cloned(), parts: parts.clone() });
+    parts
 }
 
 /// For each module-level symbol of a module, the parts that declare it.
@@ -698,7 +739,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
     let NodeKind::Program(body) = ast[ast.root].kind else { return ModuleShake::default() };
     let own_functions;
     let functions = match world {
-        Some(w) => &w.functions[id.index()],
+        Some(w) => &w.declared[id.index()].functions,
         None => {
             own_functions = top_level_functions(graph, id);
             &own_functions
@@ -707,7 +748,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
     let own_consts;
     let mut collected = HashMap::new();
     let consts = match world {
-        Some(w) => &w.consts[id.index()],
+        Some(w) => &w.declared[id.index()].consts,
         None => {
             collected.extend(top_level_consts(graph, id));
             own_consts = collected;

@@ -18,10 +18,17 @@ use std::collections::HashMap;
 pub struct World<'a> {
     pub graph: &'a crate::graph::Graph,
     pub linked: &'a crate::link::Linked,
-    /// By module: the `const` declarations of its top level (see `Purity::consts`).
-    pub consts: &'a [HashMap<SymbolId, NodeId>],
-    /// By module: the function declarations of its top level (see `Purity::functions`).
-    pub functions: &'a [HashMap<SymbolId, NodeId>],
+    /// By module: what its top level declares.
+    pub declared: &'a [&'a Declared],
+}
+
+/// The declarations of a module's top level that can be followed from a name to what it is. They come from the module's own tree, so they
+/// are kept with it from a build to the next.
+pub struct Declared {
+    /// See `Purity::consts`.
+    pub consts: HashMap<SymbolId, NodeId>,
+    /// See `Purity::functions`.
+    pub functions: HashMap<SymbolId, NodeId>,
 }
 
 /// Built-in globals whose mere mention cannot fail: they exist in every JavaScript
@@ -255,7 +262,7 @@ impl Purity<'_> {
         }
         let (world, module) = self.world?;
         let crate::link::Binding::Symbol { module: other, symbol } = world.linked.binding(module, sym)? else { return None };
-        let function = *world.functions.get(other.index())?.get(symbol)?;
+        let function = *world.declared.get(other.index())?.functions.get(symbol)?;
         let there = Purity { depth, ..self.of_module(world, *other)? };
         unwritten(there.semantic, *symbol).then(|| f(&there, function))
     }
@@ -270,8 +277,8 @@ impl Purity<'_> {
             semantic: &parsed.semantic,
             defines: None,
             pure_calls: self.pure_calls,
-            functions: Some(&world.functions[other.index()]),
-            consts: Some(&world.consts[other.index()]),
+            functions: Some(&world.declared[other.index()].functions),
+            consts: Some(&world.declared[other.index()].consts),
             world: Some((world, other)),
             depth: self.depth.clone(),
             primitives: Vec::new(),
@@ -450,8 +457,8 @@ impl Purity<'_> {
         let (world, module) = self.world?;
         let crate::link::Binding::Symbol { module: other, symbol } = world.linked.binding(module, sym)? else { return None };
         let parsed = world.graph.module(*other).parsed.as_ref()?;
-        let init = *world.consts.get(other.index())?.get(symbol)?;
-        let there = Purity { source: &world.graph.module(*other).source, ast: &parsed.ast, semantic: &parsed.semantic, defines: self.defines, pure_calls: self.pure_calls, functions: None, consts: Some(&world.consts[other.index()]), world: Some((world, *other)), depth: self.depth.clone(), primitives: Vec::new() };
+        let init = *world.declared.get(other.index())?.consts.get(symbol)?;
+        let there = Purity { source: &world.graph.module(*other).source, ast: &parsed.ast, semantic: &parsed.semantic, defines: self.defines, pure_calls: self.pure_calls, functions: None, consts: Some(&world.declared[other.index()].consts), world: Some((world, *other)), depth: self.depth.clone(), primitives: Vec::new() };
         Some(f(&there, init))
     }
 
