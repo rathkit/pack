@@ -127,3 +127,36 @@ fn a_file_saved_with_the_same_content_is_left_to_the_build() {
     let p = project("unchanged", &[]);
     assert!(!p.change("dep.ts", source("dep.ts")).1);
 }
+
+#[test]
+fn with_react_refresh_what_is_sent_ahead_is_what_the_build_makes() {
+    let component = "import { jsx } from 'react/jsx-runtime';\nimport { useState } from './hooks';\nexport function Counter() { const [n, set] = useState(0); return <b onClick={() => set(n + 1)}>{n}</b>; }\nexport default function App() { return <Counter />; }\n";
+    let dir = std::env::temp_dir().join(format!("rkp-hot-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("node_modules/react")).unwrap();
+    let dir = rathkit_pack::resolve::without_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
+    std::fs::write(dir.join("node_modules/react/jsx-runtime.js"), "export const jsx = () => 0;\nexport const jsxs = jsx;\n").unwrap();
+    std::fs::write(dir.join("hooks.ts"), "export const useState = (v: number) => [v, () => 0];\n").unwrap();
+    std::fs::write(dir.join("main.ts"), "import './view';\n").unwrap();
+    std::fs::write(dir.join("view.tsx"), component).unwrap();
+    let options = Options { hmr: true, react_refresh: true, ..Options::default() };
+    let built = || {
+        let graph = build(&dir, &["main.ts".to_string()], &GraphOptions::default());
+        let linked = rathkit_pack::link::link(&graph);
+        let shaken = rathkit_pack::shake::keep_everything(&graph);
+        rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).ok().expect("builds").hmr.expect("modules")
+    };
+    let state = ServeState::new(dir.clone(), None);
+    state.publish_modules(&built());
+    // A change of the markup, then of the hooks a component calls (which changes its refresh signature).
+    for text in [component.replace("{n}</b>", "{n}!</b>"), component.replace("useState(0);", "useState(0); useState(1);")] {
+        std::fs::write(dir.join("view.tsx"), &text).unwrap();
+        let early = hot_module(&dir, &dir.join("view.tsx"), &GraphOptions::default(), &options, &|p| state.module_is_esm(p)).expect("made from the file");
+        assert!(early.refresh, "a component module registers with refresh");
+        assert!(state.send_ahead(std::slice::from_ref(&early)), "not sent ahead:\n{}", early.code);
+        let after = built();
+        assert_eq!(early.code, after.iter().find(|m| m.id == early.id).expect("in the build").code);
+        state.publish_modules(&after);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
