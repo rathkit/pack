@@ -20,6 +20,9 @@ about stability.
 
 ### Changed
 
+- `rkp serve --hmr`: a change inside a module is sent to the page as soon as that module is built, before the rest of the build.
+  A change to what the module imports or exports, a style sheet, a program that uses top-level await or a build with plugins
+  waits for the build, as before.
 - **License comments are left out of the output by default** (`--legal-comments=none`; before, `eof` put them after the code). Many licenses ask for their notice to go with copies of the code: for a build you give to others, pass `--legal-comments=eof` or `--legal-comments=linked` (`legalComments` in the JavaScript API), or ship the licenses another way. `rkp migrate` says so for esbuild, webpack and Rollup projects. On the benchmark workloads the minified output of React is 984 bytes smaller, TypeScript 812, Vue 623 and three.js 93.
 - The minifier cache is on by default (`RATHKIT_CACHE=off`, `0`, `false` or `no` turns it off). A warm minified build writes the same bytes as a cold one and is 9% to 32% faster on the eight workloads measured; the first build, which fills the cache, takes 0% to 13% longer. It writes under `$XDG_CACHE_HOME/rathkit/minify` (or `RATHKIT_CACHE_DIR`) and keeps the folder under 512 MB.
 - The minifier leaves out names declared inside a function that nothing reads (a `const`, `let` or `var` with an initializer that has no effect, a function, a class), and then the names only those read. Vue 94,887 to 94,568 bytes and TypeScript 3,545,980 to 3,545,815 on the benchmark workloads; the other thirteen are unchanged.

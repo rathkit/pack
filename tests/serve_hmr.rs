@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 fn module(id: &str, code: &str) -> HmrModule {
-    HmrModule { id: id.to_string(), kind: "esm", code: code.to_string(), deps: Vec::new(), specs: Vec::new(), refresh: false }
+    HmrModule { id: id.to_string(), kind: "esm", code: code.to_string(), deps: Vec::new(), specs: Vec::new(), refresh: false, shape: String::new(), esm: true }
 }
 
 fn listener(state: &ServeState) -> TcpStream {

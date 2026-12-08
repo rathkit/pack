@@ -22,6 +22,31 @@ pub struct HmrModule {
     pub specs: Vec<(String, String)>,
     /// It registers components with React Fast Refresh.
     pub refresh: bool,
+    /// What the module imports and exports, as text: while this is the same, a change to the module is a change to it alone.
+    pub shape: String,
+    /// The graph counts it as an ES module (which decides how the modules that import it ask for it).
+    pub esm: bool,
+}
+
+fn shape(module: &Module) -> String {
+    let record = &module.record;
+    let requests: Vec<_> = record.requests.iter().map(|r| (r.kind, &r.specifier)).collect();
+    let imports: Vec<_> = record.imports.iter().map(|i| (i.request, &i.name)).collect();
+    let exports: Vec<_> = record.exports.iter().map(|e| (&e.exported, if let ExportSource::Indirect { request, name } = &e.source { Some((request, name)) } else { None })).collect();
+    format!("{requests:?} {imports:?} {exports:?} {:?}", record.star_exports)
+}
+
+/// One changed module as a hot update sends it, made from its file alone, so that the page need not wait for the whole build.
+/// `None` when that cannot be done (see `graph::build_one`); the caller checks the answer against the last build's.
+pub fn hot_module(cwd: &std::path::Path, path: &std::path::Path, graph_options: &crate::graph::GraphOptions, options: &Options, is_esm: &dyn Fn(&std::path::Path) -> Option<bool>) -> Option<HmrModule> {
+    let graph = crate::graph::build_one(cwd, path, graph_options, is_esm)?;
+    let linked = crate::link::link(&graph);
+    let mut shaken = crate::shake::keep_everything(&graph);
+    // The modules it imports are only names here.
+    shaken.modules.iter_mut().skip(1).for_each(|m| m.included = false);
+    let options = Options { sourcemap: crate::bundle::SourceMapMode::None, minify: Default::default(), on_modules: None, ..options.clone() };
+    let mut output = crate::bundle::bundle(&graph, &linked, &shaken, &options).ok()?;
+    output.hmr.take()?.pop()
 }
 
 fn member(name: &ImportName) -> String {
@@ -205,7 +230,7 @@ impl Bundler<'_> {
             let list = deps.iter().map(|d| json_string(d)).collect::<Vec<_>>().join(", ");
             let table = specs.iter().map(|(s, t)| format!("{}: {}", json_string(s), json_string(t))).collect::<Vec<_>>().join(", ");
             let _ = write!(definitions, "__r.def({}, {}, {text}, [{list}], {{ {table} }}{});\n", json_string(&path), json_string(kind), if is_refreshable { ", true" } else { "" });
-            modules.push(HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable });
+            modules.push(HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm });
         }
         let mut out = String::new();
         // External modules are ES imports of the script itself; the table reads them as namespaces.
