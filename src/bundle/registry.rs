@@ -243,10 +243,19 @@ impl Bundler<'_> {
         let this = &*self;
         let one = |i: usize| this.registry_module(&graph.modules[i], &asyncs, names);
         let n = graph.modules.len();
-        // Each module is written from what the scans left, so a big program is written on several threads.
-        let written = if crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map_with_stack(n, crate::par::DEEP_STACK, one) } else { (0..n).map(one).collect() };
-        let (definitions, modules): (Vec<String>, Vec<HmrModule>) = written.into_iter().flatten().unzip();
-        let definitions = definitions.concat();
+        // Each module is written from what the scans left, so a big program is written on several threads. A batch at a time is joined and
+        // freed, so that the table is not in memory twice over.
+        const BATCH: usize = 128;
+        let threaded = crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum());
+        let (mut definitions, mut modules) = (String::new(), Vec::new());
+        for from in (0..n).step_by(BATCH) {
+            let count = BATCH.min(n - from);
+            let written = if threaded { crate::par::map_with_stack(count, crate::par::DEEP_STACK, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
+            for (definition, module) in written.into_iter().flatten() {
+                definitions.push_str(&definition);
+                modules.push(module);
+            }
+        }
         let mut out = String::new();
         // External modules are ES imports of the script itself; the table reads them as namespaces.
         for (n, spec) in self.registry_externals.iter().enumerate() {
