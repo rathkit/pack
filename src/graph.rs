@@ -307,7 +307,11 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     if options.plugins.is_some() || options.federation.is_some() {
         return None;
     }
-    let resolver = Resolver::with_fs(Box::new(RealFs), options.resolve.clone());
+    // What the last build learned about the file system, while that is trusted: an entry with hundreds of imports is not looked up again.
+    let resolver = match &options.cache {
+        Some(cache) => Resolver::with_memo(Box::new(RealFs), options.resolve.clone(), cache.memo_for_build()),
+        None => Resolver::with_fs(Box::new(RealFs), options.resolve.clone()),
+    };
     let state = (Mutex::new(Shared::default()), Condvar::new());
     let context = Context { cwd, resolver: &resolver, options, state: &state, limit: 1 };
     let Processed { mut module, targets, diagnostics } = context.process(0, path).ok()?;
