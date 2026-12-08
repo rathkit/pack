@@ -1226,7 +1226,8 @@ impl Ctx<'_> {
             }
             NodeKind::Str(_) if !self.parent[n.index()].is_some_and(|p| ast[p].has(flags::DIRECTIVE)) => {
                 let i = self.first_tok(node.span.start);
-                if self.tokens.get(i).is_some_and(|t| t.kind == Kind::String) {
+                // A token something else has already written (a property name, `"u"` for `"undefined"`) is left as it is.
+                if self.tokens.get(i).is_some_and(|t| t.kind == Kind::String) && self.actions.get(i) == Some(&Action::Keep) {
                     let text = self.text(i);
                     let template = if self.string_may_be_template(n) { as_template(text) } else { None };
                     if let Some(better) = template.or_else(|| requote(text)) {
@@ -3219,8 +3220,8 @@ pub(crate) fn as_template(token: &str) -> Option<String> {
     (out.len() < token.len()).then_some(out)
 }
 
-/// A string token with the quote that needs the fewest escapes: `"say \"hi\""` is `'say "hi"'`. A tie keeps the quote the token has. `None` when
-/// the token is already the shortest.
+/// A string token with the quote that needs the fewest escapes: `"say \"hi\""` is `'say "hi"'`. A tie goes to `"`, so that a program has one
+/// kind of quote where it can, which compresses better. `None` when the token is already written that way.
 pub(crate) fn requote(token: &str) -> Option<String> {
     let quote = token.chars().next()?;
     if quote != '"' && quote != '\'' {
@@ -3228,7 +3229,10 @@ pub(crate) fn requote(token: &str) -> Option<String> {
     }
     let body = token.get(1..token.len().checked_sub(1)?)?;
     if !body.contains('"') && !body.contains('\'') {
-        return None;
+        if quote == '"' {
+            return None;
+        }
+        return Some(format!("\"{body}\""));
     }
     // What each quote would cost, counting every quote character in the value (escaped or not).
     let (mut doubles, mut singles) = (0usize, 0usize);
@@ -3245,11 +3249,10 @@ pub(crate) fn requote(token: &str) -> Option<String> {
             _ => {}
         }
     }
-    let (have, other, other_count, have_count) = if quote == '"' { ('"', '\'', singles, doubles) } else { ('\'', '"', doubles, singles) };
-    if other_count >= have_count {
+    let other = if doubles <= singles { '"' } else { '\'' };
+    if other == quote {
         return None;
     }
-    let _ = have;
     let mut out = String::with_capacity(token.len());
     out.push(other);
     let mut chars = body.chars();

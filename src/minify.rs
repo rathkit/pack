@@ -2059,7 +2059,7 @@ mod tests {
         assert_eq!(syntax("function f(x) { var h = null; h && setTimeout(function () { return h(x); }); return x; }"), "function f(x){return x}");
         assert_eq!(syntax("function f(x) { const a = 'date', b = a !== 'time'; if (b) { g(x) } if (a !== 'date') { h(x) } return x; }"), "function f(x){g(x);return x}");
         // A read the folds do not reach keeps the declaration; so does a read in a function declaration, which can run before it.
-        assert_eq!(syntax("function f(x) { const mode = 'fast'; if (mode === 'slow') { g(x); } return [x, mode]; }"), "function f(x){let mode='fast';return[x,mode]}");
+        assert_eq!(syntax("function f(x) { const mode = 'fast'; if (mode === 'slow') { g(x); } return [x, mode]; }"), "function f(x){let mode=\"fast\";return[x,mode]}");
         assert!(syntax("function f(x) { g(); var h = null; function g() { return h === null; } return x; }").contains("null"));
         // A name written again is not one value.
         assert!(syntax("function f(x) { let m = 'fast'; if (x) m = 'slow'; if (m === 'slow') { g(x); } return x; }").contains("slow"));
@@ -2068,7 +2068,7 @@ mod tests {
     #[test]
     fn a_constant_read_once_is_written_where_it_is_read() {
         assert_eq!(syntax("function f(x) { const k = 864e5; return x / k; } f(1);"), "function f(x){return x/864e5}f(1)");
-        assert_eq!(syntax("function f(x) { const a = 'one', b = x, c = 'two'; return [a, b, c]; } f(1);"), "function f(x){let b=x;return['one',b,'two']}f(1)");
+        assert_eq!(syntax("function f(x) { const a = 'one', b = x, c = 'two'; return [a, b, c]; } f(1);"), "function f(x){let b=x;return[\"one\",b,\"two\"]}f(1)");
         // Read twice, assigned, read before the declaration, in a shorthand property, or by a member of a number: not touched.
         assert!(syntax("function f(x) { const k = 5; return [k, k, x]; } f(1);").contains("let"));
         // Read twice, and both reads decide a sum: the sum is worked out and the declaration is not needed.
@@ -2105,7 +2105,7 @@ mod tests {
     fn a_body_of_expression_statements_is_one_sequence() {
         assert_eq!(syntax("function f(a, b) { if (a) { b(); a(); } }"), "function f(a,b){if(a)b(),a()}");
         assert_eq!(syntax("function f(a, b) { if (a) { b(); return a(); } return 1 }"), "function f(a,b){return a?(b(),a()):1}");
-        assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),new Error('x')}");
+        assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),new Error(\"x\")}");
         assert_eq!(syntax("function f(a, b) { for (let i = 0; i < 3; i++) { a(i); b(i) } d(); }"), "function f(a,b){for(let i=0;i<3;i++)a(i),b(i);d()}");
         // Not when a statement is not an expression, or a line break stands for a `;` that has no token to become a comma.
         assert_eq!(syntax("function f(a, b) { if (a) { b(); var c = 1; } return c; }"), "function f(a,b){if(a){b();var c=1}return c}");
@@ -2135,7 +2135,7 @@ mod tests {
         assert_eq!(syntax(r#"x = "say \"hi\"" + y + "\"b\"";"#), r#"x='say "hi"'+y+'"b"'"#);
         assert_eq!(syntax(r#"x = 'it\'s' + y + "it's";"#), r#"x="it's"+y+"it's""#);
         // A tie keeps the quote it has; a string that has both quotes takes the one it has fewer of.
-        assert_eq!(syntax(r#"x = 'a"b\'c' + y + "a\"b'c\"d";"#), r#"x='a"b\'c'+y+'a"b\'c"d'"#);
+        assert_eq!(syntax(r#"x = 'a"b\'c' + y + "a\"b'c\"d";"#), r#"x="a\"b'c"+y+'a"b\'c"d'"#);
         // Other escapes stay as they are, and a backslash in front of the quote is its own escape.
         assert_eq!(syntax(r#"x = f("\\\"\n" + y + "a");"#), r#"x=f('\\"\n'+y+"a")"#);
         // A directive keeps its quotes.
@@ -2149,7 +2149,7 @@ mod tests {
         assert_eq!(syntax("try { f() } catch (e) { g(e) }"), "try{f()}catch(e){g(e)}");
         assert_eq!(syntax("try { f() } catch (e) { e = 1; g() }"), "try{f()}catch(e){e=1;g()}");
         assert_eq!(syntax("try { f() } catch ({ message }) { g() }"), "try{f()}catch({message}){g()}");
-        assert_eq!(syntax("try { f() } catch (e) { eval('e') }"), "try{f()}catch(e){eval('e')}");
+        assert_eq!(syntax("try { f() } catch (e) { eval('e') }"), "try{f()}catch(e){eval(\"e\")}");
         assert_eq!(syntax("try { f() } catch (e) { var e = 2; g() }"), "try{f()}catch(e){var e=2;g()}");
         // es5 has no catch without a binding.
         let legacy = Options { whitespace: true, syntax: true, legacy: true, ..Options::default() };
@@ -2246,7 +2246,7 @@ mod tests {
         assert_eq!(syntax("function f(a) { const n = () => 1; return n; }"), "function f(a){let n=()=>1;return n}");
         assert_eq!(syntax("function f(a) { let n = a(); a(); return n; }"), "function f(a){let n=a();a();return n}");
         assert_eq!(syntax("function f(a) { let n = a(() => n); return n; }"), "function f(a){let n=a(()=>n);return n}");
-        assert_eq!(syntax("function f(a) { let n = a(); return eval('n'); }"), "function f(a){let n=a();return eval('n')}");
+        assert_eq!(syntax("function f(a) { let n = a(); return eval('n'); }"), "function f(a){let n=a();return eval(\"n\")}");
     }
 
     #[test]
@@ -2257,11 +2257,11 @@ mod tests {
         // At the end of an else-if chain it is the last branch of the conditional.
         assert_eq!(
             syntax("function f(a, b, c) { if (a) b(); else if (c.t === 'p') b(1); else if (c.t === 'q') {} else {} }"),
-            "function f(a,b,c){a?b():c.t==='p'?b(1):c.t}"
+            "function f(a,b,c){a?b():c.t===\"p\"?b(1):c.t}"
         );
         // A body with something in it, or a condition that is not a comparison with a literal only, stays whole.
         assert_eq!(syntax("function f(a, b) { if (a) {} else { b(); } }"), "function f(a,b){if(a){}else b()}");
-        assert_eq!(syntax("function f(a, b) { if (a == 'y') {} b(); }"), "function f(a,b){a=='y';b()}");
+        assert_eq!(syntax("function f(a, b) { if (a == 'y') {} b(); }"), "function f(a,b){a==\"y\";b()}");
     }
 
     #[test]
@@ -2309,7 +2309,7 @@ mod tests {
 
     #[test]
     fn property_names_lose_their_quotes() {
-        assert_eq!(syntax("a['b']; a?.['c']; a['d-e']; x = { 'k': 1, 'k-k': 2 }"), "a.b;a?.c;a['d-e'];x={k:1,'k-k':2}");
+        assert_eq!(syntax("a['b']; a?.['c']; a['d-e']; x = { 'k': 1, 'k-k': 2 }"), "a.b;a?.c;a['d-e'];x={k:1,\"k-k\":2}");
     }
 
     #[test]
@@ -2356,11 +2356,11 @@ mod tests {
 
     #[test]
     fn cases_that_fall_into_default_go() {
-        assert_eq!(syntax("function f(x) { switch (x) { case 'a': case 'b': default: return 1; case 'c': return 2 } }"), "function f(x){switch(x){default:return 1;case'c':return 2}}");
+        assert_eq!(syntax("function f(x) { switch (x) { case 'a': case 'b': default: return 1; case 'c': return 2 } }"), "function f(x){switch(x){default:return 1;case\"c\":return 2}}");
         // Not when something stands between, or the case has code, or is not a plain literal, or default comes first.
-        assert_eq!(syntax("function f(x) { switch (x) { case 'a': g(); case 'b': default: return 1 } }"), "function f(x){switch(x){case'a':g();default:return 1}}");
+        assert_eq!(syntax("function f(x) { switch (x) { case 'a': g(); case 'b': default: return 1 } }"), "function f(x){switch(x){case\"a\":g();default:return 1}}");
         assert_eq!(syntax("function f(x) { switch (x) { case y: default: return 1 } }"), "function f(x){switch(x){case y:default:return 1}}");
-        assert_eq!(syntax("function f(x) { switch (x) { default: case 'a': return 1 } }"), "function f(x){switch(x){default:case'a':return 1}}");
+        assert_eq!(syntax("function f(x) { switch (x) { default: case 'a': return 1 } }"), "function f(x){switch(x){default:case\"a\":return 1}}");
     }
 
     #[test]
@@ -2388,14 +2388,14 @@ mod tests {
 
     #[test]
     fn typeof_undefined_is_compared_by_order() {
-        assert_eq!(syntax("x = typeof a === 'undefined'; y = typeof b != \"undefined\"; z = typeof c === 'string'"), "x=typeof a>\"u\";y=typeof b<\"u\";z=typeof c=='string'");
+        assert_eq!(syntax("x = typeof a === 'undefined'; y = typeof b != \"undefined\"; z = typeof c === 'string'"), "x=typeof a>\"u\";y=typeof b<\"u\";z=typeof c==\"string\"");
     }
 
     #[test]
     fn strict_equality_of_two_strings_is_loose() {
-        assert_eq!(syntax("x = typeof a === 'string' || 'number' === typeof b || typeof a !== 'object' || typeof a === typeof b"), "x=typeof a=='string'||'number'==typeof b||typeof a!='object'||typeof a==typeof b");
+        assert_eq!(syntax("x = typeof a === 'string' || 'number' === typeof b || typeof a !== 'object' || typeof a === typeof b"), "x=typeof a==\"string\"||\"number\"==typeof b||typeof a!=\"object\"||typeof a==typeof b");
         // A value that is not known to be a string keeps the strict operator.
-        assert_eq!(syntax("x = a === 'string' || typeof a === b || (typeof a) === 'x'"), "x=a==='string'||typeof a===b||typeof a==='x'");
+        assert_eq!(syntax("x = a === 'string' || typeof a === b || (typeof a) === 'x'"), "x=a===\"string\"||typeof a===b||typeof a===\"x\"");
     }
 
     #[test]
