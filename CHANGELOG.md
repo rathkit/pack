@@ -24,6 +24,8 @@ A patch of 0.5.0-beta.1: one fix, nothing else.
 
 - A build with more than 256 KB of source and a `--target` that rewrites syntax with temporary variables could write code that reads variables it never declares (`ReferenceError: __rk0 is not defined`). In every release since 0.4.0-beta.0.
 
+The corpus run of this version (run 48124755026) builds and checks 59 of the 63 projects, the same four as in 0.5.0-beta.1 and for the same reasons: `tanstack-query-basic` and `tanstack-query-simple` do not install (pnpm 11's supply-chain policy stops on `solid-js@1.9.20`), and the command `rkp migrate` prints for `preact` and `signals` does not build (their Vite configs use `__dirname` paths that migrate does not follow). A local run of the benchmark found every output the same size as in 0.5.0-beta.1 and the times within run-to-run noise.
+
 ## 0.5.0-beta.1 - 2026-12-02
 
 A patch of 0.5.0-beta.0: one fix, nothing else.
