@@ -756,7 +756,7 @@ impl<'a> Bundler<'a> {
         let before_scan = std::time::Instant::now();
         let n_scanned = included.len();
         let scan_bytes: usize = included.iter().map(|&id| self.graph.module(id).source.len()).sum();
-        if !self.keep_scans && !self.registry && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
+        if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
             self.scan_in_parallel(&included);
         } else {
             for id in included {

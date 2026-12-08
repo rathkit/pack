@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- `rkp serve --hmr` builds a large program on several threads (the scan, the module table and the parts tree shaking would cut), as a bundle does. The served script and source map are unchanged.
 - `rkp serve --hmr`: a change inside a module is sent to the page as soon as that module is built, before the rest of the build.
   A change to what the module imports or exports, a style sheet, a program that uses top-level await or a build with plugins
   waits for the build, as before.

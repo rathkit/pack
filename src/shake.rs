@@ -111,17 +111,16 @@ pub fn keep_everything(graph: &Graph) -> Shaken {
     // Without the linker's help a module's parts depend on the module alone (and the build's definitions), so a module that is kept
     // from a build to the next keeps them (watching, and the development server, which does not shake).
     let settings = format!("{:?}", (&graph.defines, &graph.pure_calls));
-    let mut modules: Vec<ModuleShake> = graph
-        .modules
-        .iter()
-        .map(|m| {
-            if !graph.keeps_modules {
-                return build_parts(graph, m.id, None, None);
-            }
-            let kept = m.memo.parts.get_or_init(|| (settings.clone(), build_parts(graph, m.id, None, None)));
-            if kept.0 == settings { kept.1.clone() } else { build_parts(graph, m.id, None, None) }
-        })
-        .collect();
+    let parts = |i: usize| {
+        let m = &graph.modules[i];
+        if !graph.keeps_modules {
+            return build_parts(graph, m.id, None, None);
+        }
+        let kept = m.memo.parts.get_or_init(|| (settings.clone(), build_parts(graph, m.id, None, None)));
+        if kept.0 == settings { kept.1.clone() } else { build_parts(graph, m.id, None, None) }
+    };
+    let n = graph.modules.len();
+    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(n, parts) } else { (0..n).map(parts).collect() };
     for module in &mut modules {
         module.included = true;
         module.live = vec![true; module.parts.len()];
