@@ -643,6 +643,9 @@ const TAG_REPLACEMENT: char = '\u{E001}';
 const TAG_CLOSE: char = '\u{E002}';
 const TAG_NUMBER_END: char = '\u{E003}';
 
+/// A module of this size that imports others keeps its scan between rebuilds too (see `scan_digest`).
+const KEEP_IMPORTER_BYTES: usize = 64 * 1024;
+
 /// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
 const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
 
@@ -2775,7 +2778,9 @@ impl<'a> Bundler<'a> {
             self.code.insert(id, Code::Wrapped { edits: Vec::new(), json: true, require_cases: None });
             return;
         };
-        let key = (self.keep_scans && !module.edges.iter().any(|e| matches!(e, Edge::Module(_)))).then(|| self.scan_digest(module));
+        // A module that imports others is kept only when it is large: the check walks all it can reach, which is worth it then.
+        let leaf = !module.edges.iter().any(|e| matches!(e, Edge::Module(_)));
+        let key = (self.keep_scans && (leaf || module.source.len() >= KEEP_IMPORTER_BYTES)).then(|| self.scan_digest(module));
         if let Some(salt) = key {
             // A scan kept from the last build stands if nothing it depends on changed.
             let kept = module.memo.scan.lock().unwrap().take();
@@ -2814,8 +2819,8 @@ impl<'a> Bundler<'a> {
         }
     }
 
-    /// What a scan of `module` stands on besides its text: the build's settings, the module's imports (where each was found), and what
-    /// tree shaking left of it. A module with no imports of other modules reads nothing else.
+    /// What a scan of `module` stands on besides its text: the build's settings, the module's imports (where each was found), what
+    /// tree shaking left of it, and every module it can reach through its imports.
     fn scan_digest(&self, module: &Module) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2847,6 +2852,32 @@ impl<'a> Bundler<'a> {
         }));
         params.sort_unstable();
         params.hash(&mut h);
+        let mut seen = HashSet::from([module.id]);
+        let mut next = vec![module.id];
+        while let Some(id) = next.pop() {
+            for edge in &self.graph.module(id).edges {
+                let Edge::Module(target) = edge else { continue };
+                if !seen.insert(*target) {
+                    continue;
+                }
+                next.push(*target);
+                let reached = self.graph.module(*target);
+                let left = &self.shaken.modules[target.index()];
+                (target.index(), &reached.path, format!("{:?}", reached.kind), left.included).hash(&mut h);
+                // A file is as it was while its stamp is; a module with none (made in memory) is compared by its text.
+                match reached.stamp {
+                    Some(stamp) => stamp.hash(&mut h),
+                    None => reached.source.hash(&mut h),
+                }
+                for other in &reached.edges {
+                    match other {
+                        Edge::Module(id) => (0u8, id.index()).hash(&mut h),
+                        Edge::External(spec) => (1u8, spec).hash(&mut h),
+                        Edge::Unresolved => 2u8.hash(&mut h),
+                    }
+                }
+            }
+        }
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
             if let Some(table) = self.linked.frozen(self.graph).of(module.id) {
