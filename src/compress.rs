@@ -356,8 +356,8 @@ pub(crate) fn statement_leaves(ast: &Ast, s: NodeId) -> bool {
 /// by the node that reads it. The reader is written as the literal and the declarator is left out.
 ///
 /// `shared_top`: the text is a piece of a bundle, so what it declares at its top level may be read by the other pieces, and the one read
-/// this text holds is not all of them. Such names are left alone.
-pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: bool) -> crate::fxhash::FastMap<NodeId, NodeId> {
+/// this text holds is not all of them. Such names are left alone, except those it lists: names no other piece declares or reads.
+pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -383,7 +383,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
         }
         let Some(sym) = sem.symbol_of(target) else { continue };
         let symbol = sem.symbol(sym);
-        if shared_top && symbol.scope == root {
+        if symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) {
             continue;
         }
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
@@ -703,7 +703,7 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: bool) -> Plan {
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Plan {
     let tree = walk(ast);
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
@@ -726,7 +726,7 @@ struct Shared<'a> {
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
-fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: bool, shared: &Shared, extra: &Unused) -> (Plan, Option<Unused>) {
+fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused) -> (Plan, Option<Unused>) {
     let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new() };
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
@@ -812,7 +812,7 @@ struct Ctx<'a> {
     tokens: &'a [Token],
     barriers: &'a [u32],
     /// The text is a piece of a bundle: its top-level names may be read by other pieces (see `inlinable_constants`).
-    shared_top: bool,
+    shared_top: Option<&'a crate::fxhash::FastSet<String>>,
     parent: Vec<Option<NodeId>>,
     actions: Vec<Action>,
     /// Tokens a rewrite has decided on, which later rules (visiting the children) must not change.
