@@ -86,6 +86,8 @@ pub struct Memo {
     pub shaken: Mutex<Option<crate::shake::Kept>>,
     /// The module's top-level `const` and function declarations, which tree shaking follows imported names to.
     pub declared: std::sync::OnceLock<crate::purity::Declared>,
+    /// What the constant-parameter analysis found in the module (see `paramconst`).
+    pub param_facts: Mutex<crate::paramconst::ModuleFacts>,
 }
 
 pub struct ModuleNames {
