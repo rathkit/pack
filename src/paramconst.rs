@@ -101,6 +101,8 @@ fn join(a: &Lat, b: &Lat) -> Lat {
 
 struct Candidate {
     module: ModuleId,
+    /// The symbol of the function's name.
+    symbol: SymbolId,
     /// The symbol of each parameter that is a plain name, in order; `None` for any other kind (a default, a rest, a pattern).
     params: Vec<Option<SymbolId>>,
     state: Vec<Lat>,
@@ -109,10 +111,90 @@ struct Candidate {
     bad: bool,
 }
 
-struct Site {
+struct Site<'a> {
     module: ModuleId,
     candidate: usize,
-    args: Vec<NodeId>,
+    args: &'a [NodeId],
+}
+
+/// What a rebuild keeps of a module between builds. Each part is kept with the digest of everything it was made from, and made again when
+/// that is not what the module is now.
+#[derive(Default)]
+pub struct ModuleFacts {
+    decls: Option<(u64, std::sync::Arc<Vec<Decl>>)>,
+    walk: Option<(u64, std::sync::Arc<Walk>)>,
+}
+
+/// A function declared at the top of a module that could be told its parameters' values.
+pub struct Decl {
+    symbol: SymbolId,
+    /// The symbol of each parameter that is a plain name, in order.
+    params: Vec<Option<SymbolId>>,
+    /// It reads `arguments` or calls `eval`.
+    bad: bool,
+}
+
+/// What the references to candidate functions in one module say, by the function's module and symbol (the numbers of candidates change
+/// from one build to the next).
+#[derive(Default)]
+pub struct Walk {
+    /// The calls: the function, and the arguments.
+    sites: Vec<((ModuleId, SymbolId), Vec<NodeId>)>,
+    /// The functions something other than a call refers to.
+    bad: Vec<(ModuleId, SymbolId)>,
+    /// The parameters of this module's functions that are used as a whole.
+    used_whole: Vec<SymbolId>,
+}
+
+/// How many times a rebuild used what a module kept instead of reading the module again (for tests).
+pub static REUSED_FACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A digest of what the two passes below read of a module besides the names that lead to candidates: the text, and which statements stay.
+fn module_digest(module: &crate::graph::Module, shake: &crate::shake::ModuleShake) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::fxhash::FxHasher::default();
+    module.id.index().hash(&mut h);
+    match module.stamp {
+        Some(stamp) => stamp.hash(&mut h),
+        None => module.source.hash(&mut h),
+    }
+    (shake.included, shake.demand_known).hash(&mut h);
+    for (part, live) in shake.parts.iter().zip(&shake.live) {
+        (part.stmt.index(), *live).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The functions declared at the top of a module that tree shaking keeps.
+fn declarations(module: &crate::graph::Module, shake: &crate::shake::ModuleShake) -> Vec<Decl> {
+    let mut out = Vec::new();
+    let Some(parsed) = module.parsed.as_ref() else { return out };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    let NodeKind::Program(body) = ast[ast.root].kind else { return out };
+    let dead = dead_statements(shake);
+    for &stmt in ast.list(body) {
+        if dead.contains(&stmt) {
+            continue;
+        }
+        let declaration = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            _ => stmt,
+        };
+        let NodeKind::Function { name: Some(name), params, body } = ast[declaration].kind else { continue };
+        if !ast[declaration].has(flags::DECL) {
+            continue;
+        }
+        let Some(symbol) = sem.symbol_of(name) else { continue };
+        let list = ast.list(params);
+        let plain: Vec<Option<SymbolId>> = list.iter().map(|&p| if matches!(ast[p].kind, NodeKind::BindingIdent(_)) { sem.symbol_of(p) } else { None }).collect();
+        if plain.iter().all(Option::is_none) {
+            continue;
+        }
+        // Calls with one more argument than there are parameters are fine; `arguments` and `eval` can read any of them.
+        let bad = reads_arguments(ast, sem, body) || has_eval(sem, plain.iter().flatten().next().copied());
+        out.push(Decl { symbol, params: plain, bad });
+    }
+    out
 }
 
 /// The top-level statements of a module that tree shaking leaves out.
@@ -129,37 +211,29 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::new();
     for module in &graph.modules {
-        let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { continue };
-        let (ast, sem) = (&parsed.ast, &parsed.semantic);
-        let NodeKind::Program(body) = ast[ast.root].kind else { continue };
         // A function tree shaking left out is not written, so nothing it would be told matters.
         let shake = &shaken.modules[module.id.index()];
-        if !shake.included {
+        if module.kind != ModuleKind::Esm || module.parsed.is_none() || !shake.included {
             continue;
         }
-        let dead = dead_statements(shake);
-        for &stmt in ast.list(body) {
-            if dead.contains(&stmt) {
-                continue;
+        let digest = module_digest(module, shake);
+        let decls = {
+            let mut kept = module.memo.param_facts.lock().unwrap();
+            match &kept.decls {
+                Some((d, decls)) if *d == digest => {
+                    REUSED_FACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    decls.clone()
+                }
+                _ => {
+                    let decls = std::sync::Arc::new(declarations(module, shake));
+                    kept.decls = Some((digest, decls.clone()));
+                    decls
+                }
             }
-            let declaration = match ast[stmt].kind {
-                NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
-                _ => stmt,
-            };
-            let NodeKind::Function { name: Some(name), params, body } = ast[declaration].kind else { continue };
-            if !ast[declaration].has(flags::DECL) {
-                continue;
-            }
-            let Some(symbol) = sem.symbol_of(name) else { continue };
-            let list = ast.list(params);
-            let plain: Vec<Option<SymbolId>> = list.iter().map(|&p| if matches!(ast[p].kind, NodeKind::BindingIdent(_)) { sem.symbol_of(p) } else { None }).collect();
-            if plain.iter().all(Option::is_none) {
-                continue;
-            }
-            // Calls with one more argument than there are parameters are fine; `arguments` and `eval` can read any of them.
-            let bad = reads_arguments(ast, sem, body) || has_eval(sem, plain.iter().flatten().next().copied());
-            by_symbol.insert((module.id, symbol), candidates.len());
-            candidates.push(Candidate { module: module.id, state: vec![Lat::Bottom; plain.len()], used_whole: vec![false; plain.len()], params: plain, bad });
+        };
+        for decl in decls.iter() {
+            by_symbol.insert((module.id, decl.symbol), candidates.len());
+            candidates.push(Candidate { module: module.id, symbol: decl.symbol, state: vec![Lat::Bottom; decl.params.len()], used_whole: vec![false; decl.params.len()], params: decl.params.clone(), bad: decl.bad });
         }
     }
     if candidates.is_empty() {
@@ -270,58 +344,55 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     // Every reference to a candidate must be a call.
-    let mut sites: Vec<Site> = Vec::new();
+    let mut walks: Vec<(ModuleId, std::sync::Arc<Walk>)> = Vec::new();
     for module in &graph.modules {
         let names = &local[module.id.index()];
         if names.is_empty() {
             continue;
         }
-        let Some(parsed) = module.parsed.as_ref() else { continue };
-        let (ast, sem) = (&parsed.ast, &parsed.semantic);
+        if module.parsed.is_none() {
+            continue;
+        }
         // Only code that stays in the output counts: a call in a statement that tree shaking left out does not happen.
         let shake = &shaken.modules[module.id.index()];
         if !shake.included {
             continue;
         }
-        let dead = dead_statements(shake);
-        let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> = vec![(ast.root, None, None)];
-        while let Some((n, parent, grand)) = stack.pop() {
-            // A parameter that is used as a whole (passed on to code that is not a candidate, returned, written to) can be changed where the
-            // analysis cannot see; one that is only read property by property, or passed on to a candidate, cannot.
-            if matches!(ast[n].kind, NodeKind::Ident(_)) {
-                if let Some(&(c, i)) = sem.symbol_of(n).and_then(|s| param_at.get(&(module.id, s))) {
-                    let reads_property = parent.is_some_and(|p| match ast[p].kind {
-                        NodeKind::Member { object, .. } if object == n && crate::frozen::member_name_any(ast, p).is_some() => !grand.is_some_and(|g| match ast[g].kind {
-                            NodeKind::Assign { target, .. } => target == p,
-                            NodeKind::Update { arg, .. } | NodeKind::Unary { op: crate::ast::UnaryOp::Delete, arg } => arg == p,
-                            NodeKind::ArrayPattern(_) | NodeKind::ObjectPattern(_) | NodeKind::PatternProp { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } => true,
-                            _ => false,
-                        }),
-                        NodeKind::Call { callee, args } => callee != n && ast.list(args).contains(&n) && !ast[p].has(flags::OPTIONAL) && matches!(ast[callee].kind, NodeKind::Ident(_)) && sem.symbol_of(callee).is_some_and(|s| names.contains_key(&s)),
-                        _ => false,
-                    });
-                    if !reads_property {
-                        candidates[c].used_whole[i] = true;
-                    }
-                }
+        // What the walk finds depends on the module, on which statements stay, and on which names lead to which functions.
+        let mut leading: Vec<(usize, usize, usize)> = names.iter().map(|(s, &c)| (s.index(), candidates[c].module.index(), candidates[c].symbol.index())).collect();
+        leading.sort_unstable();
+        let digest = {
+            use std::hash::{Hash, Hasher};
+            let mut h = crate::fxhash::FxHasher::default();
+            (module_digest(module, shake), leading).hash(&mut h);
+            h.finish()
+        };
+        let mut kept = module.memo.param_facts.lock().unwrap();
+        let walk = match &kept.walk {
+            Some((d, walk)) if *d == digest => {
+                REUSED_FACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                walk.clone()
             }
-            if matches!(ast[n].kind, NodeKind::Ident(_)) {
-                if let Some(&c) = sem.symbol_of(n).and_then(|s| names.get(&s)) {
-                    match parent.map(|p| (p, ast[p].kind)) {
-                        Some((p, NodeKind::Call { callee, args })) if callee == n && !ast[p].has(flags::OPTIONAL) && !ast.list(args).iter().any(|&a| matches!(ast[a].kind, NodeKind::Spread(_))) => {
-                            sites.push(Site { module: module.id, candidate: c, args: ast.list(args).to_vec() });
-                        }
-                        // `export default f;`: the other names it gives the function are followed above, and a module that is exposed marks it.
-                        Some((_, NodeKind::ExportDefault(value))) if value == n => {}
-                        _ => candidates[c].bad = true,
-                    }
-                }
+            _ => {
+                let walk = std::sync::Arc::new(walk_module(module, shake, names, &candidates, &param_at));
+                kept.walk = Some((digest, walk.clone()));
+                walk
             }
-            ast.for_each_child(n, |child| {
-                if !(parent.is_none() && dead.contains(&child)) {
-                    stack.push((child, Some(n), parent));
-                }
-            });
+        };
+        drop(kept);
+        walks.push((module.id, walk));
+    }
+    let mut sites: Vec<Site> = Vec::new();
+    for (module, walk) in &walks {
+        for (target, args) in &walk.sites {
+            sites.push(Site { module: *module, candidate: by_symbol[target], args });
+        }
+        for target in &walk.bad {
+            candidates[by_symbol[target]].bad = true;
+        }
+        for symbol in &walk.used_whole {
+            let (c, i) = param_at[&(*module, *symbol)];
+            candidates[c].used_whole[i] = true;
         }
     }
     // Joined over the calls until nothing changes (each value moves up a lattice of three levels, so this ends).
@@ -381,6 +452,53 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     ParamConsts::default()
+}
+
+/// What the references to candidate functions in a module say (see `Walk`).
+fn walk_module(module: &crate::graph::Module, shake: &crate::shake::ModuleShake, names: &HashMap<SymbolId, usize>, candidates: &[Candidate], param_at: &HashMap<(ModuleId, SymbolId), (usize, usize)>) -> Walk {
+    let mut walk = Walk::default();
+    let Some(parsed) = module.parsed.as_ref() else { return walk };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    let dead = dead_statements(shake);
+    let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> = vec![(ast.root, None, None)];
+    while let Some((n, parent, grand)) = stack.pop() {
+        if matches!(ast[n].kind, NodeKind::Ident(_)) {
+            // A parameter that is used as a whole (passed on to code that is not a candidate, returned, written to) can be changed where the
+            // analysis cannot see; one that is only read property by property, or passed on to a candidate, cannot.
+            if let Some(symbol) = sem.symbol_of(n).filter(|s| param_at.contains_key(&(module.id, *s))) {
+                let reads_property = parent.is_some_and(|p| match ast[p].kind {
+                    NodeKind::Member { object, .. } if object == n && crate::frozen::member_name_any(ast, p).is_some() => !grand.is_some_and(|g| match ast[g].kind {
+                        NodeKind::Assign { target, .. } => target == p,
+                        NodeKind::Update { arg, .. } | NodeKind::Unary { op: crate::ast::UnaryOp::Delete, arg } => arg == p,
+                        NodeKind::ArrayPattern(_) | NodeKind::ObjectPattern(_) | NodeKind::PatternProp { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } => true,
+                        _ => false,
+                    }),
+                    NodeKind::Call { callee, args } => callee != n && ast.list(args).contains(&n) && !ast[p].has(flags::OPTIONAL) && matches!(ast[callee].kind, NodeKind::Ident(_)) && sem.symbol_of(callee).is_some_and(|s| names.contains_key(&s)),
+                    _ => false,
+                });
+                if !reads_property {
+                    walk.used_whole.push(symbol);
+                }
+            }
+            if let Some(&c) = sem.symbol_of(n).and_then(|s| names.get(&s)) {
+                let target = (candidates[c].module, candidates[c].symbol);
+                match parent.map(|p| (p, ast[p].kind)) {
+                    Some((p, NodeKind::Call { callee, args })) if callee == n && !ast[p].has(flags::OPTIONAL) && !ast.list(args).iter().any(|&a| matches!(ast[a].kind, NodeKind::Spread(_))) => {
+                        walk.sites.push((target, ast.list(args).to_vec()));
+                    }
+                    // `export default f;`: the other names it gives the function are followed above, and a module that is exposed marks it.
+                    Some((_, NodeKind::ExportDefault(value))) if value == n => {}
+                    _ => walk.bad.push(target),
+                }
+            }
+        }
+        ast.for_each_child(n, |child| {
+            if !(parent.is_none() && dead.contains(&child)) {
+                stack.push((child, Some(n), parent));
+            }
+        });
+    }
+    walk
 }
 
 /// Values that can be written where a name was read without a change of meaning in front of `.`, `(` or `[`.
