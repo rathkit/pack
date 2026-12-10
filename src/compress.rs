@@ -727,7 +727,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new() };
+    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default() };
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
     let mut unused = unused_from(shared.items, ast, sem, &Default::default());
@@ -738,6 +738,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         ctx.drop_declarators(&wanted);
     }
     let moves = ctx.move_values(shared.tree, wanted, &unused);
+    ctx.moved = moves.from.keys().copied().collect();
     for &n in &shared.tree.order {
         ctx.visit(n);
     }
@@ -843,6 +844,8 @@ struct Ctx<'a> {
     removed: crate::fxhash::FastSet<NodeId>,
     /// The `return;` statements that end a function body and are not written (see `drop_trailing_return`).
     dropped: Vec<NodeId>,
+    /// The first tokens of the values `move_values` takes to where a name is read.
+    moved: crate::fxhash::FastSet<usize>,
     texts: Vec<String>,
     text_index: crate::fxhash::FastMap<String, u32>,
 }
@@ -2222,7 +2225,8 @@ impl Ctx<'_> {
             Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
             None => true,
         };
-        if starts_badly || self.in_for_head(n) || !self.parens_unneeded(n, parent) {
+        // A value that is moved to where a name is read may start a statement there.
+        if (starts_badly && (self.starts_statement(n, open) || self.moved.contains(&open))) || self.in_for_head(n) || !self.parens_unneeded(n, parent) {
             return;
         }
         // `((x))`: the outer pair is not this node's, and may be needed.
@@ -2231,6 +2235,23 @@ impl Ctx<'_> {
         }
         self.set(open, Action::Skip);
         self.set(close, Action::Skip);
+    }
+
+    /// Whether the parenthesis at `open` is where a statement or the expression body of an arrow function begins, where a `function`, `class`
+    /// or `{` would be read as a declaration or a block: the tree from `n` up begins at that token until it reaches one of those.
+    fn starts_statement(&self, n: NodeId, open: usize) -> bool {
+        let mut at = n;
+        loop {
+            let Some(p) = self.parent[at.index()] else { return true };
+            match self.ast[p].kind {
+                NodeKind::ExprStmt(_) => return self.first_tok(self.ast[p].span.start) >= open,
+                NodeKind::ExportDefault(value) if value == at => return true,
+                NodeKind::Function { body, .. } if self.ast[p].has(flags::ARROW) && body == at => return true,
+                // The spans leave the parentheses out: a node that begins here begins at the parenthesis or just after it.
+                _ if self.first_tok(self.ast[p].span.start) < open => return false,
+                _ => at = p,
+            }
+        }
     }
 
     /// Inside the head of a `for`, an `in` must stay inside parentheses.
@@ -2325,7 +2346,7 @@ impl Ctx<'_> {
             NodeKind::Call { callee, .. } => {
                 if n == callee {
                     // `(a?.b)()` and `(a.b)()` differ from `a?.b()` only for chains; a call or member is fine.
-                    matches!(ast[n].kind, NodeKind::Ident(_)) || (matches!(ast[n].kind, NodeKind::Member { .. } | NodeKind::Call { .. }) && !self.has_chain_or_new(n))
+                    matches!(ast[n].kind, NodeKind::Ident(_)) || (matches!(ast[n].kind, NodeKind::Function { .. }) && !ast[n].has(flags::ARROW)) || (matches!(ast[n].kind, NodeKind::Member { .. } | NodeKind::Call { .. }) && !self.has_chain_or_new(n))
                 } else {
                     p >= 2
                 }
