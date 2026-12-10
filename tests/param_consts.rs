@@ -131,3 +131,26 @@ fn a_call_that_passes_nothing_keeps_what_a_chain_does_when_it_is_cut_short() {
     bundle(&dir, "main.js");
     assert_eq!(node(&dir, &["o.mjs"]), expected);
 }
+
+#[test]
+fn the_last_arguments_that_are_undefined_are_not_written_for_a_function_that_is_only_called() {
+    let lib = "
+export function plain(a, b, c) { return [a, b, c].join('|'); }
+export function counts(a, b) { return arguments.length + ':' + a + b; }
+export function rest(a, ...more) { return a + ',' + more.length; }
+export function defaulted(a, b = 'd') { return a + b; }
+function inner(a, b) { return String(a) + String(b); }
+export function outer(x) { return inner(x, undefined) + inner(undefined, x) + inner(x, void 0, undefined); }
+";
+    let main = "
+import { plain, counts, rest, defaulted, outer } from './lib.js';
+console.log(plain(1, undefined, undefined), plain(1, 2, void 0), plain(undefined, 2), counts(1, undefined), rest(1, undefined), defaulted(1, undefined), defaulted(2), outer('x'));
+";
+    let dir = project("trailing", &[("lib.js", lib), ("main.js", main), ("package.json", "{\"type\":\"module\"}")]);
+    let expected = node(&dir, &["main.js"]);
+    let out = bundle(&dir, "main.js");
+    assert_eq!(node(&dir, &["o.mjs"]), expected, "{out}");
+    // Trailing ones are gone from `plain`, `defaulted` and `inner`. Five stay: `c` inside `plain` (a folded parameter), two that are not
+    // last (`plain(undefined, 2)`, `inner(undefined, x)`), and the calls of `counts` (reads `arguments`) and `rest` (collects them).
+    assert_eq!(out.matches("void 0").count() + out.matches("undefined").count(), 5, "{out}");
+}

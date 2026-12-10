@@ -2850,6 +2850,8 @@ impl<'a> Bundler<'a> {
             props.sort_unstable();
             (s.index() + (1 << 40), format!("{props:?}{}", f.nothing))
         }));
+        // And the calls of this module that are written without their last arguments.
+        params.extend(self.param_consts.trailing.iter().filter(|((m, _), _)| *m == module.id).map(|((_, n), count)| (n.index() + (1 << 41), count.to_string())));
         params.sort_unstable();
         params.hash(&mut h);
         self.graph.hash_reach(module.id, &mut h, |target, h| self.shaken.modules[target.index()].included.hash(h));
@@ -3490,6 +3492,22 @@ impl<'a> Scanner<'_, 'a> {
                     self.push_ident_edit(node, vec![Piece::Text(text)]);
                     return;
                 }
+            }
+        }
+        // `f(a, undefined)` of a function that is only ever called: the arguments that are `undefined` at the end are not written.
+        if let (false, NodeKind::Call { args, .. }) = (self.bundler.param_consts.trailing.is_empty(), ast[node].kind) {
+            if let Some(&count) = self.bundler.param_consts.trailing.get(&(self.module.id, node)) {
+                let list = ast.list(args);
+                let kept = list.len() - count;
+                let start = if kept > 0 { self.span(list[kept - 1]).1 } else { self.span(list[0]).0 };
+                let end = self.span(list[list.len() - 1]).1;
+                self.edits.push(Edit { start, end, pieces: Vec::new(), shorthand: None, transparent: false });
+                let mut children = Vec::new();
+                ast.for_each_child(node, |c| children.push(c));
+                for child in children.into_iter().filter(|c| !list[kept..].contains(c)) {
+                    self.walk_in(child, wrapped, this_bound);
+                }
+                return;
             }
         }
         if !self.defines.is_empty() {
