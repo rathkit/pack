@@ -1321,6 +1321,7 @@ impl Ctx<'_> {
         }
         self.inline_returned_values(items);
         self.merge_declarations(items);
+        self.declarations_into_loops(items);
         self.merge_returns(items);
         if let Some(&last) = items.last() {
             self.drop_trailing_return(owner, last);
@@ -2600,6 +2601,38 @@ impl Ctx<'_> {
         }
     }
 
+    /// `var a = 1; while (c) body` is `for (var a = 1; c;) body`: the declarations before a `while` (merged into one, when they are several) become
+    /// the start of the loop. Only `var`, which is the same wherever it is written, and not where the text of an initializer holds an `in`
+    /// (the start of a `for` reads it as the head of a `for-in`).
+    fn declarations_into_loops(&mut self, items: &[NodeId]) {
+        let ast = self.ast;
+        for (at, pair) in items.windows(2).enumerate() {
+            let (NodeKind::VarDecl { kind: VarKind::Var, .. }, NodeKind::While { test, .. }) = (ast[pair[0]].kind, ast[pair[1]].kind) else { continue };
+            if self.removed.contains(&pair[0]) || self.inlined.contains(&pair[0]) || self.consumed.contains(&pair[1]) || matches!(ast[test].kind, NodeKind::Bool(true)) || ast[test].has(flags::PARENTHESIZED) {
+                continue;
+            }
+            // The first declaration of the run that was joined into one.
+            let mut first = at;
+            while first > 0 && self.actions[self.first_tok(ast[items[first]].span.start)] == Action::Joiner {
+                first -= 1;
+            }
+            if items[first..=at].iter().any(|&d| self.removed.contains(&d) || self.inlined.contains(&d) || contains_in_operator(ast, d)) {
+                continue;
+            }
+            let keyword = self.first_tok(ast[items[first]].span.start);
+            let (Some(semi), w) = (self.semi_of(pair[0]), self.first_tok(ast[pair[1]].span.start)) else { continue };
+            let open = w + 1;
+            let close = self.last_tok(ast[test].span.end) + 1;
+            if self.actions[keyword] != Action::Keep || !self.kw(keyword, Kw::Var) || self.actions[semi] != Action::Keep || semi + 1 != w || !self.kw(w, Kw::While) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || self.actions[w] != Action::Keep || self.locked[keyword] || self.locked[close] {
+                continue;
+            }
+            self.force_text(keyword, "for(var");
+            self.force(w, Action::Skip);
+            self.force(open, Action::Skip);
+            self.force_text(close, ";)");
+        }
+    }
+
     /// `var a = 1; var b = 2;` is `var a = 1, b = 2;`.
     fn merge_declarations(&mut self, items: &[NodeId]) {
         for pair in items.windows(2) {
@@ -3274,4 +3307,16 @@ pub(crate) fn requote(token: &str) -> Option<String> {
     }
     out.push(other);
     Some(out)
+}
+
+/// Whether the tree under `n` holds the operator `in`.
+fn contains_in_operator(ast: &Ast, n: NodeId) -> bool {
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if matches!(ast[n].kind, NodeKind::Binary { op: crate::ast::BinOp::In, .. }) {
+            return true;
+        }
+        ast.for_each_child(n, |c| stack.push(c));
+    }
+    false
 }
