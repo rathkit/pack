@@ -174,7 +174,7 @@ impl Purity<'_> {
                 // plain numbers or strings.
                 _ => self.is_primitive(left) && self.is_primitive(right),
             },
-            NodeKind::Conditional { test, cons, alt } => self.expr_is_pure(test) && self.expr_is_pure(cons) && self.expr_is_pure(alt),
+            NodeKind::Conditional { test, cons, alt } => self.expr_is_pure(test) && (self.expr_is_pure(cons) || self.read_after_typeof_check(test, cons)) && self.expr_is_pure(alt),
             NodeKind::Sequence(items) => ast.list(items).iter().all(|&e| self.expr_is_pure(e)),
             // A call the author marked as free of effects: only evaluating its arguments can matter.
             NodeKind::Call { args, .. } | NodeKind::New { args, .. } => (self.is_marked_pure(id) && ast.list(args).iter().all(|&a| self.expr_is_pure(a))) || self.is_known_pure_call(id) || self.is_pure_function_call(id) || (matches!(ast[id].kind, NodeKind::Call { .. }) && self.is_primitive(id)),
@@ -188,6 +188,23 @@ impl Purity<'_> {
             }
             _ => false,
         }
+    }
+
+    /// `typeof G === "function" ? G : ...`: where `G` is a global that may not exist, reading it in the branch that the check chose cannot throw.
+    fn read_after_typeof_check(&self, test: NodeId, read: NodeId) -> bool {
+        let ast = self.ast;
+        let NodeKind::Ident(name) = ast[read].kind else { return false };
+        if self.semantic.symbol_of(read).is_some() {
+            return false;
+        }
+        let NodeKind::Binary { op: BinOp::StrictEq, left, right } = ast[test].kind else { return false };
+        let checked = |typeof_side: NodeId, kind_side: NodeId| match (ast[typeof_side].kind, ast[kind_side].kind) {
+            (NodeKind::Unary { op: UnaryOp::Typeof, arg }, NodeKind::Str(kind)) => {
+                matches!(ast[arg].kind, NodeKind::Ident(g) if g == name && self.semantic.symbol_of(arg).is_none()) && ast.atom(kind) != "undefined"
+            }
+            _ => false,
+        };
+        checked(left, right) || checked(right, left)
     }
 
     /// `f(x)` where `f` is a function (see `with_function`) whose body only makes a value: it returns, or declares names with initializers
@@ -620,6 +637,9 @@ mod tests {
             "Object.keys; Array.prototype.indexOf; Math.PI; String.prototype;",
             "Object.create(null);",
             "const a = /* @__PURE__ */ Object.assign(Object.create(null), { x: 1 });",
+            // A global that may not exist is read only in the branch that found it.
+            "const S = typeof SuppressedError === 'function' ? SuppressedError : function () {};",
+            "const S = 'function' === typeof Iterator ? Iterator : Object;",
         ] {
             assert!(pure(src), "should be pure: {src}");
         }
@@ -672,6 +692,10 @@ mod tests {
             "new Set('abc');",
             "Object.a.b;",
             "undefined.x;",
+            // The read has to be of the name that was checked, and the check cannot be for its absence.
+            "const S = typeof Other === 'function' ? SuppressedError : 1;",
+            "const S = typeof SuppressedError === 'undefined' ? SuppressedError : 1;",
+            "const S = typeof SuppressedError === 'function' ? 1 : SuppressedError;",
             "Math.prototype.x;",
             "foo.prototype.x;",
             "Object[key]; var key;",

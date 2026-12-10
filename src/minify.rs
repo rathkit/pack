@@ -2465,6 +2465,13 @@ mod tests {
     }
 
     #[test]
+    fn a_function_called_where_it_is_written_needs_no_parentheses_inside_an_expression() {
+        assert_eq!(syntax("var a = (function (b) { return b; }(1)); var c = (function () { return 2; })(); d = (function () {})()"), "var a=function(b){return b}(1),c=function(){return 2}();d=function(){}()");
+        // At the start of a statement or of an arrow's body it would be a declaration or a block.
+        assert_eq!(syntax("(function () { f(); })(); (function () { g(); })() || h(); var k = () => (function () {})()"), "(function(){f()})();(function(){g()})()||h();var k=()=>(function(){})()");
+    }
+
+    #[test]
     fn constants_nobody_assigns_are_written_let() {
         assert_eq!(syntax("const a = 1; const b = 2; for (const k of z) k(); const { p, q = 5 } = r"), "let a=1,b=2;for(let k of z)k();let{p,q=5}=r");
         // An assignment to a constant is an error that `let` would hide.
