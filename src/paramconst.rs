@@ -30,11 +30,14 @@ pub struct ParamConsts {
     pub values: HashMap<(ModuleId, SymbolId), Const>,
     /// The properties of an object parameter.
     pub props: HashMap<(ModuleId, SymbolId), PropFacts>,
+    /// The calls (by module and node) of a function that is only ever called, whose last arguments are `undefined`: how many. They
+    /// are not written, as the function cannot tell a missing argument from one that is `undefined`.
+    pub trailing: HashMap<(ModuleId, NodeId), usize>,
 }
 
 impl ParamConsts {
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.props.is_empty()
+        self.values.is_empty() && self.props.is_empty() && self.trailing.is_empty()
     }
 }
 
@@ -105,6 +108,8 @@ struct Candidate {
     symbol: SymbolId,
     /// The symbol of each parameter that is a plain name, in order; `None` for any other kind (a default, a rest, a pattern).
     params: Vec<Option<SymbolId>>,
+    /// The function has a rest parameter, which collects the arguments after the others (and sees how many there are).
+    rest: bool,
     state: Vec<Lat>,
     /// Parameter by parameter: something in the function other than a read of a property uses it (it could be changed there).
     used_whole: Vec<bool>,
@@ -114,6 +119,7 @@ struct Candidate {
 struct Site<'a> {
     module: ModuleId,
     candidate: usize,
+    call: NodeId,
     args: &'a [NodeId],
 }
 
@@ -130,6 +136,7 @@ pub struct Decl {
     symbol: SymbolId,
     /// The symbol of each parameter that is a plain name, in order.
     params: Vec<Option<SymbolId>>,
+    rest: bool,
     /// It reads `arguments` or calls `eval`.
     bad: bool,
 }
@@ -138,8 +145,8 @@ pub struct Decl {
 /// from one build to the next).
 #[derive(Default)]
 pub struct Walk {
-    /// The calls: the function, and the arguments.
-    sites: Vec<((ModuleId, SymbolId), Vec<NodeId>)>,
+    /// The calls: the function, the call, and the arguments.
+    sites: Vec<((ModuleId, SymbolId), NodeId, Vec<NodeId>)>,
     /// The functions something other than a call refers to.
     bad: Vec<(ModuleId, SymbolId)>,
     /// The parameters of this module's functions that are used as a whole.
@@ -192,7 +199,8 @@ fn declarations(module: &crate::graph::Module, shake: &crate::shake::ModuleShake
         }
         // Calls with one more argument than there are parameters are fine; `arguments` and `eval` can read any of them.
         let bad = reads_arguments(ast, sem, body) || has_eval(sem, plain.iter().flatten().next().copied());
-        out.push(Decl { symbol, params: plain, bad });
+        let rest = list.iter().any(|&p| matches!(ast[p].kind, NodeKind::Rest(_)));
+        out.push(Decl { symbol, params: plain, rest, bad });
     }
     out
 }
@@ -233,7 +241,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         };
         for decl in decls.iter() {
             by_symbol.insert((module.id, decl.symbol), candidates.len());
-            candidates.push(Candidate { module: module.id, symbol: decl.symbol, state: vec![Lat::Bottom; decl.params.len()], used_whole: vec![false; decl.params.len()], params: decl.params.clone(), bad: decl.bad });
+            candidates.push(Candidate { module: module.id, symbol: decl.symbol, state: vec![Lat::Bottom; decl.params.len()], used_whole: vec![false; decl.params.len()], params: decl.params.clone(), rest: decl.rest, bad: decl.bad });
         }
     }
     if candidates.is_empty() {
@@ -384,8 +392,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     }
     let mut sites: Vec<Site> = Vec::new();
     for (module, walk) in &walks {
-        for (target, args) in &walk.sites {
-            sites.push(Site { module: *module, candidate: by_symbol[target], args });
+        for (target, call, args) in &walk.sites {
+            sites.push(Site { module: *module, candidate: by_symbol[target], call: *call, args });
         }
         for target in &walk.bad {
             candidates[by_symbol[target]].bad = true;
@@ -448,6 +456,20 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                     }
                 }
             }
+            // The last arguments of a call that are `undefined`, where the function is only ever called and cannot count what it is given.
+            let defines = Defines::default();
+            for site in &sites {
+                let candidate = &candidates[site.candidate];
+                if candidate.bad || candidate.rest {
+                    continue;
+                }
+                let Some(parsed) = graph.module(site.module).parsed.as_ref() else { continue };
+                let (ast, sem) = (&parsed.ast, &parsed.semantic);
+                let count = site.args.iter().rev().take_while(|&&a| !ast[a].has(flags::PARENTHESIZED) && defines.fold(ast, sem, a) == Some(Const::Undefined)).count();
+                if count > 0 {
+                    out.trailing.insert((site.module, site.call), count);
+                }
+            }
             return out;
         }
     }
@@ -484,7 +506,7 @@ fn walk_module(module: &crate::graph::Module, shake: &crate::shake::ModuleShake,
                 let target = (candidates[c].module, candidates[c].symbol);
                 match parent.map(|p| (p, ast[p].kind)) {
                     Some((p, NodeKind::Call { callee, args })) if callee == n && !ast[p].has(flags::OPTIONAL) && !ast.list(args).iter().any(|&a| matches!(ast[a].kind, NodeKind::Spread(_))) => {
-                        walk.sites.push((target, ast.list(args).to_vec()));
+                        walk.sites.push((target, p, ast.list(args).to_vec()));
                     }
                     // `export default f;`: the other names it gives the function are followed above, and a module that is exposed marks it.
                     Some((_, NodeKind::ExportDefault(value))) if value == n => {}
