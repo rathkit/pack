@@ -166,7 +166,6 @@ struct Unit<'s> {
     parsed: parser::Parsed,
     facts: Facts,
     prep: Option<Prep>,
-    plan: Option<Plan>,
     asi: Vec<bool>,
     /// Identifiers nothing in the piece declares, with how often each stands (an `export { a }`
     /// of a name declared elsewhere counts as one).
@@ -286,12 +285,13 @@ fn piece_key(text: &str, options: &Options) -> PieceKey {
 }
 
 /// What one piece wrote depends on: for each name it declares at the top level or reads from another piece, the name chosen for it, and
-/// the names no new name may be (the same for every piece), and whether more text follows it.
-fn deps_of(summary: &Summary, names: &HashMap<&str, String>, avoid: u64, follows: bool) -> u64 {
+/// the names no new name may be (the same for every piece), whether more text follows it, and which of its constants no other piece reads.
+fn deps_of(summary: &Summary, names: &HashMap<&str, String>, avoid: u64, follows: bool, private: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = crate::fxhash::FxHasher::default();
     avoid.hash(&mut h);
     follows.hash(&mut h);
+    private.hash(&mut h);
     for name in summary.roots.iter().map(|r| r.0.as_ref()).chain(summary.unresolved.iter().map(|u| u.0.as_ref())) {
         name.hash(&mut h);
         names.get(name).hash(&mut h);
@@ -314,6 +314,37 @@ fn avoid_digest(avoid: &Avoid) -> u64 {
     sum(&avoid.kept).wrapping_mul(31).wrapping_add(sum(&avoid.globals)).wrapping_add((avoid.kept.len() * 1_000_003 + avoid.globals.len()) as u64)
 }
 
+/// For each piece, the names it declares at its top level that no other piece declares or reads, and that no text kept as written names:
+/// what is declared and read inside the piece alone. Sorted. Empty for all when a piece has a direct `eval`.
+fn private_names<'a>(summaries: &[&'a Summary<'a>], layout: &Layout, source: &str) -> Vec<Vec<&'a str>> {
+    if summaries.iter().any(|s| s.eval) {
+        return vec![Vec::new(); summaries.len()];
+    }
+    let mut elsewhere: HashMap<&str, u32> = HashMap::default();
+    for s in summaries {
+        for (name, _, _) in &s.roots {
+            *elsewhere.entry(name.as_ref()).or_default() += 1;
+        }
+        for (name, _) in &s.unresolved {
+            *elsewhere.entry(name.as_ref()).or_default() += 2;
+        }
+        for name in s.kept.iter().chain(&s.inferred_outer) {
+            *elsewhere.entry(name.as_ref()).or_default() += 2;
+        }
+    }
+    for (range, _, _) in &layout.names {
+        *elsewhere.entry(&source[range.clone()]).or_default() += 2;
+    }
+    summaries
+        .iter()
+        .map(|s| {
+            let mut own: Vec<&'a str> = s.roots.iter().filter(|(name, _, _)| elsewhere.get(name.as_ref()) == Some(&1)).map(|(name, _, _)| name.as_ref()).collect();
+            own.sort_unstable();
+            own
+        })
+        .collect()
+}
+
 fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options) -> Result<Unit<'s>, String> {
     let text = &source[range.clone()];
     let parsed = parser::parse(text, ParseOptions::new(true).with_recorded_tokens().as_fragment()).map_err(|e| format!("cannot minify: {e}"))?;
@@ -323,7 +354,6 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
         asi[i] = true;
     }
     asi[tokens.len()] = parsed.eof_asi;
-    let plan = options.syntax.then(|| crate::compress::plan(text, &parsed.ast, &parsed.semantic, tokens, &[], options.legacy, true));
     let mut facts = Facts::default();
     facts.collect(&parsed.ast, &parsed.semantic, text);
     let prep = options.identifiers.then(|| facts.prepare(&parsed.ast, &parsed.semantic, options));
@@ -341,7 +371,7 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
     }
     let unresolved = counts.into_iter().collect();
     let group = layout.bodies.iter().position(|b| b.start <= range.start && range.end <= b.end).map_or(0, |k| k + 1);
-    Ok(Unit { source: text, group, parsed, facts, prep, plan, asi, unresolved })
+    Ok(Unit { source: text, group, parsed, facts, prep, asi, unresolved })
 }
 
 fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
@@ -388,9 +418,13 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         })
         .collect();
 
+    // The top-level names of a piece that nothing else declares or reads: a constant among them that it reads once is written where it is
+    // read, as one pass does (another piece would need the name).
+    let private: Vec<Vec<&str>> = if options.syntax { private_names(&summaries, layout, source) } else { vec![Vec::new(); ranges.len()] };
+
     // 3. Name everything inside the pieces and write them: all but those kept whose names came out the same.
     let avoid = shared.as_ref().filter(|_| keep).map_or(0, |top| avoid_digest(&top.avoid));
-    let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i]))).collect() } else { Vec::new() };
+    let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
     let again: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options).map(Some) } else { Ok(None) });
@@ -400,6 +434,8 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }
         let unit = units[i].as_ref().or(again[i].as_ref()).expect("a piece that is not reused was parsed");
+        let own: crate::fxhash::FastSet<String> = private[i].iter().map(|n| n.to_string()).collect();
+        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&own)));
         let tokens = &unit.parsed.tokens;
         let mut renames = Renames::new(tokens.len());
         if let (Some(prep), Some(top)) = (&unit.prep, &shared) {
@@ -407,7 +443,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         }
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
         let mut found = anchors.is_some().then(Vec::new);
-        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, unit.plan.as_ref(), found.as_mut(), follows[i]);
+        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i]);
         (out, found.unwrap_or_default())
     });
     lap("name and write (pieces)");
@@ -992,6 +1028,26 @@ export { counter as total, bump };
         let free: Vec<&str> = parsed.semantic.unresolved().iter().filter_map(|&n| match parsed.ast[n].kind { NodeKind::Ident(a) => Some(parsed.ast.atom(a)), _ => None }).collect();
         assert!(free.iter().all(|n| *n == "console"), "a name is read that nothing declares: {free:?}\n{out}");
         assert!(out.contains("=16"), "the constant is still declared: {out}");
+    }
+
+    #[test]
+    fn a_constant_only_its_own_piece_reads_is_written_where_it_is_read() {
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false };
+        // Two pieces: the first two statements, and the rest.
+        let pieces = |source: &str| {
+            let c = cuts(source);
+            let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
+            in_pieces(source, &layout, &[0..c[1], c[1]..source.len()], &options, None).unwrap()
+        };
+        // Declared and read in one piece, like one pass does: the declaration goes.
+        let alone = pieces("const limit = 42;\nfunction check(n) { return n > limit; }\nconsole.log(check(3));\n");
+        assert!(alone.contains("n>42") && !alone.contains("=42"), "{alone}");
+        // Read by the other piece too: the declaration stays.
+        let shared = pieces("const limit = 42;\nfunction check(n) { return n > limit; }\nconsole.log(check(3), limit);\n");
+        assert!(!shared.contains("n>42") && shared.contains("=42"), "{shared}");
+        // Declared by the other piece as well: either may be read after the other ran.
+        let twice = pieces("var limit = 42;\nfunction check(n) { return n > limit; }\nvar limit = 7;\nconsole.log(check(3));\n");
+        assert!(!twice.contains("n>42"), "{twice}");
     }
 
     #[test]
