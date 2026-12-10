@@ -1797,6 +1797,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 {
                     continue;
                 }
+                // `new Error(m)` as `Error(m)`.
+                (NodeKind::New { callee: c1, args: a1 }, NodeKind::Call { callee: c2, args: a2 }) if crate::compress::builtin_callable_without_new(&a.ast, &a.semantic, *c1) && a.ast.list(*a1).len() == b.ast.list(*a2).len() => {
+                    stack.push((Side::node(*c1), Side::node(*c2)));
+                    stack.extend(a.ast.list(*a1).iter().zip(b.ast.list(*a2)).map(|(&x, &y)| (Side::node(x), Side::node(y))));
+                    continue;
+                }
                 (NodeKind::While { test, body }, NodeKind::For { init: None, test: None, update: None, body: bb }) if matches!(a.ast[*test].kind, NodeKind::Bool(true)) => {
                     stack.push((Side::node(*body), Side::node(*bb)));
                     continue;
@@ -2130,7 +2136,7 @@ mod tests {
     fn a_body_of_expression_statements_is_one_sequence() {
         assert_eq!(syntax("function f(a, b) { if (a) { b(); a(); } }"), "function f(a,b){if(a)b(),a()}");
         assert_eq!(syntax("function f(a, b) { if (a) { b(); return a(); } return 1 }"), "function f(a,b){return a?(b(),a()):1}");
-        assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),new Error(\"x\")}");
+        assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),Error(\"x\")}");
         assert_eq!(syntax("function f(a, b) { for (let i = 0; i < 3; i++) { a(i); b(i) } d(); }"), "function f(a,b){for(let i=0;i<3;i++)a(i),b(i);d()}");
         // Not when a statement is not an expression, or a line break stands for a `;` that has no token to become a comma.
         assert_eq!(syntax("function f(a, b) { if (a) { b(); var c = 1; } return c; }"), "function f(a,b){if(a){b();var c=1}return c}");
@@ -2479,6 +2485,13 @@ mod tests {
         assert_eq!(syntax("var a = (function (b) { return b; }(1)); var c = (function () { return 2; })(); d = (function () {})()"), "var a=function(b){return b}(1),c=function(){return 2}();d=function(){}()");
         // At the start of a statement or of an arrow's body it would be a declaration or a block.
         assert_eq!(syntax("(function () { f(); })(); (function () { g(); })() || h(); var k = () => (function () {})()"), "(function(){f()})();(function(){g()})()||h();var k=()=>(function(){})()");
+    }
+
+    #[test]
+    fn built_ins_that_make_the_same_object_without_new_are_called() {
+        assert_eq!(syntax("throw new TypeError('x'); new Array(3); new Object(); new Function('a', 'return a')"), "throw TypeError(\"x\");Array(3);Object();Function(\"a\",\"return a\")");
+        // Without arguments in parentheses `new` is what calls it; other classes, shadowed names and parenthesized callees keep it.
+        assert_eq!(syntax("new Error; new Foo(1); new (Error)('x'); function f(Error) { return new Error(1) }"), "new Error;new Foo(1);new Error(\"x\");function f(Error){return new Error(1)}");
     }
 
     #[test]

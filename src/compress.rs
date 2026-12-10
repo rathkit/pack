@@ -1265,6 +1265,8 @@ impl Ctx<'_> {
                     }
                 }
             }
+            // `new Error(m)` is `Error(m)`: these built-ins make the same object called as a function.
+            NodeKind::New { callee, .. } if builtin_callable_without_new(ast, self.sem, callee) && self.drop_new(n, callee) => {}
             NodeKind::New { callee, args } if ast.list(args).is_empty() => self.new_without_parens(n, callee),
             NodeKind::VarDecl { kind: VarKind::Const, .. } if const_is_let(ast, self.sem, n) => {
                 let i = self.first_tok(node.span.start);
@@ -1519,6 +1521,17 @@ impl Ctx<'_> {
         }
         self.set_text(i, &name);
         self.set(i + 1, Action::Skip);
+    }
+
+    /// Leaves out the `new` of `new Error(m)` when the arguments are written in parentheses.
+    fn drop_new(&mut self, n: NodeId, callee: NodeId) -> bool {
+        let keyword = self.first_tok(self.ast[n].span.start);
+        let open = self.last_tok(self.ast[callee].span.end) + 1;
+        if !self.kw(keyword, Kw::New) || !self.is(open, Punct::LParen) || self.locked[keyword] {
+            return false;
+        }
+        self.set(keyword, Action::Skip);
+        true
     }
 
     /// `new X()` is `new X` unless a `.`, call or the like follows, which would then belong
@@ -3352,4 +3365,12 @@ fn contains_in_operator(ast: &Ast, n: NodeId) -> bool {
         ast.for_each_child(n, |c| stack.push(c));
     }
     false
+}
+
+/// A global function that makes the same object called without `new`: the error types, `Array`, `Object` and `Function`.
+pub(crate) fn builtin_callable_without_new(ast: &Ast, sem: &Semantic, callee: NodeId) -> bool {
+    let NodeKind::Ident(name) = ast[callee].kind else { return false };
+    !ast[callee].has(flags::PARENTHESIZED)
+        && sem.symbol_of(callee).is_none()
+        && matches!(ast.atom(name), "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" | "AggregateError" | "Array" | "Object" | "Function")
 }
