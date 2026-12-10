@@ -1914,6 +1914,21 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 let Some(other) = cb.get(j) else {
                     return Err(format!("{:?} at {} has more children than the result", nx.kind, nx.span.start));
                 };
+                // `var a = 1; while (c) body` as `for (var a = 1; c;) body`.
+                if in_list && item.declarators.is_some() {
+                    if let (NodeKind::VarDecl { kind: crate::ast::VarKind::Var, .. }, Some(next), NodeKind::For { init: Some(init), test: Some(test2), update: None, body: body2 }) = (&a.ast[item.id].kind, ca.get(i), &b.ast[other.id].kind) {
+                        if let (NodeKind::While { test, body }, None) = (&a.ast[next.id].kind, &next.declarators) {
+                            if matches!(b.ast[*init].kind, NodeKind::VarDecl { kind: crate::ast::VarKind::Var, .. }) {
+                                aligned.push((item, Side::node(*init)));
+                                aligned.push((Side::node(*test), Side::node(*test2)));
+                                aligned.push((Side::node(*body), Side::node(*body2)));
+                                i += 1;
+                                j += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // `if (a) return; b(); c();` at the end of a body written as `a||(b(),c());`, and `continue` the same way.
                 if in_list && item.declarators.is_none() {
                     if let (NodeKind::If { test, cons, alt: None }, NodeKind::ExprStmt(ey)) = (&a.ast[item.id].kind, &b.ast[other.id].kind) {
@@ -2433,6 +2448,20 @@ mod tests {
     fn declarations_join() {
         assert_eq!(syntax("var a = 1; var b = 2\nlet c; let d; const e = 3"), "var a=1,b=2;let c,d,e=3");
         assert_eq!(syntax("var a = 1; f(); var b = 2"), "var a=1;f();var b=2");
+    }
+
+    #[test]
+    fn declarations_before_a_while_start_the_loop() {
+        assert_eq!(syntax("var a = -1; while (c(a)) a++"), "for(var a=-1;c(a);)a++");
+        assert_eq!(syntax("var a = 1; var b; while (a < b) { a++ }"), "for(var a=1,b;a<b;)a++");
+        // A function body, and a loop that is the only statement of another loop.
+        assert_eq!(syntax("function f(n) { var i = 0; while (i < n) i += 2; return i }"), "function f(n){for(var i=0;i<n;)i+=2;return i}");
+        // `let` and `const` are scoped to the loop then, and `in` would read as a `for-in`; a statement between them keeps them apart.
+        assert_eq!(syntax("let a = 1; while (a < 5) a++; use(a)"), "let a=1;while(a<5)a++;use(a)");
+        assert_eq!(syntax("var k = 'a' in o; while (k) k = f()"), "var k=\"a\"in o;while(k)k=f()");
+        assert_eq!(syntax("var a = 1; f(); while (a) a--"), "var a=1;f();while(a)a--");
+        // A labeled loop is not a statement that follows.
+        assert_eq!(syntax("var a = 1; l: while (a) { a--; continue l }"), "var a=1;l:while(a){a--;continue l}");
     }
 
     #[test]
