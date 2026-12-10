@@ -1232,11 +1232,23 @@ fn join_returns_model(a: &parser::Parsed, b: &parser::Parsed, items: &[Side], at
 fn guarded_run(a: &parser::Parsed, b: &parser::Parsed, items: &[Side], from: usize, target: NodeId, out: &mut Vec<(Side, Side)>) -> Option<usize> {
     let mut parts = Vec::new();
     let mut m = from;
+    let mut to = Vec::new();
+    flatten_sequence(&b.ast, target, &mut to);
     while let Some(item) = items.get(m).filter(|item| item.declarators.is_none()) {
         match a.ast[item.id].kind {
             NodeKind::ExprStmt(e) if !a.ast[item.id].has(flags::DIRECTIVE) => flatten_sequence(&a.ast, e, &mut parts),
-            // An `if` that is an expression of its own is one part of the sequence.
-            NodeKind::If { .. } => parts.push(item.id),
+            NodeKind::If { .. } => {
+                // An `if` with the return after it (`if (c) return x; return y;`) is the conditional that ends the sequence.
+                if m > from && parts.len() + 1 == to.len() {
+                    if let Some((pairs, extra)) = join_returns_model(a, b, items, m, to[parts.len()]) {
+                        out.extend(parts.iter().copied().zip(to.iter().copied()).map(|(x, y)| (Side::node(x), Side::node(y))));
+                        out.extend(pairs);
+                        return Some(m + 1 + extra);
+                    }
+                }
+                // An `if` that is an expression of its own is one part of the sequence.
+                parts.push(item.id)
+            }
             _ => break,
         }
         m += 1;
@@ -1247,8 +1259,6 @@ fn guarded_run(a: &parser::Parsed, b: &parser::Parsed, items: &[Side], from: usi
     let last = items.get(m).filter(|item| item.declarators.is_none())?;
     let NodeKind::Return(Some(arg)) = a.ast[last.id].kind else { return None };
     flatten_sequence(&a.ast, arg, &mut parts);
-    let mut to = Vec::new();
-    flatten_sequence(&b.ast, target, &mut to);
     if parts.len() != to.len() {
         return None;
     }
@@ -2140,8 +2150,8 @@ mod tests {
     fn a_run_of_returns_after_conditions_is_one_conditional() {
         assert_eq!(syntax("function f(a, b) { if (a) return 1; if (b) return 2; return 3; }"), "function f(a,b){return a?1:b?2:3}");
         assert_eq!(syntax("function f(a, b, c) { if (a) return 1; if (b) { return 2 } if (c) return 3; return 4 }"), "function f(a,b,c){return a?1:b?2:c?3:4}");
-        // A statement in between, or a missing final return, leaves the run as it was.
-        assert_eq!(syntax("function f(a, b) { if (a) return 1; g(); if (b) return 2; return 3; }"), "function f(a,b){if(a)return 1;g();return b?2:3}");
+        // A statement in between goes in the sequence of the other branch; a missing final return leaves the run as it was.
+        assert_eq!(syntax("function f(a, b) { if (a) return 1; g(); if (b) return 2; return 3; }"), "function f(a,b){return a?1:(g(),b?2:3)}");
         assert_eq!(syntax("function f(a, b) { if (a) return 1; if (b) return 2; g(); }"), "function f(a,b){if(a)return 1;if(b)return 2;g()}");
     }
 
@@ -2672,5 +2682,18 @@ mod tests {
         assert_eq!(names[0], "e");
         assert!(names[..54].iter().all(|n| n.len() == 1));
         assert!(names[54].len() == 2);
+    }
+
+    #[test]
+    fn a_guard_then_statements_then_an_if_return_pair_is_one_return() {
+        assert_eq!(
+            syntax("function f(e) { if (!e) return 0; e = g(e); if (e === 1) { return 2; } return e; }"),
+            "function f(e){return!e?0:(e=g(e),e===1?2:e)}"
+        );
+        // A statement that is not an expression in between keeps the guard.
+        assert_eq!(
+            syntax("function f(e) { if (!e) return 0; for (;;) g(e); if (e === 1) { return 2; } return e; }"),
+            "function f(e){if(!e)return 0;for(;;)g(e);return e===1?2:e}"
+        );
     }
 }
