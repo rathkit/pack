@@ -495,20 +495,73 @@ pub(crate) fn follow_namespaces(graph: &Graph, target: ModuleId, names: &[String
 
 /// What `collect_uses` needs to tell writes of properties of fresh objects from other statements.
 struct CondCtx<'a> {
-    fresh: &'a std::collections::HashSet<SymbolId>,
+    fresh: &'a Fresh,
     purity: &'a Purity<'a>,
     found: std::cell::RefCell<Vec<Conditional>>,
 }
 
 /// The module-level names whose value is made here and held by nothing else: a function or class declaration, or a `var`/`let`/`const` that is
 /// given an object, array, function or class and never assigned again. A write to a property of one can only be seen through its name.
-/// A class with a superclass, an accessor, a computed key or a decorator is left out (a write could run a setter), as is an object with an
-/// accessor or a `__proto__` key.
-fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> std::collections::HashSet<SymbolId> {
+/// A class with an accessor, a computed key or a decorator is left out (a write could run a setter), as is an object with an accessor or a
+/// `__proto__` key, and a class whose superclass is not one of these classes.
+#[derive(Default)]
+struct Fresh {
+    /// A write to `X.p` can be left out.
+    values: std::collections::HashSet<SymbolId>,
+    /// A write to `X.prototype.p` can be left out too: `X` is a function or class whose prototype is the one it was made with.
+    prototypes: std::collections::HashSet<SymbolId>,
+}
+
+/// The names that `reshaped` code gives another prototype, or a property that a later write would run: `(for every write, for the prototype)`.
+/// `X.prototype = ..`, `X.__proto__ = ..`, `Object.defineProperty(X.prototype, ..)`, `Object.setPrototypeOf(X, ..)` and their like.
+fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (std::collections::HashSet<SymbolId>, std::collections::HashSet<SymbolId>) {
+    use crate::ast::NodeKind;
+    let (mut all, mut prototype) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let name_of = |n: NodeId| matches!(ast[n].kind, NodeKind::Ident(_)).then(|| semantic.symbol_of(n)).flatten();
+    let named = |n: NodeId| match ast[n].kind {
+        NodeKind::PropName(a) | NodeKind::Str(a) => Some(ast.atom(a)),
+        _ => None,
+    };
+    let mut stack: Vec<NodeId> = ast.list(body).to_vec();
+    while let Some(n) = stack.pop() {
+        ast.for_each_child(n, |c| stack.push(c));
+        match ast[n].kind {
+            NodeKind::Assign { target, .. } => {
+                let NodeKind::Member { object, prop } = ast[target].kind else { continue };
+                if matches!(named(prop), Some("prototype" | "__proto__")) {
+                    prototype.extend(name_of(object));
+                    // `X.prototype.__proto__ = ..` gives the prototype a chain.
+                    if let NodeKind::Member { object, .. } = ast[object].kind {
+                        prototype.extend(name_of(object));
+                    }
+                }
+            }
+            NodeKind::Call { callee, args } => {
+                let NodeKind::Member { object, prop } = ast[callee].kind else { continue };
+                let NodeKind::Ident(global) = ast[object].kind else { continue };
+                if !matches!(ast.atom(global), "Object" | "Reflect") || semantic.symbol_of(object).is_some() || !matches!(named(prop), Some("defineProperty" | "defineProperties" | "setPrototypeOf" | "set")) {
+                    continue;
+                }
+                let Some(&first) = ast.list(args).first() else { continue };
+                match ast[first].kind {
+                    NodeKind::Member { object, .. } => prototype.extend(name_of(object)),
+                    _ => all.extend(name_of(first)),
+                }
+            }
+            _ => {}
+        }
+    }
+    (all, prototype)
+}
+
+fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> Fresh {
     use crate::ast::{flags, MethodKind, NodeKind, PropKind};
-    let plain_class = |class: NodeId| -> bool {
-        let NodeKind::Class { superclass: None, members, .. } = ast[class].kind else { return false };
-        ast.decorators_of(class).is_empty()
+    let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic, body);
+    // `prototypes`: the classes declared so far, which a plain class may extend.
+    let plain_class = |class: NodeId, prototypes: &std::collections::HashSet<SymbolId>| -> bool {
+        let NodeKind::Class { superclass, members, .. } = ast[class].kind else { return false };
+        superclass.is_none_or(|s| matches!(ast[s].kind, NodeKind::Ident(_)) && semantic.symbol_of(s).is_some_and(|s| prototypes.contains(&s)))
+            && ast.decorators_of(class).is_empty()
             && ast.list(members).iter().all(|&m| match ast[m].kind {
                 NodeKind::ClassMethod { kind: MethodKind::Method | MethodKind::Constructor, .. } => !ast[m].has(flags::COMPUTED) && ast.decorators_of(m).is_empty(),
                 NodeKind::ClassField { .. } => !ast[m].has(flags::COMPUTED) && !ast[m].has(flags::ACCESSOR) && ast.decorators_of(m).is_empty(),
@@ -522,43 +575,54 @@ fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, bod
             _ => false,
         })
     };
-    let mut out = std::collections::HashSet::new();
+    let mut out = Fresh::default();
     for &stmt in ast.list(body) {
         let declaration = match ast[stmt].kind {
             NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
             _ => stmt,
         };
+        // The name, and whether it is something with a prototype of its own.
+        let mut found: Vec<(SymbolId, bool)> = Vec::new();
         match ast[declaration].kind {
-            NodeKind::Function { name: Some(n), .. } if ast[declaration].has(flags::DECL) => out.extend(semantic.symbol_of(n)),
-            NodeKind::Class { name: Some(n), .. } if ast[declaration].has(flags::DECL) && plain_class(declaration) => out.extend(semantic.symbol_of(n)),
+            NodeKind::Function { name: Some(n), .. } if ast[declaration].has(flags::DECL) => found.extend(semantic.symbol_of(n).map(|s| (s, !ast[declaration].has(flags::ASYNC)))),
+            NodeKind::Class { name: Some(n), .. } if ast[declaration].has(flags::DECL) && plain_class(declaration, &out.prototypes) => found.extend(semantic.symbol_of(n).map(|s| (s, true))),
             NodeKind::VarDecl { decls, .. } => {
                 for &d in ast.list(decls) {
                     let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
                     if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) {
                         continue;
                     }
-                    let fresh = match ast[init].kind {
-                        NodeKind::Function { .. } | NodeKind::Array(_) => true,
-                        NodeKind::Object(_) => plain_object(init),
-                        NodeKind::Class { .. } => plain_class(init),
-                        _ => false,
+                    let (fresh, class) = match ast[init].kind {
+                        NodeKind::Function { .. } | NodeKind::Array(_) => (true, false),
+                        NodeKind::Object(_) => (plain_object(init), false),
+                        NodeKind::Class { .. } => (plain_class(init, &out.prototypes), true),
+                        _ => (false, false),
                     };
                     let Some(symbol) = semantic.symbol_of(target) else { continue };
                     let s = semantic.symbol(symbol);
                     if fresh && s.writes == 1 && s.flags & crate::semantic::symbol_flags::DYNAMIC == 0 {
-                        out.insert(symbol);
+                        found.push((symbol, class));
                     }
                 }
             }
             _ => {}
         }
+        for (symbol, prototype) in found {
+            if reshaped_all.contains(&symbol) {
+                continue;
+            }
+            out.values.insert(symbol);
+            if prototype && !reshaped_prototype.contains(&symbol) {
+                out.prototypes.insert(symbol);
+            }
+        }
     }
     out
 }
 
-/// `X.p = value;` as a statement, where `X` is a fresh value of the module (`fresh_values`), the property is named plainly and the value has
+/// `X.p = value;` or `X.prototype.p = value;` as a statement, where `X` is a fresh value of the module (`fresh_values`), the property is named plainly and the value has
 /// no effect: `X` and the value.
-fn conditional_write(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, root: crate::semantic::ScopeId, fresh: &std::collections::HashSet<SymbolId>, purity: &Purity, stmt: NodeId) -> Option<(SymbolId, NodeId)> {
+fn conditional_write(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, root: crate::semantic::ScopeId, fresh: &Fresh, purity: &Purity, stmt: NodeId) -> Option<(SymbolId, NodeId)> {
     use crate::ast::{flags, AssignOp, NodeKind};
     let NodeKind::ExprStmt(e) = ast[stmt].kind else { return None };
     if ast[stmt].has(flags::DIRECTIVE) {
@@ -571,11 +635,47 @@ fn conditional_write(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic
         NodeKind::Str(_) => ast[target].has(flags::COMPUTED),
         _ => false,
     };
-    if !plain || !matches!(ast[object].kind, NodeKind::Ident(_)) {
+    if !plain || matches!(ast[prop].kind, NodeKind::PropName(a) | NodeKind::Str(a) if ast.atom(a) == "__proto__") {
         return None;
     }
-    let symbol = semantic.symbol_of(object)?;
-    (semantic.symbol(symbol).scope == root && fresh.contains(&symbol) && purity.expr_is_pure(value)).then_some((symbol, value))
+    // `X.p`, or `X.prototype.p`.
+    let (name, names) = match ast[object].kind {
+        NodeKind::Member { object: name, prop } if !ast[object].has(flags::COMPUTED) && matches!(ast[prop].kind, NodeKind::PropName(a) if ast.atom(a) == "prototype") => (name, &fresh.prototypes),
+        _ => (object, &fresh.values),
+    };
+    if !matches!(ast[name].kind, NodeKind::Ident(_)) {
+        return None;
+    }
+    let symbol = semantic.symbol_of(name)?;
+    (semantic.symbol(symbol).scope == root && names.contains(&symbol) && value_is_free(ast, semantic, fresh, purity, value)).then_some((symbol, value))
+}
+
+/// Whether making the value of a conditional write has no effect: it is pure, or an array or object of such values and of properties read from
+/// fresh values (`[X.prototype.get]`), which have no getter that could run.
+fn value_is_free(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, fresh: &Fresh, purity: &Purity, value: NodeId) -> bool {
+    use crate::ast::{flags, NodeKind, PropKind};
+    let free = |v: NodeId| value_is_free(ast, semantic, fresh, purity, v);
+    if purity.expr_is_pure(value) {
+        return true;
+    }
+    match ast[value].kind {
+        NodeKind::Array(list) => ast.list(list).iter().all(|&v| free(v)),
+        NodeKind::Object(list) => ast.list(list).iter().all(|&p| match ast[p].kind {
+            NodeKind::Property { value, kind: PropKind::Init, .. } => !ast[p].has(flags::COMPUTED) && free(value),
+            _ => false,
+        }),
+        NodeKind::Member { object, prop } => {
+            if ast[value].has(flags::COMPUTED) || !matches!(ast[prop].kind, NodeKind::PropName(a) if ast.atom(a) != "__proto__") {
+                return false;
+            }
+            let (name, names) = match ast[object].kind {
+                NodeKind::Member { object: name, prop } if !ast[object].has(flags::COMPUTED) && matches!(ast[prop].kind, NodeKind::PropName(a) if ast.atom(a) == "prototype") => (name, &fresh.prototypes),
+                _ => (object, &fresh.values),
+            };
+            matches!(ast[name].kind, NodeKind::Ident(_)) && semantic.symbol_of(name).is_some_and(|s| names.contains(&s))
+        }
+        _ => false,
+    }
 }
 
 /// Every module-level name the subtree at `root_node` refers to, however deeply nested.
