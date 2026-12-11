@@ -17,3 +17,7 @@ overrides:
   "pacote@<21.5.1": ">=21.5.1"
   "sigstore@<4.1.1": ">=4.1.1"
   "postcss@<8.5.23": ">=8.5.23 <9"
+
+# Our own packages skip the release-age wait, so we can move to a release of ours the day it is made. Everything else still waits.
+minimumReleaseAgeExclude:
+  - '@rathkit/*'
