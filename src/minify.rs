@@ -912,7 +912,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if !compact {
             out.push_str(&source[prev_end as usize..tok.start as usize]);
             if let Some(list) = anchors.as_deref_mut() {
-                list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: tok.start, in_len: tok.end - tok.start });
+                let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
+                list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
             }
             out.push_str(&text);
             prev_end = tok.end;
@@ -990,7 +991,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         // Punctuation is found from the word before it; mapping every one of them makes a map
         // about 1.7 times as long as it needs to be.
         if let (Some(list), false) = (anchors.as_deref_mut(), matches!(tok.kind, Kind::Punct(_))) {
-            list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: tok.start, in_len: tok.end - tok.start });
+            let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
+            list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
         }
         out.push_str(&text);
         last_start = tok.start;
@@ -1797,6 +1799,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 {
                     continue;
                 }
+                // `new Error(m)` as `Error(m)`.
+                (NodeKind::New { callee: c1, args: a1 }, NodeKind::Call { callee: c2, args: a2 }) if crate::compress::builtin_callable_without_new(&a.ast, &a.semantic, *c1) && a.ast.list(*a1).len() == b.ast.list(*a2).len() => {
+                    stack.push((Side::node(*c1), Side::node(*c2)));
+                    stack.extend(a.ast.list(*a1).iter().zip(b.ast.list(*a2)).map(|(&x, &y)| (Side::node(x), Side::node(y))));
+                    continue;
+                }
                 (NodeKind::While { test, body }, NodeKind::For { init: None, test: None, update: None, body: bb }) if matches!(a.ast[*test].kind, NodeKind::Bool(true)) => {
                     stack.push((Side::node(*body), Side::node(*bb)));
                     continue;
@@ -2130,7 +2138,7 @@ mod tests {
     fn a_body_of_expression_statements_is_one_sequence() {
         assert_eq!(syntax("function f(a, b) { if (a) { b(); a(); } }"), "function f(a,b){if(a)b(),a()}");
         assert_eq!(syntax("function f(a, b) { if (a) { b(); return a(); } return 1 }"), "function f(a,b){return a?(b(),a()):1}");
-        assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),new Error(\"x\")}");
+        assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),Error(\"x\")}");
         assert_eq!(syntax("function f(a, b) { for (let i = 0; i < 3; i++) { a(i); b(i) } d(); }"), "function f(a,b){for(let i=0;i<3;i++)a(i),b(i);d()}");
         // Not when a statement is not an expression, or a line break stands for a `;` that has no token to become a comma.
         assert_eq!(syntax("function f(a, b) { if (a) { b(); var c = 1; } return c; }"), "function f(a,b){if(a){b();var c=1}return c}");
@@ -2482,6 +2490,13 @@ mod tests {
     }
 
     #[test]
+    fn built_ins_that_make_the_same_object_without_new_are_called() {
+        assert_eq!(syntax("throw new TypeError('x'); new Array(3); new Object(); new Function('a', 'return a')"), "throw TypeError(\"x\");Array(3);Object();Function(\"a\",\"return a\")");
+        // Without arguments in parentheses `new` is what calls it; other classes, shadowed names and parenthesized callees keep it.
+        assert_eq!(syntax("new Error; new Foo(1); new (Error)('x'); function f(Error) { return new Error(1) }"), "new Error;new Foo(1);new Error(\"x\");function f(Error){return new Error(1)}");
+    }
+
+    #[test]
     fn constants_nobody_assigns_are_written_let() {
         assert_eq!(syntax("const a = 1; const b = 2; for (const k of z) k(); const { p, q = 5 } = r"), "let a=1,b=2;for(let k of z)k();let{p,q=5}=r");
         // An assignment to a constant is an error that `let` would hide.
@@ -2695,5 +2710,17 @@ mod tests {
             syntax("function f(e) { if (!e) return 0; for (;;) g(e); if (e === 1) { return 2; } return e; }"),
             "function f(e){if(!e)return 0;for(;;)g(e);return e===1?2:e}"
         );
+    }
+
+    #[test]
+    fn the_name_that_stands_where_new_was_is_anchored_at_new() {
+        // A stack trace gives the position of `new`, which a source map has to find again.
+        let options = Options { whitespace: true, syntax: true, ..Options::default() };
+        let source = "function f(m) { throw new Error(m) }";
+        let (out, anchors) = minify_with_anchors(source, &options).unwrap();
+        assert_eq!(out, "function f(m){throw Error(m)}");
+        let at = out.find("Error").unwrap() as u32;
+        let anchor = anchors.iter().find(|a| a.out == at).expect("an anchor for the name");
+        assert_eq!(anchor.inp, source.find("new").unwrap() as u32);
     }
 }
