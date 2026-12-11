@@ -30,6 +30,7 @@ pub mod analyze;
 pub mod metafile;
 pub mod frozen;
 pub mod paramconst;
+pub mod topconst;
 pub mod module;
 pub mod par;
 pub mod parser;

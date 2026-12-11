@@ -382,6 +382,10 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
     let mut b = Bundler::new(graph, linked, shaken);
     if options.minify.any() {
         b.param_consts = std::sync::Arc::new(crate::paramconst::analyze(graph, linked, shaken));
+        // A constant written as its value leaves its declaration with nothing to read it: one chunk holds all of it.
+        if options.minify.syntax && graph.entries.len() == 1 && !options.splitting && !options.preserve_modules && !options.hmr && options.federation.is_none() && std::env::var_os("RATHKIT_TOPCONST").is_none_or(|v| v != "off") {
+            b.top_consts = std::sync::Arc::new(crate::topconst::analyze(graph, linked, shaken));
+        }
     }
     b.run(options)
 }
@@ -475,6 +479,8 @@ struct Bundler<'a> {
     shaken: &'a Shaken,
     /// Parameters that have one value at every call (`paramconst`), written in place of their reads when the output is minified.
     param_consts: std::sync::Arc<crate::paramconst::ParamConsts>,
+    /// Top-level constants written as their values where they are read (`topconst`).
+    top_consts: std::sync::Arc<crate::topconst::TopConsts>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
     key_refs: HashMap<Key, Vec<Option<ModuleId>>>,
@@ -656,6 +662,7 @@ impl<'a> Bundler<'a> {
             linked,
             shaken,
             param_consts: Default::default(),
+            top_consts: Default::default(),
             keys: Vec::new(),
             key_refs: HashMap::new(),
             code: HashMap::new(),
@@ -2722,6 +2729,7 @@ impl<'a> Bundler<'a> {
         fork.out_extensions = self.out_extensions.clone();
         fork.target = self.target;
         fork.param_consts = self.param_consts.clone();
+        fork.top_consts = self.top_consts.clone();
         fork.legacy = self.legacy;
         fork.cjs_exports = self.cjs_exports;
         fork.preserve = self.preserve;
@@ -2852,6 +2860,9 @@ impl<'a> Bundler<'a> {
         }));
         // And the calls of this module that are written without their last arguments.
         params.extend(self.param_consts.trailing.iter().filter(|((m, _), _)| *m == module.id).map(|((_, n), count)| (n.index() + (1 << 41), count.to_string())));
+        // And the constants it reads that are written as their values.
+        params.extend(self.top_consts.dropped.iter().filter(|(m, _)| *m == module.id).map(|(_, d)| (d.index() + (1 << 43), String::new())));
+        params.extend(self.top_consts.values.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), text)| (s.index() + (1 << 42), text.clone())));
         params.sort_unstable();
         params.hash(&mut h);
         self.graph.hash_reach(module.id, &mut h, |target, h| self.shaken.modules[target.index()].included.hash(h));
@@ -2996,6 +3007,21 @@ impl<'a> Scanner<'_, 'a> {
         // One entry per statement that stays; for a declaration of several declarators, the ones that stay (a part each).
         let mut live: Vec<(NodeId, Vec<SymbolId>, Option<Vec<NodeId>>)> = Vec::new();
         for (p, _) in shake.parts.iter().zip(&shake.live).filter(|(_, l)| **l) {
+            // A constant written as its value where it is read is not written itself.
+            if !self.bundler.top_consts.dropped.is_empty() {
+                let only = match (p.declarator, ast[p.stmt].kind) {
+                    (Some(d), _) => Some(d),
+                    (None, NodeKind::VarDecl { decls, .. }) => Some(ast.list(decls)[0]).filter(|_| ast.list(decls).len() == 1),
+                    (None, NodeKind::ExportNamed(export)) => ast.export(export).decl.and_then(|d| match ast[d].kind {
+                        NodeKind::VarDecl { decls, .. } if ast.list(decls).len() == 1 => Some(ast.list(decls)[0]),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                if only.is_some_and(|d| self.bundler.top_consts.dropped.contains(&(id, d))) {
+                    continue;
+                }
+            }
             match (p.declarator, live.last_mut()) {
                 (Some(d), Some((stmt, declares, Some(kept)))) if *stmt == p.stmt => {
                     declares.extend(p.declares.iter().copied());
@@ -3465,6 +3491,15 @@ impl<'a> Scanner<'_, 'a> {
                     self.push_ident_edit(node, vec![Piece::Text(text.to_string())]);
                     return;
                 }
+            }
+        }
+        // A top-level constant read: its value is written there (see `topconst`).
+        if !self.bundler.top_consts.is_empty() && matches!(ast[node].kind, NodeKind::Ident(_)) && !self.written.contains(&node) && !ast[node].has(crate::ast::flags::ASSIGNED) {
+            if let Some(text) = self.semantic.symbol_of(node).and_then(|s| self.bundler.top_consts.values.get(&(self.module.id, s))) {
+                // `5.x` is not a member of 5.
+                let member = text.starts_with(|c: char| c.is_ascii_digit() || c == '.') && self.module.source[ast[node].span.end as usize..].trim_start().starts_with('.');
+                self.push_ident_edit(node, vec![Piece::Text(if member { format!("({text})") } else { text.clone() })]);
+                return;
             }
         }
         if let NodeKind::Chain(inner) = ast[node].kind {
