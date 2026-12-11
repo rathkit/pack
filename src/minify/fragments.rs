@@ -600,7 +600,20 @@ struct TopLevel<'a> {
     avoid: Avoid<'a>,
 }
 
-/// Chooses the names of the bundle's top level, most used first, as one pass over one scope would.
+/// `list` holds declarations, most used first, and `names` the names they are given, shortest first. Among those that get names of one
+/// length, the order is put back to declaration order (the index): every name keeps its length, so the text is no longer, and what stands
+/// near in the source gets names that stand near in the alphabet, which compresses better.
+fn in_declaration_order_by_length(list: &mut [usize], names: &[String]) {
+    let mut start = 0;
+    while start < list.len() {
+        let length = names[start].len();
+        let end = start + names[start..].iter().take_while(|n| n.len() == length).count();
+        list[start..end].sort_unstable();
+        start = end;
+    }
+}
+
+/// Chooses the names of the bundle's top level: the most used get the shortest, and names of one length follow declaration order.
 /// The names of a function body (a group of pieces) and of the bundle are chosen together, so that none is given twice.
 fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: &'a Layout, source: &'a str) -> Result<TopLevel<'a>, String> {
     struct Group<'a> {
@@ -724,17 +737,20 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             }
         }
         let mut next = 0usize;
-        let mut chosen: HashSet<String> = HashSet::default();
-        for i in list {
-            let name = loop {
+        // The names there are, shortest first; the most used declarations take the shortest.
+        let chosen: Vec<String> = list
+            .iter()
+            .map(|_| loop {
                 let candidate = name_at(next);
                 next += 1;
-                if is_reserved(&candidate) || kept.contains(candidate.as_str()) || globals.contains(candidate.as_str()) || taken.contains(candidate.as_str()) || chosen.contains(&candidate) || avoid.contains(&candidate) {
+                if is_reserved(&candidate) || kept.contains(candidate.as_str()) || globals.contains(candidate.as_str()) || taken.contains(candidate.as_str()) || avoid.contains(&candidate) {
                     continue;
                 }
                 break candidate;
-            };
-            chosen.insert(name.clone());
+            })
+            .collect();
+        in_declaration_order_by_length(&mut list, &chosen);
+        for (i, name) in list.into_iter().zip(chosen) {
             names[scope].insert(groups[i].name, name);
         }
     }
@@ -1244,5 +1260,15 @@ export { counter as total, bump };
         assert!(!plain_text("x = `a ${b}`"));
         assert!(!plain_text("x = /ab+c/.test(y)"));
         assert!(!plain_text("x = a / b"));
+    }
+
+    #[test]
+    fn names_of_one_length_go_in_declaration_order() {
+        // Most used first: declarations 5, 3 and 1 get the one-letter names, 4, 0 and 2 the two-letter ones.
+        let mut list = vec![5, 3, 1, 4, 0, 2];
+        let names: Vec<String> = ["e", "t", "n", "ee", "te", "ne"].map(String::from).to_vec();
+        in_declaration_order_by_length(&mut list, &names);
+        // Each keeps a name of the length it had, and within a length the earlier declaration takes the earlier name.
+        assert_eq!(list, [1, 3, 5, 0, 2, 4]);
     }
 }
