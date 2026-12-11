@@ -70,6 +70,42 @@ const CASES: &[Case] = &[
         kept: &["KEPT_items", "KEPT_extra"],
     },
     Case {
+        name: "prototype properties of a class and a function that nothing reads, and a subclass of a plain class",
+        files: &[("main.mjs", "class Track { run() { return 'GONE_run'; } }\nTrack.prototype.kind = 'GONE_kind';\nclass Bool extends Track {}\nBool.prototype.kind = 'GONE_bool';\nBool.tag = 'GONE_tag';\nfunction Old() {}\nOld.prototype.kind = 'GONE_old';\nconsole.log('ran');\n")],
+        gone: &["GONE_run", "GONE_kind", "GONE_bool", "GONE_tag", "GONE_old"],
+        kept: &["ran"],
+    },
+    Case {
+        name: "a prototype property of a class whose subclass is read stays",
+        files: &[("main.mjs", "class Track {}\nTrack.prototype.kind = 'KEPT_kind';\nclass Bool extends Track {}\nBool.prototype.other = 'KEPT_other';\nconsole.log(new Bool().kind, new Bool().other);\n")],
+        gone: &[],
+        kept: &["KEPT_kind", "KEPT_other"],
+    },
+    Case {
+        name: "a prototype that is another object's, or has another chain, keeps the writes",
+        files: &[("main.mjs", "function A() {}\nfunction B() {}\nB.prototype = A.prototype;\nB.prototype.p = 'KEPT_shared';\nfunction C() {}\nC.prototype.__proto__ = A.prototype;\nfunction D() {}\nconst proto = D.prototype;\nproto.q = 'KEPT_alias';\nconsole.log(new A().p, new D().q);\n")],
+        gone: &[],
+        kept: &["KEPT_shared", "KEPT_alias"],
+    },
+    Case {
+        name: "a write that could run a setter inherited from the superclass stays",
+        files: &[("main.mjs", "const log = [];\nclass Base { set p(v) { log.push('KEPT_set'); } static set s(v) { log.push('KEPT_static'); } }\nclass Sub extends Base {}\nSub.prototype.p = 1;\nSub.s = 2;\nconsole.log(log.join());\n")],
+        gone: &[],
+        kept: &["KEPT_set", "KEPT_static"],
+    },
+    Case {
+        name: "a value that only reads properties of such a class goes with the write",
+        files: &[("main.mjs", "class Bind { get() { return 'GONE_get'; } }\nBind.prototype.getters = [Bind.prototype.get, Bind.prototype.get];\nBind.prototype.table = { first: Bind.prototype.get, name: 'GONE_name' };\nconsole.log('ran');\n")],
+        gone: &["GONE_get", "GONE_name"],
+        kept: &["ran"],
+    },
+    Case {
+        name: "a value that reads through a getter, or from an object this module did not make, stays",
+        files: &[("main.mjs", "const log = [];\nclass A { static get g() { log.push('KEPT_get'); return 1; } }\nclass B {}\nB.prototype.x = [A.g];\nclass C {}\nC.prototype.x = [globalThis.process.argv];\nconsole.log(log.join());\n")],
+        gone: &[],
+        kept: &["KEPT_get", "argv"],
+    },
+    Case {
         name: "a write inside an if, a loop and a switch case",
         files: &[("main.mjs", "const o = { n: 'GONE_o' };\nfunction f(x) { if (x) o.a = 'GONE_a'; else o.b = 'GONE_b'; for (let i = 0; i < 2; i++) o.c = i; switch (x) { case 1: o.d = 'GONE_d'; break; default: o.e = 'GONE_e'; } return x; }\nconsole.log(f(1), f(0));\n")],
         gone: &["GONE_o", "GONE_a", "GONE_b", "GONE_d", "GONE_e"],
