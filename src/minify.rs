@@ -912,7 +912,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if !compact {
             out.push_str(&source[prev_end as usize..tok.start as usize]);
             if let Some(list) = anchors.as_deref_mut() {
-                list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: tok.start, in_len: tok.end - tok.start });
+                let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
+                list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
             }
             out.push_str(&text);
             prev_end = tok.end;
@@ -990,7 +991,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         // Punctuation is found from the word before it; mapping every one of them makes a map
         // about 1.7 times as long as it needs to be.
         if let (Some(list), false) = (anchors.as_deref_mut(), matches!(tok.kind, Kind::Punct(_))) {
-            list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: tok.start, in_len: tok.end - tok.start });
+            let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
+            list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
         }
         out.push_str(&text);
         last_start = tok.start;
@@ -2708,5 +2710,17 @@ mod tests {
             syntax("function f(e) { if (!e) return 0; for (;;) g(e); if (e === 1) { return 2; } return e; }"),
             "function f(e){if(!e)return 0;for(;;)g(e);return e===1?2:e}"
         );
+    }
+
+    #[test]
+    fn the_name_that_stands_where_new_was_is_anchored_at_new() {
+        // A stack trace gives the position of `new`, which a source map has to find again.
+        let options = Options { whitespace: true, syntax: true, ..Options::default() };
+        let source = "function f(m) { throw new Error(m) }";
+        let (out, anchors) = minify_with_anchors(source, &options).unwrap();
+        assert_eq!(out, "function f(m){throw Error(m)}");
+        let at = out.find("Error").unwrap() as u32;
+        let anchor = anchors.iter().find(|a| a.out == at).expect("an anchor for the name");
+        assert_eq!(anchor.inp, source.find("new").unwrap() as u32);
     }
 }

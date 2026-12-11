@@ -57,6 +57,9 @@ pub(crate) struct Plan {
     pub moves: Moves,
     /// The `return;` statements that end a function body and are not written.
     pub dropped: Vec<NodeId>,
+    /// A token that stands where another one was, for a source map: `Error` of `Error(m)` is where `new` of `new Error(m)` was (that is the
+    /// position a stack trace gives).
+    pub anchor_at: crate::fxhash::FastMap<usize, usize>,
 }
 
 #[derive(Default)]
@@ -727,7 +730,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default() };
+    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
     let mut unused = unused_from(shared.items, ast, sem, &Default::default());
@@ -799,7 +802,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves, dropped: ctx.dropped }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at }, late)
 }
 
 struct Ctx<'a> {
@@ -844,6 +847,7 @@ struct Ctx<'a> {
     removed: crate::fxhash::FastSet<NodeId>,
     /// The `return;` statements that end a function body and are not written (see `drop_trailing_return`).
     dropped: Vec<NodeId>,
+    anchor_at: crate::fxhash::FastMap<usize, usize>,
     /// The first tokens of the values `move_values` takes to where a name is read.
     moved: crate::fxhash::FastSet<usize>,
     texts: Vec<String>,
@@ -1531,6 +1535,8 @@ impl Ctx<'_> {
             return false;
         }
         self.set(keyword, Action::Skip);
+        let callee_tok = self.first_tok(self.ast[callee].span.start);
+        self.anchor_at.insert(callee_tok, keyword);
         true
     }
 
