@@ -1877,7 +1877,15 @@ impl Ctx<'_> {
             return false;
         }
         let mut j = i + 1;
+        // What ends the run can be an `if` that was joined with the return after it (`if (c) return x; return y;`): it is one expression then.
+        let mut ends_joined = false;
         while j < list.len() && matches!(ast[list[j]].kind, NodeKind::ExprStmt(_) | NodeKind::If { .. }) {
+            if let NodeKind::If { alt: None, .. } = ast[list[j]].kind {
+                if j > i + 1 && joined.contains(&list[j]) && list.get(j + 1).is_some_and(|&r| matches!(ast[r].kind, NodeKind::Return(Some(_))) && self.consumed.contains(&r)) {
+                    ends_joined = true;
+                    break;
+                }
+            }
             if matches!(ast[list[j]].kind, NodeKind::If { .. }) {
                 self.visit_if(list[j]);
             }
@@ -1889,9 +1897,11 @@ impl Ctx<'_> {
         if j == i + 1 || j >= list.len() {
             return false;
         }
-        let NodeKind::Return(Some(b)) = ast[list[j]].kind else { return false };
+        // The last statement of the run: a return, or the return after a joined `if`.
+        let last = if ends_joined { list[j + 1] } else { list[j] };
+        let NodeKind::Return(Some(b)) = ast[last].kind else { return false };
         let Some((cons_return, a)) = self.sole_return(cons) else { return false };
-        if self.precedence(a) < 2 || self.is_nothing(a) || self.is_nothing(b) {
+        if self.precedence(a) < 2 || self.is_nothing(a) || (!ends_joined && self.is_nothing(b)) {
             return false;
         }
         let mut commas = Vec::with_capacity(j - i - 1);
@@ -1906,12 +1916,14 @@ impl Ctx<'_> {
         let close = self.first_tok(ast[cons].span.start).wrapping_sub(1);
         let Some(cons_semi) = self.sole_statement_semi(cons) else { return false };
         let second_return = self.first_tok(ast[list[j]].span.start);
-        let Some(last_semi) = self.semi_of(list[j]) else { return false };
+        let Some(last_semi) = self.semi_of(last) else { return false };
         if !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || self.starts_statement_badly(test) {
             return false;
         }
         let first_return = self.first_tok(ast[cons_return].span.start);
-        if !self.kw(first_return, Kw::Return) || !self.kw(second_return, Kw::Return) || self.actions[last_semi] != Action::Keep || !self.is(last_semi + 1, Punct::RBrace) || self.actions[last_semi + 1] != Action::Keep {
+        // A joined `if` has `return` as the text of its `if`; either way that token is what goes.
+        let second_ok = if ends_joined { self.kw(second_return, Kw::If) } else { self.kw(second_return, Kw::Return) };
+        if !self.kw(first_return, Kw::Return) || !second_ok || self.actions[last_semi] != Action::Keep || !self.is(last_semi + 1, Punct::RBrace) || self.actions[last_semi + 1] != Action::Keep {
             return false;
         }
         self.force_text(if_tok, "return");
@@ -1928,7 +1940,7 @@ impl Ctx<'_> {
         }
         self.force(second_return, Action::Skip);
         self.force_text(last_semi, ")");
-        self.consumed.extend(list[i + 1..=j].iter().copied());
+        self.consumed.extend(list[i + 1..=if ends_joined { j + 1 } else { j }].iter().copied());
         joined.push(s);
         self.joined_ifs.insert(s);
         self.joined_ifs.insert(s);
