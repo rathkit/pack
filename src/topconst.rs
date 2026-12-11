@@ -1,0 +1,512 @@
+//! Constants of the top level of a module, written as the value they have where they are read.
+//!
+//! `var nullTag = '[object Null]'` in one module and `tag === nullTag` in a function of the same module, or in another module that
+//! imports it: the output keeps the name, its declaration and the read, where the value read in place is shorter. The minifier does this for
+//! the constants of one text that it can see all the reads of; a bundle is minified in pieces that see only their own reads, so the
+//! bundle-wide table is made here, from the modules, before they are written. Nothing is cut here: the bundler writes the value in place
+//! of a read, and the declaration goes when nothing reads the name any more (the minifier leaves out a name that one piece declares and
+//! no other reads).
+//!
+//! A constant is a top-level `var`, `let` or `const` of an ES module that is written once, by a declaration whose value is a number, a
+//! string, `true`, `false` or `null`, and that does not leave the bundle. The text of the value is written for each read, when that is
+//! not longer than the name and the declaration (see `worth`).
+//!
+//! What makes a read unsafe is that it may run before the declaration does. `var` and function declarations are hoisted: a function
+//! that is called before `var limit = 42` has run reads `undefined`, and the output must do the same. So a read in a function declaration is
+//! written as the value only when nothing before the declaration can reach the function (`Reach`): nothing that runs before it refers to
+//! the function, or to anything whose code does, and the module is not in a cycle of imports (a module of the cycle may run first). A read
+//! anywhere else must be after the declaration in the text.
+
+use crate::ast::{Ast, NodeId, NodeKind, flags};
+use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
+use crate::link::{Binding, Linked};
+use crate::module::RequestKind;
+use crate::semantic::{ScopeId, Semantic, SymbolId, SymbolKind, scope_flags, symbol_flags};
+use std::collections::{HashMap, HashSet};
+
+/// The text to write for a read, by module and the symbol that is read (the constant itself, or what an import of it binds).
+#[derive(Debug, Default)]
+pub struct TopConsts {
+    pub values: HashMap<(ModuleId, SymbolId), String>,
+    /// The declarators (by module) of constants that every read is written as the value of: they are not written.
+    pub dropped: HashSet<(ModuleId, NodeId)>,
+}
+
+impl TopConsts {
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+/// A constant of one module.
+struct Candidate {
+    symbol: SymbolId,
+    /// The value as the module writes it.
+    text: String,
+    /// The reads in the module itself.
+    reads: u32,
+    /// Its declarator.
+    declarator: NodeId,
+}
+
+/// One declarator, function, class or other statement of the top level, in text order.
+#[derive(Default)]
+struct Unit {
+    /// The top-level names the unit declares (and, for `X.prototype.m = function () {}`, the name `X` the function belongs to).
+    declares: Vec<SymbolId>,
+    /// The top-level names its code refers to that run when the unit does.
+    active: Vec<SymbolId>,
+    /// The top-level names referred to by code that only runs when called: function bodies and methods.
+    dormant: Vec<SymbolId>,
+    /// A function declaration: it is hoisted, so it can run before the text before it has.
+    function: bool,
+    /// The name of that function.
+    name: Option<SymbolId>,
+    /// An `await` runs with the unit: other code runs while it waits.
+    awaits: bool,
+    /// The constant this unit declares, an index into the module's candidates.
+    candidate: Option<usize>,
+}
+
+struct Scan<'a> {
+    ast: &'a Ast,
+    sem: &'a Semantic,
+    root: ScopeId,
+    unit: Unit,
+    /// Reads of candidates: the candidate, the identifier, and the unit it is in (filled in by the caller).
+    hits: Vec<(usize, NodeId)>,
+    by_symbol: &'a HashMap<SymbolId, usize>,
+}
+
+impl Scan<'_> {
+    /// `dormant`: the code only runs when called. `storage`: a function (or class) here is a value that is stored, not one that is called
+    /// where it stands (`var f = function () {}` and `{ m() {} }` against `run(function () {})`).
+    fn visit(&mut self, n: NodeId, dormant: bool, storage: bool) {
+        let (ast, sem) = (self.ast, self.sem);
+        match ast[n].kind {
+            NodeKind::Ident(_) => {
+                if let Some(sym) = sem.symbol_of(n) {
+                    if sem.symbol(sym).scope == self.root {
+                        if dormant {
+                            self.unit.dormant.push(sym);
+                        } else {
+                            self.unit.active.push(sym);
+                        }
+                        if let Some(&c) = self.by_symbol.get(&sym) {
+                            self.hits.push((c, n));
+                        }
+                    }
+                }
+            }
+            NodeKind::Function { params, body, .. } => {
+                let inside = dormant || storage;
+                for &p in ast.list(params) {
+                    self.visit(p, inside, false);
+                }
+                self.visit(body, inside, false);
+            }
+            NodeKind::Class { superclass, members, .. } => {
+                if let Some(s) = superclass {
+                    self.visit(s, dormant, false);
+                }
+                let stored = dormant || storage;
+                for &m in ast.list(members) {
+                    match ast[m].kind {
+                        NodeKind::ClassMethod { key, value, .. } => {
+                            if ast[m].has(flags::COMPUTED) {
+                                self.visit(key, dormant, false);
+                            }
+                            self.visit(value, dormant, stored);
+                        }
+                        NodeKind::ClassField { key, value } => {
+                            if ast[m].has(flags::COMPUTED) {
+                                self.visit(key, dormant, false);
+                            }
+                            if let Some(v) = value {
+                                // An instance field runs when an instance is made; a static one when the class is.
+                                self.visit(v, dormant || (stored && !ast[m].has(flags::STATIC)), false);
+                            }
+                        }
+                        _ => self.visit(m, dormant, false),
+                    }
+                }
+            }
+            NodeKind::Object(list) | NodeKind::Array(list) => {
+                for &e in ast.list(list) {
+                    match ast[e].kind {
+                        NodeKind::Property { key, value, .. } => {
+                            if ast[e].has(flags::COMPUTED) {
+                                self.visit(key, dormant, false);
+                            }
+                            self.visit(value, dormant, storage);
+                        }
+                        _ => self.visit(e, dormant, storage),
+                    }
+                }
+            }
+            NodeKind::Await(inner) => {
+                if !dormant {
+                    self.unit.awaits = true;
+                }
+                self.visit(inner, dormant, false);
+            }
+            _ => ast.for_each_child(n, |c| self.visit(c, dormant, false)),
+        }
+    }
+}
+
+/// The symbols a binding pattern declares.
+fn binding_symbols(ast: &Ast, sem: &Semantic, n: NodeId, out: &mut Vec<SymbolId>) {
+    if matches!(ast[n].kind, NodeKind::BindingIdent(_)) {
+        if let Some(s) = sem.symbol_of(n) {
+            out.push(s);
+        }
+        return;
+    }
+    ast.for_each_child(n, |c| binding_symbols(ast, sem, c, out));
+}
+
+/// The root of `a.b.c`: the name `a` when it is a name of the top level.
+fn root_name(ast: &Ast, sem: &Semantic, root: ScopeId, mut n: NodeId) -> Option<SymbolId> {
+    loop {
+        match ast[n].kind {
+            NodeKind::Member { object, .. } => n = object,
+            NodeKind::Ident(_) => return sem.symbol_of(n).filter(|&s| sem.symbol(s).scope == root),
+            _ => return None,
+        }
+    }
+}
+
+/// The value of a literal that is one token, as the module writes it.
+fn literal(ast: &Ast, source: &str, n: NodeId) -> Option<String> {
+    if ast[n].has(flags::PARENTHESIZED) || !matches!(ast[n].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null) {
+        return None;
+    }
+    let (start, end) = (ast[n].span.start as usize, ast[n].span.end as usize);
+    let text = source.get(start..end)?;
+    // A string is written between quotes, and the scan of the text for a line break is not worth one that does.
+    (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
+}
+
+/// What a module's constants are, and which of them every read of is safe to write as the value.
+fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleShake, leaves: &HashSet<(ModuleId, SymbolId)>, blocked: &HashSet<(ModuleId, SymbolId)>, cyclic: bool) -> Vec<Candidate> {
+    let Some(parsed) = module.parsed.as_ref() else { return Vec::new() };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    let root = sem.root_scope();
+    if sem.scope(root).flags & scope_flags::HAS_EVAL != 0 {
+        return Vec::new();
+    }
+    let NodeKind::Program(body) = ast[ast.root].kind else { return Vec::new() };
+    let dead = crate::paramconst::dead_statements(shake);
+    // The constants.
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut by_symbol: HashMap<SymbolId, usize> = HashMap::new();
+    for &stmt in ast.list(body) {
+        if dead.contains(&stmt) {
+            continue;
+        }
+        let decl = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            _ => stmt,
+        };
+        let NodeKind::VarDecl { decls, .. } = ast[decl].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) {
+                continue;
+            }
+            let Some(sym) = sem.symbol_of(target) else { continue };
+            let symbol = sem.symbol(sym);
+            if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes != 1 || symbol.reads == 0 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
+                continue;
+            }
+            let Some(text) = literal(ast, &module.source, init) else { continue };
+            by_symbol.insert(sym, candidates.len());
+            candidates.push(Candidate { symbol: sym, text, reads: symbol.reads, declarator: d });
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+    // The units of the top level, in text order, with what each refers to.
+    let mut units: Vec<Unit> = Vec::new();
+    let mut hits: Vec<(usize, NodeId, usize)> = Vec::new();
+    for &stmt in ast.list(body) {
+        if dead.contains(&stmt) {
+            continue;
+        }
+        let stmt = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            NodeKind::ExportDefault(inner) => inner,
+            _ => stmt,
+        };
+        let mut scan = |unit: Unit, at: usize, f: &dyn Fn(&mut Scan)| -> Unit {
+            let mut s = Scan { ast, sem, root, unit, hits: Vec::new(), by_symbol: &by_symbol };
+            f(&mut s);
+            hits.extend(s.hits.iter().map(|&(c, n)| (c, n, at)));
+            s.unit
+        };
+        match ast[stmt].kind {
+            NodeKind::VarDecl { decls, .. } => {
+                for &d in ast.list(decls) {
+                    let mut unit = Unit::default();
+                    if let NodeKind::VarDeclarator { target, init } = ast[d].kind {
+                        binding_symbols(ast, sem, target, &mut unit.declares);
+                        if let Some(sym) = sem.symbol_of(target) {
+                            unit.candidate = by_symbol.get(&sym).copied().filter(|&c| matches!(ast[target].kind, NodeKind::BindingIdent(_)) && candidates[c].symbol == sym);
+                        }
+                        let unit = scan(unit, units.len(), &|s| {
+                            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) {
+                                s.visit(target, false, false);
+                            }
+                            if let Some(i) = init {
+                                s.visit(i, false, true);
+                            }
+                        });
+                        units.push(unit);
+                    }
+                }
+            }
+            NodeKind::Function { name, .. } if ast[stmt].has(flags::DECL) => {
+                let mut unit = Unit { function: true, ..Unit::default() };
+                unit.name = name.and_then(|n| sem.symbol_of(n));
+                unit.declares.extend(unit.name);
+                let unit = scan(unit, units.len(), &|s| s.visit(stmt, true, false));
+                units.push(unit);
+            }
+            NodeKind::Class { name, .. } if ast[stmt].has(flags::DECL) => {
+                let mut unit = Unit::default();
+                unit.declares.extend(name.and_then(|n| sem.symbol_of(n)));
+                let unit = scan(unit, units.len(), &|s| s.visit(stmt, false, true));
+                units.push(unit);
+            }
+            NodeKind::ExprStmt(e) => {
+                let mut unit = Unit::default();
+                // `X.prototype.m = function () {}`: the function is a part of `X`, run when something of `X` is used.
+                let stored = match ast[e].kind {
+                    NodeKind::Assign { op: crate::ast::AssignOp::Assign, target, value } if matches!(ast[value].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) => root_name(ast, sem, root, target).map(|r| (r, target, value)),
+                    _ => None,
+                };
+                let unit = match stored {
+                    Some((owner, target, value)) => {
+                        unit.declares.push(owner);
+                        scan(unit, units.len(), &|s| {
+                            s.visit(target, false, false);
+                            s.visit(value, false, true);
+                        })
+                    }
+                    None => scan(unit, units.len(), &|s| s.visit(stmt, false, false)),
+                };
+                units.push(unit);
+            }
+            _ => {
+                let unit = scan(Unit::default(), units.len(), &|s| s.visit(stmt, false, false));
+                units.push(unit);
+            }
+        }
+    }
+    // What a name that is reached brings with it: what the code that runs when it is used refers to.
+    let mut dormant_of: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+    for unit in &units {
+        for &d in &unit.declares {
+            dormant_of.entry(d).or_default().extend(unit.dormant.iter().copied());
+        }
+    }
+    let mut reads: Vec<Vec<(NodeId, usize)>> = vec![Vec::new(); candidates.len()];
+    for &(c, n, at) in &hits {
+        reads[c].push((n, at));
+    }
+    let mut reach: HashSet<SymbolId> = HashSet::new();
+    let mut reach_all = false;
+    let mut ok = vec![false; candidates.len()];
+    // Where each declaration ends: a read in text before that is a read before the value is there.
+    let mut declarator_end: Vec<u32> = vec![0; candidates.len()];
+    for &stmt in ast.list(body) {
+        let decl = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            _ => stmt,
+        };
+        if let NodeKind::VarDecl { decls, .. } = ast[decl].kind {
+            for &d in ast.list(decls) {
+                if let NodeKind::VarDeclarator { target, .. } = ast[d].kind {
+                    if let Some(&c) = sem.symbol_of(target).and_then(|s| by_symbol.get(&s)) {
+                        declarator_end[c] = ast[d].span.end;
+                    }
+                }
+            }
+        }
+    }
+    // The units in order: before each declaration, what has run so far is known.
+    for unit in &units {
+        if let Some(c) = unit.candidate {
+            ok[c] = reads[c].iter().all(|&(n, at)| {
+                let holder = &units[at];
+                if holder.function {
+                    !cyclic && !reach_all && !holder.name.is_some_and(|f| reach.contains(&f))
+                } else {
+                    ast[n].span.start >= declarator_end[c]
+                }
+            });
+        }
+        if unit.awaits {
+            reach_all = true;
+        }
+        let mut stack: Vec<SymbolId> = unit.active.clone();
+        while let Some(s) = stack.pop() {
+            if reach.insert(s) {
+                if let Some(more) = dormant_of.get(&s) {
+                    stack.extend(more.iter().copied());
+                }
+            }
+        }
+    }
+    candidates.into_iter().zip(ok).filter(|(_, ok)| *ok).map(|(c, _)| c).collect()
+}
+
+/// The strongly connected components of the static imports: the component of each module, and the number of modules in each. A module
+/// in a component of more than one (or one that imports itself) is in a cycle.
+fn components(graph: &Graph) -> (Vec<usize>, Vec<usize>) {
+    let n = graph.modules.len();
+    let edges: Vec<Vec<usize>> = graph
+        .modules
+        .iter()
+        .map(|m| m.record.requests.iter().zip(&m.edges).filter(|(r, _)| r.kind == RequestKind::Static).filter_map(|(_, e)| if let Edge::Module(t) = e { Some(t.index()) } else { None }).collect())
+        .collect();
+    let (mut index, mut low) = (vec![usize::MAX; n], vec![0usize; n]);
+    let (mut on, mut stack, mut comp) = (vec![false; n], Vec::new(), vec![usize::MAX; n]);
+    let (mut counter, mut count) = (0usize, 0usize);
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(start, 0)];
+        while let Some(&mut (v, ref mut next)) = work.last_mut() {
+            if *next == 0 {
+                index[v] = counter;
+                low[v] = counter;
+                counter += 1;
+                stack.push(v);
+                on[v] = true;
+            }
+            if let Some(&w) = edges[v].get(*next) {
+                *next += 1;
+                if index[w] == usize::MAX {
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if low[v] == index[v] {
+                while let Some(w) = stack.pop() {
+                    on[w] = false;
+                    comp[w] = count;
+                    if w == v {
+                        break;
+                    }
+                }
+                count += 1;
+            }
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+        }
+    }
+    let mut size = vec![0usize; count];
+    for &c in &comp {
+        size[c] += 1;
+    }
+    let self_import: Vec<bool> = (0..n).map(|v| edges[v].contains(&v)).collect();
+    let size_of: Vec<usize> = (0..n).map(|v| if self_import[v] { size[comp[v]].max(2) } else { size[comp[v]] }).collect();
+    (comp, size_of)
+}
+
+/// Whether a constant of `length` characters read `reads` times is written where it is read. One read always is (the declaration goes). For
+/// more, the value written each time costs `length - 2` more than the name, against the declaration's `length + 3`; the allowance is wider
+/// than that (`length + 12`) because the repeats of a short value compress and the gzip size is smaller with it (measured on the workloads of
+/// the benchmark: it is never larger raw).
+fn worth(reads: u32, length: usize) -> bool {
+    reads <= 1 || reads as usize * length.saturating_sub(2) <= length + 12
+}
+
+/// The constants of the bundle that are written as their values: the table of what to write where.
+pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) -> TopConsts {
+    // What leaves the bundle by name: those constants stay as they are.
+    let exposed = crate::paramconst::exposed_modules(graph);
+    let mut leaves: HashSet<(ModuleId, SymbolId)> = HashSet::new();
+    for module in &graph.modules {
+        if exposed[module.id.index()] {
+            for name in crate::link::export_names(graph, module.id) {
+                if let Some(Binding::Symbol { module: at, symbol }) = crate::link::resolve_export(graph, module.id, &name) {
+                    leaves.insert((at, symbol));
+                }
+            }
+        }
+    }
+    // `export default K;` is written by a path that does not take the name's place.
+    let mut blocked: HashSet<(ModuleId, SymbolId)> = HashSet::new();
+    for module in &graph.modules {
+        let Some(parsed) = module.parsed.as_ref() else { continue };
+        for export in &module.record.exports {
+            if let crate::module::ExportSource::DefaultValue(node) = export.source {
+                if let Some(sym) = parsed.semantic.symbol_of(node) {
+                    blocked.insert((module.id, sym));
+                }
+            }
+        }
+    }
+    let (comp, size) = components(graph);
+    let mut found: HashMap<(ModuleId, SymbolId), Candidate> = HashMap::new();
+    for module in &graph.modules {
+        let shake = &shaken.modules[module.id.index()];
+        if module.kind != ModuleKind::Esm || module.parsed.is_none() || !shake.included {
+            continue;
+        }
+        for candidate in module_constants(module, shake, &leaves, &blocked, size[module.id.index()] > 1) {
+            found.insert((module.id, candidate.symbol), candidate);
+        }
+    }
+    let mut table = TopConsts::default();
+    if found.is_empty() {
+        return table;
+    }
+    // The names other modules read it by: what an import of it binds.
+    let mut readers: HashMap<(ModuleId, SymbolId), Vec<(ModuleId, SymbolId, u32)>> = HashMap::new();
+    let mut rejected: HashSet<(ModuleId, SymbolId)> = HashSet::new();
+    for (m, imports) in linked.imports.iter().enumerate() {
+        let importer = &graph.modules[m];
+        if imports.is_empty() || !shaken.modules[m].included {
+            continue;
+        }
+        let Some(parsed) = importer.parsed.as_ref() else { continue };
+        for (&symbol, binding) in imports {
+            let Binding::Symbol { module: at, symbol: target } = binding else { continue };
+            if !found.contains_key(&(*at, *target)) {
+                continue;
+            }
+            // A module of the cycle may run before the constant is there.
+            if comp[m] == comp[at.index()] || blocked.contains(&(importer.id, symbol)) {
+                rejected.insert((*at, *target));
+                continue;
+            }
+            readers.entry((*at, *target)).or_default().push((importer.id, symbol, parsed.semantic.symbol(symbol).reads));
+        }
+    }
+    for ((at, symbol), candidate) in found {
+        if rejected.contains(&(at, symbol)) {
+            continue;
+        }
+        let imports = readers.remove(&(at, symbol)).unwrap_or_default();
+        let reads = candidate.reads + imports.iter().map(|r| r.2).sum::<u32>();
+        if !worth(reads, if matches!(candidate.text.as_str(), "true" | "false") { 2 } else { candidate.text.len() }) {
+            continue;
+        }
+        table.values.insert((at, symbol), candidate.text.clone());
+        table.dropped.insert((at, candidate.declarator));
+        for (m, s, _) in imports {
+            table.values.insert((m, s), candidate.text.clone());
+        }
+    }
+    table
+}

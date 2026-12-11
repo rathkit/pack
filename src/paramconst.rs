@@ -206,12 +206,44 @@ fn declarations(module: &crate::graph::Module, shake: &crate::shake::ModuleShake
 }
 
 /// The top-level statements of a module that tree shaking leaves out.
-fn dead_statements(shake: &crate::shake::ModuleShake) -> std::collections::HashSet<NodeId> {
+pub(crate) fn dead_statements(shake: &crate::shake::ModuleShake) -> std::collections::HashSet<NodeId> {
     if !shake.demand_known {
         return Default::default();
     }
     let live: std::collections::HashSet<NodeId> = shake.parts.iter().zip(&shake.live).filter(|(_, l)| **l).map(|(part, _)| part.stmt).collect();
     shake.parts.iter().map(|part| part.stmt).filter(|stmt| !live.contains(stmt)).collect()
+}
+
+/// What leaves the bundle: every module an entry, a module loaded another way, or a module taken whole as a namespace exports.
+pub(crate) fn exposed_modules(graph: &Graph) -> Vec<bool> {
+    let mut exposed = vec![false; graph.modules.len()];
+    for &entry in &graph.entries {
+        exposed[entry.index()] = true;
+    }
+    for module in &graph.modules {
+        for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+            if let Edge::Module(target) = edge {
+                if request.kind != RequestKind::Static {
+                    exposed[target.index()] = true;
+                }
+            }
+        }
+        for import in &module.record.imports {
+            if import.name == ImportName::Namespace {
+                if let Some(Edge::Module(target)) = module.edges.get(import.request) {
+                    exposed[target.index()] = true;
+                }
+            }
+        }
+        for export in &module.record.exports {
+            if let ExportSource::Indirect { request, name: ImportName::Namespace } = &export.source {
+                if let Some(Edge::Module(target)) = module.edges.get(*request) {
+                    exposed[target.index()] = true;
+                }
+            }
+        }
+    }
+    exposed
 }
 
 /// The parameters of the bundle that have one value at every call. Empty when there is nothing to say.
@@ -281,34 +313,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             }
         }
     }
-    // What leaves the bundle: everything an entry, a module loaded another way, or a module taken whole as a namespace exports.
-    let mut exposed = vec![false; graph.modules.len()];
-    for &entry in &graph.entries {
-        exposed[entry.index()] = true;
-    }
-    for module in &graph.modules {
-        for (request, edge) in module.record.requests.iter().zip(&module.edges) {
-            if let Edge::Module(target) = edge {
-                if request.kind != RequestKind::Static {
-                    exposed[target.index()] = true;
-                }
-            }
-        }
-        for import in &module.record.imports {
-            if import.name == ImportName::Namespace {
-                if let Some(Edge::Module(target)) = module.edges.get(import.request) {
-                    exposed[target.index()] = true;
-                }
-            }
-        }
-        for export in &module.record.exports {
-            if let ExportSource::Indirect { request, name: ImportName::Namespace } = &export.source {
-                if let Some(Edge::Module(target)) = module.edges.get(*request) {
-                    exposed[target.index()] = true;
-                }
-            }
-        }
-    }
+    let exposed = exposed_modules(graph);
     for module in &graph.modules {
         if !exposed[module.id.index()] {
             continue;
