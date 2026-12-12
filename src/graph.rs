@@ -109,6 +109,9 @@ pub fn file_stamp(path: &Path) -> Option<Stamp> {
 #[derive(Default)]
 pub struct ModuleCache {
     modules: Mutex<HashMap<PathBuf, Module>>,
+    /// The graph of the last build, as it was: patched in place by a build for changes that leave every import where it was (see `patch_kept`).
+    /// Its modules move to `modules` when a build has to walk the graph again.
+    kept: Mutex<Option<Graph>>,
     /// What resolvers have learned about the file system, for as long as `reuse_resolutions` holds.
     resolver_memo: Mutex<Arc<crate::resolve::ResolverMemo>>,
     /// The files that changed since the last build, when the watcher hears of every change: any other module is as it was, without a look
@@ -154,6 +157,13 @@ impl ModuleCache {
 
     /// Keeps the modules of a finished build (those read from disk without plugins).
     pub fn store(&self, graph: Graph) {
+        self.modules.lock().unwrap().clear();
+        *self.kept.lock().unwrap() = Some(graph);
+    }
+
+    /// The modules of the kept graph become the ones a walk takes from.
+    fn spill(&self) {
+        let Some(graph) = self.kept.lock().unwrap().take() else { return };
         let mut modules = self.modules.lock().unwrap();
         modules.clear();
         for module in graph.modules {
@@ -170,6 +180,7 @@ impl ModuleCache {
 
     /// Something was made, removed or renamed: imports are looked up again.
     pub fn forget_resolutions(&self) {
+        self.spill();
         *self.resolver_memo.lock().unwrap() = Arc::default();
         for module in self.modules.lock().unwrap().values_mut() {
             module.targets = None;
@@ -179,6 +190,7 @@ impl ModuleCache {
     pub fn clear(&self) {
         *self.resolver_memo.lock().unwrap() = Arc::default();
         self.modules.lock().unwrap().clear();
+        *self.kept.lock().unwrap() = None;
     }
 }
 
@@ -233,6 +245,8 @@ pub struct Graph {
     pub watch_dirs: Vec<PathBuf>,
     /// The graph was built with a cache: its modules may be kept for another build, with what is worked out about them.
     pub keeps_modules: bool,
+    /// The working folder and entry points the graph was built for (when built with a cache), so a later build for the same ones may patch it.
+    pub built_for: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Graph {
@@ -377,7 +391,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false })
+    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, built_for: None })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -398,6 +412,12 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
             let kind = if matches!(kind, "require-call" | "require-resolve") { ResolveKind::Require } else { ResolveKind::Import };
             shared_resolver.resolve(&dir, source, kind).ok().map(|found| (found.path.to_string_lossy().into_owned(), false))
         })));
+    }
+    if let Some(graph) = patch_kept(&resolver, cwd, entries, options) {
+        return graph;
+    }
+    if let Some(cache) = &options.cache {
+        cache.spill();
     }
     let mut diagnostics = Vec::new();
     let mut shared = Shared::default();
@@ -446,7 +466,90 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     graph.defines = options.defines.clone();
     graph.pure_calls = options.pure_calls.clone();
     graph.keeps_modules = options.cache.is_some();
+    if options.cache.is_some() {
+        graph.built_for = Some((cwd.to_path_buf(), entries.to_vec()));
+    }
     graph
+}
+
+/// How many builds were a patch of the last graph (see `patch_kept`); for tests.
+pub static PATCHED_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The graph of the last build with the modules of the files that changed read again, when that cannot change which modules there
+/// are or how they import each other: every changed file is a module of the graph, still reads and parses, and finds every one of its
+/// imports where it was. Anything else (a file made or removed, a `package.json`, a new import) is for the walk.
+fn patch_kept(resolver: &Resolver, cwd: &Path, entries: &[String], options: &GraphOptions) -> Option<Graph> {
+    let cache = options.cache.as_ref()?;
+    if options.plugins.is_some() || options.federation.is_some() || !cache.reuse_resolutions.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let changed = cache.changed.lock().unwrap().clone()?;
+    let mut graph = cache.kept.lock().unwrap().take()?;
+    match patch(&mut graph, resolver, cwd, entries, options, &changed) {
+        Some(()) => {
+            graph.jsx = options.jsx.clone();
+            graph.decorator_metadata = options.decorator_metadata;
+            graph.experimental_decorators = options.experimental_decorators;
+            graph.defines = options.defines.clone();
+            graph.pure_calls = options.pure_calls.clone();
+            PATCHED_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(graph)
+        }
+        None => {
+            // Put back for the walk to take its modules from.
+            *cache.kept.lock().unwrap() = Some(graph);
+            None
+        }
+    }
+}
+
+fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String], options: &GraphOptions, changed: &std::collections::HashSet<PathBuf>) -> Option<()> {
+    if graph.built_for.as_ref().is_none_or(|(c, e)| c != cwd || e != entries) || !graph.diagnostics.is_empty() || changed.is_empty() {
+        return None;
+    }
+    let index: HashMap<&Path, usize> = graph.modules.iter().enumerate().map(|(i, m)| (m.path.as_path(), i)).collect();
+    let mut slots = Vec::with_capacity(changed.len());
+    for path in changed {
+        let at = *index.get(path.as_path())?;
+        // Files that are copied or whose use is not told by the file itself.
+        if graph.modules[at].asset.is_some() || graph.modules[at].css.is_some() {
+            return None;
+        }
+        slots.push(at);
+    }
+    let state = (Mutex::new(Shared::default()), Condvar::new());
+    let context = Context { cwd, resolver, options, state: &state, limit: 1 };
+    let mut fresh = Vec::with_capacity(slots.len());
+    for &at in &slots {
+        let old = &graph.modules[at];
+        let Ok(Processed { mut module, targets, diagnostics }) = context.process(at, &old.path) else { return None };
+        if !diagnostics.is_empty() || module.stamp.is_none() || module.asset.is_some() || module.css.is_some() || targets.len() != old.edges.len() || module.record.requests.len() != targets.len() {
+            return None;
+        }
+        for (target, edge) in targets.iter().zip(&old.edges) {
+            let same = match (target, edge) {
+                (Target::Path(p), Edge::Module(id)) => graph.modules[id.index()].path == *p,
+                (Target::External(a), Edge::External(b)) => a == b,
+                (Target::Unresolved, Edge::Unresolved) => true,
+                _ => false,
+            };
+            if !same {
+                return None;
+            }
+        }
+        module.id = old.id;
+        module.edges = old.edges.clone();
+        module.targets = Some(targets);
+        fresh.push(module);
+    }
+    // Reading a module may have found folders to watch (`import.meta.glob`): that is for the walk, which collects them.
+    if !state.0.lock().unwrap().watch_dirs.is_empty() {
+        return None;
+    }
+    for (at, module) in slots.into_iter().zip(fresh) {
+        graph.modules[at] = module;
+    }
+    Some(())
 }
 
 #[derive(Default)]
@@ -1234,7 +1337,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false }
+    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, built_for: None }
 }
 
 const NODE_BUILTINS: &[&str] = &[
