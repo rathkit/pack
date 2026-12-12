@@ -245,11 +245,12 @@ impl Bundler<'_> {
         let n = graph.modules.len();
         // Each module is written from what the scans left, so a big program is written on several threads. A batch at a time is joined and
         // freed, so that the table is not in memory twice over.
-        const BATCH: usize = 128;
+        // Starting the threads costs about as much as writing a hundred modules: a program that is not large is one batch.
+        let batch: usize = if n <= 512 { n.max(1) } else { 256 };
         let threaded = crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum());
         let (mut definitions, mut modules) = (String::new(), Vec::new());
-        for from in (0..n).step_by(BATCH) {
-            let count = BATCH.min(n - from);
+        for from in (0..n).step_by(batch) {
+            let count = batch.min(n - from);
             let written = if threaded { crate::par::map_with_stack(count, crate::par::DEEP_STACK, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
             for (definition, module) in written.into_iter().flatten() {
                 definitions.push_str(&definition);
