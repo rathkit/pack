@@ -61,6 +61,19 @@ impl Linked {
         self.diagnostics.iter().any(|d| d.severity == Severity::Error)
     }
 
+    /// A number for where every import of `module` leads (whatever the order they are listed in).
+    pub fn import_digest(&self, module: ModuleId) -> u64 {
+        use std::hash::{Hash, Hasher};
+        self.imports[module.index()]
+            .iter()
+            .map(|entry| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                entry.hash(&mut h);
+                h.finish()
+            })
+            .fold(0u64, u64::wrapping_add)
+    }
+
     /// Where the import binding `symbol` of `module` leads. `None` for symbols that are not
     /// imports, and for imports that failed to link.
     pub fn binding(&self, module: ModuleId, symbol: SymbolId) -> Option<&Binding> {

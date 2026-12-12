@@ -1,4 +1,4 @@
-//! A large module keeps what tree shaking made of it between rebuilds while everything it can reach is unchanged. Its own test file,
+//! A module keeps what tree shaking made of it between rebuilds while everything it read is unchanged (the large one here is the one that reads others). Its own test file,
 //! so that the count of reused modules is this test's alone.
 
 use rathkit_pack::bundle::{self, Options};
@@ -46,31 +46,31 @@ fn a_large_module_is_split_into_parts_again_only_when_something_it_reads_changed
     write(&dir, "main.js", "import { f1 } from './big.js';\nconsole.log(f1(1));\n", 1);
 
     let cache = Arc::new(ModuleCache::default());
-    let check = |step: &str, reused: bool| {
+    let check = |step: &str, reused: usize| {
         let before = shake::REUSED_PARTS.load(Ordering::Relaxed);
         let warm = build(&dir, Some(cache.clone()));
         let again = shake::REUSED_PARTS.load(Ordering::Relaxed) - before;
-        assert_eq!(again > 0, reused, "{step}: modules reused: {again}");
+        assert_eq!(again, reused, "{step}: modules reused");
         assert_eq!(warm, build(&dir, None), "{step}: a rebuild differs from a build from nothing");
         warm
     };
-    let first = check("first build", false);
+    let first = check("first build", 0);
     assert!(!first.contains("make(1)") && !first.contains("trace"), "{first}");
-    check("nothing changed", true);
+    check("nothing changed", 4);
     write(&dir, "main.js", "import { f2 } from './big.js';\nconsole.log(f2(1));\n", 2);
-    check("the entry changed", true);
+    check("the entry changed", 3);
 
     write(&dir, "deep.js", &deep.replace("return { a };", "globalThis.seen = a; return a;"), 3);
-    assert!(check("a function it calls has an effect now", false).contains("make(1)"));
+    assert!(check("a function it calls has an effect now", 2).contains("make(1)"));
     write(&dir, "deep.js", deep, 4);
-    assert!(!check("and has none again", false).contains("make(1)"));
+    assert!(!check("and has none again", 2).contains("make(1)"));
 
     write(&dir, "mid.js", "export { make, size } from './other.js';\nexport { config } from './deep.js';\n", 5);
-    assert!(check("the module between points elsewhere", false).contains("make(1)"));
+    assert!(check("the module between points elsewhere", 2).contains("make(1)"));
     write(&dir, "mid.js", "export * from './deep.js';\n", 6);
-    check("and back", false);
+    check("and back", 2);
 
     write(&dir, "main.js", "import { f2 } from './big.js';\nimport { config } from './deep.js';\nconfig.debug = true;\nconsole.log(f2(1));\n", 7);
-    assert!(check("a module it does not import writes the frozen object", false).contains("trace"));
+    assert!(check("a module it does not import writes the frozen object", 1).contains("trace"));
     std::fs::remove_dir_all(&dir).ok();
 }

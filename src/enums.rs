@@ -114,10 +114,18 @@ pub fn eval(ast: &Ast, semantic: &Semantic, id: NodeId, enum_node: NodeId, value
 /// The members of each module's top-level enums that are safe to replace by their values.
 #[derive(Debug, Default)]
 pub struct EnumTable {
-    modules: Vec<HashMap<SymbolId, HashMap<String, EnumValue>>>,
+    modules: Vec<std::sync::Arc<Found>>,
 }
 
+/// The enums of one module, and a number for them (whatever the order the maps list them in).
+pub type Found = (HashMap<SymbolId, HashMap<String, EnumValue>>, u64);
+
 impl EnumTable {
+    /// A number for every member the table knows (whatever the order the maps list them in).
+    pub fn digest(&self) -> u64 {
+        self.modules.iter().fold(0u64, |sum, found| sum.wrapping_add(found.1))
+    }
+
     /// No enum is inlined.
     pub fn empty() -> EnumTable {
         EnumTable::default()
@@ -127,7 +135,23 @@ impl EnumTable {
         // Each module's enums depend on that module alone. Finding them is a walk over the top level only, so the threads pay for
         // themselves only when there are many modules.
         let n = graph.modules.len();
-        let find = |i: usize| module_enums(graph, graph.modules[i].id);
+        // They are kept with the module: they come from its tree alone.
+        let find = |i: usize| -> std::sync::Arc<Found> {
+            let make = || {
+                let found = module_enums(graph, graph.modules[i].id);
+                let mut sum = 0u64;
+                for (symbol, members) in &found {
+                    for (name, value) in members {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        (i, symbol.index(), name, format!("{value:?}")).hash(&mut h);
+                        sum = sum.wrapping_add(h.finish());
+                    }
+                }
+                std::sync::Arc::new((found, sum))
+            };
+            if graph.keeps_modules { graph.modules[i].memo.enums.get_or_init(make).clone() } else { make() }
+        };
         let modules = if n >= 1000 && crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(n, find) } else { (0..n).map(find).collect() };
         EnumTable { modules }
     }
@@ -140,7 +164,7 @@ impl EnumTable {
             Some(Binding::Symbol { module, symbol }) => (*module, *symbol),
             Some(_) => return None,
         };
-        self.modules.get(module.index())?.get(&symbol)?.get(name).cloned()
+        self.modules.get(module.index())?.0.get(&symbol)?.get(name).cloned()
     }
 }
 

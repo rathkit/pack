@@ -483,7 +483,7 @@ struct Bundler<'a> {
     top_consts: std::sync::Arc<crate::topconst::TopConsts>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
-    key_refs: HashMap<Key, Vec<Option<ModuleId>>>,
+    key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
     code: HashMap<ModuleId, Code>,
     ns_entries: HashMap<ModuleId, Vec<(String, Vec<Piece>)>>,
     pending_ns: Vec<ModuleId>,
@@ -537,7 +537,7 @@ struct Bundler<'a> {
     single_given: bool,
     mapping: bool,
     /// The sources the tags in the text refer to.
-    marks: std::sync::Mutex<Vec<Mark>>,
+    marks: Marks,
     /// Modules whose text can be tagged: it holds none of the tag characters.
     markable: Vec<bool>,
     /// Per module, the comments written output leaves out, as `(start, end, what stands in their place)`, in order; see `comment_cuts`.
@@ -548,6 +548,10 @@ struct Bundler<'a> {
     keep_scans: bool,
     /// What goes into every scan's validity that is the same for all modules of the build.
     scan_salt: u64,
+    /// For every module a number that changes when anything it reaches does (`Graph::reach_hashes`); empty unless scans are kept.
+    reach: Vec<u64>,
+    /// For every module a number for what is written as constants in it (parameters, trailing arguments, top-level constants); empty unless scans are kept.
+    written_digest: Vec<u64>,
     /// The keys registered since the scan of a module began, in order, when it is being recorded.
     journal: Option<Vec<(Key, Option<ModuleId>)>>,
     /// Scans to hand back to their modules when the bundler is done: the module, and what the scan stands on.
@@ -633,6 +637,9 @@ struct Traced {
     names: Vec<String>,
 }
 
+/// The name each key is written as.
+type Names = crate::fxhash::FastMap<Key, String>;
+
 /// A piece of output text that came from a module: a copy of source text from `start`, or a
 /// replacement for the text between `start` and `end`.
 #[derive(Clone, Copy, Debug)]
@@ -642,15 +649,50 @@ struct Mark {
     end: u32,
 }
 
+/// The marks of a build, numbered in the order they are made. Modules are written side by side, so a mark goes into one of several lists
+/// (by its number) where one lock would have the threads wait for each other.
+struct Marks {
+    next: std::sync::atomic::AtomicUsize,
+    shards: Vec<std::sync::Mutex<Vec<(usize, Mark)>>>,
+}
+
+impl Default for Marks {
+    fn default() -> Marks {
+        Marks { next: std::sync::atomic::AtomicUsize::new(0), shards: (0..64).map(|_| std::sync::Mutex::new(Vec::new())).collect() }
+    }
+}
+
+impl Marks {
+    fn add(&self, mark: Mark) -> usize {
+        let number = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.shards[number % self.shards.len()].lock().expect("marks").push((number, mark));
+        number
+    }
+
+    fn get(&self, number: usize) -> Mark {
+        let shard = self.shards[number % self.shards.len()].lock().expect("marks");
+        shard.iter().rev().find(|(n, _)| *n == number).map(|(_, m)| *m).expect("a mark that was made")
+    }
+
+    /// All the marks, by number; the next ones are numbered from the start again.
+    fn take(&self) -> Vec<Mark> {
+        let count = self.next.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let mut all: Vec<Option<Mark>> = vec![None; count];
+        for shard in &self.shards {
+            for (number, mark) in std::mem::take(&mut *shard.lock().expect("marks")) {
+                all[number] = Some(mark);
+            }
+        }
+        all.into_iter().map(|m| m.expect("every number has its mark")).collect()
+    }
+}
+
 // Private-use characters that tag text while it is assembled. `copy` is followed by a number
 // and `TAG_NUMBER_END`, then the text, then `TAG_CLOSE`.
 const TAG_COPY: char = '\u{E000}';
 const TAG_REPLACEMENT: char = '\u{E001}';
 const TAG_CLOSE: char = '\u{E002}';
 const TAG_NUMBER_END: char = '\u{E003}';
-
-/// A module of this size that imports others keeps its scan between rebuilds too (see `scan_digest`).
-const KEEP_IMPORTER_BYTES: usize = 64 * 1024;
 
 /// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
 const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
@@ -664,7 +706,7 @@ impl<'a> Bundler<'a> {
             param_consts: Default::default(),
             top_consts: Default::default(),
             keys: Vec::new(),
-            key_refs: HashMap::new(),
+            key_refs: Default::default(),
             code: HashMap::new(),
             ns_entries: HashMap::new(),
             pending_ns: Vec::new(),
@@ -704,12 +746,14 @@ impl<'a> Bundler<'a> {
             single_name: "bundle.js".to_string(),
             single_given: false,
             mapping: false,
-            marks: std::sync::Mutex::new(Vec::new()),
+            marks: Marks::default(),
             markable: Vec::new(),
             cuts: Vec::new(),
             nesting: false,
             keep_scans: false,
             scan_salt: 0,
+            reach: Vec::new(),
+            written_digest: Vec::new(),
             journal: None,
             scans_to_keep: Vec::new(),
                 }
@@ -758,6 +802,12 @@ impl<'a> Bundler<'a> {
         self.keep_scans = options.keep_scans && self.federation.is_none() && !self.registry;
         if self.keep_scans {
             self.scan_salt = self.compute_scan_salt();
+            let shaken = self.shaken;
+            self.written_digest = self.compute_written_digest();
+            self.reach = self.graph.reach_hashes(|id, h| {
+                use std::hash::Hash;
+                shaken.modules[id.index()].included.hash(h);
+            });
             crate::minify::next_build();
         }
         let before_scan = std::time::Instant::now();
@@ -906,14 +956,12 @@ impl<'a> Bundler<'a> {
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
-            self.code = HashMap::new();
-            self.ns_entries = HashMap::new();
-            self.key_refs = HashMap::new();
+            self.release_scans();
         }
         if timing {
             eprintln!("  emitted: {}", crate::par::memory_note());
         }
-        let marks = std::mem::take(&mut *self.marks.lock().expect("marks"));
+        let marks = self.marks.take();
         // The chunks are independent from here on, so with several they are finished side by side.
         let finish = |c: usize, (raw, layout): (String, crate::minify::Layout)| self.finish_chunk(c, raw, layout, options, &settings, &marks);
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
@@ -2628,20 +2676,27 @@ impl<'a> Bundler<'a> {
     // ---- scanning ------------------------------------------------------------------------
 
     fn register(&mut self, key: Key, from: Option<ModuleId>) {
+        use std::collections::hash_map::Entry;
         if let Some(journal) = &mut self.journal {
             journal.push((key.clone(), from));
         }
-        let refs = self.key_refs.entry(key.clone()).or_default();
-        if refs.is_empty() {
-            self.keys.push(key.clone());
-            if let Key::Namespace(id) = key {
-                if self.graph.module(id).kind == ModuleKind::Esm {
-                    self.pending_ns.push(id);
+        match self.key_refs.entry(key) {
+            Entry::Occupied(mut found) => {
+                let refs = found.get_mut();
+                if !refs.contains(&from) {
+                    refs.push(from);
                 }
             }
-        }
-        if !refs.contains(&from) {
-            refs.push(from);
+            Entry::Vacant(slot) => {
+                let key = slot.key().clone();
+                slot.insert(vec![from]);
+                if let Key::Namespace(id) = key {
+                    if self.graph.module(id).kind == ModuleKind::Esm {
+                        self.pending_ns.push(id);
+                    }
+                }
+                self.keys.push(key);
+            }
         }
     }
 
@@ -2716,6 +2771,13 @@ impl<'a> Bundler<'a> {
     }
 
     /// A bundler with this one's settings and nothing collected, for scanning a module on another thread.
+    /// The scans of the modules, and what was gathered while they were made, are not wanted any more: they are freed on another thread,
+    /// as freeing a large program's one allocation at a time takes as long as writing some of the output.
+    fn release_scans(&mut self) {
+        let junk = (std::mem::take(&mut self.code), std::mem::take(&mut self.ns_entries), std::mem::take(&mut self.key_refs), std::mem::take(&mut self.keys));
+        std::thread::spawn(move || drop(junk));
+    }
+
     fn scan_fork(&self) -> Bundler<'a> {
         let mut fork = Bundler::new(self.graph, self.linked, self.shaken);
         fork.original_paths = self.original_paths;
@@ -2786,9 +2848,7 @@ impl<'a> Bundler<'a> {
             self.code.insert(id, Code::Wrapped { edits: Vec::new(), json: true, require_cases: None });
             return;
         };
-        // A module that imports others is kept only when it is large: the check walks all it can reach, which is worth it then.
-        let leaf = !module.edges.iter().any(|e| matches!(e, Edge::Module(_)));
-        let key = (self.keep_scans && (leaf || module.source.len() >= KEEP_IMPORTER_BYTES)).then(|| self.scan_digest(module));
+        let key = self.keep_scans.then(|| self.scan_digest(module));
         if let Some(salt) = key {
             // A scan kept from the last build stands if nothing it depends on changed.
             let kept = module.memo.scan.lock().unwrap().take();
@@ -2834,7 +2894,7 @@ impl<'a> Bundler<'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.scan_salt.hash(&mut h);
         module.id.index().hash(&mut h);
-        format!("{:?}", module.kind).hash(&mut h);
+        std::mem::discriminant(&module.kind).hash(&mut h);
         for edge in &module.edges {
             match edge {
                 Edge::Module(id) => (0u8, id.index()).hash(&mut h),
@@ -2850,22 +2910,9 @@ impl<'a> Bundler<'a> {
         let mut demanded: Vec<usize> = shake.demanded.iter().map(|s| s.index()).collect();
         demanded.sort_unstable();
         demanded.hash(&mut h);
-        // The parameters of this module that are written as the value they have.
-        let mut params: Vec<(usize, String)> = self.param_consts.values.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), c)| (s.index(), format!("{c:?}"))).collect();
-        // And the properties of the parameters that are objects (sorted: the tables are not).
-        params.extend(self.param_consts.props.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), f)| {
-            let mut props: Vec<String> = f.props.iter().map(|(k, v)| format!("{k}={v:?}")).chain(f.varies.iter().map(|k| format!("{k}~"))).collect();
-            props.sort_unstable();
-            (s.index() + (1 << 40), format!("{props:?}{}", f.nothing))
-        }));
-        // And the calls of this module that are written without their last arguments.
-        params.extend(self.param_consts.trailing.iter().filter(|((m, _), _)| *m == module.id).map(|((_, n), count)| (n.index() + (1 << 41), count.to_string())));
-        // And the constants it reads that are written as their values.
-        params.extend(self.top_consts.dropped.iter().filter(|(m, _)| *m == module.id).map(|(_, d)| (d.index() + (1 << 43), String::new())));
-        params.extend(self.top_consts.values.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), text)| (s.index() + (1 << 42), text.clone())));
-        params.sort_unstable();
-        params.hash(&mut h);
-        self.graph.hash_reach(module.id, &mut h, |target, h| self.shaken.modules[target.index()].included.hash(h));
+        // What is written for this module as constants (parameters, trailing arguments, top-level constants): one number made for all modules.
+        self.written_digest[module.id.index()].hash(&mut h);
+        self.reach[module.id.index()].hash(&mut h);
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
             if let Some(table) = self.linked.frozen(self.graph).of(module.id) {
@@ -2875,6 +2922,41 @@ impl<'a> Bundler<'a> {
             }
         }
         h.finish()
+    }
+
+    /// For every module, a number for what is written as constants in it, made with one pass over each table.
+    fn compute_written_digest(&self) -> Vec<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut per: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.graph.modules.len()];
+        // The parameters of a module that are written as the value they have.
+        for ((m, s), c) in &self.param_consts.values {
+            per[m.index()].push((s.index(), format!("{c:?}")));
+        }
+        // And the properties of the parameters that are objects (sorted: the tables are not).
+        for ((m, s), f) in &self.param_consts.props {
+            let mut props: Vec<String> = f.props.iter().map(|(k, v)| format!("{k}={v:?}")).chain(f.varies.iter().map(|k| format!("{k}~"))).collect();
+            props.sort_unstable();
+            per[m.index()].push((s.index() + (1 << 40), format!("{props:?}{}", f.nothing)));
+        }
+        // And the calls of a module that are written without their last arguments.
+        for ((m, n), count) in &self.param_consts.trailing {
+            per[m.index()].push((n.index() + (1 << 41), count.to_string()));
+        }
+        // And the constants it reads that are written as their values.
+        for (m, d) in &self.top_consts.dropped {
+            per[m.index()].push((d.index() + (1 << 43), String::new()));
+        }
+        for ((m, s), text) in &self.top_consts.values {
+            per[m.index()].push((s.index() + (1 << 42), text.clone()));
+        }
+        per.into_iter()
+            .map(|mut params| {
+                params.sort_unstable();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                params.hash(&mut h);
+                h.finish()
+            })
+            .collect()
     }
 
     /// The build's definitions, with the properties of objects that nothing writes in `module` when the bundle folds them.
@@ -3916,7 +3998,7 @@ impl Bundler<'_> {
     }
 
     /// Final names for everything that needs one.
-    fn allocate_names(&self) -> HashMap<Key, String> {
+    fn allocate_names(&self) -> Names {
         let graph = self.graph;
         let mut globals: HashSet<&str> = RESERVED.iter().copied().collect();
         let mut nested: HashMap<ModuleId, &HashSet<String>> = HashMap::new();
@@ -3949,7 +4031,7 @@ impl Bundler<'_> {
             globals.extend(used.unresolved.iter().map(String::as_str));
             nested.insert(*id, &used.nested);
         }
-        let mut names: HashMap<Key, String> = HashMap::new();
+        let mut names: Names = Names::default();
         let mut taken: HashSet<String> = HashSet::new();
         // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
         let rank = |k: &Key| match k {
@@ -4201,7 +4283,7 @@ const HELPER_ESM: &str = "var __esm = (fn) => { var done; return () => { done ||
 const HELPER_NS: &str = "var __ns = (all) => { var t = Object.create(null, { [Symbol.toStringTag]: { value: \"Module\" } }); for (let k in all) Object.defineProperty(t, k, { get: all[k], enumerable: true }); return t; };\n";
 
 impl Bundler<'_> {
-    fn text_of(&self, pieces: &[Piece], names: &HashMap<Key, String>) -> String {
+    fn text_of(&self, pieces: &[Piece], names: &Names) -> String {
         let mut out = String::new();
         for piece in pieces {
             match piece {
@@ -4225,7 +4307,7 @@ impl Bundler<'_> {
     }
 
     /// The source between `start` and `end` with `edits` applied.
-    fn render(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &HashMap<Key, String>) -> String {
+    fn render(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &Names) -> String {
         self.render_skipping(id, start, end, edits, names, &[], None)
     }
 
@@ -4235,7 +4317,7 @@ impl Bundler<'_> {
     /// `owner` is the span of the replacement the text is read back for. An insertion that has no width and sits on the edge of such a range
     /// is not part of it: on the replacement's own edges the text around the replacement has it, and on the end of a range the next range
     /// (which has it as its start) or the text after it. Otherwise the range and its neighbors would both write it.
-    fn render_skipping(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &HashMap<Key, String>, skip: &[*const Edit], owner: Option<(u32, u32)>) -> String {
+    fn render_skipping(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &Names, skip: &[*const Edit], owner: Option<(u32, u32)>) -> String {
         // Inside a range read back from a replacement, the edits that cut text out of the
         // statement do not apply.
         let inside_range = !skip.is_empty();
@@ -4357,7 +4439,7 @@ impl Bundler<'_> {
                 }
             }
             if let Some((mark, begins)) = open {
-                let Mark { module, start, end } = self.marks.lock().expect("marks")[mark];
+                let Mark { module, start, end } = self.marks.get(mark);
                 let rest = self.add_mark(module, start + (at - begins) as u32, end);
                 let joined = format!("{TAG_CLOSE}{insertion}{TAG_COPY}{rest}{TAG_NUMBER_END}");
                 text.insert_str(at, &joined);
@@ -4381,13 +4463,11 @@ impl Bundler<'_> {
     }
 
     fn add_mark(&self, module: ModuleId, start: u32, end: u32) -> usize {
-        let mut marks = self.marks.lock().expect("marks");
-        marks.push(Mark { module, start, end });
-        marks.len() - 1
+        self.marks.add(Mark { module, start, end })
     }
 
     /// One statement as it appears in the output, edits applied and the form written out.
-    fn render_stmt(&self, id: ModuleId, stmt: &Stmt, names: &HashMap<Key, String>) -> String {
+    fn render_stmt(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         if let Some(((start, end), wrap)) = stmt.drop_binding {
             let text = self.render(id, start, end, &stmt.edits, names);
             return if wrap { format!("({text});") } else { format!("{text};") };
@@ -4401,7 +4481,7 @@ impl Bundler<'_> {
     }
 
     /// As `render_stmt`, without the `var` an enum or namespace declares its name with.
-    fn render_stmt_body(&self, id: ModuleId, stmt: &Stmt, names: &HashMap<Key, String>) -> String {
+    fn render_stmt_body(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         let mut text = self.render(id, stmt.start, stmt.end, &stmt.edits, names);
         match &stmt.form {
             Form::Plain => {}
@@ -4436,7 +4516,7 @@ impl Bundler<'_> {
     }
 
     /// What follows a decorated class: its `__decorate` calls.
-    fn render_trailer(&self, id: ModuleId, stmt: &Stmt, names: &HashMap<Key, String>) -> String {
+    fn render_trailer(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         let mut out = String::new();
         // A non-empty skip list is what marks a range as read from inside a replacement.
         let sentinel = [std::ptr::null::<Edit>()];
@@ -4449,7 +4529,7 @@ impl Bundler<'_> {
         out
     }
 
-    fn emit_chunk(&mut self, chunk: usize, order: &[Item], exports: &[(String, Vec<Piece>)], names: &HashMap<Key, String>, links: &ChunkLinks) -> (String, crate::minify::Layout) {
+    fn emit_chunk(&mut self, chunk: usize, order: &[Item], exports: &[(String, Vec<Piece>)], names: &Names, links: &ChunkLinks) -> (String, crate::minify::Layout) {
         let graph = self.graph;
         let format = self.format;
         self.emitting = chunk;
