@@ -483,7 +483,7 @@ struct Bundler<'a> {
     top_consts: std::sync::Arc<crate::topconst::TopConsts>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
-    key_refs: HashMap<Key, Vec<Option<ModuleId>>>,
+    key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
     code: HashMap<ModuleId, Code>,
     ns_entries: HashMap<ModuleId, Vec<(String, Vec<Piece>)>>,
     pending_ns: Vec<ModuleId>,
@@ -637,6 +637,9 @@ struct Traced {
     names: Vec<String>,
 }
 
+/// The name each key is written as.
+type Names = crate::fxhash::FastMap<Key, String>;
+
 /// A piece of output text that came from a module: a copy of source text from `start`, or a
 /// replacement for the text between `start` and `end`.
 #[derive(Clone, Copy, Debug)]
@@ -703,7 +706,7 @@ impl<'a> Bundler<'a> {
             param_consts: Default::default(),
             top_consts: Default::default(),
             keys: Vec::new(),
-            key_refs: HashMap::new(),
+            key_refs: Default::default(),
             code: HashMap::new(),
             ns_entries: HashMap::new(),
             pending_ns: Vec::new(),
@@ -953,9 +956,7 @@ impl<'a> Bundler<'a> {
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
-            self.code = HashMap::new();
-            self.ns_entries = HashMap::new();
-            self.key_refs = HashMap::new();
+            self.release_scans();
         }
         if timing {
             eprintln!("  emitted: {}", crate::par::memory_note());
@@ -2675,20 +2676,27 @@ impl<'a> Bundler<'a> {
     // ---- scanning ------------------------------------------------------------------------
 
     fn register(&mut self, key: Key, from: Option<ModuleId>) {
+        use std::collections::hash_map::Entry;
         if let Some(journal) = &mut self.journal {
             journal.push((key.clone(), from));
         }
-        let refs = self.key_refs.entry(key.clone()).or_default();
-        if refs.is_empty() {
-            self.keys.push(key.clone());
-            if let Key::Namespace(id) = key {
-                if self.graph.module(id).kind == ModuleKind::Esm {
-                    self.pending_ns.push(id);
+        match self.key_refs.entry(key) {
+            Entry::Occupied(mut found) => {
+                let refs = found.get_mut();
+                if !refs.contains(&from) {
+                    refs.push(from);
                 }
             }
-        }
-        if !refs.contains(&from) {
-            refs.push(from);
+            Entry::Vacant(slot) => {
+                let key = slot.key().clone();
+                slot.insert(vec![from]);
+                if let Key::Namespace(id) = key {
+                    if self.graph.module(id).kind == ModuleKind::Esm {
+                        self.pending_ns.push(id);
+                    }
+                }
+                self.keys.push(key);
+            }
         }
     }
 
@@ -2763,6 +2771,13 @@ impl<'a> Bundler<'a> {
     }
 
     /// A bundler with this one's settings and nothing collected, for scanning a module on another thread.
+    /// The scans of the modules, and what was gathered while they were made, are not wanted any more: they are freed on another thread,
+    /// as freeing a large program's one allocation at a time takes as long as writing some of the output.
+    fn release_scans(&mut self) {
+        let junk = (std::mem::take(&mut self.code), std::mem::take(&mut self.ns_entries), std::mem::take(&mut self.key_refs), std::mem::take(&mut self.keys));
+        std::thread::spawn(move || drop(junk));
+    }
+
     fn scan_fork(&self) -> Bundler<'a> {
         let mut fork = Bundler::new(self.graph, self.linked, self.shaken);
         fork.original_paths = self.original_paths;
@@ -3983,7 +3998,7 @@ impl Bundler<'_> {
     }
 
     /// Final names for everything that needs one.
-    fn allocate_names(&self) -> HashMap<Key, String> {
+    fn allocate_names(&self) -> Names {
         let graph = self.graph;
         let mut globals: HashSet<&str> = RESERVED.iter().copied().collect();
         let mut nested: HashMap<ModuleId, &HashSet<String>> = HashMap::new();
@@ -4016,7 +4031,7 @@ impl Bundler<'_> {
             globals.extend(used.unresolved.iter().map(String::as_str));
             nested.insert(*id, &used.nested);
         }
-        let mut names: HashMap<Key, String> = HashMap::new();
+        let mut names: Names = Names::default();
         let mut taken: HashSet<String> = HashSet::new();
         // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
         let rank = |k: &Key| match k {
@@ -4268,7 +4283,7 @@ const HELPER_ESM: &str = "var __esm = (fn) => { var done; return () => { done ||
 const HELPER_NS: &str = "var __ns = (all) => { var t = Object.create(null, { [Symbol.toStringTag]: { value: \"Module\" } }); for (let k in all) Object.defineProperty(t, k, { get: all[k], enumerable: true }); return t; };\n";
 
 impl Bundler<'_> {
-    fn text_of(&self, pieces: &[Piece], names: &HashMap<Key, String>) -> String {
+    fn text_of(&self, pieces: &[Piece], names: &Names) -> String {
         let mut out = String::new();
         for piece in pieces {
             match piece {
@@ -4292,7 +4307,7 @@ impl Bundler<'_> {
     }
 
     /// The source between `start` and `end` with `edits` applied.
-    fn render(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &HashMap<Key, String>) -> String {
+    fn render(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &Names) -> String {
         self.render_skipping(id, start, end, edits, names, &[], None)
     }
 
@@ -4302,7 +4317,7 @@ impl Bundler<'_> {
     /// `owner` is the span of the replacement the text is read back for. An insertion that has no width and sits on the edge of such a range
     /// is not part of it: on the replacement's own edges the text around the replacement has it, and on the end of a range the next range
     /// (which has it as its start) or the text after it. Otherwise the range and its neighbors would both write it.
-    fn render_skipping(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &HashMap<Key, String>, skip: &[*const Edit], owner: Option<(u32, u32)>) -> String {
+    fn render_skipping(&self, id: ModuleId, start: u32, end: u32, edits: &[Edit], names: &Names, skip: &[*const Edit], owner: Option<(u32, u32)>) -> String {
         // Inside a range read back from a replacement, the edits that cut text out of the
         // statement do not apply.
         let inside_range = !skip.is_empty();
@@ -4452,7 +4467,7 @@ impl Bundler<'_> {
     }
 
     /// One statement as it appears in the output, edits applied and the form written out.
-    fn render_stmt(&self, id: ModuleId, stmt: &Stmt, names: &HashMap<Key, String>) -> String {
+    fn render_stmt(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         if let Some(((start, end), wrap)) = stmt.drop_binding {
             let text = self.render(id, start, end, &stmt.edits, names);
             return if wrap { format!("({text});") } else { format!("{text};") };
@@ -4466,7 +4481,7 @@ impl Bundler<'_> {
     }
 
     /// As `render_stmt`, without the `var` an enum or namespace declares its name with.
-    fn render_stmt_body(&self, id: ModuleId, stmt: &Stmt, names: &HashMap<Key, String>) -> String {
+    fn render_stmt_body(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         let mut text = self.render(id, stmt.start, stmt.end, &stmt.edits, names);
         match &stmt.form {
             Form::Plain => {}
@@ -4501,7 +4516,7 @@ impl Bundler<'_> {
     }
 
     /// What follows a decorated class: its `__decorate` calls.
-    fn render_trailer(&self, id: ModuleId, stmt: &Stmt, names: &HashMap<Key, String>) -> String {
+    fn render_trailer(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         let mut out = String::new();
         // A non-empty skip list is what marks a range as read from inside a replacement.
         let sentinel = [std::ptr::null::<Edit>()];
@@ -4514,7 +4529,7 @@ impl Bundler<'_> {
         out
     }
 
-    fn emit_chunk(&mut self, chunk: usize, order: &[Item], exports: &[(String, Vec<Piece>)], names: &HashMap<Key, String>, links: &ChunkLinks) -> (String, crate::minify::Layout) {
+    fn emit_chunk(&mut self, chunk: usize, order: &[Item], exports: &[(String, Vec<Piece>)], names: &Names, links: &ChunkLinks) -> (String, crate::minify::Layout) {
         let graph = self.graph;
         let format = self.format;
         self.emitting = chunk;

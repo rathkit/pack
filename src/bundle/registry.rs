@@ -180,7 +180,7 @@ impl Bundler<'_> {
     }
 
     /// One module of the table: its line of the script and what a hot update sends of it. `None` for a module that is not in it.
-    fn registry_module(&self, module: &Module, asyncs: &HashSet<ModuleId>, names: &HashMap<Key, String>) -> Option<(String, HmrModule)> {
+    fn registry_module(&self, module: &Module, asyncs: &HashSet<ModuleId>, names: &Names) -> Option<(String, HmrModule)> {
         let graph = self.graph;
         if !self.included(module.id) {
             return None;
@@ -236,7 +236,7 @@ impl Bundler<'_> {
     }
 
     /// The build as a table of modules. Returns the text of the one script, and the modules as a hot update sends them.
-    pub(super) fn emit_registry(&mut self, names: &HashMap<Key, String>) -> (String, Vec<HmrModule>) {
+    pub(super) fn emit_registry(&mut self, names: &Names) -> (String, Vec<HmrModule>) {
         let graph = self.graph;
         let asyncs = self.registry_async_modules();
         self.number_registry_externals();
@@ -293,8 +293,9 @@ impl Bundler<'_> {
     }
 
     /// Names for the keys the scanner registered: a module's own names stay as they are.
-    pub(super) fn registry_names(&self) -> HashMap<Key, String> {
-        let mut names = HashMap::new();
+    pub(super) fn registry_names(&self) -> Names {
+        let mut names = Names::default();
+        names.reserve(self.keys.len());
         for (n, key) in self.keys.iter().enumerate() {
             let name = match key {
                 Key::Symbol(id, sym) => match self.graph.module(*id).parsed.as_ref() {
@@ -327,6 +328,9 @@ impl Bundler<'_> {
             on_modules(&modules);
         }
         let marks = self.marks.take();
+        if !self.keep_scans {
+            self.release_scans();
+        }
         let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), ..options.minify };
         let file = self.finish_chunk(0, raw, crate::minify::Layout::default(), options, &settings, &marks)?;
         let mut files = vec![file];
