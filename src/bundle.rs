@@ -548,6 +548,8 @@ struct Bundler<'a> {
     keep_scans: bool,
     /// What goes into every scan's validity that is the same for all modules of the build.
     scan_salt: u64,
+    /// For every module a number that changes when anything it reaches does (`Graph::reach_hashes`); empty unless scans are kept.
+    reach: Vec<u64>,
     /// The keys registered since the scan of a module began, in order, when it is being recorded.
     journal: Option<Vec<(Key, Option<ModuleId>)>>,
     /// Scans to hand back to their modules when the bundler is done: the module, and what the scan stands on.
@@ -649,9 +651,6 @@ const TAG_REPLACEMENT: char = '\u{E001}';
 const TAG_CLOSE: char = '\u{E002}';
 const TAG_NUMBER_END: char = '\u{E003}';
 
-/// A module of this size that imports others keeps its scan between rebuilds too (see `scan_digest`).
-const KEEP_IMPORTER_BYTES: usize = 64 * 1024;
-
 /// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
 const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
 
@@ -710,6 +709,7 @@ impl<'a> Bundler<'a> {
             nesting: false,
             keep_scans: false,
             scan_salt: 0,
+            reach: Vec::new(),
             journal: None,
             scans_to_keep: Vec::new(),
                 }
@@ -758,6 +758,11 @@ impl<'a> Bundler<'a> {
         self.keep_scans = options.keep_scans && self.federation.is_none() && !self.registry;
         if self.keep_scans {
             self.scan_salt = self.compute_scan_salt();
+            let shaken = self.shaken;
+            self.reach = self.graph.reach_hashes(|id, h| {
+                use std::hash::Hash;
+                shaken.modules[id.index()].included.hash(h);
+            });
             crate::minify::next_build();
         }
         let before_scan = std::time::Instant::now();
@@ -2786,9 +2791,7 @@ impl<'a> Bundler<'a> {
             self.code.insert(id, Code::Wrapped { edits: Vec::new(), json: true, require_cases: None });
             return;
         };
-        // A module that imports others is kept only when it is large: the check walks all it can reach, which is worth it then.
-        let leaf = !module.edges.iter().any(|e| matches!(e, Edge::Module(_)));
-        let key = (self.keep_scans && (leaf || module.source.len() >= KEEP_IMPORTER_BYTES)).then(|| self.scan_digest(module));
+        let key = self.keep_scans.then(|| self.scan_digest(module));
         if let Some(salt) = key {
             // A scan kept from the last build stands if nothing it depends on changed.
             let kept = module.memo.scan.lock().unwrap().take();
@@ -2865,7 +2868,7 @@ impl<'a> Bundler<'a> {
         params.extend(self.top_consts.values.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), text)| (s.index() + (1 << 42), text.clone())));
         params.sort_unstable();
         params.hash(&mut h);
-        self.graph.hash_reach(module.id, &mut h, |target, h| self.shaken.modules[target.index()].included.hash(h));
+        self.reach[module.id.index()].hash(&mut h);
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
             if let Some(table) = self.linked.frozen(self.graph).of(module.id) {
