@@ -69,7 +69,7 @@ pub enum Use {
 pub struct ModuleShake {
     /// The module is part of the bundle.
     pub included: bool,
-    pub parts: Vec<Part>,
+    pub parts: std::sync::Arc<Vec<Part>>,
     /// Parallel to `parts`: the statement stays.
     pub live: Vec<bool>,
     /// Module-level symbols that something that stays asks for. A declaration kept for what its
@@ -78,7 +78,7 @@ pub struct ModuleShake {
     /// `demanded` is complete (tree shaking ran); without it every name must be assumed to be used.
     pub demand_known: bool,
     /// The writes of properties inside functions that stay only with the object they write (see `Conditional`), and which of them do.
-    pub conditionals: Vec<Conditional>,
+    pub conditionals: std::sync::Arc<Vec<Conditional>>,
     pub conditional_live: Vec<bool>,
     /// The statements of `conditionals` that do not stay: the writer leaves them out.
     pub removed: std::collections::HashSet<NodeId>,
@@ -149,21 +149,33 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     // Each module's parts depend on nothing the others make, so a big program is split up side by side. The map from a symbol to the
     // parts that declare it is made there too: it reads only that module's parts.
     // A large module's parts are kept with it from a build to the next, for as long as everything they were made from is the same.
-    let settings = graph.keeps_modules.then(|| format!("{:?}", (&graph.defines, &graph.pure_calls)));
-    let reach = if settings.is_some() && graph.modules.iter().any(|m| m.source.len() >= KEEP_PARTS_BYTES) { graph.reach_hashes(|_, _| {}) } else { Vec::new() };
-    let build = |i: usize| {
-        let of_module = || build_parts(graph, graph.modules[i].id, Some((&enums, linked)), Some(&world));
-        let module = match &settings {
-            Some(settings) if graph.modules[i].source.len() >= KEEP_PARTS_BYTES => kept_parts(graph, linked, i, settings, reach[i], of_module),
-            _ => of_module(),
+    let settings = graph.keeps_modules.then(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}", (&graph.defines, &graph.pure_calls)).hash(&mut h);
+        enums.digest().hash(&mut h);
+        h.finish()
+    });
+    let build = |i: usize| -> Tables {
+        let of_module = || {
+            let module = build_parts(graph, graph.modules[i].id, Some((&enums, linked)), Some(&world));
+            let (by_symbol, cond_by_symbol) = (std::sync::Arc::new(parts_by_symbol(&module)), std::sync::Arc::new(conditionals_by_symbol(&module)));
+            (module, by_symbol, cond_by_symbol)
         };
-        let by_symbol = parts_by_symbol(&module);
-        (module, by_symbol)
+        match &settings {
+            Some(settings) => kept_parts(graph, linked, i, *settings, of_module),
+            None => of_module(),
+        }
     };
     let n = graph.modules.len();
-    let built: Vec<(ModuleShake, BySymbol)> = if crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(n, build) } else { (0..n).map(build).collect() };
-    let (mut modules, by_symbol): (Vec<ModuleShake>, Vec<BySymbol>) = built.into_iter().unzip();
-    let cond_by_symbol: Vec<BySymbol> = modules.iter().map(conditionals_by_symbol).collect();
+    let built: Vec<Tables> = if crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(n, build) } else { (0..n).map(build).collect() };
+    let mut modules = Vec::with_capacity(n);
+    let (mut by_symbol, mut cond_by_symbol) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for (module, by, cond) in built {
+        modules.push(module);
+        by_symbol.push(by);
+        cond_by_symbol.push(cond);
+    }
     let mut shaker = Shaker { graph, linked, modules: &mut modules, by_symbol, cond_by_symbol, work: Vec::new(), exports_done: vec![false; graph.modules.len()], full: vec![false; graph.modules.len()] };
     for &entry in &graph.entries {
         shaker.work.push(Work::Module(entry));
@@ -180,41 +192,56 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     Shaken { modules, enums, frozen_folded: true }
 }
 
-/// A module of this size keeps its parts between rebuilds: below it, making them again costs less than copying the kept ones.
-const KEEP_PARTS_BYTES: usize = 4 * 1024;
-
 /// How many modules kept the parts of the last build (for tests).
 pub static REUSED_PARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The parts of a module, and what they were made from besides its own text.
 pub struct Kept {
-    /// The build's settings and every module it reaches (`Graph::reach_hashes`): a call or a constant it imports is followed there.
-    reach: u64,
+    /// The build's settings, the enum members every module can use, and where the module's imports lead.
+    sig: u64,
+    /// The other modules whose text making the parts looked at (a call or a constant it imports is followed there), and how each was.
+    deps: Vec<(crate::graph::ModuleId, u64)>,
     /// The properties of objects nothing writes that it reads as values, which any module of the program can change.
     frozen: Option<std::sync::Arc<crate::frozen::ModuleTable>>,
-    parts: ModuleShake,
+    tables: Tables,
 }
 
-fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: &str, reached: u64, build: impl FnOnce() -> ModuleShake) -> ModuleShake {
+/// A module as a later build can tell whether it is the same: which it is, and its file as it was read (its text when it has none).
+fn identity(module: &crate::graph::Module) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (module.id.index(), std::mem::discriminant(&module.kind)).hash(&mut h);
+    match module.stamp {
+        Some(stamp) => stamp.hash(&mut h),
+        None => module.source.hash(&mut h),
+    }
+    h.finish()
+}
+
+fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64, build: impl FnOnce() -> Tables) -> Tables {
     use std::hash::{Hash, Hasher};
     let module = &graph.modules[i];
     let mut h = std::collections::hash_map::DefaultHasher::new();
     settings.hash(&mut h);
-    reached.hash(&mut h);
-    let reach = h.finish();
+    linked.import_digest(module.id).hash(&mut h);
+    let sig = h.finish();
     let frozen = linked.frozen(graph).of(module.id);
     let mut kept = module.memo.shaken.lock().unwrap();
-    if let Some(k) = kept.as_ref().filter(|k| k.reach == reach && k.frozen.as_ref() == frozen) {
+    if let Some(k) = kept.as_ref().filter(|k| k.sig == sig && k.frozen.as_ref() == frozen && k.deps.iter().all(|&(d, was)| identity(graph.module(d)) == was)) {
         REUSED_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return k.parts.clone();
+        return k.tables.clone();
     }
-    let parts = build();
-    *kept = Some(Kept { reach, frozen: frozen.cloned(), parts: parts.clone() });
-    parts
+    let (tables, read) = crate::purity::record_reads(build);
+    let deps = read.into_iter().filter(|&d| d != module.id).map(|d| (d, identity(graph.module(d)))).collect();
+    *kept = Some(Kept { sig, deps, frozen: frozen.cloned(), tables: tables.clone() });
+    tables
 }
 
 /// For each module-level symbol of a module, the parts that declare it.
 type BySymbol = crate::fxhash::FastMap<SymbolId, Vec<usize>>;
+
+/// A module's parts with the maps from a symbol to the parts that declare it (and to the conditional writes that need it).
+type Tables = (ModuleShake, std::sync::Arc<BySymbol>, std::sync::Arc<BySymbol>);
 
 fn parts_by_symbol(module: &ModuleShake) -> BySymbol {
     let mut map = BySymbol::default();
@@ -255,8 +282,8 @@ struct Shaker<'a> {
     graph: &'a Graph,
     linked: &'a Linked,
     modules: &'a mut Vec<ModuleShake>,
-    by_symbol: Vec<BySymbol>,
-    cond_by_symbol: Vec<BySymbol>,
+    by_symbol: Vec<std::sync::Arc<BySymbol>>,
+    cond_by_symbol: Vec<std::sync::Arc<BySymbol>>,
     work: Vec<Work>,
     exports_done: Vec<bool>,
     full: Vec<bool>,
@@ -364,10 +391,9 @@ impl Shaker<'_> {
             return;
         }
         self.include(id);
-        // `take` avoids holding a borrow of the part while queueing work.
-        let uses = std::mem::take(&mut self.modules[id.index()].parts[index].uses);
-        self.queue_uses(id, &uses);
-        self.modules[id.index()].parts[index].uses = uses;
+        // The parts are shared with the module's kept copy: cloning the handle avoids holding a borrow of them while queueing work.
+        let parts = self.modules[id.index()].parts.clone();
+        self.queue_uses(id, &parts[index].uses);
     }
 
     fn make_conditional_live(&mut self, id: ModuleId, index: usize) {
@@ -375,9 +401,8 @@ impl Shaker<'_> {
             return;
         }
         self.include(id);
-        let uses = std::mem::take(&mut self.modules[id.index()].conditionals[index].uses);
-        self.queue_uses(id, &uses);
-        self.modules[id.index()].conditionals[index].uses = uses;
+        let conditionals = self.modules[id.index()].conditionals.clone();
+        self.queue_uses(id, &conditionals[index].uses);
     }
 
     fn queue_uses(&mut self, id: ModuleId, uses: &[Use]) {
@@ -930,7 +955,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
     let live = vec![false; parts.len()];
     let conditionals = cond.found.into_inner();
     let conditional_live = vec![false; conditionals.len()];
-    ModuleShake { included: false, parts, live, demanded: Default::default(), demand_known: false, conditionals, conditional_live, removed: Default::default() }
+    ModuleShake { included: false, parts: parts.into(), live, demanded: Default::default(), demand_known: false, conditionals: conditionals.into(), conditional_live, removed: Default::default() }
 }
 
 #[cfg(test)]
