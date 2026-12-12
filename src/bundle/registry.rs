@@ -326,7 +326,7 @@ impl Bundler<'_> {
         if let Some(on_modules) = &options.on_modules {
             on_modules(&modules);
         }
-        let marks = std::mem::take(&mut *self.marks.lock().expect("marks"));
+        let marks = self.marks.take();
         let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), ..options.minify };
         let file = self.finish_chunk(0, raw, crate::minify::Layout::default(), options, &settings, &marks)?;
         let mut files = vec![file];

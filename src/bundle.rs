@@ -537,7 +537,7 @@ struct Bundler<'a> {
     single_given: bool,
     mapping: bool,
     /// The sources the tags in the text refer to.
-    marks: std::sync::Mutex<Vec<Mark>>,
+    marks: Marks,
     /// Modules whose text can be tagged: it holds none of the tag characters.
     markable: Vec<bool>,
     /// Per module, the comments written output leaves out, as `(start, end, what stands in their place)`, in order; see `comment_cuts`.
@@ -646,6 +646,44 @@ struct Mark {
     end: u32,
 }
 
+/// The marks of a build, numbered in the order they are made. Modules are written side by side, so a mark goes into one of several lists
+/// (by its number) where one lock would have the threads wait for each other.
+struct Marks {
+    next: std::sync::atomic::AtomicUsize,
+    shards: Vec<std::sync::Mutex<Vec<(usize, Mark)>>>,
+}
+
+impl Default for Marks {
+    fn default() -> Marks {
+        Marks { next: std::sync::atomic::AtomicUsize::new(0), shards: (0..64).map(|_| std::sync::Mutex::new(Vec::new())).collect() }
+    }
+}
+
+impl Marks {
+    fn add(&self, mark: Mark) -> usize {
+        let number = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.shards[number % self.shards.len()].lock().expect("marks").push((number, mark));
+        number
+    }
+
+    fn get(&self, number: usize) -> Mark {
+        let shard = self.shards[number % self.shards.len()].lock().expect("marks");
+        shard.iter().rev().find(|(n, _)| *n == number).map(|(_, m)| *m).expect("a mark that was made")
+    }
+
+    /// All the marks, by number; the next ones are numbered from the start again.
+    fn take(&self) -> Vec<Mark> {
+        let count = self.next.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let mut all: Vec<Option<Mark>> = vec![None; count];
+        for shard in &self.shards {
+            for (number, mark) in std::mem::take(&mut *shard.lock().expect("marks")) {
+                all[number] = Some(mark);
+            }
+        }
+        all.into_iter().map(|m| m.expect("every number has its mark")).collect()
+    }
+}
+
 // Private-use characters that tag text while it is assembled. `copy` is followed by a number
 // and `TAG_NUMBER_END`, then the text, then `TAG_CLOSE`.
 const TAG_COPY: char = '\u{E000}';
@@ -705,7 +743,7 @@ impl<'a> Bundler<'a> {
             single_name: "bundle.js".to_string(),
             single_given: false,
             mapping: false,
-            marks: std::sync::Mutex::new(Vec::new()),
+            marks: Marks::default(),
             markable: Vec::new(),
             cuts: Vec::new(),
             nesting: false,
@@ -922,7 +960,7 @@ impl<'a> Bundler<'a> {
         if timing {
             eprintln!("  emitted: {}", crate::par::memory_note());
         }
-        let marks = std::mem::take(&mut *self.marks.lock().expect("marks"));
+        let marks = self.marks.take();
         // The chunks are independent from here on, so with several they are finished side by side.
         let finish = |c: usize, (raw, layout): (String, crate::minify::Layout)| self.finish_chunk(c, raw, layout, options, &settings, &marks);
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
@@ -4386,7 +4424,7 @@ impl Bundler<'_> {
                 }
             }
             if let Some((mark, begins)) = open {
-                let Mark { module, start, end } = self.marks.lock().expect("marks")[mark];
+                let Mark { module, start, end } = self.marks.get(mark);
                 let rest = self.add_mark(module, start + (at - begins) as u32, end);
                 let joined = format!("{TAG_CLOSE}{insertion}{TAG_COPY}{rest}{TAG_NUMBER_END}");
                 text.insert_str(at, &joined);
@@ -4410,9 +4448,7 @@ impl Bundler<'_> {
     }
 
     fn add_mark(&self, module: ModuleId, start: u32, end: u32) -> usize {
-        let mut marks = self.marks.lock().expect("marks");
-        marks.push(Mark { module, start, end });
-        marks.len() - 1
+        self.marks.add(Mark { module, start, end })
     }
 
     /// One statement as it appears in the output, edits applied and the form written out.
