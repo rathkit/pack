@@ -34,6 +34,8 @@ fn a_rebuild_patches_the_last_graph_only_when_no_import_changed() {
     let dir = std::env::temp_dir().join(format!("rkp-rebuild-patch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // The folder as the resolver names it (links and short names resolved), which is how the watcher names the files of a build.
+    let dir = dir.canonicalize().unwrap();
     write(&dir, "main.js", "import { a } from './a.js';\nimport b from './b.js';\nconsole.log(a, b, require('./c.cjs').c, import('./d.js'));\n", 1);
     write(&dir, "a.js", "export const a = 1;\nexport const unused = 5;\n", 1);
     write(&dir, "b.js", "export default function () { return 2; }\n", 1);
