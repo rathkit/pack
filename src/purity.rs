@@ -14,6 +14,29 @@ use crate::semantic::{Semantic, SymbolId};
 use std::cell::Cell;
 use std::collections::HashMap;
 
+thread_local! {
+    /// The modules whose text the analysis on this thread has looked at besides the one it was started for (see `record_reads`).
+    static READS: std::cell::RefCell<Option<Vec<crate::graph::ModuleId>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` and tells which other modules the analyses it started followed a name into.
+pub fn record_reads<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::graph::ModuleId>) {
+    let before = READS.with(|r| r.borrow_mut().replace(Vec::new()));
+    let result = f();
+    let mut read = READS.with(|r| std::mem::replace(&mut *r.borrow_mut(), before)).unwrap_or_default();
+    read.sort_unstable();
+    read.dedup();
+    (result, read)
+}
+
+fn note_read(module: crate::graph::ModuleId) {
+    READS.with(|r| {
+        if let Some(list) = r.borrow_mut().as_mut() {
+            list.push(module);
+        }
+    });
+}
+
 /// The modules of the bundle, for a name that is imported: the `const` it stands for, in the module that declares it.
 pub struct World<'a> {
     pub graph: &'a crate::graph::Graph,
@@ -286,6 +309,7 @@ impl Purity<'_> {
 
     /// The analysis of another module of the bundle. What was worked out for this module alone (`defines`) does not go with it.
     fn of_module<'b>(&'b self, world: &'b World<'b>, other: crate::graph::ModuleId) -> Option<Purity<'b>> {
+        note_read(other);
         let module = world.graph.module(other);
         let parsed = module.parsed.as_ref()?;
         Some(Purity {
@@ -473,6 +497,7 @@ impl Purity<'_> {
         }
         let (world, module) = self.world?;
         let crate::link::Binding::Symbol { module: other, symbol } = world.linked.binding(module, sym)? else { return None };
+        note_read(*other);
         let parsed = world.graph.module(*other).parsed.as_ref()?;
         let init = *world.declared.get(other.index())?.consts.get(symbol)?;
         let there = Purity { source: &world.graph.module(*other).source, ast: &parsed.ast, semantic: &parsed.semantic, defines: self.defines, pure_calls: self.pure_calls, functions: None, consts: Some(&world.declared[other.index()].consts), world: Some((world, *other)), depth: self.depth.clone(), primitives: Vec::new() };

@@ -86,6 +86,8 @@ pub struct Memo {
     pub shaken: Mutex<Option<crate::shake::Kept>>,
     /// The module's top-level `const` and function declarations, which tree shaking follows imported names to.
     pub declared: std::sync::OnceLock<crate::purity::Declared>,
+    /// The enums the module declares (see `enums`).
+    pub enums: std::sync::OnceLock<std::sync::Arc<crate::enums::Found>>,
     /// What the constant-parameter analysis found in the module (see `paramconst`).
     pub param_facts: Mutex<crate::paramconst::ModuleFacts>,
 }
@@ -250,40 +252,102 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Hashes every module `from` can reach through its imports: which it is, its file as it was read, and where its own imports go.
-    /// `also` adds what the caller knows of each.
-    pub(crate) fn hash_reach<H: std::hash::Hasher>(&self, from: ModuleId, h: &mut H, mut also: impl FnMut(ModuleId, &mut H)) {
-        use std::hash::Hash;
-        let hash_edges = |id: ModuleId, h: &mut H| {
-            for edge in &self.module(id).edges {
-                match edge {
-                    Edge::Module(id) => (0u8, id.index()).hash(h),
-                    Edge::External(spec) => (1u8, spec).hash(h),
-                    Edge::Unresolved => 2u8.hash(h),
+    /// Hashes, for every module at once, everything it can reach through its imports: which each is, its file as it was read, and where its
+    /// own imports go; `also` adds what the caller knows of each. Modules that import each other are one unit, so this takes as long as the
+    /// graph is large, where a walk from each module takes as long as the square of it.
+    pub(crate) fn reach_hashes(&self, mut also: impl FnMut(ModuleId, &mut std::collections::hash_map::DefaultHasher)) -> Vec<u64> {
+        use std::hash::{Hash, Hasher};
+        let n = self.modules.len();
+        let own: Vec<u64> = (0..n)
+            .map(|i| {
+                let id = ModuleId(i as u32);
+                let module = self.module(id);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (i, &module.path, format!("{:?}", module.kind)).hash(&mut h);
+                match module.stamp {
+                    Some(stamp) => stamp.hash(&mut h),
+                    None => module.source.hash(&mut h),
                 }
+                also(id, &mut h);
+                for edge in &module.edges {
+                    match edge {
+                        Edge::Module(to) => (0u8, to.index()).hash(&mut h),
+                        Edge::External(spec) => (1u8, spec).hash(&mut h),
+                        Edge::Unresolved => 2u8.hash(&mut h),
+                    }
+                }
+                h.finish()
+            })
+            .collect();
+        // Tarjan's components, iteratively; a component is complete after every component it imports.
+        const NONE: u32 = u32::MAX;
+        let mut index = vec![NONE; n];
+        let mut low = vec![0u32; n];
+        let mut on_stack = vec![false; n];
+        let mut component = vec![NONE; n];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut counter = 0u32;
+        let mut sums: Vec<u64> = Vec::new();
+        let targets = |i: usize| self.modules[i].edges.iter().filter_map(|e| if let Edge::Module(t) = e { Some(t.index()) } else { None });
+        for root in 0..n {
+            if index[root] != NONE {
+                continue;
             }
-        };
-        hash_edges(from, h);
-        let mut seen = std::collections::HashSet::from([from]);
-        let mut next = vec![from];
-        while let Some(id) = next.pop() {
-            for edge in &self.module(id).edges {
-                let Edge::Module(target) = edge else { continue };
-                if !seen.insert(*target) {
+            let mut work: Vec<(usize, Vec<usize>, usize)> = vec![(root, targets(root).collect(), 0)];
+            index[root] = counter;
+            low[root] = counter;
+            counter += 1;
+            stack.push(root);
+            on_stack[root] = true;
+            while let Some((v, next, at)) = work.last_mut() {
+                let v = *v;
+                if *at < next.len() {
+                    let w = next[*at];
+                    *at += 1;
+                    if index[w] == NONE {
+                        index[w] = counter;
+                        low[w] = counter;
+                        counter += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        work.push((w, targets(w).collect(), 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
                     continue;
                 }
-                next.push(*target);
-                let reached = self.module(*target);
-                (target.index(), &reached.path, format!("{:?}", reached.kind)).hash(h);
-                // A file is as it was while its stamp is; a module with none (made in memory) is compared by its text.
-                match reached.stamp {
-                    Some(stamp) => stamp.hash(h),
-                    None => reached.source.hash(h),
+                work.pop();
+                if let Some((parent, _, _)) = work.last() {
+                    low[*parent] = low[*parent].min(low[v]);
                 }
-                also(*target, h);
-                hash_edges(*target, h);
+                if low[v] == index[v] {
+                    let id = sums.len() as u32;
+                    let mut members = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        component[w] = id;
+                        members.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    members.sort_unstable();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    let mut below: Vec<u32> = Vec::new();
+                    for &m in &members {
+                        own[m].hash(&mut h);
+                        below.extend(targets(m).map(|t| component[t]).filter(|&c| c != id));
+                    }
+                    below.sort_unstable();
+                    below.dedup();
+                    for c in below {
+                        sums[c as usize].hash(&mut h);
+                    }
+                    sums.push(h.finish());
+                }
             }
         }
+        (0..n).map(|i| sums[component[i] as usize]).collect()
     }
 
     pub fn module(&self, id: ModuleId) -> &Module {

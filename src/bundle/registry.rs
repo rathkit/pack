@@ -180,7 +180,7 @@ impl Bundler<'_> {
     }
 
     /// One module of the table: its line of the script and what a hot update sends of it. `None` for a module that is not in it.
-    fn registry_module(&self, module: &Module, asyncs: &HashSet<ModuleId>, names: &HashMap<Key, String>) -> Option<(String, HmrModule)> {
+    fn registry_module(&self, module: &Module, asyncs: &HashSet<ModuleId>, names: &Names) -> Option<(String, HmrModule)> {
         let graph = self.graph;
         if !self.included(module.id) {
             return None;
@@ -236,7 +236,7 @@ impl Bundler<'_> {
     }
 
     /// The build as a table of modules. Returns the text of the one script, and the modules as a hot update sends them.
-    pub(super) fn emit_registry(&mut self, names: &HashMap<Key, String>) -> (String, Vec<HmrModule>) {
+    pub(super) fn emit_registry(&mut self, names: &Names) -> (String, Vec<HmrModule>) {
         let graph = self.graph;
         let asyncs = self.registry_async_modules();
         self.number_registry_externals();
@@ -245,11 +245,12 @@ impl Bundler<'_> {
         let n = graph.modules.len();
         // Each module is written from what the scans left, so a big program is written on several threads. A batch at a time is joined and
         // freed, so that the table is not in memory twice over.
-        const BATCH: usize = 128;
+        // Starting the threads costs about as much as writing a hundred modules: a program that is not large is one batch.
+        let batch: usize = if n <= 512 { n.max(1) } else { 256 };
         let threaded = crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum());
         let (mut definitions, mut modules) = (String::new(), Vec::new());
-        for from in (0..n).step_by(BATCH) {
-            let count = BATCH.min(n - from);
+        for from in (0..n).step_by(batch) {
+            let count = batch.min(n - from);
             let written = if threaded { crate::par::map_with_stack(count, crate::par::DEEP_STACK, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
             for (definition, module) in written.into_iter().flatten() {
                 definitions.push_str(&definition);
@@ -293,8 +294,9 @@ impl Bundler<'_> {
     }
 
     /// Names for the keys the scanner registered: a module's own names stay as they are.
-    pub(super) fn registry_names(&self) -> HashMap<Key, String> {
-        let mut names = HashMap::new();
+    pub(super) fn registry_names(&self) -> Names {
+        let mut names = Names::default();
+        names.reserve(self.keys.len());
         for (n, key) in self.keys.iter().enumerate() {
             let name = match key {
                 Key::Symbol(id, sym) => match self.graph.module(*id).parsed.as_ref() {
@@ -326,7 +328,10 @@ impl Bundler<'_> {
         if let Some(on_modules) = &options.on_modules {
             on_modules(&modules);
         }
-        let marks = std::mem::take(&mut *self.marks.lock().expect("marks"));
+        let marks = self.marks.take();
+        if !self.keep_scans {
+            self.release_scans();
+        }
         let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), ..options.minify };
         let file = self.finish_chunk(0, raw, crate::minify::Layout::default(), options, &settings, &marks)?;
         let mut files = vec![file];
