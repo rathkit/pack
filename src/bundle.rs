@@ -550,6 +550,8 @@ struct Bundler<'a> {
     scan_salt: u64,
     /// For every module a number that changes when anything it reaches does (`Graph::reach_hashes`); empty unless scans are kept.
     reach: Vec<u64>,
+    /// For every module a number for what is written as constants in it (parameters, trailing arguments, top-level constants); empty unless scans are kept.
+    written_digest: Vec<u64>,
     /// The keys registered since the scan of a module began, in order, when it is being recorded.
     journal: Option<Vec<(Key, Option<ModuleId>)>>,
     /// Scans to hand back to their modules when the bundler is done: the module, and what the scan stands on.
@@ -710,6 +712,7 @@ impl<'a> Bundler<'a> {
             keep_scans: false,
             scan_salt: 0,
             reach: Vec::new(),
+            written_digest: Vec::new(),
             journal: None,
             scans_to_keep: Vec::new(),
                 }
@@ -759,6 +762,7 @@ impl<'a> Bundler<'a> {
         if self.keep_scans {
             self.scan_salt = self.compute_scan_salt();
             let shaken = self.shaken;
+            self.written_digest = self.compute_written_digest();
             self.reach = self.graph.reach_hashes(|id, h| {
                 use std::hash::Hash;
                 shaken.modules[id.index()].included.hash(h);
@@ -2837,7 +2841,7 @@ impl<'a> Bundler<'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.scan_salt.hash(&mut h);
         module.id.index().hash(&mut h);
-        format!("{:?}", module.kind).hash(&mut h);
+        std::mem::discriminant(&module.kind).hash(&mut h);
         for edge in &module.edges {
             match edge {
                 Edge::Module(id) => (0u8, id.index()).hash(&mut h),
@@ -2853,21 +2857,8 @@ impl<'a> Bundler<'a> {
         let mut demanded: Vec<usize> = shake.demanded.iter().map(|s| s.index()).collect();
         demanded.sort_unstable();
         demanded.hash(&mut h);
-        // The parameters of this module that are written as the value they have.
-        let mut params: Vec<(usize, String)> = self.param_consts.values.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), c)| (s.index(), format!("{c:?}"))).collect();
-        // And the properties of the parameters that are objects (sorted: the tables are not).
-        params.extend(self.param_consts.props.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), f)| {
-            let mut props: Vec<String> = f.props.iter().map(|(k, v)| format!("{k}={v:?}")).chain(f.varies.iter().map(|k| format!("{k}~"))).collect();
-            props.sort_unstable();
-            (s.index() + (1 << 40), format!("{props:?}{}", f.nothing))
-        }));
-        // And the calls of this module that are written without their last arguments.
-        params.extend(self.param_consts.trailing.iter().filter(|((m, _), _)| *m == module.id).map(|((_, n), count)| (n.index() + (1 << 41), count.to_string())));
-        // And the constants it reads that are written as their values.
-        params.extend(self.top_consts.dropped.iter().filter(|(m, _)| *m == module.id).map(|(_, d)| (d.index() + (1 << 43), String::new())));
-        params.extend(self.top_consts.values.iter().filter(|((m, _), _)| *m == module.id).map(|((_, s), text)| (s.index() + (1 << 42), text.clone())));
-        params.sort_unstable();
-        params.hash(&mut h);
+        // What is written for this module as constants (parameters, trailing arguments, top-level constants): one number made for all modules.
+        self.written_digest[module.id.index()].hash(&mut h);
         self.reach[module.id.index()].hash(&mut h);
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
@@ -2878,6 +2869,41 @@ impl<'a> Bundler<'a> {
             }
         }
         h.finish()
+    }
+
+    /// For every module, a number for what is written as constants in it, made with one pass over each table.
+    fn compute_written_digest(&self) -> Vec<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut per: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.graph.modules.len()];
+        // The parameters of a module that are written as the value they have.
+        for ((m, s), c) in &self.param_consts.values {
+            per[m.index()].push((s.index(), format!("{c:?}")));
+        }
+        // And the properties of the parameters that are objects (sorted: the tables are not).
+        for ((m, s), f) in &self.param_consts.props {
+            let mut props: Vec<String> = f.props.iter().map(|(k, v)| format!("{k}={v:?}")).chain(f.varies.iter().map(|k| format!("{k}~"))).collect();
+            props.sort_unstable();
+            per[m.index()].push((s.index() + (1 << 40), format!("{props:?}{}", f.nothing)));
+        }
+        // And the calls of a module that are written without their last arguments.
+        for ((m, n), count) in &self.param_consts.trailing {
+            per[m.index()].push((n.index() + (1 << 41), count.to_string()));
+        }
+        // And the constants it reads that are written as their values.
+        for (m, d) in &self.top_consts.dropped {
+            per[m.index()].push((d.index() + (1 << 43), String::new()));
+        }
+        for ((m, s), text) in &self.top_consts.values {
+            per[m.index()].push((s.index() + (1 << 42), text.clone()));
+        }
+        per.into_iter()
+            .map(|mut params| {
+                params.sort_unstable();
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                params.hash(&mut h);
+                h.finish()
+            })
+            .collect()
     }
 
     /// The build's definitions, with the properties of objects that nothing writes in `module` when the bundle folds them.
