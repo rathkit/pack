@@ -150,10 +150,11 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     // parts that declare it is made there too: it reads only that module's parts.
     // A large module's parts are kept with it from a build to the next, for as long as everything they were made from is the same.
     let settings = graph.keeps_modules.then(|| format!("{:?}", (&graph.defines, &graph.pure_calls)));
+    let reach = if settings.is_some() && graph.modules.iter().any(|m| m.source.len() >= KEEP_PARTS_BYTES) { graph.reach_hashes(|_, _| {}) } else { Vec::new() };
     let build = |i: usize| {
         let of_module = || build_parts(graph, graph.modules[i].id, Some((&enums, linked)), Some(&world));
         let module = match &settings {
-            Some(settings) if graph.modules[i].source.len() >= KEEP_PARTS_BYTES => kept_parts(graph, linked, i, settings, of_module),
+            Some(settings) if graph.modules[i].source.len() >= KEEP_PARTS_BYTES => kept_parts(graph, linked, i, settings, reach[i], of_module),
             _ => of_module(),
         };
         let by_symbol = parts_by_symbol(&module);
@@ -179,27 +180,27 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     Shaken { modules, enums, frozen_folded: true }
 }
 
-/// A module of this size keeps its parts between rebuilds: the check walks all it can reach, which is worth it then.
-const KEEP_PARTS_BYTES: usize = 64 * 1024;
+/// A module of this size keeps its parts between rebuilds: below it, making them again costs less than copying the kept ones.
+const KEEP_PARTS_BYTES: usize = 4 * 1024;
 
 /// How many modules kept the parts of the last build (for tests).
 pub static REUSED_PARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The parts of a module, and what they were made from besides its own text.
 pub struct Kept {
-    /// The build's settings and every module it reaches (`Graph::hash_reach`): a call or a constant it imports is followed there.
+    /// The build's settings and every module it reaches (`Graph::reach_hashes`): a call or a constant it imports is followed there.
     reach: u64,
     /// The properties of objects nothing writes that it reads as values, which any module of the program can change.
     frozen: Option<std::sync::Arc<crate::frozen::ModuleTable>>,
     parts: ModuleShake,
 }
 
-fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: &str, build: impl FnOnce() -> ModuleShake) -> ModuleShake {
+fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: &str, reached: u64, build: impl FnOnce() -> ModuleShake) -> ModuleShake {
     use std::hash::{Hash, Hasher};
     let module = &graph.modules[i];
     let mut h = std::collections::hash_map::DefaultHasher::new();
     settings.hash(&mut h);
-    graph.hash_reach(module.id, &mut h, |_, _| {});
+    reached.hash(&mut h);
     let reach = h.finish();
     let frozen = linked.frozen(graph).of(module.id);
     let mut kept = module.memo.shaken.lock().unwrap();

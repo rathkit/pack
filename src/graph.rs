@@ -250,45 +250,9 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Hashes every module `from` can reach through its imports: which it is, its file as it was read, and where its own imports go.
-    /// `also` adds what the caller knows of each.
-    pub(crate) fn hash_reach<H: std::hash::Hasher>(&self, from: ModuleId, h: &mut H, mut also: impl FnMut(ModuleId, &mut H)) {
-        use std::hash::Hash;
-        let hash_edges = |id: ModuleId, h: &mut H| {
-            for edge in &self.module(id).edges {
-                match edge {
-                    Edge::Module(id) => (0u8, id.index()).hash(h),
-                    Edge::External(spec) => (1u8, spec).hash(h),
-                    Edge::Unresolved => 2u8.hash(h),
-                }
-            }
-        };
-        hash_edges(from, h);
-        let mut seen = std::collections::HashSet::from([from]);
-        let mut next = vec![from];
-        while let Some(id) = next.pop() {
-            for edge in &self.module(id).edges {
-                let Edge::Module(target) = edge else { continue };
-                if !seen.insert(*target) {
-                    continue;
-                }
-                next.push(*target);
-                let reached = self.module(*target);
-                (target.index(), &reached.path, format!("{:?}", reached.kind)).hash(h);
-                // A file is as it was while its stamp is; a module with none (made in memory) is compared by its text.
-                match reached.stamp {
-                    Some(stamp) => stamp.hash(h),
-                    None => reached.source.hash(h),
-                }
-                also(*target, h);
-                hash_edges(*target, h);
-            }
-        }
-    }
-
-    /// What `hash_reach` hashes for every module at once: one number for each, the same for modules that reach the same things, and
-    /// different when anything one reaches is. Modules that import each other are one unit, so this takes as long as the graph is large
-    /// where `hash_reach` for each module takes as long as the square of it.
+    /// Hashes, for every module at once, everything it can reach through its imports: which each is, its file as it was read, and where its
+    /// own imports go; `also` adds what the caller knows of each. Modules that import each other are one unit, so this takes as long as the
+    /// graph is large, where a walk from each module takes as long as the square of it.
     pub(crate) fn reach_hashes(&self, mut also: impl FnMut(ModuleId, &mut std::collections::hash_map::DefaultHasher)) -> Vec<u64> {
         use std::hash::{Hash, Hasher};
         let n = self.modules.len();
