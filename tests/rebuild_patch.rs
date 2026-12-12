@@ -34,8 +34,6 @@ fn a_rebuild_patches_the_last_graph_only_when_no_import_changed() {
     let dir = std::env::temp_dir().join(format!("rkp-rebuild-patch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // The folder as the resolver names it (links and short names resolved), which is how the watcher names the files of a build.
-    let dir = dir.canonicalize().unwrap();
     write(&dir, "main.js", "import { a } from './a.js';\nimport b from './b.js';\nconsole.log(a, b, require('./c.cjs').c, import('./d.js'));\n", 1);
     write(&dir, "a.js", "export const a = 1;\nexport const unused = 5;\n", 1);
     write(&dir, "b.js", "export default function () { return 2; }\n", 1);
@@ -43,6 +41,8 @@ fn a_rebuild_patches_the_last_graph_only_when_no_import_changed() {
     write(&dir, "d.js", "export const d = 4;\n", 1);
     write(&dir, "e.js", "export const e = 6;\n", 1);
 
+    // The files as a build names them, which is how the watcher names what it heard of.
+    let named: std::collections::HashMap<String, PathBuf> = rathkit_pack::graph::build(&dir, &["main.js".to_string()], &GraphOptions::default()).modules.iter().map(|m| (m.path.file_name().unwrap().to_string_lossy().into_owned(), m.path.clone())).collect();
     let cache = Arc::new(ModuleCache::default());
     cache.reuse_resolutions(true);
     let mut tick = 1;
@@ -52,7 +52,7 @@ fn a_rebuild_patches_the_last_graph_only_when_no_import_changed() {
         for (file, text) in files {
             write(&dir, file, text, tick);
         }
-        let set: HashSet<PathBuf> = files.iter().map(|(f, _)| dir.join(f)).collect();
+        let set: HashSet<PathBuf> = files.iter().map(|(f, _)| named["main.js"].with_file_name(f)).collect();
         cache.changes_are_known(Some(set));
         let before = PATCHED_BUILDS.load(Ordering::Relaxed);
         let warm = build(&dir, Some(cache.clone()));
@@ -80,7 +80,7 @@ fn a_rebuild_patches_the_last_graph_only_when_no_import_changed() {
     // A file that no module of the graph is changes where an import may be found: the walk, with imports looked up again.
     cache.forget_resolutions();
     write(&dir, "a.ts", "export const a = 100;\n", 99);
-    cache.changes_are_known(Some(HashSet::from([dir.join("a.ts")])));
+    cache.changes_are_known(Some(HashSet::from([named["a.js"].with_file_name("a.ts")])));
     let before = PATCHED_BUILDS.load(Ordering::Relaxed);
     let warm = build(&dir, Some(cache.clone()));
     cache.changes_are_known(None);
