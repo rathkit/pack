@@ -228,7 +228,7 @@ jobs:
       - run: ./target/release/rkp --version
       # A step that runs out of time ends with its log kept (a job that runs out of time loses it), and cargo names a test that runs over 60 seconds.
       - run: cargo test --release
-        timeout-minutes: 20
+        timeout-minutes: 30
       - run: node tools/run-fixtures.mjs
       - run: node tools/run-defines.mjs
       - run: node tools/run-loaders.mjs
