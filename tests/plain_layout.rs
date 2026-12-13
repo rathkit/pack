@@ -40,3 +40,57 @@ fn indentation_is_one_tab_per_level_and_strings_are_untouched() {
         assert_eq!(ran, "\"one\\n    two 1\\n        three\" con      tinued x\n      y\n");
     }
 }
+
+const WRAPPED: &str = "function f(a, b) {
+  return (
+    a +
+    b
+  );
+}
+const x = 1
+const list = [
+  f(1,
+    2),
+  'a,',
+  /[(]/.source, // kept apart: not joined across
+];
+const object = {
+  one: 1,
+  two: x
+    ? 'yes'
+    : 'no',
+};
+function g() {
+  return
+  x
+}
+const n = x
+++globalThis.count
+const s = 'abc'
+  .toUpperCase()
+  .length
+const value = 1
+  .toString()
+console.log(
+  list,
+  object, g(), n, s, value,
+  object.two ===
+    'yes' &&
+    !x
+);
+";
+
+#[test]
+fn wrapped_lines_are_joined_where_the_break_means_nothing() {
+    let (text, ran) = bundle("joins", WRAPPED);
+    assert!(text.contains("\treturn (a + b);\n"), "{text:?}");
+    assert!(text.contains("f(1, 2), 'a,', /[(]/.source"), "{text:?}");
+    assert!(text.contains("two: x ? 'yes' : 'no',\n"), "{text:?}");
+    assert!(text.contains("'abc'.toUpperCase().length\n"), "{text:?}");
+    assert!(text.contains("\treturn\n\tx\n"), "{text:?}");
+    assert!(text.contains("const n = x\n++globalThis.count\n"), "{text:?}");
+    assert!(text.contains("= 1\n\t.toString()"), "{text:?}");
+    if !ran.is_empty() {
+        assert!(ran.contains("'a,'") && ran.contains("two: 'yes'"), "{ran}");
+    }
+}

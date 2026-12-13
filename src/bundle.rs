@@ -794,7 +794,7 @@ impl<'a> Bundler<'a> {
         // Minifying takes the comments out itself; this is for text that is written as it was read.
         // The development server's output is not read for its layout, and each cut is one more mark in its source map.
         let layout = !options.hmr && !options.hot;
-        self.cuts = if options.minify.any() { Vec::new() } else { written_cuts(graph, layout) };
+        let written_as_read = !options.minify.any();
         if self.mapping {
             self.markable = graph.modules.iter().map(|m| !m.source.contains(|c| ('\u{E000}'..='\u{E003}').contains(&c))).collect();
         }
@@ -815,13 +815,18 @@ impl<'a> Bundler<'a> {
         let before_scan = std::time::Instant::now();
         let n_scanned = included.len();
         let scan_bytes: usize = included.iter().map(|&id| self.graph.module(id).source.len()).sum();
-        if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
-            self.scan_in_parallel(&included);
-        } else {
-            for id in included {
-                self.scan(id);
+        // Scanning copies no text, so what `copy` will leave out is worked out beside it.
+        self.cuts = std::thread::scope(|scope| {
+            let cuts = written_as_read.then(|| scope.spawn(move || written_cuts(graph, layout)));
+            if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
+                self.scan_in_parallel(&included);
+            } else {
+                for id in included {
+                    self.scan(id);
+                }
             }
-        }
+            cuts.map_or_else(Vec::new, |thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        });
         if std::env::var_os("RATHKIT_TIMING").is_some() {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
         }
@@ -4381,6 +4386,10 @@ impl Bundler<'_> {
                     if start >= to {
                         break;
                     }
+                    // A join that starts with a punctuator which was written some other way leaves what follows it as it was.
+                    if start < from && !matches!(self.graph.module(id).source.as_bytes()[start as usize], b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+                        continue;
+                    }
                     self.copy_whole(out, id, at, start.max(from));
                     if start >= from {
                         out.push_str(stand_in);
@@ -5957,10 +5966,11 @@ fn written_cuts(graph: &Graph, layout: bool) -> Vec<std::sync::Arc<Cuts>> {
 fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts {
     const TABS: &str = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
     let bytes = source.as_bytes();
-    // Where the text is content: a line that starts inside one of these keeps its white space.
-    let mut inside: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_))).map(|n| (n.span.start, n.span.end)).collect();
-    inside.retain(|&(start, end)| bytes.get(start as usize..end as usize).is_some_and(|t| t.contains(&b'\n')));
-    inside.sort_unstable();
+    // Where the text is content: a line that starts inside one of these keeps its white space, and nothing in it is read as code.
+    let mut spans: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_) | NodeKind::Regex)).map(|n| (n.span.start, n.span.end)).collect();
+    spans.sort_unstable();
+    let joins = line_joins(bytes, &spans, &parsed.droppable);
+    let inside: Vec<(u32, u32)> = spans.iter().copied().filter(|&(start, end)| bytes.get(start as usize..end as usize).is_some_and(|t| t.contains(&b'\n'))).collect();
     let mut out = Cuts::with_capacity(cuts.len());
     let (mut comments, mut strings) = (cuts.into_iter().peekable(), 0);
     let mut widths: Vec<usize> = vec![0];
@@ -6005,6 +6015,133 @@ fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts
         line = next;
     }
     out.extend(comments);
+    with_joins(out, joins)
+}
+
+/// The joins in place of whatever was to be done to the text they cover (its comments and indentation go with them).
+fn with_joins(cuts: Cuts, joins: Cuts) -> Cuts {
+    if joins.is_empty() {
+        return cuts;
+    }
+    let mut out = Cuts::with_capacity(cuts.len() + joins.len());
+    let mut joins = joins.into_iter().peekable();
+    let mut floor = 0;
+    for cut in cuts {
+        while let Some(&join) = joins.peek() {
+            if join.0 > cut.0 {
+                break;
+            }
+            out.push(join);
+            floor = join.1;
+            joins.next();
+        }
+        if cut.0 >= floor && joins.peek().is_none_or(|j| cut.1 <= j.0) {
+            out.push(cut);
+        }
+    }
+    out.extend(joins);
+    out
+}
+
+/// The line breaks that mean nothing to the program and are left out: after a `(`, `[`, `,` or an operator that needs what follows,
+/// and before a `)`, `]`, `.`, `?`, `:` or an operator that continues what came before. A break after a word (`return`, a name), next
+/// to a comment that stays, or between the properties of an object is kept. Each entry that starts with a punctuator writes it again,
+/// so that it is left alone when the punctuator was written some other way (`copy` sees that the entry starts before what it copies).
+fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> Cuts {
+    // Longest first, so that `++` is not read as `+`.
+    const PUNCT: [&str; 38] = [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>", "//", "/*", "+", "-", "="];
+    // What a line may end with when the next is joined to it, and what is written for it.
+    const AFTER: [(&str, &str); 19] = [("(", "("), ("[", "["), (",", ", "), ("&&", "&& "), ("||", "|| "), ("??", "?? "), ("=", "= "), ("+=", "+= "), ("-=", "-= "), ("===", "=== "), ("!==", "!== "), ("==", "== "), ("!=", "!= "), ("+", "+ "), ("-", "- "), ("?", "? "), (":", ": "), ("=>", "=> "), ("||=", "||= ")];
+    let mut out = Cuts::new();
+    let mut open: Vec<u8> = Vec::new();
+    // The token before this one, whether it is a number, the first word of its line, and what of the line breaks and comments lies between.
+    let (mut start, mut end, mut number) = (0usize, 0usize, false);
+    let mut line_word: &[u8] = b"";
+    let (mut broken, mut kept_comment) = (false, false);
+    let mut spans = spans.iter().copied().peekable();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    let mut i = 0;
+    while i < bytes.len() {
+        while spans.peek().is_some_and(|s| (s.1 as usize) <= i) {
+            spans.next();
+        }
+        let span = spans.peek().filter(|s| s.0 as usize <= i).map(|s| s.1 as usize);
+        let b = bytes[i];
+        if span.is_none() {
+            if b == b'\n' || b == b'\r' {
+                broken = true;
+                i += 1;
+                continue;
+            }
+            if b == b' ' || b == b'\t' {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+                let comment_end = if bytes[i + 1] == b'/' {
+                    bytes[i..].iter().position(|&c| c == b'\n' || c == b'\r').map_or(bytes.len(), |n| i + n)
+                } else {
+                    bytes[i + 2..].windows(2).position(|w| w == b"*/").map_or(bytes.len(), |n| i + n + 4)
+                };
+                if droppable.binary_search_by_key(&(i as u32), |c| c.0).is_err() {
+                    kept_comment = true;
+                }
+                broken |= bytes[i..comment_end].contains(&b'\n');
+                i = comment_end;
+                continue;
+            }
+        }
+        let next = if let Some(span_end) = span {
+            span_end
+        } else if b == b'\'' || b == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b && bytes[j] != b'\n' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            (j + 1).min(bytes.len())
+        } else if word(b) {
+            i + bytes[i..].iter().take_while(|&&c| word(c)).count()
+        } else if matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b':') || !matches!(bytes.get(i + 1), Some(b'=' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'&' | b'|' | b'^' | b'?' | b'.')) {
+            // Most of the punctuation: one byte, as nothing after it could belong to it.
+            i + 1
+        } else {
+            i + PUNCT.iter().find(|p| bytes[i..].starts_with(p.as_bytes())).map_or(1, |p| p.len())
+        };
+        let token = &bytes[i..next.max(i + 1).min(bytes.len())];
+        if broken {
+            if !kept_comment && end > 0 {
+                let previous = &bytes[start..end];
+                let after = AFTER.iter().find(|a| a.0.as_bytes() == previous).filter(|a| match a.0 {
+                    "," => matches!(open.last(), Some(b'(' | b'[')),
+                    ":" => line_word != b"case" && line_word != b"default",
+                    _ => true,
+                });
+                if let Some(&(_, written)) = after {
+                    out.push((start as u32, i as u32, written));
+                } else if matches!(token, b")" | b"]") {
+                    out.push((end as u32, i as u32, ""));
+                } else if (token == b"." && !number) || token == b"?." {
+                    out.push((end as u32, i as u32, ""));
+                } else if matches!(token, b"&&" | b"||" | b"??" | b"?" | b":") {
+                    out.push((end as u32, i as u32, " "));
+                }
+            }
+            line_word = if word(b) { token } else { b"" };
+        } else if end == 0 && word(b) {
+            line_word = token;
+        }
+        match token {
+            b"(" | b"[" | b"{" => open.push(token[0]),
+            b")" | b"]" | b"}" => {
+                open.pop();
+            }
+            _ => {}
+        }
+        number = span.is_none() && b.is_ascii_digit();
+        (start, end) = (i, next.min(bytes.len()));
+        (broken, kept_comment) = (false, false);
+        i = next.max(i + 1);
+    }
     out
 }
 
