@@ -661,6 +661,11 @@ impl Ast {
         self.atoms.intern(text)
     }
 
+    /// Every node made, in no order that matters; some were given up while parsing.
+    pub fn all(&self) -> &[Node] {
+        &self.nodes
+    }
+
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.index()]
     }

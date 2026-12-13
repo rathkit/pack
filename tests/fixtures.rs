@@ -884,7 +884,7 @@ fn a_name_that_becomes_a_parenthesized_expression_does_not_join_the_line_before_
     let text = std::fs::read_to_string(dir.join("o.mjs")).unwrap();
     assert!(text.contains(";(0, require_cj().run)()"), "{text}");
     // The body of an `if` is not a statement after another one: a `;` there would end the `if`.
-    assert!(text.contains("if (z)\n  (0, require_cj().run)()"), "{text}");
+    assert!(text.contains("if (z)\n\t(0, require_cj().run)()"), "{text}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
