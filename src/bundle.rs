@@ -541,7 +541,7 @@ struct Bundler<'a> {
     /// Modules whose text can be tagged: it holds none of the tag characters.
     markable: Vec<bool>,
     /// Per module, the comments written output leaves out, as `(start, end, what stands in their place)`, in order; see `comment_cuts`.
-    cuts: Vec<Vec<(u32, u32, &'static str)>>,
+    cuts: Vec<std::sync::Arc<Vec<(u32, u32, &'static str)>>>,
     /// The output is minified, so the bodies of big CommonJS modules may be cut for the minifier (see `nest_plan`).
     nesting: bool,
     /// Scans of modules that are kept from one build to the next are kept with them (`Options::keep_scans`).
@@ -792,7 +792,9 @@ impl<'a> Bundler<'a> {
             self.single_given = true;
         }
         // Minifying takes the comments out itself; this is for text that is written as it was read.
-        self.cuts = if options.minify.any() { Vec::new() } else { graph.modules.iter().map(|m| m.parsed.as_ref().map_or_else(Vec::new, |p| comment_cuts(&m.source, &p.droppable))).collect() };
+        // The development server's output is not read for its layout, and each cut is one more mark in its source map.
+        let layout = !options.hmr && !options.hot;
+        self.cuts = if options.minify.any() { Vec::new() } else { written_cuts(graph, layout) };
         if self.mapping {
             self.markable = graph.modules.iter().map(|m| !m.source.contains(|c| ('\u{E000}'..='\u{E003}').contains(&c))).collect();
         }
@@ -5933,6 +5935,79 @@ mod file_url_tests {
 /// The text to cut out for each comment in `comments` (in order), from the whole line when the comment stands alone on it, from the white
 /// space before it when it ends a line, and otherwise only the comment, with a space or a line break in its place when taking it out would
 /// join two words or remove the line break a `return` or a `++` depends on.
+type Cuts = Vec<(u32, u32, &'static str)>;
+
+/// What each module's text leaves out or changes when it is written as it was read: its comments and, with `layout`, its indentation. The
+/// lists are worked out on all cores and kept with the parsed module, so a rebuild makes them only for what changed.
+fn written_cuts(graph: &Graph, layout: bool) -> Vec<std::sync::Arc<Cuts>> {
+    let made = |i: usize| {
+        let module = &graph.modules[i];
+        let Some(parsed) = module.parsed.as_ref() else { return Default::default() };
+        if !layout {
+            return std::sync::Arc::new(comment_cuts(&module.source, &parsed.droppable));
+        }
+        parsed.written_cuts.get_or_init(|| std::sync::Arc::new(with_layout(&module.source, parsed, comment_cuts(&module.source, &parsed.droppable)))).clone()
+    };
+    let bytes = graph.modules.iter().map(|m| m.source.len()).sum();
+    if crate::par::worth_it(graph.modules.len(), bytes) { crate::par::map(graph.modules.len(), made) } else { (0..graph.modules.len()).map(made).collect() }
+}
+
+/// Adds to `cuts` what makes the indentation of `source` one tab for each level: each run of white space at the start of a line is
+/// replaced by as many tabs as there are lines around it that are indented less. Lines that start inside a string are left as they are.
+fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts {
+    const TABS: &str = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+    let bytes = source.as_bytes();
+    // Where the text is content: a line that starts inside one of these keeps its white space.
+    let mut inside: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_))).map(|n| (n.span.start, n.span.end)).collect();
+    inside.retain(|&(start, end)| bytes.get(start as usize..end as usize).is_some_and(|t| t.contains(&b'\n')));
+    inside.sort_unstable();
+    let mut out = Cuts::with_capacity(cuts.len());
+    let (mut comments, mut strings) = (cuts.into_iter().peekable(), 0);
+    let mut widths: Vec<usize> = vec![0];
+    let mut until = 0u32;
+    let mut line = 0;
+    while line < bytes.len() {
+        let width = bytes[line..].iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let next = bytes[line..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |n| line + n + 1);
+        while inside.get(strings).is_some_and(|&(start, _)| (start as usize) < line) {
+            until = until.max(inside[strings].1);
+            strings += 1;
+        }
+        let continued = line >= 2 && (bytes[line - 2] == b'\\' || (bytes[line - 2] == b'\r' && line >= 3 && bytes[line - 3] == b'\\'));
+        let content = (line > 0 && line <= until as usize) || continued;
+        // A comment that is left out takes its own white space with it.
+        while let Some(&cut) = comments.peek() {
+            if cut.1 as usize > line {
+                break;
+            }
+            out.push(cut);
+            comments.next();
+        }
+        let taken = comments.peek().is_some_and(|c| (c.0 as usize) < line + width.max(1));
+        if !content && !taken {
+            let blank = bytes.get(line + width).is_none_or(|&b| b == b'\n' || b == b'\r');
+            let level = if blank {
+                0
+            } else {
+                while widths.last().is_some_and(|&w| width < w) {
+                    widths.pop();
+                }
+                if widths.last().is_some_and(|&w| width > w) {
+                    widths.push(width);
+                }
+                (widths.len() - 1).min(TABS.len())
+            };
+            let tabs = &TABS[..level];
+            if &source[line..line + width] != tabs {
+                out.push((line as u32, (line + width) as u32, tabs));
+            }
+        }
+        line = next;
+    }
+    out.extend(comments);
+    out
+}
+
 fn comment_cuts(source: &str, comments: &[(u32, u32)]) -> Vec<(u32, u32, &'static str)> {
     let bytes = source.as_bytes();
     let mut out: Vec<(u32, u32, &'static str)> = Vec::with_capacity(comments.len());
