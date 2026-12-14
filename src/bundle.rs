@@ -4373,7 +4373,31 @@ impl Bundler<'_> {
 
     /// Appends the source text between `from` and `to`, tagged with where it came from when
     /// a source map is being built.
+    /// The text of `from..to` of a module as the output has it. A watching build keeps a long one with the parsed module: working through
+    /// the cuts of a large file takes several times as long as copying the result, and the result is the same until the file is read again.
     fn copy(&self, out: &mut String, id: ModuleId, from: u32, to: u32) {
+        if to.saturating_sub(from) >= KEPT_TEXT_BYTES && self.keep_scans && !self.mapping && !self.hot && self.cuts.get(id.index()).is_some_and(|c| !c.is_empty()) {
+            if let Some(parsed) = self.graph.module(id).parsed.as_ref() {
+                // A module has few such stretches: the edits that divide it are the same from build to build.
+                let mut kept = parsed.written_text.lock().expect("written text");
+                if let Some((.., text)) = kept.iter().find(|(start, end, _)| (*start, *end) == (from, to)) {
+                    out.push_str(text);
+                    return;
+                }
+                if kept.len() < KEPT_TEXTS {
+                    let mut text = String::with_capacity((to - from) as usize);
+                    self.copy_cut(&mut text, id, from, to);
+                    out.push_str(&text);
+                    kept.push((from, to, text));
+                    return;
+                }
+            }
+        }
+        self.copy_cut(out, id, from, to);
+    }
+
+    /// `copy`, made anew.
+    fn copy_cut(&self, out: &mut String, id: ModuleId, from: u32, to: u32) {
         if from >= to {
             return;
         }
@@ -5945,6 +5969,10 @@ mod file_url_tests {
 /// space before it when it ends a line, and otherwise only the comment, with a space or a line break in its place when taking it out would
 /// join two words or remove the line break a `return` or a `++` depends on.
 type Cuts = Vec<(u32, u32, &'static str)>;
+
+/// From this length on a watching build keeps the text `copy` made (see there).
+const KEPT_TEXT_BYTES: u32 = 256 * 1024;
+const KEPT_TEXTS: usize = 8;
 
 /// What each module's text leaves out or changes when it is written as it was read: its comments and, with `layout`, its indentation. The
 /// lists are worked out on all cores and kept with the parsed module, so a rebuild makes them only for what changed.
