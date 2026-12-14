@@ -212,6 +212,18 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
     }
     let NodeKind::Program(body) = ast[ast.root].kind else { return Vec::new() };
     let dead = crate::paramconst::dead_statements(shake);
+    // Writes in statements that tree shaking removes are not in the bundle: `export let on = false` with a function that sets it, which
+    // nothing calls, is a constant.
+    let mut removed_writes: HashMap<SymbolId, u32> = HashMap::new();
+    let mut inside: Vec<NodeId> = dead.iter().copied().collect();
+    while let Some(n) = inside.pop() {
+        if matches!(ast[n].kind, NodeKind::Ident(_)) && ast[n].has(flags::ASSIGNED) {
+            if let Some(sym) = sem.symbol_of(n) {
+                *removed_writes.entry(sym).or_default() += 1;
+            }
+        }
+        ast.for_each_child(n, |child| inside.push(child));
+    }
     // The constants.
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_symbol: HashMap<SymbolId, usize> = HashMap::new();
@@ -231,7 +243,7 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
             }
             let Some(sym) = sem.symbol_of(target) else { continue };
             let symbol = sem.symbol(sym);
-            if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes != 1 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
+            if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes - removed_writes.get(&sym).copied().unwrap_or(0) != 1 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
                 continue;
             }
             let Some(text) = literal(ast, &module.source, init).or_else(|| folded(ast, sem, init)) else { continue };

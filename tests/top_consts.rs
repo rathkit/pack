@@ -152,3 +152,23 @@ fn a_number_only_other_modules_read_is_written_where_they_read_it() {
     assert!(output.contains("&1024"), "{output}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_flag_is_a_constant_only_when_nothing_in_the_bundle_sets_it() {
+    for (name, main, fixed) in [
+        ("unused setter", "import { on, label } from './flags.mjs';\nconsole.log(label(), on);\n", true),
+        ("setter that is called", "import { on, label, enable } from './flags.mjs';\nconsole.log(label(), on);\nenable();\nconsole.log(label(), on);\n", false),
+    ] {
+        let dir = std::env::temp_dir().join(format!("rkp-topconst-flag-{}-{fixed}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flags.mjs"), "export let on = false;\nexport function enable() { on = true; }\nexport function label() { if (on) { return 'WAS_ON'; } return 'was_off'; }\n").unwrap();
+        std::fs::write(dir.join("main.mjs"), main).unwrap();
+        let pack = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.mjs", "--minify", "--format=esm", "--outfile", "o.mjs"]).output().unwrap();
+        assert!(pack.status.success(), "{name}: {}", String::from_utf8_lossy(&pack.stderr));
+        let output = std::fs::read_to_string(dir.join("o.mjs")).unwrap();
+        assert_eq!(run(&dir, "main.mjs"), run(&dir, "o.mjs"), "{name}\n{output}");
+        assert_eq!(!output.contains("WAS_ON"), fixed, "{name}\n{output}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
