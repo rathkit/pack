@@ -2283,6 +2283,16 @@ mod tests {
     }
 
     #[test]
+    fn a_function_that_comes_to_stand_first_keeps_its_parentheses() {
+        assert_eq!(syntax("function f(a) { if ((function () {})()) a(); }"), "function f(a){(function(){})()&&a()}");
+        assert_eq!(syntax("function f(a) { if (!(function () {})()) a(); }"), "function f(a){(function(){})()||a()}");
+        // The verifier does not model these two folds, so only the text is compared.
+        assert_eq!(minify("function f(a) { false || (function () {})(); }", &SYNTAX).unwrap(), "function e(t){(function(){})()}");
+        assert_eq!(minify("function f(a) { true ? (function () {})() : a(); }", &SYNTAX).unwrap(), "function e(t){(function(){})()}");
+        assert_eq!(syntax("function f(a) { if ((function () {})()) a = 1; else a = 2; return a }"), "function f(a){(function(){})()?a=1:a=2;return a}");
+    }
+
+    #[test]
     fn an_if_with_nothing_in_it_is_its_condition() {
         assert_eq!(syntax("function f(a, b) { if (a) {} else {} b(); }"), "function f(a,b){a;b()}");
         assert_eq!(syntax("function f(a, b) { if (a.x === 'y') {} b(); }"), "function f(a,b){a.x;b()}");

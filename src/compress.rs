@@ -2257,7 +2257,7 @@ impl Ctx<'_> {
             None => true,
         };
         // A value that is moved to where a name is read may start a statement there.
-        if (starts_badly && (self.starts_statement(n, open) || self.moved.contains(&open))) || self.in_for_head(n) || !self.parens_unneeded(n, parent) {
+        if (starts_badly && (self.starts_statement(n) || self.moved.contains(&open))) || self.in_for_head(n) || !self.parens_unneeded(n, parent) {
             return;
         }
         // `((x))`: the outer pair is not this node's, and may be needed.
@@ -2268,20 +2268,35 @@ impl Ctx<'_> {
         self.set(close, Action::Skip);
     }
 
-    /// Whether the parenthesis at `open` is where a statement or the expression body of an arrow function begins, where a `function`, `class`
-    /// or `{` would be read as a declaration or a block: the tree from `n` up begins at that token until it reaches one of those.
-    fn starts_statement(&self, n: NodeId, open: usize) -> bool {
+    /// Whether what `n` begins with can be the first thing of a statement or of an arrow's expression body, where a `function`, `class` or
+    /// `{` would be read as a declaration or a block. The tree from `n` up is followed while `n` is at the left of it, or where a rewrite
+    /// can put it there by leaving out what is written in front: `false||f` is `f`, `if(!f)g()` is `f||g()`.
+    fn starts_statement(&self, n: NodeId) -> bool {
+        use crate::ast::{BinOp, UnaryOp};
         let mut at = n;
         loop {
             let Some(p) = self.parent[at.index()] else { return true };
-            match self.ast[p].kind {
-                NodeKind::ExprStmt(_) => return self.first_tok(self.ast[p].span.start) >= open,
-                NodeKind::ExportDefault(value) if value == at => return true,
-                NodeKind::Function { body, .. } if self.ast[p].has(flags::ARROW) && body == at => return true,
-                // The spans leave the parentheses out: a node that begins here begins at the parenthesis or just after it.
-                _ if self.first_tok(self.ast[p].span.start) < open => return false,
-                _ => at = p,
+            let left = match self.ast[p].kind {
+                NodeKind::ExprStmt(_) => return true,
+                NodeKind::If { test, .. } => return test == at,
+                NodeKind::ExportDefault(value) => return value == at,
+                NodeKind::Function { body, .. } => return self.ast[p].has(flags::ARROW) && body == at,
+                NodeKind::Call { callee, .. } => callee == at,
+                NodeKind::Member { object, .. } => object == at,
+                NodeKind::TaggedTemplate { tag, .. } => tag == at,
+                NodeKind::Update { .. } => !self.ast[p].has(flags::PREFIX),
+                NodeKind::Assign { target, .. } => target == at,
+                NodeKind::Sequence(_) => true,
+                NodeKind::Binary { op: BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish, left, .. } => left == at || self.defines.fold(self.ast, self.sem, left).is_some(),
+                NodeKind::Binary { left, .. } => left == at,
+                NodeKind::Conditional { test, .. } => test == at || self.constant(test).is_some(),
+                NodeKind::Unary { op: UnaryOp::Not, .. } => true,
+                _ => false,
+            };
+            if !left {
+                return false;
             }
+            at = p;
         }
     }
 
