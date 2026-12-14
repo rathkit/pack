@@ -1208,6 +1208,28 @@ fn drop_unreachable(parsed: &mut parser::Parsed, defines: &crate::define::Define
     }
 }
 
+/// Takes the items that do nothing out of the sequences the minifier takes them out of.
+fn drop_idle(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
+    for i in 1..=parsed.ast.node_count() {
+        let n = parsed.ast.node_id(i);
+        let (Some(value), idle) = crate::compress::idle_items(&parsed.ast, &parsed.semantic, defines, n) else { continue };
+        let NodeKind::Sequence(list) = parsed.ast[value].kind else { continue };
+        if idle.is_empty() {
+            continue;
+        }
+        let stay: Vec<NodeId> = parsed.ast.list(list).iter().copied().filter(|item| !idle.contains(item)).collect();
+        if let [only] = stay[..] {
+            match &mut parsed.ast.node_mut(n).kind {
+                NodeKind::Return(Some(v)) | NodeKind::Throw(v) | NodeKind::ExprStmt(v) => *v = only,
+                _ => unreachable!(),
+            }
+        } else {
+            let stay = parsed.ast.alloc_list(&stay);
+            parsed.ast.node_mut(value).kind = NodeKind::Sequence(stay);
+        }
+    }
+}
+
 /// An `if` with nothing in either branch (`{}`).
 fn empty_if(a: &parser::Parsed, defines: &crate::define::Defines, cons: NodeId, alt: Option<NodeId>) -> bool {
     let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(_)) && silent(a, defines, s);
@@ -1623,6 +1645,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     if syntax {
         drop_silent_else(source, &mut a);
         drop_unreachable(&mut a, &da);
+        drop_idle(&mut a, &da);
     }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -2223,6 +2246,18 @@ mod tests {
         let options = Options { whitespace: true, syntax: true, ..Options::default() };
         verify(source, &options).unwrap_or_else(|e| panic!("{e}\n{source}"));
         minify(source, &options).unwrap()
+    }
+
+    #[test]
+    fn a_value_a_sequence_throws_away_is_left_out() {
+        assert_eq!(syntax("function f(c) { return (void 0 || void 0) && (c.x = 1), g(c), c; }"), "function f(c){return g(c),c}");
+        assert_eq!(syntax("function f(c) { return !1, c; }"), "function f(c){return c}");
+        assert_eq!(syntax("function f(c) { throw void 0, 1, c; }"), "function f(c){throw c}");
+        assert_eq!(syntax("function f(c) { g(), false && c(), c(); }"), "function f(c){g(),c()}");
+        // The first item of a statement stays, and so does a sequence that is not all of its statement.
+        assert_eq!(syntax("function f(c) { void 0, { a: c }.a; }"), "function f(c){void 0,{a:c}.a}");
+        assert_eq!(syntax("function f(c) { return (0, c.f)() + g((0, c)); }"), "function f(c){return(0,c.f)()+g((0,c))}");
+        assert_eq!(syntax("function f(c) { return (0, eval)(c); }"), "function f(c){return(0,eval)(c)}");
     }
 
     #[test]

@@ -656,6 +656,22 @@ fn declares_outward(ast: &Ast, sem: &Semantic, s: NodeId) -> bool {
     var_escapes(ast, sem, s)
 }
 
+/// The items of a comma sequence that is all of a `return`, `throw` or expression statement and that do nothing: a value that is known
+/// without running anything, whose result the sequence throws away. (A callee such as `(0, o.f)` needs its sequence, and the first item of
+/// a statement keeps what follows from starting it with `{`.)
+pub(crate) fn idle_items(ast: &Ast, sem: &Semantic, defines: &crate::define::Defines, statement: NodeId) -> (Option<NodeId>, Vec<NodeId>) {
+    let (value, from) = match ast[statement].kind {
+        NodeKind::Return(Some(value)) | NodeKind::Throw(value) => (value, 0),
+        NodeKind::ExprStmt(value) => (value, 1),
+        _ => return (None, Vec::new()),
+    };
+    let NodeKind::Sequence(list) = ast[value].kind else { return (None, Vec::new()) };
+    let items = ast.list(list);
+    let Some((_, before)) = items.split_last() else { return (None, Vec::new()) };
+    let idle = before.iter().skip(from).copied().filter(|&item| !ast[item].has(flags::PARENTHESIZED) && defines.eval(ast, sem, item).is_some()).collect();
+    (Some(value), idle)
+}
+
 /// Declarations `const name = 5;` (a number or a string) of a name that is read once, after the declaration, and never assigned: the declarator
 /// by the node that reads it. The reader is written as the literal and the declarator is left out.
 ///
@@ -1679,6 +1695,7 @@ impl Ctx<'_> {
                 }
             }
             NodeKind::Case { body, .. } => self.rewrite_statements(n, ast.list(body)),
+            NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::ExprStmt(_) if self.leave_out_idle(n) => {}
             NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.arrow_expression(n, body),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
             NodeKind::Conditional { test, cons, alt } => {
@@ -1695,6 +1712,20 @@ impl Ctx<'_> {
         self.dead.push((from, to));
         self.gone.resize(self.tokens.len(), false);
         self.gone[from..to].fill(true);
+    }
+
+    /// Marks the items of a sequence that do nothing as left out, with their commas. Never claims the statement: the other rules see it.
+    fn leave_out_idle(&mut self, statement: NodeId) -> bool {
+        let (_, idle) = idle_items(self.ast, self.sem, &self.defines, statement);
+        for item in idle {
+            let span = self.ast[item].span;
+            let comma = self.last_tok(span.end) + 1;
+            if self.is(comma, Punct::Comma) {
+                let from = self.first_tok(span.start);
+                self.leave_out(from, comma + 1);
+            }
+        }
+        false
     }
 
     /// The statements of `owner`'s list that never run. The top level is left as it is: its `export` statements are more than code.
