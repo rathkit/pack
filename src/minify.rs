@@ -1109,9 +1109,38 @@ fn arrow_joined(a: &parser::Parsed, b: &parser::Parsed, items: &[NodeId], expr: 
     true
 }
 
+/// A statement nothing of which is written: what `removable` takes out of a list, or a block of those.
+fn silent(parsed: &parser::Parsed, defines: &crate::define::Defines, n: NodeId) -> bool {
+    match parsed.ast[n].kind {
+        NodeKind::Block(list) => parsed.ast.list(list).iter().all(|&item| silent(parsed, defines, item)),
+        _ => removable(parsed, defines, n),
+    }
+}
+
+/// Takes away the `else` branches of which nothing is written, as the minifier does where no outer `else` could take their place: the `if` is in a
+/// list of statements, or ends an `else if` chain that is.
+fn drop_silent_else(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
+    let parent = crate::compress::walk(&parsed.ast).parent;
+    let ends_in_list = |ast: &Ast, mut n: NodeId| {
+        while let Some(p) = parent[n.index()].filter(|&p| matches!(ast[p].kind, NodeKind::If { alt: Some(alt), .. } if alt == n)) {
+            n = p;
+        }
+        parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. }))
+    };
+    let gone: Vec<NodeId> = (1..=parsed.ast.node_count())
+        .map(|i| parsed.ast.node_id(i))
+        .filter(|&n| matches!(parsed.ast[n].kind, NodeKind::If { alt: Some(alt), .. } if silent(parsed, defines, alt)) && ends_in_list(&parsed.ast, n))
+        .collect();
+    for n in gone {
+        if let NodeKind::If { alt, .. } = &mut parsed.ast.node_mut(n).kind {
+            *alt = None;
+        }
+    }
+}
+
 /// An `if` with nothing in either branch (`{}`).
-fn empty_if(a: &parser::Parsed, cons: NodeId, alt: Option<NodeId>) -> bool {
-    let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(list) if a.ast.list(list).is_empty());
+fn empty_if(a: &parser::Parsed, defines: &crate::define::Defines, cons: NodeId, alt: Option<NodeId>) -> bool {
+    let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(_)) && silent(a, defines, s);
     empty(cons) && alt.is_none_or(empty)
 }
 
@@ -1475,7 +1504,7 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
 pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let (minified, unused) = minify_report(source, options)?;
     let syntax = options.syntax;
-    let a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
+    let mut a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
     let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
     let inlined: HashMap<NodeId, NodeId> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().collect() } else { HashMap::default() };
     let inlined_uses: HashMap<NodeId, NodeId> = inlined.iter().map(|(&d, &u)| (u, d)).collect();
@@ -1495,6 +1524,9 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))) } else { crate::define::Defines::default() };
     let db = crate::define::Defines::default();
+    if syntax {
+        drop_silent_else(&mut a, &da);
+    }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
     let mut backward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -1573,7 +1605,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             };
             // `if (a) {} else {}` is `a`: an expression statement, a part of a sequence, or the end of a conditional.
             if let NodeKind::If { test, cons, alt } = nx.kind {
-                if empty_if(&a, cons, alt) && !matches!(ny.kind, NodeKind::Block(_) | NodeKind::If { .. } | NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Empty) {
+                if empty_if(&a, &da, cons, alt) && !matches!(ny.kind, NodeKind::Block(_) | NodeKind::If { .. } | NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Empty) {
                     let target = match ny.kind {
                         NodeKind::ExprStmt(e) => e,
                         _ => y,
@@ -1630,7 +1662,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         fn chain(a: &parser::Parsed, b: &parser::Parsed, s: NodeId, e: NodeId, out: &mut Vec<(NodeId, NodeId)>) -> bool {
                             // The end of the chain is `if (a) {} else {}`, which is `a`.
                             if let NodeKind::If { test, cons, alt } = a.ast[s].kind {
-                                if empty_if(a, cons, alt) {
+                                if empty_if(a, &crate::define::Defines::default(), cons, alt) {
                                     out.push((crate::compress::strict_comparison_with_literal(&a.ast, test).map_or(test, |(left, _)| left), e));
                                     return true;
                                 }
@@ -2285,6 +2317,11 @@ mod tests {
     #[test]
     fn an_if_with_nothing_in_it_is_its_condition() {
         assert_eq!(syntax("function f(a, b) { if (a) {} else {} b(); }"), "function f(a,b){a;b()}");
+        // What is never written leaves a block empty and an `else` with nothing to say.
+        assert_eq!(syntax("function f(a, b) { if (a) { false && g(); } b(); }"), "function f(a,b){a;b()}");
+        assert_eq!(syntax("function f(a, b) { if (a) b(), b(); else false && g(); [1].map(b); }"), "function f(a,b){if(a)b(),b();[1].map(b)}");
+        assert_eq!(syntax("function f(a, b) { if (a) b(); else if (false) g(); return a; }"), "function f(a,b){a&&b();return a}");
+        assert_eq!(syntax("function f(a, b) { if (a) b(); else { false && g(); } return a; }"), "function f(a,b){a&&b();return a}");
         assert_eq!(syntax("function f(a, b) { if (a.x === 'y') {} b(); }"), "function f(a,b){a.x;b()}");
         assert_eq!(syntax("function f(a, b) { if (a !== 3) {} else {} b(); }"), "function f(a,b){a;b()}");
         // At the end of an else-if chain it is the last branch of the conditional.

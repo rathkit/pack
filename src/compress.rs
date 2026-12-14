@@ -1370,6 +1370,25 @@ impl Ctx<'_> {
         self.dropped.push(last);
     }
 
+    /// Whether `if` statement `n` is in a list of statements, or is the last branch of an `else if` chain that is.
+    fn ends_in_list(&self, mut n: NodeId) -> bool {
+        while let Some(parent) = self.parent[n.index()].filter(|&p| matches!(self.ast[p].kind, NodeKind::If { alt: Some(alt), .. } if alt == n)) {
+            n = parent;
+        }
+        self.in_statement_list(n)
+    }
+
+    /// Leaves out `else` and the statement `alt` after it.
+    fn leave_out_else(&mut self, cons: NodeId, alt: NodeId) -> bool {
+        let else_tok = self.last_tok(self.ast[cons].span.end) + 1;
+        let end = self.last_tok(self.ast[alt].span.end) + 1;
+        if !self.kw(else_tok, Kw::Else) || self.locked[else_tok] {
+            return false;
+        }
+        self.dead.push((else_tok, end));
+        true
+    }
+
     /// `if (a) return b; else c();` is `if (a) return b; c();` in a list of statements: when the first branch always leaves, the `else` is not
     /// needed, and an `else if` that follows is then a statement of the list too.
     fn drop_else(&mut self, s: NodeId) {
@@ -1631,8 +1650,19 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether nothing of statement `s` is written: `;`, a value nothing reads (what `DEBUG && log()` came to), or a block of those.
+    fn writes_nothing(&self, s: NodeId) -> bool {
+        match self.ast[s].kind {
+            NodeKind::Empty => true,
+            NodeKind::ExprStmt(e) => !self.ast[s].has(flags::DIRECTIVE) && self.defines.fold(self.ast, self.sem, e).is_some(),
+            NodeKind::Block(list) => self.ast.list(list).iter().all(|&item| self.writes_nothing(item)),
+            NodeKind::If { test, cons, alt: None } => self.constant(test) == Some(false) && !var_escapes(self.ast, self.sem, cons),
+            _ => false,
+        }
+    }
+
     fn is_empty_block(&self, s: NodeId) -> bool {
-        matches!(self.ast[s].kind, NodeKind::Block(list) if self.ast.list(list).is_empty())
+        matches!(self.ast[s].kind, NodeKind::Block(_)) && self.writes_nothing(s)
     }
 
     /// `if (a) {} else {}` is `a;`: the condition still runs, and nothing follows from it. At the end of an `else if` chain it is the last branch
@@ -1644,8 +1674,8 @@ impl Ctx<'_> {
         let close = self.first_tok(ast[cons].span.start).wrapping_sub(1);
         let last = self.last_tok(ast[n].span.end);
         // `{ }` and `else { }`: the tokens after the condition are all left out, and the last one stands for the `;`.
-        let braces = if alt.is_some() { 5 } else { 2 };
-        if !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || last != close + braces || !self.is(last, Punct::RBrace) || self.precedence(test) < 2 || self.starts_statement_badly(test) {
+        let apart = alt.is_some_and(|alt| self.first_tok(ast[alt].span.start) != self.last_tok(ast[cons].span.end) + 2);
+        if apart || !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || !self.is(close + 1, Punct::LBrace) || !self.is(last, Punct::RBrace) || self.precedence(test) < 2 || self.starts_statement_badly(test) {
             return false;
         }
         // Comparing with a literal tells nothing when the result is not used: what is compared still runs.
@@ -1670,6 +1700,11 @@ impl Ctx<'_> {
         if self.is_empty_block(cons) && alt.is_none_or(|a| self.is_empty_block(a)) {
             return self.if_with_nothing_to_do(n, test, cons, alt);
         }
+        // An `else` with nothing to write is left out. Only in a list: elsewhere the `else` of an outer `if` could move to this one.
+        let alt = match alt {
+            Some(empty) if self.writes_nothing(empty) && self.ends_in_list(n) && self.leave_out_else(cons, empty) => None,
+            other => other,
+        };
         let Some(ce) = self.sole_expression(cons) else {
             if let Some(alt) = alt {
                 if self.if_else_sequences(n, test, cons, alt) {
