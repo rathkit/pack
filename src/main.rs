@@ -2192,7 +2192,8 @@ fn run_build(job: &Job) -> Outcome {
     // What a watching run follows. A build that is the whole run (see the end of this function) has no use for the list, and
     // making it asks the file system about every module.
     if job.watch || job.serve.is_some() || job.options.cache.is_some() || job.host.is_some() || job.more_builds {
-        outcome.watched = graph.modules.iter().map(|m| m.path.clone()).filter(|p| p.is_file()).collect();
+        // A module with a stamp was read from a file: asking the file system about each again costs a rebuild of a large project.
+        outcome.watched = graph.modules.iter().filter(|m| m.stamp.is_some() || m.path.is_file()).map(|m| m.path.clone()).collect();
         // What the resolver read about packages (`exports`, `sideEffects`, `type`) decides how modules are built.
         let mut package_dirs: Vec<&std::path::Path> = graph.modules.iter().filter_map(|m| m.package.as_ref().map(|p| p.dir.as_path())).collect();
         package_dirs.sort();
