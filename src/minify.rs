@@ -2175,7 +2175,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 // `if (a) return b; else c();` as `if (a) return b; c();`: the `else` goes when the first branch leaves, and what was in it follows.
                 if in_list && item.declarators.is_none() {
                     if let (NodeKind::If { test, cons, alt: Some(alt) }, NodeKind::If { test: t2, cons: c2, alt: None }) = (a.ast[item.id].kind, b.ast[other.id].kind) {
-                        if crate::compress::statement_leaves(&a.ast, cons) {
+                        // (A constant condition is for the rule that drops branches: only one of the two is written.)
+                        if crate::compress::statement_leaves(&a.ast, cons) && constant_test(&a, &da, test).is_none() {
                             aligned.push((Side::node(test), Side::node(t2)));
                             aligned.push((Side::node(cons), Side::node(c2)));
                             ca.insert(i, Side::node(alt));
@@ -2288,6 +2289,9 @@ mod tests {
         assert_eq!(syntax("function f() { return x; var x; }"), "function f(){return x;var x}");
         assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){return}");
         assert_eq!(syntax("function f() { if (0) { return; (v); var v } }"), "function f(){}");
+        // A branch that never runs, before an `else if`: what is written is the other `if` alone.
+        assert_eq!(syntax("function f(b) { if (!1) return; else if (b) { l: ; } else {} }"), "function f(b){if(b){l:;}}");
+        assert_eq!(syntax("function f(a) { if (false) return; else if (a) throw 1; }"), "function f(a){if(a)throw 1}");
         // A block with one statement left loses its braces, and the statement keeps a `;` before what follows.
         assert_eq!(syntax("function f(a) { while (a) { continue; g(); } k(); }"), "function f(a){while(a)continue;k()}");
         assert_eq!(syntax("function f(a) { for (;a;) { break; g(); } k(); }"), "function f(a){for(;a;)break;k()}");
