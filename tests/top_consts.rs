@@ -136,3 +136,19 @@ fn constants_are_written_as_their_values() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_number_only_other_modules_read_is_written_where_they_read_it() {
+    let dir = std::env::temp_dir().join(format!("rkp-topconst-num-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("flags.mjs"), "export const WIDE = 1 << 10;\nexport const TALL = 512 + 1;\nexport const BELOW = -1 * 3;\n").unwrap();
+    std::fs::write(dir.join("main.mjs"), "import { WIDE, TALL, BELOW } from './flags.mjs';\nfunction has(x) { return [x & WIDE, x & TALL, x | WIDE, WIDE.toString(), BELOW]; }\nconsole.log(String(has(Number(process.argv.length))), String(has(TALL)));\n").unwrap();
+    let pack = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.mjs", "--minify", "--format=esm", "--outfile", "o.mjs"]).output().unwrap();
+    assert!(pack.status.success(), "{}", String::from_utf8_lossy(&pack.stderr));
+    let output = std::fs::read_to_string(dir.join("o.mjs")).unwrap();
+    assert_eq!(run(&dir, "main.mjs"), run(&dir, "o.mjs"), "{output}");
+    assert!(!output.contains("=1024") && !output.contains("=513"), "{output}");
+    assert!(output.contains("&1024"), "{output}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
