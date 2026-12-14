@@ -22,6 +22,7 @@ use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked};
 use crate::module::RequestKind;
 use crate::semantic::{ScopeId, Semantic, SymbolId, SymbolKind, scope_flags, symbol_flags};
+use crate::define::Const;
 use std::collections::{HashMap, HashSet};
 
 /// The text to write for a read, by module and the symbol that is read (the constant itself, or what an import of it binds).
@@ -188,6 +189,19 @@ fn literal(ast: &Ast, source: &str, n: NodeId) -> Option<String> {
     (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
 }
 
+/// Arithmetic on literals that has one value (`1 << 4`), as that value is written. Only whole numbers from zero up, and booleans: a
+/// negative number would need parentheses in some places, and a fraction can be long.
+fn folded(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<String> {
+    if !matches!(ast[n].kind, NodeKind::Binary { .. } | NodeKind::Unary { .. }) {
+        return None;
+    }
+    match crate::define::Defines::default().fold(ast, sem, n)? {
+        Const::Num(v) if v.is_sign_positive() && v.fract() == 0.0 && v < 1e15 => Some(format!("{v}")),
+        Const::Bool(v) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
 /// What a module's constants are, and which of them every read of is safe to write as the value.
 fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleShake, leaves: &HashSet<(ModuleId, SymbolId)>, blocked: &HashSet<(ModuleId, SymbolId)>, cyclic: bool) -> Vec<Candidate> {
     let Some(parsed) = module.parsed.as_ref() else { return Vec::new() };
@@ -217,10 +231,10 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
             }
             let Some(sym) = sem.symbol_of(target) else { continue };
             let symbol = sem.symbol(sym);
-            if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes != 1 || symbol.reads == 0 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
+            if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes != 1 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
                 continue;
             }
-            let Some(text) = literal(ast, &module.source, init) else { continue };
+            let Some(text) = literal(ast, &module.source, init).or_else(|| folded(ast, sem, init)) else { continue };
             by_symbol.insert(sym, candidates.len());
             candidates.push(Candidate { symbol: sym, text, reads: symbol.reads, declarator: d });
         }
@@ -499,6 +513,10 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
         let imports = readers.remove(&(at, symbol)).unwrap_or_default();
         let reads = candidate.reads + imports.iter().map(|r| r.2).sum::<u32>();
+        // Nothing reads it by a name: it is left to tree shaking, and may be read in a way that is not seen here.
+        if reads == 0 {
+            continue;
+        }
         if !worth(reads, if matches!(candidate.text.as_str(), "true" | "false") { 2 } else { candidate.text.len() }) {
             continue;
         }
