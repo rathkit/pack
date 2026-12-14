@@ -169,3 +169,40 @@ export { now, then };
     assert_eq!(node(&dir, &["o.mjs"]), expected);
     assert!(!out.contains("Promise"), "{out}");
 }
+
+// JSX calls functions the source never names: the parameters those calls pass are not known from the calls that are written.
+
+#[test]
+fn the_automatic_jsx_runtime_keeps_its_parameters() {
+    let runtime = "export function jsx(tag, props, key) { return { tag, key: key ?? 'none' }; }\nexport { jsx as jsxs };\n";
+    let main = "import { jsx } from 'rt/jsx-runtime';\nconsole.log(JSON.stringify([jsx('p', {}), <li key=\"kept\"/>]));\nexport {};\n";
+    let dir = project("automatic", &[("main.jsx", main)]);
+    std::fs::create_dir_all(dir.join("node_modules/rt")).unwrap();
+    std::fs::write(dir.join("node_modules/rt/package.json"), "{\"type\":\"module\",\"exports\":{\"./jsx-runtime\":\"./r.js\"}}").unwrap();
+    std::fs::write(dir.join("node_modules/rt/r.js"), runtime).unwrap();
+    std::fs::write(dir.join("tsconfig.json"), "{\"compilerOptions\":{\"jsx\":\"react-jsx\",\"jsxImportSource\":\"rt\"}}").unwrap();
+    bundle(&dir, "main.jsx");
+    assert_eq!(node(&dir, &["o.mjs"]), "[{\"tag\":\"p\",\"key\":\"none\"},{\"tag\":\"li\",\"key\":\"kept\"}]\n");
+}
+
+#[test]
+fn the_classic_jsx_factory_and_fragment_keep_their_parameters() {
+    let lib = "export function h(tag, props, child) { return { tag: typeof tag === 'function' ? tag(props, child) : tag, child: child ?? 'none' }; }\nexport function Frag(props, child) { return 'frag:' + (child ?? 'none'); }\n";
+    let main = "import { h, Frag } from './h.js';\nconsole.log(JSON.stringify([h('p', null), Frag(), <><li>kept</li></>]));\n";
+    let dir = project("classic", &[("h.js", lib), ("main.jsx", main), ("tsconfig.json", "{\"compilerOptions\":{\"jsx\":\"react\",\"jsxFactory\":\"h\",\"jsxFragmentFactory\":\"Frag\"}}")]);
+    bundle(&dir, "main.jsx");
+    assert_eq!(node(&dir, &["o.mjs"]), "[{\"tag\":\"p\",\"child\":\"none\"},\"frag:none\",{\"tag\":\"frag:[object Object]\",\"child\":{\"tag\":\"li\",\"child\":\"kept\"}}]\n");
+}
+
+#[test]
+fn what_no_jsx_element_passes_is_still_undefined() {
+    let runtime = "export function jsx(tag, props, key, from) { const made = { tag, key: key ?? 'none' }; if (from) made.debugOrigin = from; return made; }\nexport { jsx as jsxs };\n";
+    let main = "import { jsx } from 'rt/jsx-runtime';\nconsole.log(JSON.stringify([jsx('p', {}), <li key=\"kept\"/>]));\nexport {};\n";
+    let dir = project("undefined-rest", &[("main.jsx", main), ("tsconfig.json", "{\"compilerOptions\":{\"jsx\":\"react-jsx\",\"jsxImportSource\":\"rt\"}}")]);
+    std::fs::create_dir_all(dir.join("node_modules/rt")).unwrap();
+    std::fs::write(dir.join("node_modules/rt/package.json"), "{\"type\":\"module\",\"exports\":{\"./jsx-runtime\":\"./r.js\"}}").unwrap();
+    std::fs::write(dir.join("node_modules/rt/r.js"), runtime).unwrap();
+    let out = bundle(&dir, "main.jsx");
+    assert_eq!(node(&dir, &["o.mjs"]), "[{\"tag\":\"p\",\"key\":\"none\"},{\"tag\":\"li\",\"key\":\"kept\"}]\n");
+    assert!(!out.contains("debugOrigin"), "{out}");
+}
