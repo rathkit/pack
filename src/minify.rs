@@ -2322,6 +2322,10 @@ mod tests {
         assert_eq!(syntax("function f(a, b) { if (a) b(), b(); else false && g(); [1].map(b); }"), "function f(a,b){if(a)b(),b();[1].map(b)}");
         assert_eq!(syntax("function f(a, b) { if (a) b(); else if (false) g(); return a; }"), "function f(a,b){a&&b();return a}");
         assert_eq!(syntax("function f(a, b) { if (a) b(); else { false && g(); } return a; }"), "function f(a,b){a&&b();return a}");
+        // Without its empty `else`, an `if` would take an `else` that follows the braces around it.
+        assert_eq!(syntax("function f(a, b) { if (a) { if (b) return 1; else {} } else g(); }"), "function f(a,b){if(a){if(b)return 1}else g()}");
+        assert_eq!(syntax("function f(a, b) { if (a) { for (;;) { if (b) return 1; else {} } } else g(); }"), "function f(a,b){if(a){for(;;)if(b)return 1}else g()}");
+        assert_eq!(syntax("function f(a, b) { if (a) for (;;) { if (b) return 1; else {} } else g(); }"), "function f(a,b){if(a)for(;;){if(b)return 1}else g()}");
         assert_eq!(syntax("function f(a, b) { if (a.x === 'y') {} b(); }"), "function f(a,b){a.x;b()}");
         assert_eq!(syntax("function f(a, b) { if (a !== 3) {} else {} b(); }"), "function f(a,b){a;b()}");
         // At the end of an else-if chain it is the last branch of the conditional.

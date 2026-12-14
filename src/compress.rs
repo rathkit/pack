@@ -2525,6 +2525,8 @@ impl Ctx<'_> {
         loop {
             match self.ast[s].kind {
                 NodeKind::If { alt: None, .. } => return true,
+                // An `else` in which nothing is written may be left out, and the `if` is then as open as one without.
+                NodeKind::If { alt: Some(alt), .. } if self.writes_nothing(alt) => return true,
                 NodeKind::If { alt: Some(alt), .. } => s = alt,
                 NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::With { body, .. } | NodeKind::Labeled { body, .. } => s = body,
                 // A block of one statement may lose its braces too, so look inside.
