@@ -2260,6 +2260,10 @@ mod tests {
         assert_eq!(syntax("function f(c) { void 0, { a: c }.a; }"), "function f(c){void 0,{a:c}.a}");
         assert_eq!(syntax("function f(c) { return (0, c.f)() + g((0, c)); }"), "function f(c){return(0,c.f)()+g((0,c))}");
         assert_eq!(syntax("function f(c) { return (0, eval)(c); }"), "function f(c){return(0,eval)(c)}");
+        // A value is only known when working it out runs nothing: whatever calls something stays.
+        assert_eq!(syntax("function f(c) { return void g(), c; }"), "function f(c){return void g(),c}");
+        assert_eq!(syntax("function f(c) { return !g(), typeof g(), c; }"), "function f(c){return!g(),typeof g(),c}");
+        assert_eq!(syntax("function f(c) { return g() && false, g() == 1, c; }"), "function f(c){return g()&&!1,g()==1,c}");
     }
 
     #[test]
