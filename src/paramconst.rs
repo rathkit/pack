@@ -205,13 +205,14 @@ fn declarations(module: &crate::graph::Module, shake: &crate::shake::ModuleShake
     out
 }
 
-/// The top-level statements of a module that tree shaking leaves out.
+/// The top-level statements of a module that tree shaking leaves out, and, of a declaration that stays, the declarators it leaves out.
 pub(crate) fn dead_statements(shake: &crate::shake::ModuleShake) -> std::collections::HashSet<NodeId> {
     if !shake.demand_known {
         return Default::default();
     }
-    let live: std::collections::HashSet<NodeId> = shake.parts.iter().zip(&shake.live).filter(|(_, l)| **l).map(|(part, _)| part.stmt).collect();
-    shake.parts.iter().map(|part| part.stmt).filter(|stmt| !live.contains(stmt)).collect()
+    let parts = || shake.parts.iter().zip(&shake.live);
+    let live: std::collections::HashSet<NodeId> = parts().filter(|(_, l)| **l).map(|(part, _)| part.stmt).collect();
+    parts().filter(|(_, l)| !**l).filter_map(|(part, _)| if live.contains(&part.stmt) { part.declarator } else { Some(part.stmt) }).collect()
 }
 
 /// What leaves the bundle: every module an entry, a module loaded another way, or a module taken whole as a namespace exports.
@@ -520,7 +521,7 @@ fn walk_module(module: &crate::graph::Module, shake: &crate::shake::ModuleShake,
             }
         }
         ast.for_each_child(n, |child| {
-            if !(parent.is_none() && dead.contains(&child)) {
+            if !dead.contains(&child) {
                 stack.push((child, Some(n), parent));
             }
         });

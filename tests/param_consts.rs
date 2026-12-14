@@ -154,3 +154,18 @@ console.log(plain(1, undefined, undefined), plain(1, 2, void 0), plain(undefined
     // last (`plain(undefined, 2)`, `inner(undefined, x)`), and the calls of `counts` (reads `arguments`) and `rest` (collects them).
     assert_eq!(out.matches("void 0").count() + out.matches("undefined").count(), 5, "{out}");
 }
+
+#[test]
+fn a_call_in_a_declarator_that_is_left_out_passes_nothing() {
+    let lib = "
+function r(x, later) { if (later) return Promise.resolve(x); return x; }
+var now = function (x) { return r(x, false); }, then = function (x) { return r(x, true); };
+export { now, then };
+";
+    let main = "import { now } from './lib.js';\nconsole.log(now(3));\n";
+    let dir = project("declarator", &[("lib.js", lib), ("main.js", main), ("package.json", "{\"type\":\"module\"}")]);
+    let expected = node(&dir, &["main.js"]);
+    let out = bundle(&dir, "main.js");
+    assert_eq!(node(&dir, &["o.mjs"]), expected);
+    assert!(!out.contains("Promise"), "{out}");
+}
