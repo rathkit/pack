@@ -815,9 +815,10 @@ impl<'a> Bundler<'a> {
         let before_scan = std::time::Instant::now();
         let n_scanned = included.len();
         let scan_bytes: usize = included.iter().map(|&id| self.graph.module(id).source.len()).sum();
-        // Scanning copies no text, so what `copy` will leave out is worked out beside it.
+        // Scanning copies no text, so what `copy` will leave out is worked out beside it, when there is enough of it to pay for a thread.
+        let beside = written_as_read && crate::par::worth_it(graph.modules.len(), uncut_bytes(graph, layout));
         self.cuts = std::thread::scope(|scope| {
-            let cuts = written_as_read.then(|| scope.spawn(move || written_cuts(graph, layout)));
+            let cuts = beside.then(|| scope.spawn(move || written_cuts(graph, layout)));
             if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
                 self.scan_in_parallel(&included);
             } else {
@@ -825,8 +826,9 @@ impl<'a> Bundler<'a> {
                     self.scan(id);
                 }
             }
-            cuts.map_or_else(Vec::new, |thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-        });
+            cuts.map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+        })
+        .unwrap_or_else(|| if written_as_read { written_cuts(graph, layout) } else { Vec::new() });
         if std::env::var_os("RATHKIT_TIMING").is_some() {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
         }
@@ -5957,8 +5959,13 @@ fn written_cuts(graph: &Graph, layout: bool) -> Vec<std::sync::Arc<Cuts>> {
         }
         parsed.written_cuts.get_or_init(|| std::sync::Arc::new(with_layout(&module.source, parsed, comment_cuts(&module.source, &parsed.droppable)))).clone()
     };
-    let bytes = graph.modules.iter().map(|m| m.source.len()).sum();
+    let bytes = uncut_bytes(graph, layout);
     if crate::par::worth_it(graph.modules.len(), bytes) { crate::par::map(graph.modules.len(), made) } else { (0..graph.modules.len()).map(made).collect() }
+}
+
+/// The source whose cuts are still to be worked out: all of it, except what a module has kept from an earlier build.
+fn uncut_bytes(graph: &Graph, layout: bool) -> usize {
+    graph.modules.iter().filter(|m| m.parsed.as_ref().is_some_and(|p| !layout || p.written_cuts.get().is_none())).map(|m| m.source.len()).sum()
 }
 
 /// Adds to `cuts` what makes the indentation of `source` one tab for each level: each run of white space at the start of a line is
