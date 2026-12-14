@@ -120,7 +120,8 @@ pub fn keep_everything(graph: &Graph) -> Shaken {
         if kept.0 == settings { kept.1.clone() } else { build_parts(graph, m.id, None, None) }
     };
     let n = graph.modules.len();
-    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(n, parts) } else { (0..n).map(parts).collect() };
+    let unsplit = graph.modules.iter().filter(|m| !graph.keeps_modules || m.memo.parts.get().is_none()).map(|m| m.source.len()).sum();
+    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, unsplit) { crate::par::map(n, parts) } else { (0..n).map(parts).collect() };
     for module in &mut modules {
         module.included = true;
         module.live = vec![true; module.parts.len()];
@@ -156,19 +157,27 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
         enums.digest().hash(&mut h);
         h.finish()
     });
-    let build = |i: usize| -> Tables {
+    let n = graph.modules.len();
+    // What was kept is looked up first, on this thread: threads are started only for the modules that have to be split up again, and in a
+    // rebuild those are few.
+    let kept: Vec<Result<Tables, u64>> = (0..n).map(|i| settings.map_or(Err(0), |settings| kept_parts(graph, linked, i, settings))).collect();
+    let missing: Vec<usize> = (0..n).filter(|&i| kept[i].is_err()).collect();
+    let build = |k: usize| -> Tables {
+        let i = missing[k];
         let of_module = || {
             let module = build_parts(graph, graph.modules[i].id, Some((&enums, linked)), Some(&world));
             let (by_symbol, cond_by_symbol) = (std::sync::Arc::new(parts_by_symbol(&module)), std::sync::Arc::new(conditionals_by_symbol(&module)));
             (module, by_symbol, cond_by_symbol)
         };
-        match &settings {
-            Some(settings) => kept_parts(graph, linked, i, *settings, of_module),
-            None => of_module(),
+        match &kept[i] {
+            Err(sig) if settings.is_some() => keep_parts(graph, linked, i, *sig, of_module),
+            _ => of_module(),
         }
     };
-    let n = graph.modules.len();
-    let built: Vec<Tables> = if crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(n, build) } else { (0..n).map(build).collect() };
+    let count = missing.len();
+    let bytes = missing.iter().map(|&i| graph.modules[i].source.len()).sum();
+    let mut made = if crate::par::worth_it(count, bytes) { crate::par::map(count, build) } else { (0..count).map(build).collect() }.into_iter();
+    let built: Vec<Tables> = kept.into_iter().map(|k| k.unwrap_or_else(|_| made.next().expect("one for each module that was not kept"))).collect();
     let mut modules = Vec::with_capacity(n);
     let (mut by_symbol, mut cond_by_symbol) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for (module, by, cond) in built {
@@ -218,7 +227,8 @@ fn identity(module: &crate::graph::Module) -> u64 {
     h.finish()
 }
 
-fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64, build: impl FnOnce() -> Tables) -> Tables {
+/// The parts a module kept from the last build, if everything they were made from is the same; else the signature to keep new ones under.
+fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64) -> Result<Tables, u64> {
     use std::hash::{Hash, Hasher};
     let module = &graph.modules[i];
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -226,14 +236,23 @@ fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64, build: im
     linked.import_digest(module.id).hash(&mut h);
     let sig = h.finish();
     let frozen = linked.frozen(graph).of(module.id);
-    let mut kept = module.memo.shaken.lock().unwrap();
-    if let Some(k) = kept.as_ref().filter(|k| k.sig == sig && k.frozen.as_ref() == frozen && k.deps.iter().all(|&(d, was)| identity(graph.module(d)) == was)) {
-        REUSED_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return k.tables.clone();
+    let kept = module.memo.shaken.lock().unwrap();
+    match kept.as_ref().filter(|k| k.sig == sig && k.frozen.as_ref() == frozen && k.deps.iter().all(|&(d, was)| identity(graph.module(d)) == was)) {
+        Some(k) => {
+            REUSED_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(k.tables.clone())
+        }
+        None => Err(sig),
     }
+}
+
+/// Splits a module up and keeps the result with it, noting which other modules were looked at on the way.
+fn keep_parts(graph: &Graph, linked: &Linked, i: usize, sig: u64, build: impl FnOnce() -> Tables) -> Tables {
+    let module = &graph.modules[i];
     let (tables, read) = crate::purity::record_reads(build);
     let deps = read.into_iter().filter(|&d| d != module.id).map(|d| (d, identity(graph.module(d)))).collect();
-    *kept = Some(Kept { sig, deps, frozen: frozen.cloned(), tables: tables.clone() });
+    let frozen = linked.frozen(graph).of(module.id).cloned();
+    *module.memo.shaken.lock().unwrap() = Some(Kept { sig, deps, frozen, tables: tables.clone() });
     tables
 }
 

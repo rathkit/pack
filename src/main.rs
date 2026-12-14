@@ -2635,6 +2635,7 @@ fn write_ready(file: &std::path::Path, listening: Option<&(String, u16)>, watchi
 fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     use std::sync::atomic::Ordering;
     catch_interrupt();
+    rathkit_pack::watch::keep_freed_memory();
     if let Some(host) = &job.host {
         host.set_watch_mode(true);
     }

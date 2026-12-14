@@ -18,6 +18,28 @@ pub fn interrupt() {
     imp::interrupt();
 }
 
+/// Asks the C library to keep the memory a build frees instead of giving it back to the system. A process that builds again and
+/// again otherwise has every large buffer (a chunk's text, several megabytes) mapped anew each time and faulted in page by page, which
+/// for a 7 MB output was most of the time of a rebuild. The peak stays what it was; what is held between builds is up to that.
+/// Only glibc is told: other C libraries keep or return memory in ways of their own.
+pub fn keep_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const TRIM_THRESHOLD: i32 = -1;
+        const TOP_PAD: i32 = -2;
+        const MMAP_THRESHOLD: i32 = -3;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: `mallopt` only sets tuning values of the allocator; it takes no pointers and may be called at any time.
+        unsafe {
+            mallopt(MMAP_THRESHOLD, 32 << 20);
+            mallopt(TRIM_THRESHOLD, 128 << 20);
+            mallopt(TOP_PAD, 32 << 20);
+        }
+    }
+}
+
 /// What a wait ended with.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wake {
