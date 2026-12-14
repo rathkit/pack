@@ -706,16 +706,16 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Plan {
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)]) -> Plan {
     let tree = walk(ast);
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
     let shared = Shared { tree: &tree, values: &values, items: &items };
-    let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default());
+    let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
     match late {
-        Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late).0,
+        Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late, gone).0,
         _ => first,
     }
 }
@@ -729,8 +729,14 @@ struct Shared<'a> {
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
-fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
+fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)]) -> (Plan, Option<Unused>) {
+    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
+    for &(from, to) in gone {
+        let dead = (ctx.first_tok(from), ctx.last_tok(to) + 1);
+        ctx.dead.push(dead);
+        ctx.gone.resize(tokens.len(), false);
+        ctx.gone[dead.0..dead.1].fill(true);
+    }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
     let mut unused = unused_from(shared.items, ast, sem, &Default::default());
@@ -823,6 +829,8 @@ struct Ctx<'a> {
     locked: Vec<bool>,
     /// Token ranges `[from, to)` that are left out whatever else was decided.
     dead: Vec<(usize, usize)>,
+    /// The tokens of the `else` branches that were taken out of the tree, when there are any: a look back over the text passes them.
+    gone: Vec<bool>,
     /// Token ranges written as one value (`fold_constant`): what is inside is not rewritten again.
     folded: Vec<(usize, usize)>,
     kept_semi: Vec<usize>,
@@ -1631,8 +1639,19 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether nothing of statement `s` is written: `;`, a value nothing reads (what `DEBUG && log()` came to), or a block of those.
+    fn writes_nothing(&self, s: NodeId) -> bool {
+        match self.ast[s].kind {
+            NodeKind::Empty => true,
+            NodeKind::ExprStmt(e) => !self.ast[s].has(flags::DIRECTIVE) && self.defines.fold(self.ast, self.sem, e).is_some(),
+            NodeKind::Block(list) => self.ast.list(list).iter().all(|&item| self.writes_nothing(item)),
+            NodeKind::If { test, cons, alt: None } => self.constant(test) == Some(false) && !var_escapes(self.ast, self.sem, cons),
+            _ => false,
+        }
+    }
+
     fn is_empty_block(&self, s: NodeId) -> bool {
-        matches!(self.ast[s].kind, NodeKind::Block(list) if self.ast.list(list).is_empty())
+        matches!(self.ast[s].kind, NodeKind::Block(_)) && self.writes_nothing(s)
     }
 
     /// `if (a) {} else {}` is `a;`: the condition still runs, and nothing follows from it. At the end of an `else if` chain it is the last branch
@@ -1644,8 +1663,8 @@ impl Ctx<'_> {
         let close = self.first_tok(ast[cons].span.start).wrapping_sub(1);
         let last = self.last_tok(ast[n].span.end);
         // `{ }` and `else { }`: the tokens after the condition are all left out, and the last one stands for the `;`.
-        let braces = if alt.is_some() { 5 } else { 2 };
-        if !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || last != close + braces || !self.is(last, Punct::RBrace) || self.precedence(test) < 2 || self.starts_statement_badly(test) {
+        let apart = alt.is_some_and(|alt| self.first_tok(ast[alt].span.start) != self.last_tok(ast[cons].span.end) + 2);
+        if apart || !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || !self.is(close + 1, Punct::LBrace) || !self.is(last, Punct::RBrace) || self.precedence(test) < 2 || self.starts_statement_badly(test) {
             return false;
         }
         // Comparing with a literal tells nothing when the result is not used: what is compared still runs.
@@ -1670,6 +1689,10 @@ impl Ctx<'_> {
         if self.is_empty_block(cons) && alt.is_none_or(|a| self.is_empty_block(a)) {
             return self.if_with_nothing_to_do(n, test, cons, alt);
         }
+        // An `else` with nothing to write is left out. Only in a list: elsewhere the `else` of an outer `if` could move to this one.
+        let alt = match alt {
+            other => other,
+        };
         let Some(ce) = self.sole_expression(cons) else {
             if let Some(alt) = alt {
                 if self.if_else_sequences(n, test, cons, alt) {
@@ -1762,7 +1785,7 @@ impl Ctx<'_> {
     /// that is kept, or a `}` that is written as one.
     fn written_semi_before(&self, open: usize, close: usize) -> Option<usize> {
         let mut k = close.checked_sub(1)?;
-        while k > open && self.actions[k] == Action::Skip {
+        while k > open && (self.actions[k] == Action::Skip || self.gone.get(k) == Some(&true)) {
             k -= 1;
         }
         let ends = k > open && ((self.is(k, Punct::Semi) && self.actions[k] == Action::Keep) || (self.is(k, Punct::RBrace) && self.actions[k] == Action::Semi));
@@ -2555,8 +2578,9 @@ impl Ctx<'_> {
             return;
         }
         self.set(open, Action::Skip);
-        // The statement's own `;` stays; one that a line break or the `}` stood for is written.
-        if self.is(close - 1, Punct::Semi) || !self.needs_semicolon(s) {
+        // The statement's own `;` stays; one that a line break or the `}` stood for is written. The last token of the statement is not always the
+        // one before the `}`: an empty `else` that was taken out lies between them.
+        if self.is(self.last_tok(self.ast[s].span.end), Punct::Semi) || !self.needs_semicolon(s) {
             self.set(close, Action::Skip);
         } else {
             self.set(close, Action::Semi);

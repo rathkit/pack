@@ -167,6 +167,8 @@ struct Unit<'s> {
     facts: Facts,
     prep: Option<Prep>,
     asi: Vec<bool>,
+    /// The text of the `else` branches taken out of the tree (see `drop_silent_else`).
+    gone: Vec<(u32, u32)>,
     /// Identifiers nothing in the piece declares, with how often each stands (an `export { a }`
     /// of a name declared elsewhere counts as one).
     unresolved: Vec<(Atom, u32)>,
@@ -347,7 +349,8 @@ fn private_names<'a>(summaries: &[&'a Summary<'a>], layout: &Layout, source: &st
 
 fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options) -> Result<Unit<'s>, String> {
     let text = &source[range.clone()];
-    let parsed = parser::parse(text, ParseOptions::new(true).with_recorded_tokens().as_fragment()).map_err(|e| format!("cannot minify: {e}"))?;
+    let mut parsed = parser::parse(text, ParseOptions::new(true).with_recorded_tokens().as_fragment()).map_err(|e| format!("cannot minify: {e}"))?;
+    let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
     let mut asi = vec![false; tokens.len() + 1];
     for &i in &parsed.asi {
@@ -371,7 +374,7 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
     }
     let unresolved = counts.into_iter().collect();
     let group = layout.bodies.iter().position(|b| b.start <= range.start && range.end <= b.end).map_or(0, |k| k + 1);
-    Ok(Unit { source: text, group, parsed, facts, prep, asi, unresolved })
+    Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
 }
 
 fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
@@ -435,7 +438,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         }
         let unit = units[i].as_ref().or(again[i].as_ref()).expect("a piece that is not reused was parsed");
         let own: crate::fxhash::FastSet<String> = private[i].iter().map(|n| n.to_string()).collect();
-        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&own)));
+        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&own), &unit.gone));
         let tokens = &unit.parsed.tokens;
         let mut renames = Renames::new(tokens.len());
         if let (Some(prep), Some(top)) = (&unit.prep, &shared) {

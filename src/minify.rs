@@ -95,8 +95,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             clock = std::time::Instant::now();
         }
     };
-    let parsed = parser::parse(source, ParseOptions::new(true).with_recorded_tokens()).map_err(|e| format!("cannot minify: {e}"))?;
+    let mut parsed = parser::parse(source, ParseOptions::new(true).with_recorded_tokens()).map_err(|e| format!("cannot minify: {e}"))?;
     lap("parse");
+    let gone = if options.syntax { drop_silent_else(source, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
     let mut renames = Renames::new(tokens.len());
     let mut asi = vec![false; tokens.len() + 1];
@@ -107,7 +108,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref())));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone)));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -1109,9 +1110,63 @@ fn arrow_joined(a: &parser::Parsed, b: &parser::Parsed, items: &[NodeId], expr: 
     true
 }
 
+/// A statement nothing of which is written: what `removable` takes out of a list, or a block of those.
+fn silent(parsed: &parser::Parsed, defines: &crate::define::Defines, n: NodeId) -> bool {
+    match parsed.ast[n].kind {
+        NodeKind::Block(list) => parsed.ast.list(list).iter().all(|&item| silent(parsed, defines, item)),
+        _ => removable(parsed, defines, n),
+    }
+}
+
+/// Takes away the `else` branches of which nothing is written, before anything else looks at the tree, so that every rule sees an `if` without
+/// one. Returns the text that goes with them, `else` included. The `if` is in a list of statements (or ends an `else if` chain that is), so no
+/// outer `else` can take the place; what stays ends in a `;` or is a block, so nothing is left without its end; a condition that is constant is
+/// for the rule that drops branches.
+fn drop_silent_else(source: &str, parsed: &mut parser::Parsed) -> Vec<(u32, u32)> {
+    let defines = crate::define::Defines::default();
+    let candidates: Vec<NodeId> = (1..=parsed.ast.node_count())
+        .map(|i| parsed.ast.node_id(i))
+        .filter(|&n| match parsed.ast[n].kind {
+            NodeKind::If { test, cons, alt: Some(alt) } => {
+                let ended = matches!(parsed.ast[cons].kind, NodeKind::Block(_)) || source[..parsed.ast[cons].span.end as usize].ends_with(';');
+                ended && silent(parsed, &defines, alt) && defines.eval(&parsed.ast, &parsed.semantic, test).is_none()
+            }
+            _ => false,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let parent = crate::compress::walk(&parsed.ast).parent;
+    let mut gone = Vec::new();
+    for n in candidates {
+        let chain = |ast: &Ast, n: NodeId| parent[n.index()].filter(|&p| matches!(ast[p].kind, NodeKind::If { alt: Some(alt), .. } if alt == n));
+        let mut top = n;
+        while let Some(p) = chain(&parsed.ast, top) {
+            top = p;
+        }
+        if !parent[top.index()].is_some_and(|p| matches!(parsed.ast[p].kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. })) {
+            continue;
+        }
+        let NodeKind::If { cons, .. } = parsed.ast[n].kind else { continue };
+        let (from, to) = (parsed.ast[cons].span.end, parsed.ast[n].span.end);
+        gone.push((from, to));
+        if let NodeKind::If { alt, .. } = &mut parsed.ast.node_mut(n).kind {
+            *alt = None;
+        }
+        // The `if` and the chain it ends now end where the branch does.
+        let mut at = Some(n);
+        while let Some(node) = at {
+            parsed.ast.node_mut(node).span.end = from;
+            at = chain(&parsed.ast, node);
+        }
+    }
+    gone
+}
+
 /// An `if` with nothing in either branch (`{}`).
-fn empty_if(a: &parser::Parsed, cons: NodeId, alt: Option<NodeId>) -> bool {
-    let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(list) if a.ast.list(list).is_empty());
+fn empty_if(a: &parser::Parsed, defines: &crate::define::Defines, cons: NodeId, alt: Option<NodeId>) -> bool {
+    let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(_)) && silent(a, defines, s);
     empty(cons) && alt.is_none_or(empty)
 }
 
@@ -1475,7 +1530,7 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
 pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let (minified, unused) = minify_report(source, options)?;
     let syntax = options.syntax;
-    let a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
+    let mut a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
     let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
     let inlined: HashMap<NodeId, NodeId> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().collect() } else { HashMap::default() };
     let inlined_uses: HashMap<NodeId, NodeId> = inlined.iter().map(|(&d, &u)| (u, d)).collect();
@@ -1495,6 +1550,9 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))) } else { crate::define::Defines::default() };
     let db = crate::define::Defines::default();
+    if syntax {
+        drop_silent_else(source, &mut a);
+    }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
     let mut backward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -1573,7 +1631,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             };
             // `if (a) {} else {}` is `a`: an expression statement, a part of a sequence, or the end of a conditional.
             if let NodeKind::If { test, cons, alt } = nx.kind {
-                if empty_if(&a, cons, alt) && !matches!(ny.kind, NodeKind::Block(_) | NodeKind::If { .. } | NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Empty) {
+                if empty_if(&a, &da, cons, alt) && !matches!(ny.kind, NodeKind::Block(_) | NodeKind::If { .. } | NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Empty) {
                     let target = match ny.kind {
                         NodeKind::ExprStmt(e) => e,
                         _ => y,
@@ -1630,7 +1688,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         fn chain(a: &parser::Parsed, b: &parser::Parsed, s: NodeId, e: NodeId, out: &mut Vec<(NodeId, NodeId)>) -> bool {
                             // The end of the chain is `if (a) {} else {}`, which is `a`.
                             if let NodeKind::If { test, cons, alt } = a.ast[s].kind {
-                                if empty_if(a, cons, alt) {
+                                if empty_if(a, &crate::define::Defines::default(), cons, alt) {
                                     out.push((crate::compress::strict_comparison_with_literal(&a.ast, test).map_or(test, |(left, _)| left), e));
                                     return true;
                                 }
@@ -2295,6 +2353,18 @@ mod tests {
     #[test]
     fn an_if_with_nothing_in_it_is_its_condition() {
         assert_eq!(syntax("function f(a, b) { if (a) {} else {} b(); }"), "function f(a,b){a;b()}");
+        // What is never written leaves a block empty and an `else` with nothing to say.
+        assert_eq!(syntax("function f(a, b) { if (a) { false && g(); } b(); }"), "function f(a,b){a;b()}");
+        assert_eq!(syntax("function f(a, b) { if (a) b(), b(); else false && g(); [1].map(b); }"), "function f(a,b){if(a)b(),b();[1].map(b)}");
+        assert_eq!(syntax("function f(a, b) { if (a) b(); else if (false) g(); return a; }"), "function f(a,b){a&&b();return a}");
+        assert_eq!(syntax("function f(a, b) { if (a) b(); else { false && g(); } return a; }"), "function f(a,b){a&&b();return a}");
+        // The `;` before the `else` that went is the one that ends the block.
+        assert_eq!(syntax("function f(a, c) { if (c) { g(1); if (a) g(2); else {} } else g(3); }"), "function f(a,c){c?(g(1),a&&g(2)):g(3)}");
+        assert_eq!(syntax("function f(a, c) { if (c) if (true) { g(1); if (a) g(2); else {} } else {} else g(3); }"), "function f(a,c){if(c)g(1),a&&g(2);else g(3)}");
+        // Without its empty `else`, an `if` would take an `else` that follows the braces around it.
+        assert_eq!(syntax("function f(a, b) { if (a) { if (b) return 1; else {} } else g(); }"), "function f(a,b){if(a){if(b)return 1}else g()}");
+        assert_eq!(syntax("function f(a, b) { if (a) { for (;;) { if (b) return 1; else {} } } else g(); }"), "function f(a,b){if(a){for(;;)if(b)return 1}else g()}");
+        assert_eq!(syntax("function f(a, b) { if (a) for (;;) { if (b) return 1; else {} } else g(); }"), "function f(a,b){if(a)for(;;){if(b)return 1}else g()}");
         assert_eq!(syntax("function f(a, b) { if (a.x === 'y') {} b(); }"), "function f(a,b){a.x;b()}");
         assert_eq!(syntax("function f(a, b) { if (a !== 3) {} else {} b(); }"), "function f(a,b){a;b()}");
         // At the end of an else-if chain it is the last branch of the conditional.
