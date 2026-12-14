@@ -1191,15 +1191,17 @@ fn drop_silent_else(source: &str, parsed: &mut parser::Parsed) -> Vec<(u32, u32)
 
 /// Takes the statements that never run out of the lists inside functions and blocks, as the minifier does.
 fn drop_unreachable(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
-    for i in 1..=parsed.ast.node_count() {
-        let n = parsed.ast.node_id(i);
-        let (NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. }) = parsed.ast[n].kind else { continue };
-        let items = parsed.ast.list(list);
-        let gone = crate::compress::unreachable_statements(&parsed.ast, &parsed.semantic, defines, items);
-        if gone.is_empty() {
-            continue;
-        }
-        let stay: Vec<NodeId> = items.iter().copied().filter(|item| !gone.contains(item)).collect();
+    // All are decided on the tree as written: a `var` counts the reads that stand elsewhere, taken out or not.
+    let shorter: Vec<(NodeId, Vec<NodeId>)> = (1..=parsed.ast.node_count())
+        .map(|i| parsed.ast.node_id(i))
+        .filter_map(|n| {
+            let (NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. }) = parsed.ast[n].kind else { return None };
+            let items = parsed.ast.list(list);
+            let gone = crate::compress::unreachable_statements(&parsed.ast, &parsed.semantic, defines, items);
+            (!gone.is_empty()).then(|| (n, items.iter().copied().filter(|item| !gone.contains(item)).collect()))
+        })
+        .collect();
+    for (n, stay) in shorter {
         let stay = parsed.ast.alloc_list(&stay);
         match &mut parsed.ast.node_mut(n).kind {
             NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. } => *list = stay,
@@ -2278,6 +2280,8 @@ mod tests {
         assert_eq!(syntax("function f(a) { while (a) { continue; g(); } k(); }"), "function f(a){while(a)continue;k()}");
         assert_eq!(syntax("function f(a) { for (;a;) { break; g(); } k(); }"), "function f(a){for(;a;)break;k()}");
         assert_eq!(syntax("function f(a) { for (;a;) { break\n g() } k(); }"), "function f(a){for(;a;)break;k()}");
+        // A `var` whose only reads are never run goes with them.
+        assert_eq!(syntax("function f() { return; { { var v; return } g(v) } }"), "function f(){}");
         // The top level is left alone.
         assert_eq!(syntax("throw 1; g();"), "throw 1;g()");
     }
