@@ -142,6 +142,14 @@ pub fn export_names(graph: &Graph, module: ModuleId) -> Vec<String> {
     names.into_iter().filter(|n| matches!(linker.resolve_export(module, n, &mut Vec::new()), Lookup::Found(_))).collect()
 }
 
+/// What the exports of `module` whose name `wanted` accepts refer to: `export_names` and `resolve_export` of each, without resolving the
+/// names nobody asks about.
+pub fn exported_bindings(graph: &Graph, module: ModuleId, wanted: impl Fn(&str) -> bool) -> Vec<Binding> {
+    let mut names = BTreeSet::new();
+    Linker { graph }.collect_names(module, &mut names, &mut Vec::new(), true);
+    names.into_iter().filter(|n| wanted(n)).filter_map(|n| resolve_export(graph, module, &n)).collect()
+}
+
 struct Linker<'a> {
     graph: &'a Graph,
 }

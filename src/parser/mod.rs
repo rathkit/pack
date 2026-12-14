@@ -149,7 +149,7 @@ pub fn parse(src: &str, options: ParseOptions) -> PResult<Parsed> {
     let mut droppable = lexer.droppable;
     droppable.sort_unstable();
     droppable.dedup();
-    Ok(Parsed { ast, semantic, is_ts, tokens, asi, eof_asi, legal, droppable, written_cuts: Default::default() })
+    Ok(Parsed { ast, semantic, is_ts, tokens, asi, eof_asi, legal, droppable, written_cuts: Default::default(), written_text: Default::default() })
 }
 
 /// A parsed file: its syntax tree and what its identifiers mean.
@@ -173,6 +173,8 @@ pub struct Parsed {
     pub eof_asi: bool,
     /// What the bundler leaves out or changes when it writes this text as it was read, worked out the first time and kept.
     pub written_cuts: std::sync::OnceLock<std::sync::Arc<Vec<(u32, u32, &'static str)>>>,
+    /// Long stretches of the source as unminified output has them (each its start and end, and the text), kept by a watching build.
+    pub written_text: std::sync::Mutex<Vec<(u32, u32, String)>>,
 }
 
 /// Settings that change at function boundaries.
