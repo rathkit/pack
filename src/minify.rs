@@ -95,8 +95,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             clock = std::time::Instant::now();
         }
     };
-    let parsed = parser::parse(source, ParseOptions::new(true).with_recorded_tokens()).map_err(|e| format!("cannot minify: {e}"))?;
+    let mut parsed = parser::parse(source, ParseOptions::new(true).with_recorded_tokens()).map_err(|e| format!("cannot minify: {e}"))?;
     lap("parse");
+    let gone = if options.syntax { drop_silent_else(source, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
     let mut renames = Renames::new(tokens.len());
     let mut asi = vec![false; tokens.len() + 1];
@@ -107,7 +108,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref())));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone)));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -1117,25 +1118,50 @@ fn silent(parsed: &parser::Parsed, defines: &crate::define::Defines, n: NodeId) 
     }
 }
 
-/// Takes away the `else` branches of which nothing is written, as the minifier does where no outer `else` could take their place: the `if` is in a
-/// list of statements, or ends an `else if` chain that is.
-fn drop_silent_else(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
-    let parent = crate::compress::walk(&parsed.ast).parent;
-    let ends_in_list = |ast: &Ast, mut n: NodeId| {
-        while let Some(p) = parent[n.index()].filter(|&p| matches!(ast[p].kind, NodeKind::If { alt: Some(alt), .. } if alt == n)) {
-            n = p;
-        }
-        parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. }))
-    };
-    let gone: Vec<NodeId> = (1..=parsed.ast.node_count())
+/// Takes away the `else` branches of which nothing is written, before anything else looks at the tree, so that every rule sees an `if` without
+/// one. Returns the text that goes with them, `else` included. The `if` is in a list of statements (or ends an `else if` chain that is), so no
+/// outer `else` can take the place; what stays ends in a `;` or is a block, so nothing is left without its end; a condition that is constant is
+/// for the rule that drops branches.
+fn drop_silent_else(source: &str, parsed: &mut parser::Parsed) -> Vec<(u32, u32)> {
+    let defines = crate::define::Defines::default();
+    let candidates: Vec<NodeId> = (1..=parsed.ast.node_count())
         .map(|i| parsed.ast.node_id(i))
-        .filter(|&n| matches!(parsed.ast[n].kind, NodeKind::If { alt: Some(alt), .. } if silent(parsed, defines, alt)) && ends_in_list(&parsed.ast, n))
+        .filter(|&n| match parsed.ast[n].kind {
+            NodeKind::If { test, cons, alt: Some(alt) } => {
+                let ended = matches!(parsed.ast[cons].kind, NodeKind::Block(_)) || source[..parsed.ast[cons].span.end as usize].ends_with(';');
+                ended && silent(parsed, &defines, alt) && defines.eval(&parsed.ast, &parsed.semantic, test).is_none()
+            }
+            _ => false,
+        })
         .collect();
-    for n in gone {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let parent = crate::compress::walk(&parsed.ast).parent;
+    let mut gone = Vec::new();
+    for n in candidates {
+        let chain = |ast: &Ast, n: NodeId| parent[n.index()].filter(|&p| matches!(ast[p].kind, NodeKind::If { alt: Some(alt), .. } if alt == n));
+        let mut top = n;
+        while let Some(p) = chain(&parsed.ast, top) {
+            top = p;
+        }
+        if !parent[top.index()].is_some_and(|p| matches!(parsed.ast[p].kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. })) {
+            continue;
+        }
+        let NodeKind::If { cons, .. } = parsed.ast[n].kind else { continue };
+        let (from, to) = (parsed.ast[cons].span.end, parsed.ast[n].span.end);
+        gone.push((from, to));
         if let NodeKind::If { alt, .. } = &mut parsed.ast.node_mut(n).kind {
             *alt = None;
         }
+        // The `if` and the chain it ends now end where the branch does.
+        let mut at = Some(n);
+        while let Some(node) = at {
+            parsed.ast.node_mut(node).span.end = from;
+            at = chain(&parsed.ast, node);
+        }
     }
+    gone
 }
 
 /// An `if` with nothing in either branch (`{}`).
@@ -1525,7 +1551,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))) } else { crate::define::Defines::default() };
     let db = crate::define::Defines::default();
     if syntax {
-        drop_silent_else(&mut a, &da);
+        drop_silent_else(source, &mut a);
     }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -2322,6 +2348,9 @@ mod tests {
         assert_eq!(syntax("function f(a, b) { if (a) b(), b(); else false && g(); [1].map(b); }"), "function f(a,b){if(a)b(),b();[1].map(b)}");
         assert_eq!(syntax("function f(a, b) { if (a) b(); else if (false) g(); return a; }"), "function f(a,b){a&&b();return a}");
         assert_eq!(syntax("function f(a, b) { if (a) b(); else { false && g(); } return a; }"), "function f(a,b){a&&b();return a}");
+        // The `;` before the `else` that went is the one that ends the block.
+        assert_eq!(syntax("function f(a, c) { if (c) { g(1); if (a) g(2); else {} } else g(3); }"), "function f(a,c){c?(g(1),a&&g(2)):g(3)}");
+        assert_eq!(syntax("function f(a, c) { if (c) if (true) { g(1); if (a) g(2); else {} } else {} else g(3); }"), "function f(a,c){if(c)g(1),a&&g(2);else g(3)}");
         // Without its empty `else`, an `if` would take an `else` that follows the braces around it.
         assert_eq!(syntax("function f(a, b) { if (a) { if (b) return 1; else {} } else g(); }"), "function f(a,b){if(a){if(b)return 1}else g()}");
         assert_eq!(syntax("function f(a, b) { if (a) { for (;;) { if (b) return 1; else {} } } else g(); }"), "function f(a,b){if(a){for(;;)if(b)return 1}else g()}");
