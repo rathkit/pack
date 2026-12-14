@@ -617,6 +617,45 @@ fn inert(ast: &Ast, sem: &Semantic, tree: &Walk, n: NodeId, before: u32) -> bool
     }
 }
 
+/// Whether nothing after the statement `s` in its list can run: it leaves, it is a block with a statement that does, or it is an `if`
+/// that leaves whichever branch its condition picks.
+fn never_goes_on(ast: &Ast, sem: &Semantic, defines: &crate::define::Defines, s: NodeId) -> bool {
+    let leaves = |s: NodeId| never_goes_on(ast, sem, defines, s);
+    match ast[s].kind {
+        NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Break(_) | NodeKind::Continue(_) => true,
+        NodeKind::Block(list) => ast.list(list).iter().any(|&item| leaves(item)),
+        NodeKind::If { test, cons, alt } => match defines.eval(ast, sem, test).map(|v| v.truthy()) {
+            Some(true) => leaves(cons),
+            Some(false) => alt.is_some_and(leaves),
+            None => alt.is_some_and(|alt| leaves(cons) && leaves(alt)),
+        },
+        _ => false,
+    }
+}
+
+/// The statements of a list in a function that never run and can be left out: those after one that never goes on, but for the ones that
+/// declare a name the rest of the program finds by being there (a function, a `let`, `const` or `class`, a `var` used elsewhere).
+pub(crate) fn unreachable_statements(ast: &Ast, sem: &Semantic, defines: &crate::define::Defines, list: &[NodeId]) -> Vec<NodeId> {
+    let Some(at) = list.iter().position(|&s| never_goes_on(ast, sem, defines, s)) else { return Vec::new() };
+    list[at + 1..].iter().copied().filter(|&s| !declares_outward(ast, sem, s)).collect()
+}
+
+fn declares_outward(ast: &Ast, sem: &Semantic, s: NodeId) -> bool {
+    if matches!(ast[s].kind, NodeKind::VarDecl { kind, .. } if kind != VarKind::Var) || matches!(ast[s].kind, NodeKind::Class { .. }) && ast[s].has(flags::DECL) {
+        return true;
+    }
+    let mut stack = vec![s];
+    while let Some(n) = stack.pop() {
+        match ast[n].kind {
+            NodeKind::Function { .. } if ast[n].has(flags::DECL) => return true,
+            NodeKind::Function { .. } => continue,
+            _ => {}
+        }
+        ast.for_each_child(n, |c| stack.push(c));
+    }
+    var_escapes(ast, sem, s)
+}
+
 /// Declarations `const name = 5;` (a number or a string) of a name that is read once, after the declaration, and never assigned: the declarator
 /// by the node that reads it. The reader is written as the literal and the declarator is left out.
 ///
@@ -994,10 +1033,8 @@ struct Shared<'a> {
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool) -> (Plan, Option<Unused>) {
     let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
     for &(from, to) in gone {
-        let dead = (ctx.first_tok(from), ctx.last_tok(to) + 1);
-        ctx.dead.push(dead);
-        ctx.gone.resize(tokens.len(), false);
-        ctx.gone[dead.0..dead.1].fill(true);
+        let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
+        ctx.leave_out(from, to);
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
@@ -1102,7 +1139,7 @@ struct Ctx<'a> {
     locked: Vec<bool>,
     /// Token ranges `[from, to)` that are left out whatever else was decided.
     dead: Vec<(usize, usize)>,
-    /// The tokens of the `else` branches that were taken out of the tree, when there are any: a look back over the text passes them.
+    /// The tokens of the `else` branches taken out of the tree and of what never runs or does nothing, when there are any: a look back over the text passes them.
     gone: Vec<bool>,
     /// Token ranges written as one value (`fold_constant`): what is inside is not rewritten again.
     folded: Vec<(usize, usize)>,
@@ -1653,11 +1690,38 @@ impl Ctx<'_> {
         }
     }
 
+    /// Leaves out the tokens `[from, to)`, which a look back over the text is to pass.
+    fn leave_out(&mut self, from: usize, to: usize) {
+        self.dead.push((from, to));
+        self.gone.resize(self.tokens.len(), false);
+        self.gone[from..to].fill(true);
+    }
+
+    /// The statements of `owner`'s list that never run. The top level is left as it is: its `export` statements are more than code.
+    fn unreachable(&self, owner: NodeId, items: &[NodeId]) -> Vec<NodeId> {
+        if matches!(self.ast[owner].kind, NodeKind::Program(_)) {
+            return Vec::new();
+        }
+        unreachable_statements(self.ast, self.sem, &self.defines, items)
+    }
+
+    /// Marks what never runs as left out, and returns the statements that stay.
+    fn leave_out_unreachable(&mut self, owner: NodeId, items: &[NodeId]) -> Vec<NodeId> {
+        let gone = self.unreachable(owner, items);
+        for &s in &gone {
+            let span = self.ast[s].span;
+            let (from, to) = (self.first_tok(span.start), self.last_tok(span.end) + 1);
+            self.leave_out(from, to);
+        }
+        items.iter().copied().filter(|s| !gone.contains(s)).collect()
+    }
+
     /// The rewrites that look at the statements of one list, once: names returned, declarations joined, returns joined.
     fn rewrite_statements(&mut self, owner: NodeId, items: &[NodeId]) {
         if !self.listed.insert(owner) {
             return;
         }
+        let items = &self.leave_out_unreachable(owner, items)[..];
         self.inline_returned_values(items);
         self.merge_declarations(items);
         self.declarations_into_loops(items);
@@ -2450,6 +2514,8 @@ impl Ctx<'_> {
     /// is `a&&`. What follows the `if` is only expression statements, so nothing is left to skip.
     fn tail_guard(&mut self, block: NodeId, list: &[NodeId]) {
         let ast = self.ast;
+        let gone = self.unreachable(block, list);
+        let list = &list.iter().copied().filter(|s| !gone.contains(s)).collect::<Vec<_>>()[..];
         let Some(parent) = self.parent[block.index()] else { return };
         let (in_function, in_loop) = match ast[parent].kind {
             NodeKind::Function { body, .. } => (body == block && !ast[parent].has(flags::EXPR_BODY), false),
@@ -2885,8 +2951,9 @@ impl Ctx<'_> {
     fn unbrace(&mut self, block: NodeId) {
         let NodeKind::Block(list) = self.ast[block].kind else { return };
         let items = self.ast.list(list);
-        let [s] = items else { return self.block_sequence(block) };
-        let s = *s;
+        let gone = self.unreachable(block, items);
+        let mut stay = items.iter().copied().filter(|item| !gone.contains(item));
+        let (Some(s), None) = (stay.next(), stay.next()) else { return self.block_sequence(block) };
         if !self.can_stand_alone(s) || (self.ends_open(s) && self.else_follows(block)) {
             return;
         }

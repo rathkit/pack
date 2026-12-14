@@ -1189,6 +1189,25 @@ fn drop_silent_else(source: &str, parsed: &mut parser::Parsed) -> Vec<(u32, u32)
     gone
 }
 
+/// Takes the statements that never run out of the lists inside functions and blocks, as the minifier does.
+fn drop_unreachable(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
+    for i in 1..=parsed.ast.node_count() {
+        let n = parsed.ast.node_id(i);
+        let (NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. }) = parsed.ast[n].kind else { continue };
+        let items = parsed.ast.list(list);
+        let gone = crate::compress::unreachable_statements(&parsed.ast, &parsed.semantic, defines, items);
+        if gone.is_empty() {
+            continue;
+        }
+        let stay: Vec<NodeId> = items.iter().copied().filter(|item| !gone.contains(item)).collect();
+        let stay = parsed.ast.alloc_list(&stay);
+        match &mut parsed.ast.node_mut(n).kind {
+            NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. } => *list = stay,
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// An `if` with nothing in either branch (`{}`).
 fn empty_if(a: &parser::Parsed, defines: &crate::define::Defines, cons: NodeId, alt: Option<NodeId>) -> bool {
     let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(_)) && silent(a, defines, s);
@@ -1603,6 +1622,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let db = crate::define::Defines::default();
     if syntax {
         drop_silent_else(source, &mut a);
+        drop_unreachable(&mut a, &da);
     }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -2206,6 +2226,28 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_after_a_statement_that_leaves_is_left_out() {
+        assert_eq!(syntax("function f(a) { return a; g(); h(a); }"), "function f(a){return a}");
+        assert_eq!(syntax("function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "function f(a){throw a}");
+        assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){{a();return}}");
+        assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
+        assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
+        // A switch keeps its other cases, and a label what is inside it.
+        assert_eq!(syntax("function f(a) { switch (a) { case 1: return 2; g(); case 3: h(); break; g(); } }"), "function f(a){switch(a){case 1:return 2;case 3:h();break}}");
+        // What declares a name is found by the rest of the function, run or not.
+        assert_eq!(syntax("function f() { return g(); function g() { return 1; } }"), "function f(){return g();function g(){return 1}}");
+        assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
+        assert_eq!(syntax("function f() { return x; var x; }"), "function f(){return x;var x}");
+        assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){return}");
+        // A block with one statement left loses its braces, and the statement keeps a `;` before what follows.
+        assert_eq!(syntax("function f(a) { while (a) { continue; g(); } k(); }"), "function f(a){while(a)continue;k()}");
+        assert_eq!(syntax("function f(a) { for (;a;) { break; g(); } k(); }"), "function f(a){for(;a;)break;k()}");
+        assert_eq!(syntax("function f(a) { for (;a;) { break\n g() } k(); }"), "function f(a){for(;a;)break;k()}");
+        // The top level is left alone.
+        assert_eq!(syntax("throw 1; g();"), "throw 1;g()");
+    }
+
+    #[test]
     fn an_else_after_a_branch_that_leaves_goes() {
         assert_eq!(syntax("function f(a) { if (a) { g(); return 1; } else { h(); } k(); }"), "function f(a){if(a)return g(),1;h();k()}");
         assert_eq!(syntax("function f(a, b) { g(); if (a) return 1; else if (b) throw 2; else return h(a, b); }"), "function f(a,b){g();if(a)return 1;if(b)throw 2;return h(a,b)}");
@@ -2697,7 +2739,7 @@ mod tests {
         assert_eq!(syntax("function f(a) { if (a) { false && g(); } else { h(); } }"), "function f(a){if(a){}else h()}");
         assert_eq!(syntax("function f(a) { while (a()) { null; } for (;;) { void 0 || 1; break } }"), "function f(a){while(a()){}for(;;){break}}");
         assert_eq!(syntax("function f() { if (a) if (true) return 1; else return 2; else return 3 }"), "function f(){if(a)return 1;else return 3}");
-        assert_eq!(syntax("function f() { return undefined; return void 0 }"), "function f(){return}");
+        assert_eq!(syntax("function f() { return undefined; return void 0 }"), "function f(){}");
     }
 
     #[test]
