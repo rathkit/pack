@@ -1192,8 +1192,15 @@ fn drop_silent_else(source: &str, parsed: &mut parser::Parsed) -> Vec<(u32, u32)
 /// Takes the statements that never run out of the lists inside functions and blocks, as the minifier does.
 fn drop_unreachable(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
     // All are decided on the tree as written: a `var` counts the reads that stand elsewhere, taken out or not.
+    // What is inside an `if` that goes as a whole stays as written, since whether it goes depends on those reads too.
+    let whole: Vec<crate::ast::Span> = (1..=parsed.ast.node_count())
+        .map(|i| parsed.ast.node_id(i))
+        .filter(|&n| matches!(parsed.ast[n].kind, NodeKind::If { .. }) && removable(parsed, defines, n))
+        .map(|n| parsed.ast[n].span)
+        .collect();
     let shorter: Vec<(NodeId, Vec<NodeId>)> = (1..=parsed.ast.node_count())
         .map(|i| parsed.ast.node_id(i))
+        .filter(|&n| !whole.iter().any(|w| w.start <= parsed.ast[n].span.start && parsed.ast[n].span.end <= w.end))
         .filter_map(|n| {
             let (NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. }) = parsed.ast[n].kind else { return None };
             let items = parsed.ast.list(list);
@@ -2280,6 +2287,7 @@ mod tests {
         assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
         assert_eq!(syntax("function f() { return x; var x; }"), "function f(){return x;var x}");
         assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){return}");
+        assert_eq!(syntax("function f() { if (0) { return; (v); var v } }"), "function f(){}");
         // A block with one statement left loses its braces, and the statement keeps a `;` before what follows.
         assert_eq!(syntax("function f(a) { while (a) { continue; g(); } k(); }"), "function f(a){while(a)continue;k()}");
         assert_eq!(syntax("function f(a) { for (;a;) { break; g(); } k(); }"), "function f(a){for(;a;)break;k()}");
