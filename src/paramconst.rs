@@ -348,6 +348,32 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             }
         }
     }
+    // JSX calls functions that the source never names (the classic factory and fragment, the automatic runtime's exports), so what those
+    // calls pass is not known.
+    for module in &graph.modules {
+        let Some(parsed) = module.parsed.as_ref().filter(|p| p.ast.uses_jsx) else { continue };
+        if graph.jsx.automatic {
+            let Some(Edge::Module(target)) = module.record.jsx_runtime.and_then(|r| module.edges.get(r)) else { continue };
+            for name in ["jsx", "jsxs", "jsxDEV", "Fragment"] {
+                let called = match resolve_export(graph, *target, name) {
+                    Some(Binding::Symbol { module: at, symbol }) => by_symbol.get(&(at, symbol)),
+                    Some(Binding::DefaultValue { module: at, node }) => default_alias.get(&(at, node)),
+                    _ => None,
+                };
+                if let Some(&c) = called {
+                    candidates[c].bad = true;
+                }
+            }
+        } else {
+            for path in [&graph.jsx.factory, &graph.jsx.fragment] {
+                let root = path.split('.').next().unwrap_or("");
+                let symbol = parsed.ast.find_atom(root).and_then(|atom| parsed.semantic.lookup_local(parsed.semantic.root_scope(), atom));
+                if let Some(&c) = symbol.and_then(|s| local[module.id.index()].get(&s)) {
+                    candidates[c].bad = true;
+                }
+            }
+        }
+    }
     // The symbol of each parameter, to find the value a call passes when it passes a parameter on.
     let mut param_at: HashMap<(ModuleId, SymbolId), (usize, usize)> = HashMap::new();
     for (c, candidate) in candidates.iter().enumerate() {
