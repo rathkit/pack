@@ -355,6 +355,81 @@ pub(crate) fn statement_leaves(ast: &Ast, s: NodeId) -> bool {
     }
 }
 
+const LARGE_CLASS: u32 = 2048;
+
+/// A class declared once and named once, in `new X`: it is written where it is created, without the name (`class X{}; a(new X)` is
+/// `a(new class{})`). By class, the node that names it. The class is created once either way: nothing that runs again stands between the two.
+///
+/// Creating the class must run nothing, so it extends nothing and has no computed key, static field or static block. A large one stays: it
+/// compresses against the code around it, and moved away it costs more gzip bytes than its name did.
+pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId)> {
+    use crate::semantic::{ScopeKind, scope_flags, symbol_flags};
+    let (parent, order) = (&tree.parent, &tree.order);
+    let root = sem.root_scope();
+    let mut found = Vec::new();
+    for &n in order.iter() {
+        let NodeKind::Class { name: Some(name), superclass: None, members } = ast[n].kind else { continue };
+        if !ast[n].has(flags::DECL) || !parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Program(_) | NodeKind::Block(_))) {
+            continue;
+        }
+        let inert = ast.list(members).iter().all(|&m| match ast[m].kind {
+            NodeKind::ClassMethod { .. } => !ast[m].has(flags::COMPUTED),
+            NodeKind::ClassField { .. } => !ast[m].has(flags::COMPUTED) && !ast[m].has(flags::STATIC),
+            _ => false,
+        });
+        let Some(sym) = sem.symbol_of(name) else { continue };
+        let symbol = sem.symbol(sym);
+        let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
+        let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+        if ast[n].span.end - ast[n].span.start > LARGE_CLASS {
+            continue;
+        }
+        if !inert || global || elsewhere || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            continue;
+        }
+        found.push((n, name));
+    }
+    if found.is_empty() {
+        return found;
+    }
+    // Counted by the name, not the symbol: inside its body a class is another symbol, and that one has no name to find once the class has none.
+    let mut named: crate::fxhash::FastMap<crate::ast::Atom, Vec<NodeId>> = Default::default();
+    for &(_, name) in &found {
+        if let NodeKind::Ident(a) | NodeKind::BindingIdent(a) = ast[name].kind {
+            named.entry(a).or_default();
+        }
+    }
+    for &n in order.iter() {
+        if let NodeKind::Ident(a) | NodeKind::BindingIdent(a) = ast[n].kind {
+            if let Some(list) = named.get_mut(&a) {
+                list.push(n);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(class, name)| {
+            let (NodeKind::Ident(a) | NodeKind::BindingIdent(a)) = ast[name].kind else { return None };
+            let mut others = named[&a].iter().copied().filter(|&n| n != name);
+            let (usage, None) = (others.next()?, others.next()) else { return None };
+            let created = parent[usage.index()]?;
+            let is_callee = matches!(ast[created].kind, NodeKind::New { callee, .. } if callee == usage);
+            if !is_callee || ast[usage].has(flags::PARENTHESIZED) || ast[usage].span.start < ast[class].span.end {
+                return None;
+            }
+            let list = parent[class.index()]?;
+            let mut up = parent[created.index()]?;
+            while up != list {
+                if matches!(ast[up].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Block(_) | NodeKind::Switch { .. } | NodeKind::Catch { .. } | NodeKind::For { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } | NodeKind::While { .. } | NodeKind::DoWhile { .. }) {
+                    return None;
+                }
+                up = parent[up.index()]?;
+            }
+            Some((class, usage))
+        })
+        .collect()
+}
+
 /// Declarations `const name = 5;` (a number or a string) of a name that is read once, after the declaration, and never assigned: the declarator
 /// by the node that reads it. The reader is written as the literal and the declarator is left out.
 ///
@@ -706,16 +781,16 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)]) -> Plan {
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool) -> Plan {
     let tree = walk(ast);
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
     let shared = Shared { tree: &tree, values: &values, items: &items };
-    let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone);
+    let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
     match late {
-        Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late, gone).0,
+        Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late, gone, unnamed).0,
         _ => first,
     }
 }
@@ -729,7 +804,7 @@ struct Shared<'a> {
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
-fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)]) -> (Plan, Option<Unused>) {
+fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool) -> (Plan, Option<Unused>) {
     let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
     for &(from, to) in gone {
         let dead = (ctx.first_tok(from), ctx.last_tok(to) + 1);
@@ -746,8 +821,12 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     if !wanted.is_empty() {
         ctx.drop_declarators(&wanted);
     }
-    let moves = ctx.move_values(shared.tree, wanted, &unused);
+    let mut moves = ctx.move_values(shared.tree, wanted, &unused);
     ctx.moved = moves.from.keys().copied().collect();
+    // `unnamed`: what a class is called may change.
+    if unnamed {
+        ctx.move_classes(shared.tree, &mut moves);
+    }
     for &n in &shared.tree.order {
         ctx.visit(n);
     }
@@ -912,6 +991,22 @@ impl Ctx<'_> {
             }
         }
         false
+    }
+
+    /// `class X{}; new X` is `new class{}`: see `single_use_classes`.
+    fn move_classes(&mut self, tree: &Walk, moves: &mut Moves) {
+        for (class, usage) in single_use_classes(self.ast, self.sem, tree, self.shared_top) {
+            let NodeKind::Class { name: Some(name), .. } = self.ast[class].kind else { continue };
+            let (from, to) = (self.first_tok(self.ast[class].span.start), self.last_tok(self.ast[class].span.end) + 1);
+            let (named, at) = (self.first_tok(self.ast[name].span.start), self.first_tok(self.ast[usage].span.start));
+            if self.locked[at] || moves.from.contains_key(&from) || moves.to.contains_key(&at) {
+                continue;
+            }
+            self.dead.push((named, named + 1));
+            self.removed.insert(class);
+            moves.to.insert(at, (from, to, false));
+            moves.from.insert(from, to);
+        }
     }
 
     /// `let a = f(); g(a);` is `g(f());`: see `movable_values`.
