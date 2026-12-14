@@ -17,7 +17,7 @@
 use crate::ast::{Ast, NodeId, NodeKind, PropKind, flags};
 use crate::define::{Const, Defines};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
-use crate::link::{Binding, Linked, export_names, resolve_export};
+use crate::link::{Binding, Linked, exported_bindings};
 use crate::module::{ExportSource, ImportName, RequestKind};
 use crate::semantic::{Semantic, SymbolId, SymbolKind, scope_flags, symbol_flags};
 use std::collections::{HashMap, HashSet};
@@ -208,14 +208,19 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             }
         }
     }
+    // Listing every name of an exposed module and following each takes long for a library that is taken whole as a namespace, so only
+    // the names a candidate can have on its way out are followed.
+    let names_out = exported_as(graph, &by_symbol);
     for module in &graph.modules {
         if !exposed[module.id.index()] {
             continue;
         }
-        for name in export_names(graph, module.id) {
-            if let Some(Binding::Symbol { module: at, symbol }) = resolve_export(graph, module.id, &name) {
-                if let Some(&c) = by_symbol.get(&(at, symbol)) {
-                    candidates[c].bad = true;
+        if !names_out.is_empty() {
+            for binding in exported_bindings(graph, module.id, |name| names_out.contains(name)) {
+                if let Binding::Symbol { module: at, symbol } = binding {
+                    if let Some(&c) = by_symbol.get(&(at, symbol)) {
+                        candidates[c].bad = true;
+                    }
                 }
             }
         }
@@ -256,6 +261,44 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
         }
     }
     Frozen { modules: tables.into_iter().map(Arc::new).collect() }
+}
+
+/// Every name a candidate can be exported under: what its own module exports it as, and whatever that is renamed to by the modules that
+/// pass it on. A name some other value also has is in the set too, which only means it is looked up.
+fn exported_as<'a>(graph: &'a Graph, candidates: &HashMap<(ModuleId, SymbolId), usize>) -> HashSet<&'a str> {
+    let mut names: HashSet<&str> = HashSet::new();
+    for module in &graph.modules {
+        for export in &module.record.exports {
+            if matches!(export.source, ExportSource::Local(s) if candidates.contains_key(&(module.id, s))) {
+                names.insert(&export.exported);
+            }
+        }
+    }
+    fn plain(name: &ImportName) -> Option<&str> {
+        match name {
+            ImportName::Default => Some("default"),
+            ImportName::Named(n) => Some(n),
+            ImportName::Namespace => None,
+        }
+    }
+    let mut grew = !names.is_empty();
+    while grew {
+        grew = false;
+        for module in &graph.modules {
+            let imported: HashMap<SymbolId, &ImportName> = module.record.imports.iter().map(|i| (i.local, &i.name)).collect();
+            for export in &module.record.exports {
+                let from = match &export.source {
+                    ExportSource::Indirect { name, .. } => plain(name),
+                    ExportSource::Local(s) => imported.get(s).and_then(|n| plain(n)),
+                    ExportSource::DefaultValue(_) => None,
+                };
+                if from.is_some_and(|f| names.contains(f)) && names.insert(&export.exported) {
+                    grew = true;
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Whether the identifier `n` is read as `n.prop` where the property is only read (not assigned, updated or deleted), or called where

@@ -13,6 +13,17 @@ struct Case {
 
 const CASES: &[Case] = &[
     Case {
+        name: "an object that leaves under another name through a namespace is left alone",
+        files: &[
+            ("config.mjs", "const config = { debug: false, tag: 'KEPT_renamed' };\nexport { config as inner };\nexport const read = () => config.debug ? 'on' : config.tag;\n"),
+            ("barrel.mjs", "export { inner as options } from './config.mjs';\nexport * from './pass.mjs';\n"),
+            ("pass.mjs", "import { inner } from './config.mjs';\nexport { inner as again };\nexport { read } from './config.mjs';\n"),
+            ("main.mjs", "import * as all from './barrel.mjs';\nconst key = ['op', 'tions'].join('');\nconsole.log(all.read());\nall[key].debug = true;\nconsole.log(all.read(), all.again.debug);\n"),
+        ],
+        gone: &[],
+        kept: &["KEPT_renamed"],
+    },
+    Case {
         name: "a flag that is false across modules drops the code it guards, and what only that code uses",
         files: &[
             ("config.mjs", "export const config = { debug: false, quiet: null, handler: undefined, level: 3 };\n"),
