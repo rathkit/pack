@@ -206,3 +206,17 @@ fn what_no_jsx_element_passes_is_still_undefined() {
     assert_eq!(node(&dir, &["o.mjs"]), "[{\"tag\":\"p\",\"key\":\"none\"},{\"tag\":\"li\",\"key\":\"kept\"}]\n");
     assert!(!out.contains("debugOrigin"), "{out}");
 }
+
+#[test]
+fn an_argument_keeps_its_name_where_that_is_shorter_than_void_0() {
+    // `key` is `undefined` at every call of `pick`, and `pick` still declares it, for `value` that follows.
+    let main = "import { pick } from './lib.js';\nconsole.log(pick(undefined, (k) => typeof k), pick(undefined, 'text'), pick(undefined, 2));\n";
+    let lib = "export function pick(key, value) { return typeof value == 'function' ? value(key) : value + String(key === undefined); }\n";
+    let dir = project("passed", &[("lib.js", lib), ("main.js", main), ("package.json", "{\"type\":\"module\"}")]);
+    let expected = node(&dir, &["main.js"]);
+    let out = bundle(&dir, "main.js");
+    assert_eq!(node(&dir, &["o.mjs"]), expected);
+    // The argument is the name. The comparison is decided all the same.
+    assert!(out.contains("(t):") && !out.contains("(void 0):"), "{out}");
+    assert!(!out.contains("==="), "{out}");
+}
