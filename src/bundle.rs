@@ -1581,13 +1581,15 @@ impl<'a> Bundler<'a> {
         code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
         let map_name = format!("{}.map", file.rsplit_once('/').map_or(file.as_str(), |(_, name)| name));
         let mut map_file = None;
+        // Minified code ends where its last statement does, and so does the comment after it.
+        let end = if options.minify.whitespace { "" } else { "\n" };
         match options.sourcemap {
             SourceMapMode::Linked => {
-                let _ = write!(code, "\n//# sourceMappingURL={map_name}\n");
+                let _ = write!(code, "\n//# sourceMappingURL={map_name}{end}");
                 map_file = Some(map);
             }
             SourceMapMode::Inline => {
-                let _ = write!(code, "\n//# sourceMappingURL=data:application/json;base64,{}\n", base64(map.as_bytes()));
+                let _ = write!(code, "\n//# sourceMappingURL=data:application/json;base64,{}{end}", base64(map.as_bytes()));
             }
             _ => map_file = Some(map),
         }
