@@ -884,6 +884,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     let compact = options.whitespace || options.syntax;
     // A line break that stood for `;`, waiting for the next token that is written.
     let mut pending_asi = false;
+    let mut last_written = usize::MAX;
     // Where the last token written starts (`u32::MAX` when it is not one of the tokens).
     let mut last_start = u32::MAX;
     // The token written last is a number made of digits only, which a `.` would join.
@@ -944,6 +945,11 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if asi[i] && i != own && !plan.is_some_and(|p| p.interior[i]) {
             pending_asi = true;
         }
+        // Where a block was left out, a line break before the first statement of what stood in it stands for no `;` (that statement may itself
+        // be written without its first token, as `if (a) b` is `a&&b`).
+        if plan.is_some_and(|p| p.bodies[i] as usize == last_written) {
+            pending_asi = false;
+        }
         match action {
             Action::Skip => continue,
             Action::Joiner => pending_asi = false,
@@ -993,7 +999,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         };
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
             // A `;` is not needed before the `}` that ends a block.
-            if pending_asi && !matches!(last, b';' | b'{' | b':') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
+            if pending_asi && !matches!(last, b';' | b'{' | b':' | b'?' | b'(' | b'[' | b',' | b'=' | b'&' | b'|' | b'^' | b'*' | b'%' | b'<' | b'>' | b'!' | b'~') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
                 out.push(';');
             } else if separator_needed(last, first, &out, whole_number) {
                 out.push(' ');
@@ -1022,6 +1028,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         }
         out.push_str(&text);
         last_start = tok.start;
+        last_written = i;
     }
     if !compact {
         out.push_str(&source[prev_end as usize..]);
@@ -1655,6 +1662,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         drop_silent_else(source, &mut a);
         drop_unreachable(&mut a, &da);
         drop_idle(&mut a, &da);
+    }
+    // What is not written is not compared: the statements that moved or that nothing reads are not in the lists either.
+    if syntax {
+        a.ast.drop_statements(&|ast, s| {
+            inlined.contains_key(&s) || unused.statements.contains(&s) || matches!(ast[s].kind, NodeKind::VarDecl { decls, .. } if ast.list(decls).iter().all(|d| inlined.contains_key(d) || unused.declarators.contains(d)))
+        });
     }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();

@@ -51,6 +51,9 @@ pub(crate) struct Plan {
     pub texts: Vec<String>,
     /// Tokens that a `)` is written in front of (the end of a statement that was put in parentheses).
     pub closers: Vec<bool>,
+    /// For the first token of a statement that stands where a block was (`if (a) { b }` is `if(a)b`): the token before the block, `)` or `else`.
+    /// A line break before the statement stands for no `;` when that is the last thing written.
+    pub bodies: Vec<u32>,
     /// The names declared inside functions that the plan leaves out.
     pub unused: Unused,
     /// Values written somewhere else than where they stand (see `movable_values`).
@@ -1053,7 +1056,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1140,7 +1143,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at }, late)
 }
 
 struct Ctx<'a> {
@@ -1177,6 +1180,7 @@ struct Ctx<'a> {
     /// Blocks written as `return a, b;` (the braces and the `;` of each statement but the last are replaced; see `block_sequence`).
     seq_returns: crate::fxhash::FastSet<NodeId>,
     closers: Vec<bool>,
+    bodies: Vec<u32>,
     /// Statement lists (by their block or `case`) whose statements have been rewritten (an arrow function decides the list of its body before its own turn).
     listed: crate::fxhash::FastSet<NodeId>,
     /// `if` statements that were joined into a `return` of a conditional.
@@ -1756,11 +1760,17 @@ impl Ctx<'_> {
     }
 
     /// The rewrites that look at the statements of one list, once: names returned, declarations joined, returns joined.
+    /// The statements of `list` that are written: not a declaration whose value moved away or that nothing reads.
+    fn written(&self, list: &[NodeId]) -> Vec<NodeId> {
+        list.iter().copied().filter(|s| !self.removed.contains(s)).collect()
+    }
+
     fn rewrite_statements(&mut self, owner: NodeId, items: &[NodeId]) {
         if !self.listed.insert(owner) {
             return;
         }
         let items = &self.leave_out_unreachable(owner, items)[..];
+        let items = &self.written(items)[..];
         self.inline_returned_values(items);
         self.merge_declarations(items);
         self.declarations_into_loops(items);
@@ -1999,7 +2009,8 @@ impl Ctx<'_> {
         match self.ast[s].kind {
             NodeKind::ExprStmt(e) if !self.ast[s].has(flags::DIRECTIVE) && !self.is_void_statement(s) => Some(e),
             NodeKind::Block(list) => {
-                let [only] = self.ast.list(list) else { return None };
+                let written = self.written(self.ast.list(list));
+                let [only] = &written[..] else { return None };
                 let open = self.first_tok(self.ast[s].span.start);
                 if self.actions.get(open) == Some(&Action::Skip) { self.sole_expression(*only) } else { None }
             }
@@ -2022,7 +2033,8 @@ impl Ctx<'_> {
         match self.ast[s].kind {
             NodeKind::Return(Some(arg)) => Some((s, arg)),
             NodeKind::Block(list) => {
-                let [only] = self.ast.list(list) else { return None };
+                let written = self.written(self.ast.list(list));
+                let [only] = &written[..] else { return None };
                 let open = self.first_tok(self.ast[s].span.start);
                 if self.actions.get(open) == Some(&Action::Skip) { self.sole_return(*only) } else { None }
             }
@@ -2069,7 +2081,7 @@ impl Ctx<'_> {
         match self.ast[s].kind {
             NodeKind::Empty => true,
             NodeKind::ExprStmt(e) => !self.ast[s].has(flags::DIRECTIVE) && self.defines.fold(self.ast, self.sem, e).is_some(),
-            NodeKind::Block(list) => self.ast.list(list).iter().all(|&item| self.writes_nothing(item)),
+            NodeKind::Block(list) => self.ast.list(list).iter().all(|&item| self.removed.contains(&item) || self.writes_nothing(item)),
             NodeKind::If { test, cons, alt: None } => self.constant(test) == Some(false) && !var_escapes(self.ast, self.sem, cons),
             _ => false,
         }
@@ -2227,7 +2239,7 @@ impl Ctx<'_> {
     /// last one and the braces.
     fn expression_block(&self, s: NodeId) -> Option<(usize, usize, usize)> {
         let NodeKind::Block(list) = self.ast[s].kind else { return None };
-        let items = self.ast.list(list);
+        let items = self.written(self.ast.list(list));
         let (&last, before) = items.split_last()?;
         if before.is_empty() || !self.is_expression_statement(last) || before.iter().any(|&b| !self.is_expression_statement(b)) {
             return None;
@@ -2316,7 +2328,8 @@ impl Ctx<'_> {
     fn sole_statement_semi(&self, s: NodeId) -> Option<usize> {
         match self.ast[s].kind {
             NodeKind::Block(list) => {
-                let [only] = self.ast.list(list) else { return None };
+                let written = self.written(self.ast.list(list));
+                let [only] = &written[..] else { return None };
                 // Without a `;` of its own, the `}` of the block is what ends the statement.
                 self.semi_of(*only).or_else(|| {
                     let close = self.last_tok(self.ast[s].span.end);
@@ -2661,7 +2674,8 @@ impl Ctx<'_> {
             NodeKind::Return(None) if in_function => Some(s),
             NodeKind::Continue(None) if !in_function => Some(s),
             NodeKind::Block(list) => {
-                let [only] = self.ast.list(list) else { return None };
+                let written = self.written(self.ast.list(list));
+                let [only] = &written[..] else { return None };
                 let open = self.first_tok(self.ast[s].span.start);
                 if self.actions.get(open) == Some(&Action::Skip) { self.sole_jump(*only, in_function) } else { None }
             }
@@ -2970,7 +2984,7 @@ impl Ctx<'_> {
                 NodeKind::If { alt: Some(alt), .. } => s = alt,
                 NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::With { body, .. } | NodeKind::Labeled { body, .. } => s = body,
                 // A block of one statement may lose its braces too, so look inside.
-                NodeKind::Block(list) => match self.ast.list(list) {
+                NodeKind::Block(list) => match &self.written(self.ast.list(list))[..] {
                     [only] => s = *only,
                     _ => return false,
                 },
@@ -3001,10 +3015,12 @@ impl Ctx<'_> {
     /// `if (a) { b; }` is `if (a) b;`.
     fn unbrace(&mut self, block: NodeId) {
         let NodeKind::Block(list) = self.ast[block].kind else { return };
-        let items = self.ast.list(list);
-        let gone = self.unreachable(block, items);
-        let mut stay = items.iter().copied().filter(|item| !gone.contains(item));
-        let (Some(s), None) = (stay.next(), stay.next()) else { return self.block_sequence(block) };
+        let all = self.ast.list(list);
+        let gone = self.unreachable(block, all);
+        let reachable: Vec<NodeId> = all.iter().copied().filter(|item| !gone.contains(item)).collect();
+        let items = self.written(&reachable);
+        let [s] = &items[..] else { return self.block_sequence(block) };
+        let s = *s;
         if !self.can_stand_alone(s) || (self.ends_open(s) && self.else_follows(block)) {
             return;
         }
@@ -3018,6 +3034,8 @@ impl Ctx<'_> {
             return;
         }
         self.set(open, Action::Skip);
+        let at = self.first_tok(self.ast[s].span.start);
+        self.bodies[at] = open.wrapping_sub(1) as u32;
         // The statement's own `;` stays; one that a line break or the `}` stood for is written. The last token of the statement is not always the
         // one before the `}`: an empty `else` that was taken out lies between them.
         if self.is(self.last_tok(self.ast[s].span.end), Punct::Semi) || !self.needs_semicolon(s) {
@@ -3032,7 +3050,7 @@ impl Ctx<'_> {
     fn block_sequence(&mut self, block: NodeId) {
         let ast = self.ast;
         let NodeKind::Block(list) = ast[block].kind else { return };
-        let items = ast.list(list);
+        let items = &self.written(ast.list(list))[..];
         let Some((&last, before)) = items.split_last() else { return };
         if before.is_empty() {
             return;
@@ -3069,6 +3087,8 @@ impl Ctx<'_> {
         if !self.is(open, Punct::LBrace) || !self.is(close, Punct::RBrace) {
             return;
         }
+        let first_at = self.first_tok(ast[before[0]].span.start);
+        self.bodies[first_at] = open.wrapping_sub(1) as u32;
         if let Some(kw) = keyword {
             let at = self.first_tok(ast[last].span.start);
             if !self.kw(at, kw) || self.actions[at] != Action::Keep {
