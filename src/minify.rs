@@ -138,6 +138,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
         *out = plan.unused.clone();
         out.statements.extend(plan.dropped.iter().copied());
         out.collapsed.extend(plan.collapsed_calls.iter().copied());
+        out.constants.extend(plan.constants.iter().copied());
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
@@ -1778,8 +1779,9 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let syntax = options.syntax;
     let mut a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
     let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
-    let inlined: HashMap<NodeId, NodeId> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().collect() } else { HashMap::default() };
-    let inlined_uses: HashMap<NodeId, NodeId> = inlined.iter().map(|(&d, &u)| (u, d)).collect();
+    let constants: Vec<(NodeId, Vec<NodeId>)> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().filter(|(d, _)| unused.constants.contains(d)).collect() } else { Vec::new() };
+    let inlined: HashMap<NodeId, NodeId> = constants.iter().map(|(d, uses)| (*d, uses[0])).collect();
+    let inlined_uses: HashMap<NodeId, NodeId> = constants.iter().flat_map(|(d, uses)| uses.iter().map(move |&u| (u, *d))).collect();
     // Values written where the name that held them was read.
     let mut inlined = inlined;
     let mut moved: HashMap<NodeId, NodeId> = HashMap::default();
@@ -2600,7 +2602,7 @@ mod tests {
         assert_eq!(syntax("function f(x) { const k = 864e5; return x / k; } f(1);"), "function f(x){return x/864e5}f(1)");
         assert_eq!(syntax("function f(x) { const a = 'one', b = x, c = 'two'; return [a, b, c]; } f(1);"), "function f(x){let b=x;return[\"one\",b,\"two\"]}f(1)");
         // Read twice, assigned, read before the declaration, in a shorthand property, or by a member of a number: not touched.
-        assert!(syntax("function f(x) { const k = 5; return [k, k, x]; } f(1);").contains("let"));
+        assert!(syntax("function f(x) { const k = 123456; return [k, k, x]; } f(1);").contains("let"));
         // Read twice, and both reads decide a sum: the sum is worked out and the declaration is not needed.
         assert_eq!(syntax("function f(x) { const k = 5; return k + k + x; } f(1);"), "function f(x){return 10+x}f(1)");
         assert!(syntax("function f(x) { let k = 5; k = x; return k; } f(1);").contains("let"));
@@ -2875,7 +2877,7 @@ mod tests {
         assert_eq!(syntax("if (a) { if (b) c() } else d()"), "if(a){b&&c()}else d()");
         assert_eq!(syntax("if (a) { for (;;) { if (b) c() } } else d()"), "if(a){for(;;)b&&c()}else d()");
         assert_eq!(syntax("if (a) { let x = h(); f(x) }"), "if(a){let x=h();f(x)}");
-        assert_eq!(syntax("if (a) { let x = 1; f(x); g(x) }"), "if(a){let x=1;f(x);g(x)}");
+        assert_eq!(syntax("if (a) { let x = 1; f(x); g(x) }"), "if(a)f(1),g(1)");
         assert_eq!(syntax("for (;;) { x() }\ny()"), "for(;;)x();y()");
         assert_eq!(syntax("do { x() } while (y)"), "do x();while(y)");
     }

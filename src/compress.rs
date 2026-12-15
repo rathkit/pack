@@ -69,6 +69,8 @@ pub(crate) struct Plan {
     pub collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
     /// The calls written as their value.
     pub collapsed_calls: Vec<NodeId>,
+    /// The declarators of constants written at their reads.
+    pub constants: Vec<NodeId>,
 }
 
 /// A value that one thread makes and another waits for.
@@ -997,7 +999,7 @@ pub(crate) fn idle_items(ast: &Ast, sem: &Semantic, defines: &crate::define::Def
 ///
 /// `shared_top`: the text is a piece of a bundle, so what it declares at its top level may be read by the other pieces, and the one read
 /// this text holds is not all of them. Such names are left alone, except those it lists: names no other piece declares or reads.
-pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, Vec<NodeId>> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -1027,12 +1029,13 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
             continue;
         }
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
-        if global || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+        if global || symbol.reads == 0 || (symbol.reads > 1 && !repeatable(ast, init, symbol.reads)) || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             continue;
         }
         candidates.insert(sym, n);
     }
-    let mut out = crate::fxhash::FastMap::default();
+    let mut out: crate::fxhash::FastMap<NodeId, Vec<NodeId>> = crate::fxhash::FastMap::default();
+    let mut bad: crate::fxhash::FastSet<NodeId> = Default::default();
     if candidates.is_empty() {
         return out;
     }
@@ -1043,6 +1046,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
         let Some(&declarator) = sem.symbol_of(n).and_then(|sym| candidates.get(&sym)) else { continue };
         let NodeKind::VarDeclarator { init: Some(init), .. } = ast[declarator].kind else { continue };
         if ast[n].span.start < ast[declarator].span.end || ast[n].has(flags::PARENTHESIZED) {
+            bad.insert(declarator);
             continue;
         }
         // A `var` read in a function declaration: the function is there from the start and may run before the declaration does.
@@ -1067,6 +1071,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
                 up = parent[p.index()];
             }
             if hoisted {
+                bad.insert(declarator);
                 continue;
             }
         }
@@ -1078,11 +1083,36 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
             _ => true,
         });
         if ok {
-            out.insert(declarator, n);
+            out.entry(declarator).or_default().push(n);
+        } else {
+            bad.insert(declarator);
         }
     }
+    // Every read goes or none does.
+    out.retain(|d, uses| {
+        !bad.contains(d)
+            && match ast[*d].kind {
+                NodeKind::VarDeclarator { target, .. } => sem.symbol_of(target).is_some_and(|sym| sem.symbol(sym).reads as usize == uses.len()),
+                _ => false,
+            }
+    });
     out
 }
+
+/// A literal that is written at each of its `reads` reads, and still costs less than the declaration it makes unneeded: one or two characters,
+/// as a name is.
+fn repeatable(ast: &Ast, init: NodeId, reads: u32) -> bool {
+    match ast[init].kind {
+        NodeKind::Num(v) => {
+            let v = v.get();
+            let len = if v.fract() == 0.0 && (0.0..10.0).contains(&v) { 1 } else if v.fract() == 0.0 && (10.0..100.0).contains(&v) { 2 } else { return false };
+            len == 1 || reads <= 4
+        }
+        _ => false,
+    }
+}
+
+
 
 /// `a === "x"` (or `!==`) with a literal on the right: the left side and the literal. `a` is all that matters when the result is not used.
 pub(crate) fn strict_comparison_with_literal(ast: &Ast, test: NodeId) -> Option<(NodeId, NodeId)> {
@@ -1208,6 +1238,8 @@ pub(crate) struct Unused {
     pub statements: crate::fxhash::FastSet<NodeId>,
     /// The calls the plan wrote as their value (only filled for the verifier).
     pub collapsed: crate::fxhash::FastSet<NodeId>,
+    /// The declarators of constants the plan wrote at their reads (only filled for the verifier).
+    pub constants: crate::fxhash::FastSet<NodeId>,
 }
 
 /// Names declared inside a function that nothing reads (`unused_items`, then `unused_from`): `const t = 'x';` that no code uses, a helper function nobody calls, a class never
@@ -1405,6 +1437,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
+    let constants: Vec<NodeId> = wanted.iter().copied().collect();
     let mut unused = unused_from(shared.items, ast, sem, &Default::default(), shared_top);
     unused.declarators.extend(extra.declarators.iter().copied());
     unused.statements.extend(extra.statements.iter().copied());
@@ -1489,7 +1522,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants }, late)
 }
 
 struct Ctx<'a> {
@@ -1561,29 +1594,37 @@ impl Ctx<'_> {
         if found.is_empty() {
             return Default::default();
         }
-        let mut by_decl: crate::fxhash::FastMap<NodeId, Vec<NodeId>> = Default::default();
-        let mut ordered: Vec<(NodeId, NodeId)> = found.into_iter().collect();
-        ordered.sort_by_key(|&(d, _)| d.index());
-        let mut kept: Vec<(NodeId, NodeId)> = Vec::new();
-        for (declarator, usage) in ordered {
+        let mut ordered: Vec<(NodeId, Vec<NodeId>)> = found.into_iter().collect();
+        ordered.sort_by_key(|(d, _)| d.index());
+        let mut wanted: crate::fxhash::FastSet<NodeId> = Default::default();
+        for (declarator, usages) in ordered {
             let NodeKind::VarDeclarator { init: Some(init), .. } = ast[declarator].kind else { continue };
-            let (lit, at) = (self.first_tok(ast[init].span.start), self.first_tok(ast[usage].span.start));
-            if !matches!(tokens[lit].kind, Kind::Number | Kind::String) || tokens[at].kind != Kind::Ident || self.last_tok(ast[usage].span.end) != at || self.locked[at] {
+            let lit = self.first_tok(ast[init].span.start);
+            if !matches!(tokens[lit].kind, Kind::Number | Kind::String) {
+                continue;
+            }
+            // Every read is written as the literal, or the declaration stays.
+            let spots: Vec<(usize, NodeId)> = usages.iter().map(|&u| (self.first_tok(ast[u].span.start), u)).collect();
+            if spots.iter().any(|&(at, u)| tokens[at].kind != Kind::Ident || self.last_tok(ast[u].span.end) != at || self.locked[at]) {
+                continue;
+            }
+            // A read that is part of an expression of constants is worked out with the others (`k + k` is `10`), not written as the literal.
+            if usages.len() > 1 && usages.iter().any(|&u| self.parent[u.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Binary { .. } | NodeKind::Unary { .. } | NodeKind::Conditional { .. } | NodeKind::Template { .. }) && self.defines.fold(ast, self.sem, p).is_some())) {
                 continue;
             }
             let text = self.text(lit).to_string();
-            let better = match tokens[lit].kind {
-                Kind::Number => shorten_number(&text),
-                // A template stays one (its line breaks cost one byte, not two).
-                _ if text.starts_with('`') => None,
-                _ => (if self.string_may_be_template(usage) { as_template(&text) } else { None }).or_else(|| requote(&text)),
+            for (at, usage) in spots {
+                let better = match tokens[lit].kind {
+                    Kind::Number => shorten_number(&text),
+                    // A template stays one (its line breaks cost one byte, not two).
+                    _ if text.starts_with('`') => None,
+                    _ => (if self.string_may_be_template(usage) { as_template(&text) } else { None }).or_else(|| requote(&text)),
+                }
+                .unwrap_or_else(|| text.clone());
+                self.force_text(at, &better);
             }
-            .unwrap_or(text);
-            self.force_text(at, &better);
-            kept.push((declarator, usage));
+            wanted.insert(declarator);
         }
-        let wanted: crate::fxhash::FastSet<NodeId> = kept.iter().map(|&(d, _)| d).collect();
-        let _ = &mut by_decl;
         wanted
     }
 
