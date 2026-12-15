@@ -2997,21 +2997,55 @@ impl Ctx<'_> {
             return;
         }
         // What starts a statement or an arrow body would be read as something else.
-        let first = open + 1;
-        let starts_badly = match self.tokens.get(first) {
-            Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
-            None => true,
-        };
+        let starts_badly = self.begins_badly(n);
         // A value that is moved to where a name is read may start a statement there.
-        if (starts_badly && (self.starts_statement(n) || self.moved.contains(&open))) || self.in_for_head(n) || !self.parens_unneeded(n, parent) {
+        if (starts_badly && (self.starts_statement(n) || self.moved.contains(&open))) || self.in_for_head(n) || !(self.parens_unneeded(n, parent) || self.in_condition(n, parent)) {
             return;
         }
-        // `((x))`: the outer pair is not this node's, and may be needed.
-        if self.is(open.wrapping_sub(1), Punct::LParen) && self.is(close + 1, Punct::RParen) {
+        // `((x))`: the outer pair may be needed, unless it is the one the parent has to have (`if ((x))`, `f((x))`).
+        if self.is(open.wrapping_sub(1), Punct::LParen) && self.is(close + 1, Punct::RParen) && !self.parent_owns(n, parent, open - 1) {
             return;
         }
         self.set(open, Action::Skip);
         self.set(close, Action::Skip);
+    }
+
+    /// Whether the expression `n` is written with `{`, `function`, `class`, `async` or `let` first, which is read as something else where a
+    /// statement or an arrow's body starts.
+    fn begins_badly(&self, n: NodeId) -> bool {
+        let first = self.first_tok(self.ast[n].span.start);
+        match self.tokens.get(first) {
+            Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
+            None => true,
+        }
+    }
+
+    /// Whether `n` is the condition of an `if`, a loop or a `switch`, or what is returned or thrown: written with parentheses of its own, so that a
+    /// comma stands there too. Not the same as fitting there: a value that is moved to such a place, or a condition that becomes `a&&b()`,
+    /// may need them again.
+    fn in_condition(&self, n: NodeId, parent: NodeId) -> bool {
+        match self.ast[parent].kind {
+            NodeKind::If { test: at, .. } | NodeKind::While { test: at, .. } | NodeKind::DoWhile { test: at, .. } | NodeKind::Switch { disc: at, .. } | NodeKind::With { object: at, .. } => at == n,
+            // What is returned: not a sequence (the rewrites that follow take it for one expression), and not what starts with `{`, `function`
+            // or `class` (an arrow written from the `return` puts it where a statement could start).
+            NodeKind::Return(Some(at)) | NodeKind::Throw(at) => at == n && self.precedence(n) >= 2 && !self.begins_badly(n),
+            _ => false,
+        }
+    }
+
+    /// Whether the `(` at `at`, right before the node `n`, is one that its `parent` is written with: the parentheses of a condition, or
+    /// of the call that has `n` for its only argument.
+    fn parent_owns(&self, n: NodeId, parent: NodeId, at: usize) -> bool {
+        match self.ast[parent].kind {
+            NodeKind::If { test, .. } | NodeKind::While { test, .. } | NodeKind::DoWhile { test, .. } => test == n,
+            NodeKind::Switch { disc, .. } => disc == n,
+            NodeKind::With { object, .. } => object == n,
+            NodeKind::Call { callee, args } | NodeKind::New { callee, args } => {
+                let args = self.ast.list(args);
+                args.len() == 1 && args[0] == n && self.last_tok(self.ast[callee].span.end) + 1 == at
+            }
+            _ => false,
+        }
     }
 
     /// Whether what `n` begins with can be the first thing of a statement or of an arrow's expression body, where a `function`, `class` or
