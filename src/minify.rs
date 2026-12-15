@@ -688,7 +688,7 @@ impl Facts {
             }
             let start = ast[node].span.start;
             if self.shorthand.contains(&start) {
-                renames.set(tokens, start, &format!("{old}:{new}"));
+                renames.set(tokens, start, &format!("{}:{new}", shorthand_key(old)));
                 continue;
             }
             if text_ids[c] == NO_RENAME {
@@ -705,7 +705,7 @@ impl Facts {
             }
             let start = ast[node].span.start;
             if self.shorthand.contains(&start) {
-                renames.set(tokens, start, &format!("{old}:{new}"));
+                renames.set(tokens, start, &format!("{}:{new}", shorthand_key(old)));
                 continue;
             }
             if outer_text_ids[k] == NO_RENAME {
@@ -773,6 +773,12 @@ impl Facts {
 }
 
 /// An anonymous function, arrow or class, which takes its `name` from the binding it is assigned to.
+/// The key of a shorthand property that is written out. `{__proto__:x}` would set the prototype, where `{__proto__}` makes a
+/// property: the computed key makes one too.
+pub(crate) fn shorthand_key(name: &str) -> &str {
+    if name == "__proto__" { "[\"__proto__\"]" } else { name }
+}
+
 fn names_a_value(ast: &Ast, node: NodeId) -> bool {
     matches!(ast[node].kind, NodeKind::Function { name: None, .. } | NodeKind::Class { name: None, .. })
 }
@@ -1868,6 +1874,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     continue;
                 }
                 _ => {}
+            }
+        }
+        // A shorthand `{__proto__}` that was renamed is written with a computed key, which is a string there.
+        if let (NodeKind::PropName(na), NodeKind::Str(nb)) = (nx.kind, ny.kind) {
+            if a.ast.atom(na) == "__proto__" && b.ast.atom(nb) == "__proto__" && !source[nx.span.end as usize..].trim_start().starts_with(':') {
+                continue;
             }
         }
         if std::mem::discriminant(&nx.kind) != std::mem::discriminant(&ny.kind) {
