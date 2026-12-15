@@ -73,6 +73,8 @@ pub(crate) struct Moves {
     pub from: crate::fxhash::FastMap<usize, usize>,
     /// The tokens of `to` that are a shorthand property: the key stays, and the value is written after it.
     pub keyed: crate::fxhash::FastSet<usize>,
+    /// By the token that is written as a value: the node of the name that read it.
+    pub sites: crate::fxhash::FastMap<usize, NodeId>,
 }
 
 /// `barriers` are source offsets (in order) where declarations on either side are not merged.
@@ -530,6 +532,8 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
     if found.is_empty() {
         return out;
     }
+    let mut scopes = NameScopes::default();
+    let mut free_of: crate::fxhash::FastMap<NodeId, Vec<Free>> = Default::default();
     // A name declared twice (`function f(){} function f(){}`, `var a; var a = []`) stays: which declaration counts is not looked at.
     let mut declared: crate::fxhash::FastSet<crate::semantic::SymbolId> = Default::default();
     for &n in &tree.order {
@@ -548,12 +552,25 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         let Some(sym) = sem.symbol_of(usage) else { continue };
         let Some(&(decl, value)) = found.get(&sym) else { continue };
         let Some(holder) = parent[usage.index()] else { continue };
+        // A function that is called there and nowhere else is written where it is called, however deep that is: making it where it
+        // is called runs nothing, and nothing can tell the closures of two calls apart, as nothing else holds it.
+        if value == decl && matches!(ast[holder].kind, NodeKind::Call { callee, .. } if callee == usage) && !ast[holder].has(flags::OPTIONAL) {
+            if called_in_place(ast, parent, decl, holder) {
+                let here = scope_at(sem, parent, usage, &mut scopes);
+                let free = free_names(ast, sem, decl, &scopes);
+                // What the names mean where it is written.
+                if free.iter().all(|&(name, sym, _)| sem.lookup(here, name) == sym) {
+                    free_of.insert(decl, free);
+                    out.push((decl, value, usage));
+                }
+            }
+            continue;
+        }
         if ast[usage].span.start < ast[decl].span.end {
             continue;
         }
         // Where a function, an object or an array may stand as it is written. None of these places begins a statement.
         match ast[holder].kind {
-            // Called where it is written, a function needs parentheses and no longer reads like its neighbors: it keeps its name.
             NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } if callee == usage => continue,
             NodeKind::Call { .. } | NodeKind::New { .. } | NodeKind::Array(_) | NodeKind::Return(_) | NodeKind::Throw(_) => (),
             NodeKind::VarDeclarator { init: Some(i), .. } if i == usage => (),
@@ -581,7 +598,147 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
             out.push((decl, value, usage));
         }
     }
+    // Two functions that are each called in the other would be written in each other.
+    let mut next: crate::fxhash::FastMap<NodeId, NodeId> = Default::default();
+    let called: crate::fxhash::FastSet<NodeId> = out.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, _)| d).collect();
+    for &(d, v, usage) in &out {
+        if d != v {
+            continue;
+        }
+        let mut up = parent[usage.index()];
+        while let Some(p) = up {
+            if called.contains(&p) {
+                next.insert(d, p);
+                break;
+            }
+            up = parent[p.index()];
+        }
+    }
+    let mut cyclic: crate::fxhash::FastSet<NodeId> = Default::default();
+    for &start in next.keys() {
+        let mut at = start;
+        for _ in 0..next.len() {
+            match next.get(&at) {
+                Some(&n) => at = n,
+                None => break,
+            }
+            if at == start {
+                cyclic.insert(start);
+                break;
+            }
+        }
+    }
+    out.retain(|(d, _, _)| !cyclic.contains(d));
+    // What a function holds that is written in it (called there) is written where it is, so the names of those mean the same there as well.
+    let mut kids: crate::fxhash::FastMap<NodeId, Vec<NodeId>> = Default::default();
+    for (&d, &p) in &next {
+        kids.entry(p).or_default().push(d);
+    }
+    let mut bad: crate::fxhash::FastSet<NodeId> = Default::default();
+    for &(d, v, usage) in &out {
+        if d != v || !kids.contains_key(&d) {
+            continue;
+        }
+        let mut members = Vec::new();
+        let mut stack = vec![d];
+        while let Some(m) = stack.pop() {
+            members.push(m);
+            if let Some(list) = kids.get(&m) {
+                stack.extend(list.iter().copied());
+            }
+        }
+        let here = scope_at(sem, parent, usage, &mut scopes);
+        let inside = |at: u32| members.iter().any(|&m| at >= ast[m].span.start && at < ast[m].span.end);
+        let fine = members.iter().skip(1).all(|m| free_of.get(m).is_none_or(|list| list.iter().all(|&(name, sym, at)| inside(at) || sem.lookup(here, name) == sym)));
+        if !fine {
+            bad.insert(d);
+        }
+    }
+    out.retain(|(d, _, _)| !bad.contains(d));
     out
+}
+
+/// The functions that `single_use_values` writes where they are called, with the name that calls them. The names of the scopes the call stands in
+/// must not be the names the function uses.
+pub(crate) fn functions_called_in_place(ast: &Ast, sem: &Semantic, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId)> {
+    let tree = walk(ast);
+    single_use_values(ast, sem, &tree, shared_top).into_iter().filter(|&(d, v, _)| d == v).map(|(d, _, usage)| (d, usage)).collect()
+}
+
+/// The scope each node that makes one stands for, and the references of names that mean a global: built when the first function asks.
+#[derive(Default)]
+struct NameScopes {
+    scope_of: Option<crate::fxhash::FastMap<NodeId, crate::semantic::ScopeId>>,
+    global: crate::fxhash::FastSet<NodeId>,
+}
+
+/// The scope that holds `node`: the innermost one made by it or by what it is in.
+fn scope_at(sem: &Semantic, parent: &[Option<NodeId>], node: NodeId, cache: &mut NameScopes) -> crate::semantic::ScopeId {
+    if cache.scope_of.is_none() {
+        let mut map: crate::fxhash::FastMap<NodeId, crate::semantic::ScopeId> = Default::default();
+        for (id, scope) in sem.scopes() {
+            if let Some(n) = scope.node {
+                // Inner scopes come after the outer ones that stand for the same node: the innermost wins.
+                map.insert(n, id);
+            }
+        }
+        cache.scope_of = Some(map);
+        cache.global = sem.unresolved().iter().copied().collect();
+    }
+    let scope_of = cache.scope_of.as_ref().expect("built");
+    let mut up = parent[node.index()];
+    loop {
+        match up {
+            Some(n) => match scope_of.get(&n) {
+                Some(&s) => return s,
+                None => up = parent[n.index()],
+            },
+            None => return sem.root_scope(),
+        }
+    }
+}
+
+/// What a name the function at `decl` uses from outside stands for: the name, its symbol (`None` for a global), and where that was declared.
+type Free = (crate::ast::Atom, Option<crate::semantic::SymbolId>, u32);
+
+fn free_names(ast: &Ast, sem: &Semantic, decl: NodeId, cache: &NameScopes) -> Vec<Free> {
+    let inside = |at: u32| at >= ast[decl].span.start && at < ast[decl].span.end;
+    let mut out = Vec::new();
+    let mut stack = vec![decl];
+    while let Some(n) = stack.pop() {
+        if let NodeKind::Ident(name) = ast[n].kind {
+            match sem.symbol_of(n) {
+                Some(sym) => {
+                    let at = sem.symbol(sym).decl.map_or(u32::MAX, |d| ast[d].span.start);
+                    if !inside(at) {
+                        out.push((name, Some(sym), at));
+                    }
+                }
+                None if cache.global.contains(&n) => out.push((name, None, u32::MAX)),
+                None => {}
+            }
+        }
+        ast.for_each_child(n, |c| stack.push(c));
+    }
+    out
+}
+
+/// Whether the function declared at `decl` may be written where `call` calls it: the call is not inside the function, and no `with`, `eval` or
+/// `new` stands in the way (what a name means, or what a callee is, would change).
+fn called_in_place(ast: &Ast, parent: &[Option<NodeId>], decl: NodeId, call: NodeId) -> bool {
+    let mut cur = call;
+    while let Some(p) = parent[cur.index()] {
+        match ast[p].kind {
+            NodeKind::With { .. } => return false,
+            NodeKind::New { callee, .. } if callee == cur => return false,
+            _ => {}
+        }
+        if p == decl {
+            return false;
+        }
+        cur = p;
+    }
+    true
 }
 
 /// Whether making the value of `n` runs nothing and gives the same wherever after `before` it is made.
@@ -1270,6 +1427,7 @@ impl Ctx<'_> {
 
     /// A function, object or array that is named once is written there: see `single_use_values`.
     fn move_single_uses(&mut self, tree: &Walk, moves: &mut Moves) {
+        let by_start: crate::fxhash::FastMap<usize, usize> = moves.to.iter().map(|(&at, &(from, _, _))| (from, at)).collect();
         for (decl, value, usage) in single_use_values(self.ast, self.sem, tree, self.shared_top) {
             let (from, to) = (self.first_tok(self.ast[value].span.start), self.last_tok(self.ast[value].span.end) + 1);
             let (start, end) = (self.first_tok(self.ast[decl].span.start), self.last_tok(self.ast[decl].span.end) + 1);
@@ -1289,7 +1447,23 @@ impl Ctx<'_> {
             if self.ast[usage].has(flags::SHORTHAND) || self.parent[usage.index()].is_some_and(|p| matches!(self.ast[p].kind, NodeKind::Property { key, .. } if self.ast[key].span.start == self.ast[usage].span.start)) {
                 moves.keyed.insert(at);
             }
-            moves.to.insert(at, (from, to, false));
+            // A function that is called where it stands: at the start of a statement it would be read as a declaration.
+            let called = value == decl && self.parent[usage.index()].is_some_and(|p| matches!(self.ast[p].kind, NodeKind::Call { callee, .. } if callee == usage));
+            let parens = called && {
+                // Where the call is written, if it is a value that moves and starts with the name: a call that starts a statement there.
+                let mut site = usage;
+                loop {
+                    let first = self.first_tok(self.ast[site].span.start);
+                    match by_start.get(&first).copied().filter(|&a| a != at) {
+                        Some(a) => match (moves.to.get(&a), moves.sites.get(&a)) {
+                            (Some(&(_, _, parenthesized)), Some(&next)) if !parenthesized && next != site => site = next,
+                            _ => break false,
+                        },
+                        None => break self.starts_statement(site),
+                    }
+                }
+            };
+            moves.to.insert(at, (from, to, parens));
             moves.from.insert(from, to);
         }
     }
@@ -1343,6 +1517,7 @@ impl Ctx<'_> {
                 _ => false,
             };
             moves.to.insert(at, (from, to, !plain));
+            moves.sites.insert(at, usage);
             moves.from.insert(from, to);
         }
         moves

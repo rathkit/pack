@@ -24,7 +24,7 @@ type HashMap<K, V> = crate::fxhash::FastMap<K, V>;
 type HashSet<K> = crate::fxhash::FastSet<K>;
 
 use crate::ast::{Ast, Atom, NodeId, NodeKind, flags};
-use crate::lexer::{Kind, Punct, Token};
+use crate::lexer::{Kind, Kw, Punct, Token};
 use crate::compress::{Action, Plan};
 use crate::parser::{self, ParseOptions};
 use crate::semantic::{ScopeId, ScopeKind, Semantic, SymbolId, SymbolKind, scope_flags};
@@ -124,7 +124,8 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             let prep = facts.prepare(&parsed.ast, &parsed.semantic, options);
             let avoid = facts.avoid(&parsed.ast, &prep);
             lap("prepare");
-            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &mut renames);
+            let called = if options.unnames_classes() { crate::compress::functions_called_in_place(&parsed.ast, &parsed.semantic, (!barriers.is_empty()).then(Default::default).as_ref()) } else { Vec::new() };
+            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called, &mut renames);
             lap("plan renames");
         }
         syntax.map(|handle| handle.join().expect("the syntax plan"))
@@ -524,7 +525,7 @@ impl Facts {
     /// each identifier token becomes. In a fragment of a bundle, `roots` holds the new names
     /// of the names that stand at the top level of the whole bundle.
     #[allow(clippy::too_many_arguments)]
-    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, renames: &mut Renames) {
+    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], renames: &mut Renames) {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some() && roots.is_none();
         let mut clock = std::time::Instant::now();
         let mut lap = |what: &str| {
@@ -581,6 +582,76 @@ impl Facts {
             let c = canon[sym.index()];
             if home_of(c) != Some(here) {
                 captures[here.index()].push(c);
+            }
+        }
+        // A function written where it is called (see `functions_called_in_place`) reaches what it uses from there: the scopes in between may not
+        // give those names to something else.
+        if !called.is_empty() {
+            let stands: HashMap<NodeId, NodeId> = called.iter().map(|&(decl, usage)| (usage, decl)).collect();
+            let mut scope_of_call: HashMap<NodeId, ScopeId> = HashMap::default();
+            for &(node, _, here) in &self.occurrences {
+                if stands.contains_key(&node) {
+                    scope_of_call.insert(node, here);
+                }
+            }
+            // The functions by where they start, with the one that holds each (they nest or stand apart), where each is called and the scope there.
+            let mut spans: Vec<(u32, u32, ScopeId, u32)> = called.iter().filter_map(|&(decl, usage)| scope_of_call.get(&usage).map(|&here| (ast[decl].span.start, ast[decl].span.end, here, ast[usage].span.start))).collect();
+            spans.sort_unstable_by_key(|&(start, end, _, _)| (start, std::cmp::Reverse(end)));
+            let mut outer: Vec<Option<usize>> = Vec::with_capacity(spans.len());
+            let mut open: Vec<usize> = Vec::new();
+            for (i, &(start, _, _, _)) in spans.iter().enumerate() {
+                while open.last().is_some_and(|&o| spans[o].1 <= start) {
+                    open.pop();
+                }
+                outer.push(open.last().copied());
+                open.push(i);
+            }
+            // What something at `at` is written inside, going outward: the innermost function that holds it, then the one that holds where that is
+            // called, and so on. `visit` says whether to go on.
+            let holding = |at: u32, visit: &mut dyn FnMut(usize) -> bool| {
+                let mut at = at;
+                for _ in 0..=spans.len() {
+                    let i = spans.partition_point(|&(start, _, _, _)| start <= at);
+                    let mut cur = i.checked_sub(1);
+                    while let Some(k) = cur {
+                        if at < spans[k].1 {
+                            break;
+                        }
+                        cur = outer[k];
+                    }
+                    let Some(k) = cur else { return };
+                    if !visit(k) {
+                        return;
+                    }
+                    at = spans[k].3;
+                }
+            };
+            let mut extra: Vec<(ScopeId, usize)> = Vec::new();
+            for &(node, sym, _) in &self.occurrences {
+                let at = ast[node].span.start;
+                let home = sem.symbol(sym).decl.map(|d| ast[d].span.start);
+                let c = canon[sym.index()];
+                holding(at, &mut |k| {
+                    // Declared inside the function: not what it takes from outside, and not what the function it is written in takes either.
+                    if home.is_some_and(|h| h >= spans[k].0 && h < spans[k].1) {
+                        return false;
+                    }
+                    extra.push((spans[k].2, c));
+                    true
+                });
+            }
+            for (here, c) in extra {
+                captures[here.index()].push(c);
+            }
+            if roots.is_some() {
+                for &(node, _) in &self.unresolved {
+                    let NodeKind::Ident(atom) = ast[node].kind else { continue };
+                    let Some(&Some(k)) = outer_index.get(&atom) else { continue };
+                    holding(ast[node].span.start, &mut |m| {
+                        captures[spans[m].2.index()].push(symbol_count + k);
+                        true
+                    });
+                }
             }
         }
         // A scope reaches what its own code and its inner scopes reach from outside it.
@@ -992,6 +1063,15 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 continue;
             }
         }
+        // A function written where it is called (see `functions_called_in_place`) that comes to stand at the start of a statement, which another
+        // rewrite decided (a `let` that nothing reads, whose value is all that is left): it would be read as a declaration.
+        let shorthand = moves.is_some_and(|m| m.keyed.contains(&i));
+        let moved = moved.filter(|_| !shorthand).map_or(moved, |(from, to, parens)| {
+            let function = tokens[from].kind == Kind::Keyword(Kw::Function) || (tokens[from].kind == Kind::Ident && source[tokens[from].start as usize..tokens[from].end as usize] == *"async");
+            let before = out.as_bytes();
+            let starts = pending_asi || before.last().is_none_or(|&b| matches!(b, b';' | b'{' | b'}' | b')')) || before.ends_with(b" else") || before.ends_with(b";else") || before.ends_with(b"}else") || before.ends_with(b")else");
+            Some((from, to, parens || (function && starts)))
+        });
         let keyed = moved.is_some() && moves.is_some_and(|m| m.keyed.contains(&i));
         let bytes: &[u8] = match moved {
             _ if keyed => &source.as_bytes()[tok.start as usize..tok.end as usize],
