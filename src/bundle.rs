@@ -2885,7 +2885,7 @@ impl<'a> Bundler<'a> {
             self.journal = Some(Vec::new());
         }
         let defines = self.module_defines(module.id);
-        let mut scanner = Scanner { bundler: self, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::new(), chain_members: HashSet::new(), chain_outer: HashSet::new(), call_callees: HashSet::new(), ast: &parsed.ast, semantic: &parsed.semantic, edits: Vec::new(), statement_starts: HashSet::new(), shorthand: HashSet::new(), skip: HashSet::new(), written: HashSet::new(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::new(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() };
+        let mut scanner = Scanner { bundler: self, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::new(), chain_members: HashSet::new(), chain_outer: HashSet::new(), call_callees: HashSet::new(), passed: HashSet::new(), ast: &parsed.ast, semantic: &parsed.semantic, edits: Vec::new(), statement_starts: HashSet::new(), shorthand: HashSet::new(), skip: HashSet::new(), written: HashSet::new(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::new(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() };
         let code = if module.kind == ModuleKind::Esm && scanner.bundler.registry { scanner.scan_registry(id) } else if module.kind == ModuleKind::Esm { scanner.scan_esm(id) } else { scanner.scan_wrapped(id) };
         self.code.insert(id, code);
         if let (Some(salt), Some((temp_count, temps, errors, aliases, outer))) = (key, before) {
@@ -3060,6 +3060,9 @@ struct Scanner<'b, 'a> {
     skip: HashSet<NodeId>,
     /// Expressions that are assigned to, which a definition does not replace.
     written: HashSet<NodeId>,
+    /// Names that are a whole argument of a call. Where such a parameter is `undefined` at every call, the name stays: it is shorter
+    /// than `void 0`, and a parameter before one that is used is declared either way.
+    passed: HashSet<NodeId>,
     /// How many functions the walk is inside.
     fn_depth: u32,
     /// For each function the walk is inside, how its `await`s are written once the target lacks async functions.
@@ -3568,12 +3571,15 @@ impl<'a> Scanner<'_, 'a> {
             NodeKind::Update { arg, .. } | NodeKind::Unary { op: crate::ast::UnaryOp::Delete, arg } => {
                 self.written.insert(arg);
             }
+            NodeKind::Call { args, .. } | NodeKind::New { args, .. } if !self.bundler.param_consts.values.is_empty() => {
+                self.passed.extend(self.ast.list(args).iter().copied().filter(|&a| matches!(self.ast[a].kind, NodeKind::Ident(_))));
+            }
             _ => {}
         }
         if !self.bundler.param_consts.is_empty() && matches!(ast[node].kind, NodeKind::Ident(_)) && !self.written.contains(&node) && !ast[node].has(crate::ast::flags::ASSIGNED) {
             if let Some(value) = self.semantic.symbol_of(node).and_then(|s| self.bundler.param_consts.values.get(&(self.module.id, s))) {
                 let text = match value {
-                    crate::define::Const::Undefined => Some("undefined"),
+                    crate::define::Const::Undefined => (!self.passed.contains(&node)).then_some("undefined"),
                     crate::define::Const::Null => Some("null"),
                     crate::define::Const::Bool(true) => Some("true"),
                     crate::define::Const::Bool(false) => Some("false"),
