@@ -47,3 +47,17 @@ fn a_shorthand_property_keeps_its_key_and_literals_that_run_nothing_move() {
     assert!(out.contains("console.log({ordinal:function("), "{out}");
     assert!(out.contains(",era:[/^b/i,-1,`t`,void 0]})"), "{out}");
 }
+
+#[test]
+fn a_value_moves_into_a_branch_or_an_operand_and_an_unread_name_goes() {
+    let out = small("export {}; const tail = \"a long tail\"; function other(x) { return x; } console.log(Math.random() < 2 ? other : null, \"head \" + tail, function unread() {});");
+    assert!(out.contains("?function("), "{out}");
+    assert!(out.contains("\"head \"+\"a long tail\",function(){}"), "{out}");
+}
+
+#[test]
+fn the_self_check_follows_an_operator_with_a_constant_left_side() {
+    // `small` verifies what it minifies.
+    let out = small("export {}; const a = [1]; function main() { var none = null; console.log([null ?? none], 0 || a, null ?? 2); } main();");
+    assert!(out.contains("[null]"), "{out}");
+}

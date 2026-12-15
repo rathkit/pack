@@ -432,6 +432,24 @@ pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_
         .collect()
 }
 
+/// Function and class expressions whose name nothing reads (`x = function f() {}`): the name is left out.
+pub(crate) fn unread_names(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<(NodeId, NodeId)> {
+    use crate::semantic::symbol_flags;
+    let mut out = Vec::new();
+    for &n in &tree.order {
+        let (NodeKind::Function { name: Some(name), .. } | NodeKind::Class { name: Some(name), .. }) = ast[n].kind else { continue };
+        if ast[n].has(flags::DECL) || tree.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::ExportDefault(_))) {
+            continue;
+        }
+        let Some(sym) = sem.symbol_of(name) else { continue };
+        let symbol = sem.symbol(sym);
+        if symbol.reads == 0 && symbol.writes == 0 && symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) == 0 {
+            out.push((n, name));
+        }
+    }
+    out
+}
+
 /// Functions, objects and arrays declared once and named once: they are written where that name stands (`function f(){}
 /// a.filter(f)` is `a.filter(function(){})`, `let o={k:1};g({o:o})` is `g({o:{k:1}})`). By declaration (a function, or a `let`,
 /// `const` or `var` with one declarator), the value that moves and the name that reads it.
@@ -459,7 +477,7 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
             NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
                 let [declarator] = *ast.list(decls) else { continue };
                 let NodeKind::VarDeclarator { target, init: Some(init) } = ast[declarator].kind else { continue };
-                if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || !matches!(ast[init].kind, NodeKind::Function { name: None, .. } | NodeKind::Object(_) | NodeKind::Array(_)) || ast[init].has(flags::PARENTHESIZED) {
+                if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || !(matches!(ast[init].kind, NodeKind::Function { name: None, .. } | NodeKind::Object(_) | NodeKind::Array(_) | NodeKind::Regex) || matches!(ast[init].kind, NodeKind::Str(_) | NodeKind::Template { .. })) || ast[init].has(flags::PARENTHESIZED) {
                     continue;
                 }
                 (target, init)
@@ -511,6 +529,9 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
             NodeKind::Call { .. } | NodeKind::New { .. } | NodeKind::Array(_) | NodeKind::Return(_) | NodeKind::Throw(_) => (),
             NodeKind::VarDeclarator { init: Some(i), .. } if i == usage => (),
             NodeKind::Assign { value: v, .. } if v == usage => (),
+            NodeKind::Conditional { cons, alt, .. } if (cons == usage || alt == usage) => (),
+            // An arrow function needs parentheses as an operand.
+            NodeKind::Binary { right, .. } if right == usage && !ast[value].has(flags::ARROW) => (),
             // `{a}` is a shorthand: its one token is the key too, and `{__proto__:x}` would set the prototype where `{__proto__}` does not.
             NodeKind::Property { key, value: v, .. } if v == usage && (ast[key].span.start != ast[usage].span.start || !matches!(ast[usage].kind, NodeKind::Ident(a) if ast.atom(a) == "__proto__")) => (),
             _ => continue,
@@ -967,6 +988,12 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     if unnamed {
         ctx.move_classes(shared.tree, &mut moves);
         ctx.move_single_uses(shared.tree, &mut moves);
+        for (_, name) in unread_names(ctx.ast, ctx.sem, shared.tree) {
+            let at = ctx.first_tok(ctx.ast[name].span.start);
+            if !ctx.locked[at] {
+                ctx.dead.push((at, at + 1));
+            }
+        }
     }
     for &n in &shared.tree.order {
         ctx.visit(n);

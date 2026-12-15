@@ -1577,6 +1577,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             inlined.insert(class, usage);
             unnamed.insert(class);
         }
+        unnamed.extend(crate::compress::unread_names(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)).into_iter().map(|(n, _)| n));
         for (decl, value, usage) in crate::compress::single_use_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None) {
             if moved.contains_key(&usage) || inlined.contains_key(&decl) {
                 continue;
@@ -1622,6 +1623,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     NodeKind::Conditional { test, cons, alt } if constant_test(&a, &da, test).is_some() && !matches!(ny.kind, NodeKind::Conditional { test: t, .. } if constant_test(&b, &db, t).is_some()) => {
                         let v = constant_test(&a, &da, test).expect("constant");
                         sx = Side::node(if v { cons } else { alt });
+                    }
+                    // `0 || x`, `1 && x` and `null ?? x` are written as the side that decides them.
+                    NodeKind::Binary { op: op @ (crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr | crate::ast::BinOp::Nullish), left, right }
+                        if da.fold(&a.ast, &a.semantic, left).is_some() && (da.fold(&a.ast, &a.semantic, sx.id).is_none() || db.fold(&b.ast, &b.semantic, sy.id).is_none()) && !matches!(ny.kind, NodeKind::Binary { op: o2, left: l2, .. } if o2 == op && db.fold(&b.ast, &b.semantic, l2).is_some()) =>
+                    {
+                        let v = da.fold(&a.ast, &a.semantic, left).expect("constant");
+                        let takes_right = match op {
+                            crate::ast::BinOp::LogAnd => v.truthy(),
+                            crate::ast::BinOp::LogOr => !v.truthy(),
+                            _ => matches!(v, crate::define::Const::Null | crate::define::Const::Undefined),
+                        };
+                        sx = Side::node(if takes_right { right } else { left });
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
