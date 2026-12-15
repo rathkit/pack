@@ -1032,16 +1032,16 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool) -> Plan {
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> Plan {
     let tree = walk(ast);
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
     let shared = Shared { tree: &tree, values: &values, items: &items };
-    let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed);
+    let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
     match late {
-        Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late, gone, unnamed).0,
+        Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late, gone, unnamed, strict).0,
         _ => first,
     }
 }
@@ -1055,8 +1055,8 @@ struct Shared<'a> {
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
-fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
+fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1151,6 +1151,8 @@ struct Ctx<'a> {
     defines: crate::define::Defines,
     /// The output is es5.
     legacy: bool,
+    /// All of the output is strict code already: `'use strict'` in a function says nothing.
+    strict: bool,
     source: &'a str,
     ast: &'a Ast,
     sem: &'a Semantic,
@@ -1771,6 +1773,8 @@ impl Ctx<'_> {
         }
         let items = &self.leave_out_unreachable(owner, items)[..];
         let items = &self.written(items)[..];
+        self.drop_strict_directive(owner, items);
+        let items = &self.written(items)[..];
         self.inline_returned_values(items);
         self.merge_declarations(items);
         self.declarations_into_loops(items);
@@ -1784,6 +1788,32 @@ impl Ctx<'_> {
             if braces_stay && matches!(self.ast[s].kind, NodeKind::If { alt: Some(_), .. }) {
                 self.drop_else(s);
             }
+        }
+    }
+
+    /// `'use strict';` at the start of a function body, in output that is strict as a whole.
+    fn drop_strict_directive(&mut self, owner: NodeId, items: &[NodeId]) {
+        let ast = self.ast;
+        if !self.strict || !self.parent[owner.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Function { .. })) {
+            return;
+        }
+        for &s in items {
+            let NodeKind::ExprStmt(e) = ast[s].kind else { return };
+            if !ast[s].has(flags::DIRECTIVE) {
+                return;
+            }
+            // Only the plain spelling: an escape in it would not be the directive.
+            let NodeKind::Str(text) = ast[e].kind else { continue };
+            if ast.atom(text) != "use strict" || ast[e].span.end - ast[e].span.start != 12 {
+                continue;
+            }
+            let (from, to) = (self.first_tok(ast[s].span.start), self.last_tok(ast[s].span.end) + 1);
+            if (from..to).any(|i| self.actions[i] != Action::Keep || self.locked[i]) || self.removed.contains(&s) || self.done.contains(&s) {
+                continue;
+            }
+            self.dead.push((from, to));
+            self.removed.insert(s);
+            self.dropped.push(s);
         }
     }
 
