@@ -47,3 +47,13 @@ fn guards_that_do_the_same_thing_and_leave_are_one_condition() {
     let out = small("export function f(a, b, c) { if (a) c(); if (b) c(); return 5 }");
     assert!(out.contains("e&&r()") || out.contains("a&&c()") || out.contains("&&"), "{out}");
 }
+
+#[test]
+fn a_block_written_as_a_return_does_not_leave_a_semicolon_after_it() {
+    // Declarations that are left out sit between the brace and the first statement on a line of their own: the line break stood for no `;`.
+    let source = "export function f(a, b) { let r = ''; if (b) { r += 'q'; } else { if (a) { r += 'y'; } else if (true) {\n var v1 = ((a === 1) === (b || a))\n var v2 = (class { static n = 4; }).n;\n if (!!v2) r += 'z';\n return g(b);\n } } return r; }";
+    let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+    verify(source, &options).unwrap();
+    let out = minify(source, &options).unwrap();
+    assert!(!out.contains("return;!"), "{out}");
+}

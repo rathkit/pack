@@ -3734,18 +3734,20 @@ impl Ctx<'_> {
             return;
         }
         let first_at = self.first_tok(ast[before[0]].span.start);
-        self.bodies[first_at] = open.wrapping_sub(1) as u32;
         if let Some(kw) = keyword {
             let at = self.first_tok(ast[last].span.start);
             if !self.kw(at, kw) || self.actions[at] != Action::Keep {
                 return;
             }
+            // The `{` is written as `return` (or `throw`), so what was written before the first statement is that.
+            self.bodies[first_at] = open as u32;
             if kw == Kw::Return {
                 self.seq_returns.insert(block);
             }
             self.set_text(open, if kw == Kw::Return { "return" } else { "throw" });
             self.set(at, Action::Skip);
         } else {
+            self.bodies[first_at] = open.wrapping_sub(1) as u32;
             self.set(open, Action::Skip);
         }
         for semi in commas {
