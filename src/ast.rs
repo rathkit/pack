@@ -653,6 +653,27 @@ impl Ast {
         &self.exports[id.0 as usize]
     }
 
+    /// Takes the statements `gone` names out of every list of statements (a program, a block, a case): for a comparison that sees only what is written.
+    pub(crate) fn drop_statements(&mut self, gone: &dyn Fn(&Ast, NodeId) -> bool) {
+        for i in 1..self.nodes.len() {
+            let list = match self.nodes[i].kind {
+                NodeKind::Program(l) | NodeKind::Block(l) | NodeKind::StaticBlock(l) | NodeKind::Case { body: l, .. } => l,
+                _ => continue,
+            };
+            let keep: Vec<NodeId> = self.list(list).iter().copied().filter(|&s| !gone(self, s)).collect();
+            if keep.len() == list.len() {
+                continue;
+            }
+            let start = list.start as usize;
+            self.lists[start..start + keep.len()].copy_from_slice(&keep);
+            let shorter = List { start: list.start, len: keep.len() as u32 };
+            match &mut self.nodes[i].kind {
+                NodeKind::Program(l) | NodeKind::Block(l) | NodeKind::StaticBlock(l) | NodeKind::Case { body: l, .. } => *l = shorter,
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
         &mut self.nodes[id.index()]
     }

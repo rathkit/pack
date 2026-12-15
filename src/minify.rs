@@ -24,7 +24,7 @@ type HashMap<K, V> = crate::fxhash::FastMap<K, V>;
 type HashSet<K> = crate::fxhash::FastSet<K>;
 
 use crate::ast::{Ast, Atom, NodeId, NodeKind, flags};
-use crate::lexer::{Kind, Punct, Token};
+use crate::lexer::{Kind, Kw, Punct, Token};
 use crate::compress::{Action, Plan};
 use crate::parser::{self, ParseOptions};
 use crate::semantic::{ScopeId, ScopeKind, Semantic, SymbolId, SymbolKind, scope_flags};
@@ -46,6 +46,8 @@ pub struct Options {
     pub keep_names: Option<bool>,
     /// The output is es5: syntax of es2015 (template literals) is not written.
     pub legacy: bool,
+    /// The whole output is strict code (a module, or a file that begins with `'use strict'`): the directive in a function is not written.
+    pub strict: bool,
 }
 
 impl Options {
@@ -112,8 +114,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     let mut facts = Facts::default();
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
+    let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes())));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, Some(&called))));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -122,7 +125,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             let prep = facts.prepare(&parsed.ast, &parsed.semantic, options);
             let avoid = facts.avoid(&parsed.ast, &prep);
             lap("prepare");
-            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &mut renames);
+            // The plan finds them; what the names are called must not depend on when the plan is done.
+            let called_in_place = if options.syntax { called.wait() } else { std::sync::Arc::new(Vec::new()) };
+            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &mut renames);
             lap("plan renames");
         }
         syntax.map(|handle| handle.join().expect("the syntax plan"))
@@ -522,7 +527,7 @@ impl Facts {
     /// each identifier token becomes. In a fragment of a bundle, `roots` holds the new names
     /// of the names that stand at the top level of the whole bundle.
     #[allow(clippy::too_many_arguments)]
-    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, renames: &mut Renames) {
+    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], renames: &mut Renames) {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some() && roots.is_none();
         let mut clock = std::time::Instant::now();
         let mut lap = |what: &str| {
@@ -579,6 +584,76 @@ impl Facts {
             let c = canon[sym.index()];
             if home_of(c) != Some(here) {
                 captures[here.index()].push(c);
+            }
+        }
+        // A function written where it is called (see `functions_called_in_place`) reaches what it uses from there: the scopes in between may not
+        // give those names to something else.
+        if !called.is_empty() {
+            let stands: HashMap<NodeId, NodeId> = called.iter().map(|&(decl, usage)| (usage, decl)).collect();
+            let mut scope_of_call: HashMap<NodeId, ScopeId> = HashMap::default();
+            for &(node, _, here) in &self.occurrences {
+                if stands.contains_key(&node) {
+                    scope_of_call.insert(node, here);
+                }
+            }
+            // The functions by where they start, with the one that holds each (they nest or stand apart), where each is called and the scope there.
+            let mut spans: Vec<(u32, u32, ScopeId, u32)> = called.iter().filter_map(|&(decl, usage)| scope_of_call.get(&usage).map(|&here| (ast[decl].span.start, ast[decl].span.end, here, ast[usage].span.start))).collect();
+            spans.sort_unstable_by_key(|&(start, end, _, _)| (start, std::cmp::Reverse(end)));
+            let mut outer: Vec<Option<usize>> = Vec::with_capacity(spans.len());
+            let mut open: Vec<usize> = Vec::new();
+            for (i, &(start, _, _, _)) in spans.iter().enumerate() {
+                while open.last().is_some_and(|&o| spans[o].1 <= start) {
+                    open.pop();
+                }
+                outer.push(open.last().copied());
+                open.push(i);
+            }
+            // What something at `at` is written inside, going outward: the innermost function that holds it, then the one that holds where that is
+            // called, and so on. `visit` says whether to go on.
+            let holding = |at: u32, visit: &mut dyn FnMut(usize) -> bool| {
+                let mut at = at;
+                for _ in 0..=spans.len() {
+                    let i = spans.partition_point(|&(start, _, _, _)| start <= at);
+                    let mut cur = i.checked_sub(1);
+                    while let Some(k) = cur {
+                        if at < spans[k].1 {
+                            break;
+                        }
+                        cur = outer[k];
+                    }
+                    let Some(k) = cur else { return };
+                    if !visit(k) {
+                        return;
+                    }
+                    at = spans[k].3;
+                }
+            };
+            let mut extra: Vec<(ScopeId, usize)> = Vec::new();
+            for &(node, sym, _) in &self.occurrences {
+                let at = ast[node].span.start;
+                let home = sem.symbol(sym).decl.map(|d| ast[d].span.start);
+                let c = canon[sym.index()];
+                holding(at, &mut |k| {
+                    // Declared inside the function: not what it takes from outside, and not what the function it is written in takes either.
+                    if home.is_some_and(|h| h >= spans[k].0 && h < spans[k].1) {
+                        return false;
+                    }
+                    extra.push((spans[k].2, c));
+                    true
+                });
+            }
+            for (here, c) in extra {
+                captures[here.index()].push(c);
+            }
+            if roots.is_some() {
+                for &(node, _) in &self.unresolved {
+                    let NodeKind::Ident(atom) = ast[node].kind else { continue };
+                    let Some(&Some(k)) = outer_index.get(&atom) else { continue };
+                    holding(ast[node].span.start, &mut |m| {
+                        captures[spans[m].2.index()].push(symbol_count + k);
+                        true
+                    });
+                }
             }
         }
         // A scope reaches what its own code and its inner scopes reach from outside it.
@@ -663,6 +738,8 @@ impl Facts {
                 todo[FIRST.len()..].sort_by_key(|c| position[c]);
             }
             let mut index = 0usize;
+            let mut assigned: Vec<(usize, String)> = Vec::with_capacity(todo.len());
+            let declared: HashMap<usize, usize> = if todo.len() > FIRST.len() && scope.parent.is_none() { scope.symbols().iter().map(|s| canon[s.index()]).enumerate().map(|(i, c)| (c, i)).fold(HashMap::default(), |mut m, (i, c)| { m.entry(c).or_insert(i); m }) } else { HashMap::default() };
             for c in todo {
                 let name = loop {
                     let candidate = name_at(index);
@@ -673,6 +750,24 @@ impl Facts {
                     break candidate;
                 };
                 taken.insert(name.clone());
+                assigned.push((c, name));
+            }
+            // Among the names of one length, the declarations get them in the order they stand in: what is near in the text gets names that are near
+            // in the alphabet, which compresses better, and no name gets longer.
+            if !declared.is_empty() {
+                let mut start = 0;
+                while start < assigned.len() {
+                    let length = assigned[start].1.len();
+                    let end = start + assigned[start..].iter().take_while(|(_, n)| n.len() == length).count();
+                    let mut run: Vec<usize> = assigned[start..end].iter().map(|&(c, _)| c).collect();
+                    run.sort_by_key(|c| declared.get(c).copied().unwrap_or(usize::MAX));
+                    for (slot, c) in assigned[start..end].iter_mut().zip(run) {
+                        slot.0 = c;
+                    }
+                    start = end;
+                }
+            }
+            for (c, name) in assigned {
                 names[c] = Some(name);
             }
         }
@@ -884,6 +979,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     let compact = options.whitespace || options.syntax;
     // A line break that stood for `;`, waiting for the next token that is written.
     let mut pending_asi = false;
+    let mut last_written = usize::MAX;
     // Where the last token written starts (`u32::MAX` when it is not one of the tokens).
     let mut last_start = u32::MAX;
     // The token written last is a number made of digits only, which a `.` would join.
@@ -944,6 +1040,11 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if asi[i] && i != own && !plan.is_some_and(|p| p.interior[i]) {
             pending_asi = true;
         }
+        // Where a block was left out, a line break before the first statement of what stood in it stands for no `;` (that statement may itself
+        // be written without its first token, as `if (a) b` is `a&&b`).
+        if plan.is_some_and(|p| p.bodies[i] as usize == last_written) {
+            pending_asi = false;
+        }
         match action {
             Action::Skip => continue,
             Action::Joiner => pending_asi = false,
@@ -984,6 +1085,15 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 continue;
             }
         }
+        // A function written where it is called (see `functions_called_in_place`) that comes to stand at the start of a statement, which another
+        // rewrite decided (a `let` that nothing reads, whose value is all that is left): it would be read as a declaration.
+        let shorthand = moves.is_some_and(|m| m.keyed.contains(&i));
+        let moved = moved.filter(|_| !shorthand).map_or(moved, |(from, to, parens)| {
+            let function = tokens[from].kind == Kind::Keyword(Kw::Function) || (tokens[from].kind == Kind::Ident && source[tokens[from].start as usize..tokens[from].end as usize] == *"async");
+            let before = out.as_bytes();
+            let starts = pending_asi || before.last().is_none_or(|&b| matches!(b, b';' | b'{' | b'}' | b')')) || before.ends_with(b" else") || before.ends_with(b";else") || before.ends_with(b"}else") || before.ends_with(b")else");
+            Some((from, to, parens || (function && starts)))
+        });
         let keyed = moved.is_some() && moves.is_some_and(|m| m.keyed.contains(&i));
         let bytes: &[u8] = match moved {
             _ if keyed => &source.as_bytes()[tok.start as usize..tok.end as usize],
@@ -993,7 +1103,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         };
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
             // A `;` is not needed before the `}` that ends a block.
-            if pending_asi && !matches!(last, b';' | b'{' | b':') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
+            if pending_asi && !matches!(last, b';' | b'{' | b':' | b'?' | b'(' | b'[' | b',' | b'=' | b'&' | b'|' | b'^' | b'*' | b'%' | b'<' | b'>' | b'!' | b'~') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
                 out.push(';');
             } else if separator_needed(last, first, &out, whole_number) {
                 out.push(' ');
@@ -1022,6 +1132,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         }
         out.push_str(&text);
         last_start = tok.start;
+        last_written = i;
     }
     if !compact {
         out.push_str(&source[prev_end as usize..]);
@@ -1656,6 +1767,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         drop_unreachable(&mut a, &da);
         drop_idle(&mut a, &da);
     }
+    // What is not written is not compared: the statements that moved or that nothing reads are not in the lists either.
+    if syntax {
+        a.ast.drop_statements(&|ast, s| {
+            inlined.contains_key(&s) || unused.statements.contains(&s) || matches!(ast[s].kind, NodeKind::VarDecl { decls, .. } if ast.list(decls).iter().all(|d| inlined.contains_key(d) || unused.declarators.contains(d)))
+        });
+    }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
     let mut backward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -1911,6 +2028,20 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                             stack.push((Side::node(p), Side::node(q)));
                         }
                     }
+                    continue;
+                }
+                // `{ if (a) return b; return c; }` as `return a ? b : c;`: the guards and the return that follows them are the parts of the conditional.
+                (NodeKind::Block(list), NodeKind::Return(Some(ey)))
+                    if matches!(a.ast.list(*list).first().map(|&f| &a.ast[f].kind), Some(NodeKind::If { .. }))
+                        && matches!(b.ast[*ey].kind, NodeKind::Conditional { .. })
+                        && {
+                            let sides: Vec<Side> = a.ast.list(*list).iter().map(|&s| Side::node(s)).collect();
+                            join_returns_model(&a, &b, &sides, 0, *ey).is_some_and(|(_, extra)| extra + 1 == sides.len())
+                        } =>
+                {
+                    let sides: Vec<Side> = a.ast.list(*list).iter().map(|&s| Side::node(s)).collect();
+                    let (pairs, _) = join_returns_model(&a, &b, &sides, 0, *ey).expect("joined returns");
+                    stack.extend(pairs);
                     continue;
                 }
                 (NodeKind::Block(list), NodeKind::ExprStmt(_) | NodeKind::Return(Some(_)) | NodeKind::Throw(_)) if a.ast.list(*list).len() > 1 => {
@@ -2206,8 +2337,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false };
-    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false };
+    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
 
     fn min(source: &str) -> String {
         verify(source, &ALL).unwrap_or_else(|e| panic!("{e}\n{source}"));
@@ -2277,7 +2408,7 @@ mod tests {
     #[test]
     fn what_comes_after_a_statement_that_leaves_is_left_out() {
         assert_eq!(syntax("function f(a) { return a; g(); h(a); }"), "function f(a){return a}");
-        assert_eq!(syntax("function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "function f(a){throw a}");
+        assert_eq!(syntax("export function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "export function f(a){throw a}");
         assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){{a();return}}");
         assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
         assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
@@ -2287,7 +2418,7 @@ mod tests {
         assert_eq!(syntax("function f() { return g(); function g() { return 1; } }"), "function f(){return g();function g(){return 1}}");
         assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
         assert_eq!(syntax("function f() { return x; var x; }"), "function f(){return x;var x}");
-        assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){return}");
+        assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){}");
         assert_eq!(syntax("function f() { if (0) { return; (v); var v } }"), "function f(){}");
         // A branch that never runs, before an `else if`: what is written is the other `if` alone.
         assert_eq!(syntax("function f(b) { if (!1) return; else if (b) { l: ; } else {} }"), "function f(b){if(b){l:;}}");

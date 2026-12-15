@@ -23,8 +23,8 @@ fn a_value_stays_when_it_would_be_made_again_or_read_too_early() {
         ("export {}; const o = []; export const f = () => o;", "=[]"),
         // Read before the declaration.
         ("export {}; console.log(late); function late() {}", "function "),
-        // Called: it keeps its name.
-        ("export {}; function f() { return 1; } console.log(f());", "function e("),
+        // Called twice: it keeps its name.
+        ("export {}; function f() { return 1; } console.log(f(), f());", "function e("),
         // Declared twice.
         ("export function g() { function f() { return 1; } function f() { return 2; } return [f]; }", "return["),
         // What it reads can change before the read.
@@ -76,4 +76,19 @@ fn a_value_read_by_the_next_declarator_moves_into_it() {
     ] {
         small(source);
     }
+}
+
+#[test]
+fn a_function_called_once_is_written_where_it_is_called_with_its_names_kept_apart() {
+    let out = small("let v = 1, w = 2; function f() { return v + w } export function g(p, q, r) { return f() + p + q + r }; export function s() { v++; w++ }");
+    assert!(out.contains("function(){return e+t}()"), "{out}");
+    // At the start of a statement it needs parentheses.
+    let out = small("export function g(x) { function f(a) { return a * 2 } f(x); }");
+    assert!(out.contains("(function("), "{out}");
+    // Two that call each other stay.
+    let out = small("function a(x) { return b(x) } function b(x) { return a(x) } export const z = () => 1; export const y = [a];");
+    assert!(out.contains("function"), "{out}");
+    // A `new` of it is not a call.
+    let out = small("function F() { this.x = 1 } export const o = new F();");
+    assert!(out.contains("new "), "{out}");
 }
