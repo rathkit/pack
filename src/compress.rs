@@ -2440,6 +2440,10 @@ impl Ctx<'_> {
                 false
             }
             Some(alt) => {
+                // A body that is a sequence (`a(), b()`) goes in parentheses.
+                if self.precedence(ce) < 2 || self.sole_expression(alt).is_some_and(|ae| self.precedence(ae) < 2) {
+                    return self.if_else_sequences(n, test, cons, alt);
+                }
                 // An `else if` that is an expression of its own is what the conditional's last branch is: `a?b:c?d:e`.
                 let mut chained = false;
                 if let NodeKind::If { test: t2, cons: c2, alt: a2 } = ast[alt].kind {
@@ -2515,9 +2519,13 @@ impl Ctx<'_> {
         // How each body is written: a sequence block, or a single expression statement.
         let cons_block = self.expression_block(cons);
         let alt_block = self.expression_block(alt);
+        let (ce, ae) = (self.sole_expression(cons), self.sole_expression(alt));
+        // A body that is one statement holding a sequence is written in parentheses too.
+        let cons_seq = cons_block.is_none() && ce.is_some_and(|e| self.precedence(e) < 2);
+        let alt_seq = alt_block.is_none() && ae.is_some_and(|e| self.precedence(e) < 2);
         // An `else if` that is an expression of its own is what the `else` holds: `a?(b(),c()):d?e():f()`.
         let mut chained = false;
-        if alt_block.is_none() && cons_block.is_some() {
+        if alt_block.is_none() && !alt_seq && (cons_block.is_some() || cons_seq) {
             if let NodeKind::If { test: t2, cons: c2, alt: a2 } = ast[alt].kind {
                 if self.constant(t2).is_none() && !self.done.contains(&alt) {
                     self.done.insert(alt);
@@ -2529,11 +2537,10 @@ impl Ctx<'_> {
                 }
             }
         }
-        if cons_block.is_none() && alt_block.is_none() {
+        if cons_block.is_none() && alt_block.is_none() && !cons_seq && !alt_seq {
             return false;
         }
-        let (ce, ae) = (self.sole_expression(cons), self.sole_expression(alt));
-        if (cons_block.is_none() && ce.is_none_or(|e| self.precedence(e) < 2)) || (alt_block.is_none() && !chained && ae.is_none_or(|e| self.precedence(e) < 2)) {
+        if (cons_block.is_none() && !cons_seq && ce.is_none_or(|e| self.precedence(e) < 2)) || (alt_block.is_none() && !alt_seq && !chained && ae.is_none_or(|e| self.precedence(e) < 2)) {
             return false;
         }
         let cons_end = match cons_block {
@@ -2543,6 +2550,10 @@ impl Ctx<'_> {
                 None => return false,
             },
         };
+        let alt_semi = if alt_seq { self.paren_closer(alt, false).flatten() } else { None };
+        if alt_seq && alt_semi.is_none() {
+            return false;
+        }
         let if_tok = self.first_tok(ast[n].span.start);
         let open = if_tok + 1;
         let close = self.first_tok(ast[cons].span.start).wrapping_sub(1);
@@ -2553,23 +2564,33 @@ impl Ctx<'_> {
         // `{` is the first token of a block body, which is where the `(` goes; a body that is a sequence has no braces left.
         let keeps_parens = ast[test].has(flags::PARENTHESIZED);
         self.force(if_tok, Action::Skip);
+        let alt_lead = if alt_seq { "(" } else { "" };
+        let lead = if cons_seq { "(" } else { "" };
         if keeps_parens || self.precedence(test) <= 3 {
-            self.force_text(close, ")?");
+            self.force_text(close, &format!(")?{lead}"));
         } else {
             self.force(open, Action::Skip);
-            self.force_text(close, "?");
+            self.force_text(close, &format!("?{lead}"));
         }
         match cons_block {
             Some((brace, semi, end)) => {
                 self.force_text(brace, "(");
                 self.force_text(semi, ")");
                 self.force(end, Action::Skip);
-                self.force_text(else_tok, ":");
+                self.force_text(else_tok, &format!(":{alt_lead}"));
             }
-            None => {
-                self.force_text(cons_end.0, ":");
+            None if cons_seq => {
+                self.force_text(cons_end.0, &format!("):{alt_lead}"));
                 self.force(else_tok, Action::Skip);
             }
+            None => {
+                self.force_text(cons_end.0, &format!(":{alt_lead}"));
+                self.force(else_tok, Action::Skip);
+            }
+        }
+        if let Some(semi) = alt_semi {
+            // The alternative's `(` goes where the `:` is, and its `;` is written after the `)`.
+            self.set_closer(semi);
         }
         if let Some((brace, semi, end)) = alt_block {
             self.force_text(brace, "(");
