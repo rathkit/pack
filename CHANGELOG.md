@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Package `exports` and `imports` now match the `production` condition in a build and `development` in `rkp serve`, or whichever `--mode` says, as webpack and Vite do. A package with a `development` file for the dev server is now loaded from it, and one with a `production` file (`esm-env`) leaves its development warnings out of a build. `--condition production` or `--condition development` overrides this.
 - `rkp serve --hmr` builds a large program on several threads (the scan, the module table and the parts tree shaking would cut), as a bundle does. The served script and source map are unchanged.
 - `rkp serve --hmr`: a change inside a module is sent to the page as soon as that module is built, before the rest of the build.
   A change to what the module imports or exports, a style sheet, a program that uses top-level await or a build with plugins
