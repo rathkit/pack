@@ -1938,6 +1938,10 @@ impl<'a> Bundler<'a> {
         let mut at = spans.partition_point(|s| s.end <= first.inp);
         let mut last_replacement: Option<usize> = None;
         for anchor in anchors {
+            // Code that is written elsewhere than it stood (a value at the read of its name) goes back in the text.
+            if at > 0 && spans[at - 1].end > anchor.inp {
+                at = spans.partition_point(|s| s.end <= anchor.inp);
+            }
             while at < spans.len() && spans[at].end <= anchor.inp {
                 at += 1;
             }

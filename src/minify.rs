@@ -1571,6 +1571,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             inlined.insert(class, usage);
             unnamed.insert(class);
         }
+        for (decl, value, usage) in crate::compress::single_use_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None) {
+            if moved.contains_key(&usage) || inlined.contains_key(&decl) {
+                continue;
+            }
+            moved.insert(usage, value);
+            if value == decl {
+                inlined.insert(decl, usage);
+                unnamed.insert(decl);
+            } else if let NodeKind::VarDecl { decls, .. } = a.ast[decl].kind {
+                inlined.insert(a.ast.list(decls)[0], usage);
+            }
+        }
     }
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
@@ -1951,7 +1963,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         let mut ca = children(&a, &sx, syntax, true, options.legacy, &inlined, &unused, &da);
         let mut cb = children(&b, &sy, syntax, false, options.legacy, &no_inlined, &no_unused, &db);
         if unnamed.contains(&x) {
-            let NodeKind::Class { name, .. } = nx.kind else { unreachable!() };
+            let (NodeKind::Class { name, .. } | NodeKind::Function { name, .. }) = nx.kind else { unreachable!() };
             ca.retain(|c| Some(c.id) != name);
         }
         if syntax {

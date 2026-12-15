@@ -1,0 +1,42 @@
+//! A function, object or array declared once and named once is written where the name stands.
+
+use rathkit_pack::minify::{Options, minify, verify};
+
+fn small(source: &str) -> String {
+    let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+    verify(source, &options).unwrap_or_else(|e| panic!("{source}: {e}"));
+    minify(source, &options).unwrap().trim_end().to_string()
+}
+
+#[test]
+fn a_function_an_object_and_an_array_move_to_their_one_read() {
+    let out = small("export const r = 1; function big(a) { return a > 1; } const table = { x: [1, 2], y: null }; const list = [3]; console.log([1, 2].filter(big), { t: table }, list);");
+    assert_eq!(out, "export let r=1;console.log([1,2].filter(function(t){return t>1}),{t:{x:[1,2],y:null}},[3])");
+}
+
+#[test]
+fn a_value_stays_when_it_would_be_made_again_or_read_too_early() {
+    for (source, kept) in [
+        // Read in a loop, where it would be a new value each time.
+        ("export {}; const o = {}; for (const a of [1, 2]) console.log(o);", "={}"),
+        // Read in a function.
+        ("export {}; const o = []; export const f = () => o;", "=[]"),
+        // Read before the declaration.
+        ("export {}; console.log(late); function late() {}", "function "),
+        // Called: it keeps its name.
+        ("export {}; function f() { return 1; } console.log(f());", "function e("),
+        // Declared twice.
+        ("export function g() { function f() { return 1; } function f() { return 2; } return [f]; }", "return["),
+        // What it reads can change before the read.
+        ("export {}; let n = 1; const o = [n]; n = 2; console.log(o, n);", "=[e]"),
+        // Its one write comes later.
+        ("export {}; let x; const o = [x]; x = 7; console.log(o, x);", "=[e]"),
+        // An import is a live binding.
+        ("import { x, bump } from 'm'; const o = [x]; bump(); console.log(o);", "=[e]"),
+        // Making it runs something.
+        ("export {}; import { g, h } from 'x'; const o = [g()]; h(); console.log(o);", "=[e()]"),
+    ] {
+        let out = small(source);
+        assert!(out.contains(kept), "{source}: {out}");
+    }
+}
