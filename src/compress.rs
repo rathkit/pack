@@ -1398,7 +1398,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), renames: shared.renames, anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1545,6 +1545,8 @@ struct Ctx<'a> {
     /// Parameters that take the name of their argument (see `collapsible_calls`).
     collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
     collapsed_calls: Vec<NodeId>,
+    /// Function declarations written as arrow functions where they are called.
+    arrow_decls: crate::fxhash::FastSet<NodeId>,
     /// Names are chosen afterward.
     renames: bool,
     texts: Vec<String>,
@@ -1739,7 +1741,12 @@ impl Ctx<'_> {
                     }
                 }
             };
-            moves.to.insert(at, (from, to, parens));
+            // A function that is only called where it is written is an arrow function (in parentheses, as the callee of its call).
+            let arrow = called && self.arrowed(decl, false);
+            if arrow {
+                self.arrow_decls.insert(decl);
+            }
+            moves.to.insert(at, (from, to, parens || arrow));
             moves.from.insert(from, to);
         }
     }
@@ -2162,6 +2169,8 @@ impl Ctx<'_> {
             NodeKind::Case { body, .. } => self.rewrite_statements(n, ast.list(body)),
             NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::ExprStmt(_) if self.leave_out_idle(n) => {}
             NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.arrow_expression(n, body),
+            NodeKind::Function { body, .. } if self.arrow_decls.contains(&n) => self.written_arrow_body(n, body),
+            NodeKind::Function { name: None, .. } if !node.has(flags::ARROW) && !node.has(flags::DECL) => self.iife_arrow(n),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
             NodeKind::Conditional { test, cons, alt } => {
                 if let Some(value) = self.constant(test) {
@@ -3823,6 +3832,120 @@ impl Ctx<'_> {
                 self.set(semi, Action::Skip);
             }
             self.set(next, Action::Joiner);
+        }
+    }
+
+    /// A function that is called where it is written is an arrow function: `function (a) { return b }(c)` is `((a) => b)(c)`. Nothing can make it
+    /// anything but a call, so a missing `prototype` and a different `this` matter only where the body reads them. `wrap`: it is not in parentheses
+    /// yet. Writes the head; the body is the caller's.
+    fn arrowed(&mut self, f: NodeId, wrap: bool) -> bool {
+        let ast = self.ast;
+        if self.legacy {
+            return false;
+        }
+        let NodeKind::Function { name, params, body } = ast[f].kind else { return false };
+        if ast[f].has(flags::GENERATOR) || ast[f].has(flags::ARROW) {
+            return false;
+        }
+        let NodeKind::Block(list) = ast[body].kind else { return false };
+        if ast.list(list).first().is_some_and(|&s| ast[s].has(flags::DIRECTIVE) && matches!(ast[s].kind, NodeKind::ExprStmt(_))) {
+            return false;
+        }
+        // What an arrow takes from the outside instead of having of its own.
+        let mut stack = vec![f];
+        while let Some(n) = stack.pop() {
+            match ast[n].kind {
+                NodeKind::This | NodeKind::Super | NodeKind::NewTarget => return false,
+                NodeKind::Ident(a) | NodeKind::BindingIdent(a) if matches!(ast.atom(a), "arguments" | "eval") => return false,
+                // What a function inside has of its own is not looked at, but a class may read the outer ones in its heritage and keys.
+                NodeKind::Function { .. } if n != f && !ast[n].has(flags::ARROW) => continue,
+                _ => {}
+            }
+            ast.for_each_child(n, |c| stack.push(c));
+        }
+        let first = self.first_tok(ast[f].span.start);
+        let is_async = ast[f].has(flags::ASYNC);
+        let kw = first + usize::from(is_async);
+        let open = self.first_tok(ast[body].span.start);
+        let lparen = kw + 1 + usize::from(name.is_some());
+        if open == 0 || !self.kw(kw, Kw::Function) || !self.is(lparen, Punct::LParen) || !self.is(open - 1, Punct::RParen) || !self.is(open, Punct::LBrace) {
+            return false;
+        }
+        let rparen = open - 1;
+        let touched = [first, kw, lparen, rparen];
+        if touched.iter().any(|&i| self.locked[i] || self.actions[i] != Action::Keep) {
+            return false;
+        }
+        let plain = matches!(ast.list(params), [p] if matches!(ast[*p].kind, NodeKind::BindingIdent(_))) && self.is(lparen + 2, Punct::RParen);
+        if wrap {
+            if is_async {
+                self.set_text(first, "(async");
+                self.set(kw, Action::Skip);
+            } else {
+                self.set_text(kw, "(");
+            }
+        } else {
+            self.set(kw, Action::Skip);
+        }
+        if plain {
+            self.set(lparen, Action::Skip);
+            self.set_text(rparen, "=>");
+        } else {
+            self.set_text(rparen, ")=>");
+        }
+        true
+    }
+
+    /// A function that is written where it is called (`(function () { ... })()`) is an arrow function: see `arrowed`.
+    fn iife_arrow(&mut self, f: NodeId) {
+        let ast = self.ast;
+        let Some(call) = self.parent[f.index()] else { return };
+        if !matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == f) || ast[call].has(flags::OPTIONAL) {
+            return;
+        }
+        let wrap = !ast[f].has(flags::PARENTHESIZED);
+        let (before, after) = (self.first_tok(ast[f].span.start).wrapping_sub(1), self.last_tok(ast[f].span.end) + 1);
+        let args = if wrap { after } else { after + 1 };
+        if wrap && (!self.is(args, Punct::LParen) || self.locked[args] || self.actions[args] != Action::Keep) {
+            return;
+        }
+        // The parentheses that stand there already are the ones an arrow needs.
+        if !wrap && !(self.is(before, Punct::LParen) && self.is(after, Punct::RParen) && self.is(args, Punct::LParen)) {
+            return;
+        }
+        let NodeKind::Function { body, .. } = ast[f].kind else { return };
+        if !self.arrowed(f, wrap) {
+            return;
+        }
+        if wrap {
+            self.set_text(args, ")(");
+        } else {
+            self.force(before, Action::Keep);
+            self.force(after, Action::Keep);
+        }
+        self.written_arrow_body(f, body);
+    }
+
+    /// The body of a function that was made an arrow function: `{ return y }` is `y`. What ended the last statement is not written either, as nothing
+    /// follows it (the statement the arrow stands in has its own end).
+    fn written_arrow_body(&mut self, f: NodeId, body: NodeId) {
+        self.arrow_expression(f, body);
+        let open = self.first_tok(self.ast[body].span.start);
+        if !matches!(self.actions[open], Action::Skip | Action::Text(_)) {
+            return;
+        }
+        let close = self.last_tok(self.ast[body].span.end);
+        let mut k = close;
+        while k > open + 1 {
+            k -= 1;
+            match self.actions[k] {
+                Action::Skip => {}
+                Action::Semi => {
+                    self.force(k, Action::Skip);
+                    break;
+                }
+                _ => break,
+            }
         }
     }
 

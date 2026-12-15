@@ -42,3 +42,23 @@ fn a_function_called_once_that_is_only_its_value_is_written_as_the_value_with_th
     let source = "class A { constructor(x) { this.x = x } } function mk(C, p) { return new C({ type: 'a', ...p }) } export const api = { one(p) { return this.check(mk(A, p)) } }; export const keep = [A, A];";
     assert_eq!(small(source), "class e{constructor(e){this.x=e}}export let api={one(n){return this.check(new e({type:\"a\",...n}))}};export let keep=[e,e]");
 }
+
+#[test]
+fn a_function_that_is_only_called_where_it_is_written_is_an_arrow_function() {
+    assert_eq!(small("export function f(a, g) { (function () { g(1); g(2) })(); }"), "export function f(e,t){(()=>{t(1);t(2)})()}");
+    assert_eq!(small("export const v = !function (p, q) { p.x = q; return p.y }(1, 2)"), "export let v=!((e,t)=>(e.x=t,e.y))(1,2)");
+    assert_eq!(small("export const w = (async function (z) { await z; return 1 })(g())"), "export let w=(async e=>(await e,1))(g())");
+}
+
+#[test]
+fn a_function_that_reads_this_or_arguments_stays_a_function() {
+    for source in [
+        "export function f() { return (function () { return this })() }",
+        "export function f() { return (function () { return arguments.length })() }",
+        "export function f() { return (function () { return new.target })() }",
+        "export function* f() { yield (function () { return this.x })() }",
+        "export function f() { return function () { 'use strict'; return 1 }() }",
+    ] {
+        assert!(small(source).contains("function"), "{source}");
+    }
+}

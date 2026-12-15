@@ -2250,7 +2250,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         if syntax {
             match (&nx.kind, &ny.kind) {
                 // `=> { return x; }` and `=> x`.
-                (NodeKind::Function { .. }, NodeKind::Function { .. }) if nx.has(flags::ARROW) && !nx.has(flags::EXPR_BODY) && ny.has(flags::EXPR_BODY) => {
+                (NodeKind::Function { .. }, NodeKind::Function { .. }) if !nx.has(flags::EXPR_BODY) && ny.has(flags::EXPR_BODY) => {
                     if let Some(last) = ca.pop() {
                         let body = &a.ast[last.id];
                         match body.kind {
@@ -2781,12 +2781,12 @@ mod tests {
 
     #[test]
     fn a_function_that_comes_to_stand_first_keeps_its_parentheses() {
-        assert_eq!(syntax("function f(a) { if ((function () {})()) a(); }"), "function f(a){(function(){})()&&a()}");
-        assert_eq!(syntax("function f(a) { if (!(function () {})()) a(); }"), "function f(a){(function(){})()||a()}");
+        assert_eq!(syntax("function f(a) { if ((function () { this.z })()) a(); }"), "function f(a){(function(){this.z})()&&a()}");
+        assert_eq!(syntax("function f(a) { if (!(function () { this.z })()) a(); }"), "function f(a){(function(){this.z})()||a()}");
         // The verifier does not model these two folds, so only the text is compared.
-        assert_eq!(minify("function f(a) { false || (function () {})(); }", &SYNTAX).unwrap(), "function e(t){(function(){})()}");
-        assert_eq!(minify("function f(a) { true ? (function () {})() : a(); }", &SYNTAX).unwrap(), "function e(t){(function(){})()}");
-        assert_eq!(syntax("function f(a) { if ((function () {})()) a = 1; else a = 2; return a }"), "function f(a){(function(){})()?a=1:a=2;return a}");
+        assert_eq!(minify("function f(a) { false || (function () { this.z })(); }", &SYNTAX).unwrap(), "function e(t){(function(){this.z})()}");
+        assert_eq!(minify("function f(a) { true ? (function () { this.z })() : a(); }", &SYNTAX).unwrap(), "function e(t){(function(){this.z})()}");
+        assert_eq!(syntax("function f(a) { if ((function () { this.z })()) a = 1; else a = 2; return a }"), "function f(a){(function(){this.z})()?a=1:a=2;return a}");
     }
 
     #[test]
@@ -3003,9 +3003,9 @@ mod tests {
 
     #[test]
     fn a_function_called_where_it_is_written_needs_no_parentheses_inside_an_expression() {
-        assert_eq!(syntax("var a = (function (b) { return b; }(1)); var c = (function () { return 2; })(); d = (function () {})()"), "var a=function(b){return b}(1),c=2;d=function(){}()");
+        assert_eq!(syntax("var a = (function (b) { return this.b; }(1)); var c = (function () { return 2; })(); d = (function () { this.z })()"), "var a=function(b){return this.b}(1),c=2;d=function(){this.z}()");
         // At the start of a statement or of an arrow's body it would be a declaration or a block.
-        assert_eq!(syntax("(function () { f(); })(); (function () { g(); })() || h(); var k = () => (function () {})()"), "(function(){f()})();(function(){g()})()||h();var k=()=>(function(){})()");
+        assert_eq!(syntax("(function () { f(this); })(); (function () { g(this); })() || h(); var k = () => (function () { this.z })()"), "(function(){f(this)})();(function(){g(this)})()||h();var k=()=>(function(){this.z})()");
     }
 
     #[test]
