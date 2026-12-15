@@ -1,0 +1,72 @@
+# Is a change general? The benchmark shows where Pack is behind, but not whether a change that helps there helps other code too.
+# This builds the pull request and the commit it merges into, bundles the packages of pack-bench's holdout folder (popular npm
+# packages the benchmark does not use) with both, and fails when the new binary does worse. See that folder's README.
+name: holdout
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: holdout-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The package set changes only when this is moved, in a pull request of its own.
+  PACK_BENCH_COMMIT: bcdeaa9eb74d5ec2dd6ff08de9a10fee63e93821
+
+jobs:
+  sizes:
+    name: sizes on packages outside the benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # The checkout is the merge of the pull request into its base; two commits deep, so the base is HEAD^1.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rathkit/pack-bench
+          ref: ${{ env.PACK_BENCH_COMMIT }}
+          path: pack-bench
+          persist-credentials: false
+      # Third-party packages, installed from the lockfile with no install scripts. They are only input text: nothing runs them.
+      - uses: pnpm/setup@a0881977cd8ea73b1ed212236c99ca10dcc80cf4
+        with:
+          runtime: node@26
+          working-directory: pack-bench/holdout
+          cache: true
+          require-lockfile: true
+      - run: |
+          for attempt in 1 2 3; do
+            rustup toolchain install stable --profile minimal && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 20
+          done
+          rustup default stable
+      - name: Build the base and the pull request
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          (cd "$RUNNER_TEMP/base" && cargo build --release && cp "$CARGO_TARGET_DIR/release/rkp" "$RUNNER_TEMP/rkp-base")
+          cargo build --release && cp "$CARGO_TARGET_DIR/release/rkp" "$RUNNER_TEMP/rkp-head"
+      # A change that has a reason to make output bigger, such as a fix for wrong output, says so on a line of the pull request's
+      # description that starts "Holdout: growth accepted". The description is read now, so editing it and running the job again works.
+      - name: Compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          allow=
+          if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""' | grep -q '^Holdout: growth accepted'; then allow=--allow-growth; fi
+          status=0
+          node pack-bench/holdout/compare.mjs --base "$RUNNER_TEMP/rkp-base" --head "$RUNNER_TEMP/rkp-head" $allow > "$RUNNER_TEMP/holdout.txt" || status=$?
+          cat "$RUNNER_TEMP/holdout.txt"
+          { echo '```'; cat "$RUNNER_TEMP/holdout.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status

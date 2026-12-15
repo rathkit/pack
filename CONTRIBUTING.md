@@ -94,6 +94,12 @@ bytes, gzip bytes, map bytes and peak memory with `tests/baseline.json`; CI runs
 and say why in the message; if a figure fell, update it too, so the gain is kept. Time is not gated in CI (a shared runner is too
 noisy); the maintainer checks it before a release ([docs/RELEASING.md](docs/RELEASING.md)).
 
+**Outside-package gate.** A change must not help the benchmark at the cost of other code. The `holdout` workflow builds your branch
+and the commit it merges into, bundles popular packages the benchmark does not use with both (the set is in
+[pack-bench](https://github.com/rathkit/pack-bench/tree/main/holdout)), and fails when gzip output grows or a package stops building.
+For a change with a reason to add bytes, such as a fix for wrong output, put a line starting `Holdout: growth accepted` and the reason
+in the pull request description and run the job again.
+
 ## Pull requests
 
 - One change per pull request, small enough to review in one sitting.
