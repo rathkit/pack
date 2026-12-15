@@ -49,6 +49,11 @@ pub struct Options {
 }
 
 impl Options {
+    /// Whether the name of a class may go (`constructor.name` changes): names are being shortened anyway, and nothing asked to keep them.
+    fn unnames_classes(&self) -> bool {
+        self.identifiers && self.whitespace && self.syntax && self.keep_names != Some(true)
+    }
+
     pub fn any(&self) -> bool {
         self.whitespace || self.identifiers || self.syntax
     }
@@ -108,7 +113,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone)));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes())));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -884,6 +889,10 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     while let Some(&(i, end, own, close)) = frames.last() {
         if i >= end {
             frames.pop();
+            // What was written here from elsewhere ends an expression, even where its `}` ended a statement of its own.
+            if own != usize::MAX {
+                last_start = u32::MAX;
+            }
             if close {
                 out.push(')');
                 whole_number = false;
@@ -893,6 +902,10 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         let top = frames.len() - 1;
         if i != own {
             if let Some(&to) = moves.and_then(|m| m.from.get(&i)) {
+                // A line break in front of it stood for the `;` of what comes before, here and not where the text is written.
+                if asi[i] && !plan.is_some_and(|p| p.interior[i]) {
+                    pending_asi = true;
+                }
                 frames[top].0 = to;
                 continue;
             }
@@ -922,7 +935,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         }
         // A line break that stood for `;` before a token that is left out stands for it before
         // whatever is written next, except inside code that is left out whole.
-        if asi[i] && !plan.is_some_and(|p| p.interior[i]) {
+        if asi[i] && i != own && !plan.is_some_and(|p| p.interior[i]) {
             pending_asi = true;
         }
         match action {
@@ -1480,6 +1493,10 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
         if original && removable(parsed, defines, c) {
             continue;
         }
+        // A class that is written where it is created leaves its neighbors next to each other too.
+        if original && inlined.contains_key(&c) {
+            continue;
+        }
         // A function or class nothing uses is not there either.
         if original && unused.statements.contains(&c) {
             run_kind = None;
@@ -1544,6 +1561,15 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             let NodeKind::VarDeclarator { init: Some(init), .. } = a.ast[declarator].kind else { continue };
             inlined.insert(declarator, usage);
             moved.insert(usage, init);
+        }
+    }
+    // Classes written where they are created, without their names.
+    let mut unnamed: crate::fxhash::FastSet<NodeId> = Default::default();
+    if options.unnames_classes() {
+        for (class, usage) in crate::compress::single_use_classes(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None) {
+            moved.insert(usage, class);
+            inlined.insert(class, usage);
+            unnamed.insert(class);
         }
     }
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
@@ -1924,6 +1950,10 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         }
         let mut ca = children(&a, &sx, syntax, true, options.legacy, &inlined, &unused, &da);
         let mut cb = children(&b, &sy, syntax, false, options.legacy, &no_inlined, &no_unused, &db);
+        if unnamed.contains(&x) {
+            let NodeKind::Class { name, .. } = nx.kind else { unreachable!() };
+            ca.retain(|c| Some(c.id) != name);
+        }
         if syntax {
             match (&nx.kind, &ny.kind) {
                 // `=> { return x; }` and `=> x`.
