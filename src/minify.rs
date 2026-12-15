@@ -738,6 +738,8 @@ impl Facts {
                 todo[FIRST.len()..].sort_by_key(|c| position[c]);
             }
             let mut index = 0usize;
+            let mut assigned: Vec<(usize, String)> = Vec::with_capacity(todo.len());
+            let declared: HashMap<usize, usize> = if todo.len() > FIRST.len() && scope.parent.is_none() { scope.symbols().iter().map(|s| canon[s.index()]).enumerate().map(|(i, c)| (c, i)).fold(HashMap::default(), |mut m, (i, c)| { m.entry(c).or_insert(i); m }) } else { HashMap::default() };
             for c in todo {
                 let name = loop {
                     let candidate = name_at(index);
@@ -748,6 +750,24 @@ impl Facts {
                     break candidate;
                 };
                 taken.insert(name.clone());
+                assigned.push((c, name));
+            }
+            // Among the names of one length, the declarations get them in the order they stand in: what is near in the text gets names that are near
+            // in the alphabet, which compresses better, and no name gets longer.
+            if !declared.is_empty() {
+                let mut start = 0;
+                while start < assigned.len() {
+                    let length = assigned[start].1.len();
+                    let end = start + assigned[start..].iter().take_while(|(_, n)| n.len() == length).count();
+                    let mut run: Vec<usize> = assigned[start..end].iter().map(|&(c, _)| c).collect();
+                    run.sort_by_key(|c| declared.get(c).copied().unwrap_or(usize::MAX));
+                    for (slot, c) in assigned[start..end].iter_mut().zip(run) {
+                        slot.0 = c;
+                    }
+                    start = end;
+                }
+            }
+            for (c, name) in assigned {
                 names[c] = Some(name);
             }
         }
