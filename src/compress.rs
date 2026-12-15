@@ -65,6 +65,8 @@ pub(crate) struct Plan {
     pub anchor_at: crate::fxhash::FastMap<usize, usize>,
     /// The functions written where they are called, with the name that calls them (see `functions_called_in_place`).
     pub called: Vec<(NodeId, NodeId)>,
+    /// The parameters of calls that are written as their value (see `collapsible_calls`), each with the name it takes from the argument.
+    pub collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
 }
 
 /// A value that one thread makes and another waits for.
@@ -766,6 +768,100 @@ fn free_names(ast: &Ast, sem: &Semantic, decl: NodeId, cache: &NameScopes) -> Ve
     out
 }
 
+/// A call of a function that is only `return` of a value, whose arguments are names that no one writes: the call is that value, with the names
+/// of the arguments where the parameters were (`(function (a, b) { return f(a, b, 1) })(x, y)` is `f(x, y, 1)`).
+pub(crate) struct Collapse {
+    pub call: NodeId,
+    pub value: NodeId,
+    /// Where a parameter is read, and the argument name that stands there instead.
+    pub uses: Vec<(NodeId, NodeId)>,
+    /// The parameters that are read, with the symbols of the arguments.
+    pub symbols: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+}
+
+pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<Collapse> {
+    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+    let mut out = Vec::new();
+    'calls: for &call in &tree.order {
+        let NodeKind::Call { callee, args } = ast[call].kind else { continue };
+        let NodeKind::Function { name: None, params, body } = ast[callee].kind else { continue };
+        if ast[call].has(flags::OPTIONAL) || ast[callee].has(flags::ASYNC) || ast[callee].has(flags::GENERATOR) {
+            continue;
+        }
+        let value = if ast[callee].has(flags::EXPR_BODY) {
+            body
+        } else {
+            let NodeKind::Block(list) = ast[body].kind else { continue };
+            let [only] = *ast.list(list) else { continue };
+            let NodeKind::Return(Some(value)) = ast[only].kind else { continue };
+            value
+        };
+        let (params, args) = (ast.list(params), ast.list(args));
+        if args.len() > params.len() {
+            continue;
+        }
+        // Nothing in the value may mean something else where the call stands, or hold a name that could be taken.
+        let mut stack = vec![value];
+        let mut reads: Vec<(NodeId, crate::semantic::SymbolId)> = Vec::new();
+        while let Some(n) = stack.pop() {
+            match ast[n].kind {
+                NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::This | NodeKind::Super | NodeKind::NewTarget | NodeKind::Yield(_) | NodeKind::Await(_) => continue 'calls,
+                NodeKind::Ident(a) => {
+                    if matches!(ast.atom(a), "arguments" | "eval") {
+                        continue 'calls;
+                    }
+                    if let Some(sym) = sem.symbol_of(n) {
+                        reads.push((n, sym));
+                    }
+                }
+                _ => {}
+            }
+            ast.for_each_child(n, |c| stack.push(c));
+        }
+        let mut uses = Vec::new();
+        let mut symbols = Vec::new();
+        for (i, &param) in params.iter().enumerate() {
+            let NodeKind::BindingIdent(_) = ast[param].kind else { continue 'calls };
+            let Some(psym) = sem.symbol_of(param) else { continue 'calls };
+            let symbol = sem.symbol(psym);
+            if symbol.writes != 0 || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 {
+                continue 'calls;
+            }
+            let read_here: Vec<NodeId> = reads.iter().filter(|&&(_, s)| s == psym).map(|&(n, _)| n).collect();
+            match args.get(i) {
+                None if read_here.is_empty() => {}
+                Some(&arg) if read_here.is_empty() && matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_)) => {}
+                Some(&arg) => {
+                    // A name that is not read is still evaluated by the call (a name not yet declared throws).
+                    let NodeKind::Ident(_) = ast[arg].kind else { continue 'calls };
+                    if read_here.is_empty() || ast[arg].has(flags::PARENTHESIZED) {
+                        continue 'calls;
+                    }
+                    let Some(asym) = sem.symbol_of(arg) else { continue 'calls };
+                    let target = sem.symbol(asym);
+                    // A name that nothing assigns, and that no other rewrite takes the value of (a name that is read once is moved or inlined).
+                    let steady = match target.kind {
+                        SymbolKind::Param => target.writes == 0,
+                        SymbolKind::Const => target.writes <= 1 && target.reads >= 2,
+                        SymbolKind::Import => target.writes == 0 && target.reads >= 2,
+                        _ => false,
+                    };
+                    if !steady || target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
+                        continue 'calls;
+                    }
+                    for n in read_here {
+                        uses.push((n, arg));
+                    }
+                    symbols.push((psym, asym));
+                }
+                None => continue 'calls,
+            }
+        }
+        out.push(Collapse { call, value, uses, symbols });
+    }
+    out
+}
+
 /// Whether the function declared at `decl` may be written where `call` calls it: the call is not inside the function, and no `with`, `eval` or
 /// `new` stands in the way (what a name means, or what a callee is, would change).
 fn called_in_place(ast: &Ast, parent: &[Option<NodeId>], decl: NodeId, call: NodeId) -> bool {
@@ -1234,14 +1330,15 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> Plan {
-    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, None)
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
+    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, None, None)
 }
 
 /// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>) -> Plan {
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
     let _filler = handoff.map(Filler);
+    let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
     let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
     let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
@@ -1250,7 +1347,7 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
     }
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
-    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses };
+    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses, collapse, renames };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
@@ -1269,6 +1366,10 @@ struct Shared<'a> {
     items: &'a [Item],
     /// What `single_use_values` found.
     uses: &'a [(NodeId, NodeId, NodeId)],
+    /// Where the names of collapsed calls go as soon as they are known.
+    collapse: Option<&'a Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>,
+    /// Names are chosen afterward: a parameter can take the name of its argument.
+    renames: bool,
 }
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
@@ -1300,6 +1401,10 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
                 ctx.dead.push((at, at + 1));
             }
         }
+    }
+    let collapsed = ctx.collapse_calls(shared.tree, shared.renames);
+    if let Some(h) = shared.collapse {
+        h.put(collapsed.clone());
     }
     for &n in &shared.tree.order {
         ctx.visit(n);
@@ -1361,7 +1466,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new() }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed }, late)
 }
 
 struct Ctx<'a> {
@@ -1484,6 +1589,52 @@ impl Ctx<'_> {
             moves.to.insert(at, (from, to, false));
             moves.from.insert(from, to);
         }
+    }
+
+    /// A call of a function that is only its returned value is written as the value: see `collapsible_calls`. The parameters that stand for
+    /// arguments, with those.
+    fn collapse_calls(&mut self, tree: &Walk, renames: bool) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
+        let ast = self.ast;
+        let mut out = Vec::new();
+        for c in collapsible_calls(ast, self.sem, tree) {
+            let (call, value) = (c.call, c.value);
+            if !renames && !c.symbols.is_empty() {
+                continue;
+            }
+            let Some(parent) = self.parent[call.index()] else { continue };
+            // Where the value would be called or deleted, or would be read for something else than its value.
+            let blocked = match ast[parent].kind {
+                NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee == call,
+                NodeKind::TaggedTemplate { tag, .. } => tag == call,
+                NodeKind::Unary { op: crate::ast::UnaryOp::Delete, .. } => true,
+                _ => false,
+            };
+            if blocked || self.in_new_callee(call) || self.in_for_head(call) {
+                continue;
+            }
+            let starts_a_declaration = matches!(self.text(self.first_tok(ast[value].span.start)), "function" | "class" | "{" | "async" | "let");
+            if starts_a_declaration && self.starts_statement(call) {
+                continue;
+            }
+            // The value stands where the call stood: what is written around it was decided for a call.
+            let plain = self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
+                NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
+                NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
+                _ => false,
+            };
+            if !plain {
+                continue;
+            }
+            let lead = (self.first_tok(ast[call].span.start), self.first_tok(ast[value].span.start));
+            let trail = (self.last_tok(ast[value].span.end) + 1, self.last_tok(ast[call].span.end) + 1);
+            if lead.0 >= lead.1 || trail.0 >= trail.1 || (lead.0..lead.1).chain(trail.0..trail.1).any(|i| self.locked[i]) {
+                continue;
+            }
+            self.dead.push(lead);
+            self.dead.push(trail);
+            out.extend(c.symbols.iter().copied());
+        }
+        out
     }
 
     /// A function, object or array that is named once is written there: see `single_use_values`.

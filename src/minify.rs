@@ -115,8 +115,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
     let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
+    let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, Some(&called))));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed))));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -127,7 +128,8 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             lap("prepare");
             // The plan finds them; what the names are called must not depend on when the plan is done.
             let called_in_place = if options.syntax { called.wait() } else { std::sync::Arc::new(Vec::new()) };
-            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &mut renames);
+            let collapsed_calls = if options.syntax { collapsed.wait() } else { std::sync::Arc::new(Vec::new()) };
+            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &collapsed_calls, &mut renames);
             lap("plan renames");
         }
         syntax.map(|handle| handle.join().expect("the syntax plan"))
@@ -527,7 +529,7 @@ impl Facts {
     /// each identifier token becomes. In a fragment of a bundle, `roots` holds the new names
     /// of the names that stand at the top level of the whole bundle.
     #[allow(clippy::too_many_arguments)]
-    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], renames: &mut Renames) {
+    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], collapsed: &[(SymbolId, SymbolId)], renames: &mut Renames) {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some() && roots.is_none();
         let mut clock = std::time::Instant::now();
         let mut lap = |what: &str| {
@@ -537,7 +539,28 @@ impl Facts {
             }
         };
         let symbol_count = sem.symbols().count();
-        let (canon, uses, fixed) = (&prep.canon, &prep.uses, &prep.fixed);
+        // A parameter of a call written as its value is named as the argument is.
+        let aliased: Option<(Vec<usize>, Vec<u32>)> = (!collapsed.is_empty()).then(|| {
+            let (mut canon, mut uses) = (prep.canon.clone(), prep.uses.clone());
+            for &(param, arg) in collapsed {
+                canon[param.index()] = arg.index();
+            }
+            for i in 0..canon.len() {
+                let mut c = canon[i];
+                while canon[c] != c {
+                    c = canon[c];
+                }
+                canon[i] = c;
+            }
+            for &(param, _) in collapsed {
+                uses[canon[param.index()]] += prep.uses[param.index()];
+            }
+            (canon, uses)
+        });
+        let (canon, uses, fixed) = match &aliased {
+            Some((canon, uses)) => (canon, uses, &prep.fixed),
+            None => (&prep.canon, &prep.uses, &prep.fixed),
+        };
         let symbol_ids: Vec<SymbolId> = sem.symbols().map(|(id, _)| id).collect();
 
         let scope_count = sem.scopes().count();
@@ -1788,6 +1811,9 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             }
         }
     }
+    // Calls written as their value: the call stands for the value, and a parameter for the argument.
+    let collapsible: HashMap<NodeId, crate::compress::Collapse> = if syntax { crate::compress::collapsible_calls(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)).into_iter().map(|c| (c.call, c)).collect() } else { HashMap::default() };
+    let mut arguments: HashMap<NodeId, NodeId> = HashMap::default();
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))) } else { crate::define::Defines::default() };
@@ -1843,6 +1869,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
+                    NodeKind::Ident(_) if arguments.contains_key(&sx.id) => sx = Side::node(arguments[&sx.id]),
+                    NodeKind::Call { .. } if collapsible.contains_key(&sx.id) && !matches!(ny.kind, NodeKind::Call { callee, .. } if matches!(b.ast[callee].kind, NodeKind::Function { .. })) => {
+                        let c = &collapsible[&sx.id];
+                        arguments.extend(c.uses.iter().copied());
+                        sx = Side::node(c.value);
+                    }
                     _ => break,
                 }
             }
@@ -2966,7 +2998,7 @@ mod tests {
 
     #[test]
     fn a_function_called_where_it_is_written_needs_no_parentheses_inside_an_expression() {
-        assert_eq!(syntax("var a = (function (b) { return b; }(1)); var c = (function () { return 2; })(); d = (function () {})()"), "var a=function(b){return b}(1),c=function(){return 2}();d=function(){}()");
+        assert_eq!(syntax("var a = (function (b) { return b; }(1)); var c = (function () { return 2; })(); d = (function () {})()"), "var a=function(b){return b}(1),c=2;d=function(){}()");
         // At the start of a statement or of an arrow's body it would be a declaration or a block.
         assert_eq!(syntax("(function () { f(); })(); (function () { g(); })() || h(); var k = () => (function () {})()"), "(function(){f()})();(function(){g()})()||h();var k=()=>(function(){})()");
     }
