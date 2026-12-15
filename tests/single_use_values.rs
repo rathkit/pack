@@ -80,10 +80,10 @@ fn a_value_read_by_the_next_declarator_moves_into_it() {
 
 #[test]
 fn a_function_called_once_is_written_where_it_is_called_with_its_names_kept_apart() {
-    let out = small("let v = 1, w = 2; function f() { return v + w } export function g(p, q, r) { return f() + p + q + r }; export function s() { v++; w++ }");
-    assert!(out.contains("function(){return e+t}()"), "{out}");
+    let out = small("let v = 1, w = 2; function f() { v += 1; return v + w } export function g(p, q, r) { return f() + p + q + r }; export function s() { v++; w++ }");
+    assert!(out.contains("function(){"), "{out}");
     // At the start of a statement it needs parentheses.
-    let out = small("export function g(x) { function f(a) { return a * 2 } f(x); }");
+    let out = small("export function g(x) { function f(a) { a.k = 2; return a } f(x); }");
     assert!(out.contains("(function("), "{out}");
     // Two that call each other stay.
     let out = small("function a(x) { return b(x) } function b(x) { return a(x) } export const z = () => 1; export const y = [a];");

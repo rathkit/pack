@@ -137,6 +137,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     if let (Some(out), Some(plan)) = (unused_out, plan.as_ref()) {
         *out = plan.unused.clone();
         out.statements.extend(plan.dropped.iter().copied());
+        out.collapsed.extend(plan.collapsed_calls.iter().copied());
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
@@ -652,10 +653,12 @@ impl Facts {
                 }
             };
             let mut extra: Vec<(ScopeId, usize)> = Vec::new();
+            let takes_name: crate::fxhash::FastSet<SymbolId> = collapsed.iter().map(|&(param, _)| param).collect();
             for &(node, sym, _) in &self.occurrences {
                 let at = ast[node].span.start;
-                let home = sem.symbol(sym).decl.map(|d| ast[d].span.start);
                 let c = canon[sym.index()];
+                // A parameter that takes the name of its argument is declared where that is.
+                let home = sem.symbol(if takes_name.contains(&sym) { symbol_ids[c] } else { sym }).decl.map(|d| ast[d].span.start);
                 holding(at, &mut |k| {
                     // Declared inside the function: not what it takes from outside, and not what the function it is written in takes either.
                     if home.is_some_and(|h| h >= spans[k].0 && h < spans[k].1) {
@@ -1789,6 +1792,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             moved.insert(usage, init);
         }
     }
+    let mut relocated: Vec<(NodeId, NodeId, NodeId)> = Vec::new();
     // Classes written where they are created, without their names.
     let mut unnamed: crate::fxhash::FastSet<NodeId> = Default::default();
     if options.unnames_classes() {
@@ -1802,6 +1806,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             if moved.contains_key(&usage) || inlined.contains_key(&decl) {
                 continue;
             }
+            relocated.push((decl, value, usage));
             moved.insert(usage, value);
             if value == decl {
                 inlined.insert(decl, usage);
@@ -1812,7 +1817,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         }
     }
     // Calls written as their value: the call stands for the value, and a parameter for the argument.
-    let collapsible: HashMap<NodeId, crate::compress::Collapse> = if syntax { crate::compress::collapsible_calls(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)).into_iter().map(|c| (c.call, c)).collect() } else { HashMap::default() };
+    let collapsible: HashMap<NodeId, crate::compress::Collapse> = if syntax { crate::compress::collapsible_calls(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &relocated).into_iter().map(|c| (c.call, c)).collect() } else { HashMap::default() };
     let mut arguments: HashMap<NodeId, NodeId> = HashMap::default();
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
@@ -1870,7 +1875,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
                     NodeKind::Ident(_) if arguments.contains_key(&sx.id) => sx = Side::node(arguments[&sx.id]),
-                    NodeKind::Call { .. } if collapsible.contains_key(&sx.id) && !matches!(ny.kind, NodeKind::Call { callee, .. } if matches!(b.ast[callee].kind, NodeKind::Function { .. })) => {
+                    NodeKind::Call { .. } if collapsible.contains_key(&sx.id) && unused.collapsed.contains(&sx.id) => {
                         let c = &collapsible[&sx.id];
                         arguments.extend(c.uses.iter().copied());
                         sx = Side::node(c.value);

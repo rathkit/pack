@@ -67,6 +67,8 @@ pub(crate) struct Plan {
     pub called: Vec<(NodeId, NodeId)>,
     /// The parameters of calls that are written as their value (see `collapsible_calls`), each with the name it takes from the argument.
     pub collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+    /// The calls written as their value.
+    pub collapsed_calls: Vec<NodeId>,
 }
 
 /// A value that one thread makes and another waits for.
@@ -779,36 +781,55 @@ pub(crate) struct Collapse {
     pub symbols: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
 }
 
-pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<Collapse> {
-    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk, relocated: &[(NodeId, NodeId, NodeId)]) -> Vec<Collapse> {
     let mut out = Vec::new();
-    'calls: for &call in &tree.order {
-        let NodeKind::Call { callee, args } = ast[call].kind else { continue };
-        let NodeKind::Function { name: None, params, body } = ast[callee].kind else { continue };
+    for &call in &tree.order {
+        let NodeKind::Call { callee, .. } = ast[call].kind else { continue };
+        if matches!(ast[callee].kind, NodeKind::Function { name: None, .. }) {
+            out.extend(collapse_shape(ast, sem, call, callee));
+        }
+    }
+    // A function that is called once, where it is written (see `single_use_values`).
+    for &(decl, value, usage) in relocated {
+        let Some(call) = tree.parent[usage.index()] else { continue };
+        if decl == value && matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == usage) {
+            out.extend(collapse_shape(ast, sem, call, decl));
+        }
+    }
+    out
+}
+
+/// `call` calls `func`: whether the call is its value, and what stands for what.
+pub(crate) fn collapse_shape(ast: &Ast, sem: &Semantic, call: NodeId, func: NodeId) -> Option<Collapse> {
+    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+    let NodeKind::Call { args, .. } = ast[call].kind else { return None };
+    let NodeKind::Function { params, body, .. } = ast[func].kind else { return None };
+    {
+        let callee = func;
         if ast[call].has(flags::OPTIONAL) || ast[callee].has(flags::ASYNC) || ast[callee].has(flags::GENERATOR) {
-            continue;
+            return None;
         }
         let value = if ast[callee].has(flags::EXPR_BODY) {
             body
         } else {
-            let NodeKind::Block(list) = ast[body].kind else { continue };
-            let [only] = *ast.list(list) else { continue };
-            let NodeKind::Return(Some(value)) = ast[only].kind else { continue };
+            let NodeKind::Block(list) = ast[body].kind else { return None };
+            let [only] = *ast.list(list) else { return None };
+            let NodeKind::Return(Some(value)) = ast[only].kind else { return None };
             value
         };
         let (params, args) = (ast.list(params), ast.list(args));
         if args.len() > params.len() {
-            continue;
+            return None;
         }
         // Nothing in the value may mean something else where the call stands, or hold a name that could be taken.
         let mut stack = vec![value];
         let mut reads: Vec<(NodeId, crate::semantic::SymbolId)> = Vec::new();
         while let Some(n) = stack.pop() {
             match ast[n].kind {
-                NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::This | NodeKind::Super | NodeKind::NewTarget | NodeKind::Yield(_) | NodeKind::Await(_) => continue 'calls,
+                NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::This | NodeKind::Super | NodeKind::NewTarget | NodeKind::Yield(_) | NodeKind::Await(_) => return None,
                 NodeKind::Ident(a) => {
                     if matches!(ast.atom(a), "arguments" | "eval") {
-                        continue 'calls;
+                        return None;
                     }
                     if let Some(sym) = sem.symbol_of(n) {
                         reads.push((n, sym));
@@ -821,11 +842,11 @@ pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<C
         let mut uses = Vec::new();
         let mut symbols = Vec::new();
         for (i, &param) in params.iter().enumerate() {
-            let NodeKind::BindingIdent(_) = ast[param].kind else { continue 'calls };
-            let Some(psym) = sem.symbol_of(param) else { continue 'calls };
+            let NodeKind::BindingIdent(_) = ast[param].kind else { return None };
+            let Some(psym) = sem.symbol_of(param) else { return None };
             let symbol = sem.symbol(psym);
             if symbol.writes != 0 || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 {
-                continue 'calls;
+                return None;
             }
             let read_here: Vec<NodeId> = reads.iter().filter(|&&(_, s)| s == psym).map(|&(n, _)| n).collect();
             match args.get(i) {
@@ -833,33 +854,33 @@ pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<C
                 Some(&arg) if read_here.is_empty() && matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_)) => {}
                 Some(&arg) => {
                     // A name that is not read is still evaluated by the call (a name not yet declared throws).
-                    let NodeKind::Ident(_) = ast[arg].kind else { continue 'calls };
+                    let NodeKind::Ident(_) = ast[arg].kind else { return None };
                     if read_here.is_empty() || ast[arg].has(flags::PARENTHESIZED) {
-                        continue 'calls;
+                        return None;
                     }
-                    let Some(asym) = sem.symbol_of(arg) else { continue 'calls };
+                    let Some(asym) = sem.symbol_of(arg) else { return None };
                     let target = sem.symbol(asym);
                     // A name that nothing assigns, and that no other rewrite takes the value of (a name that is read once is moved or inlined).
                     let steady = match target.kind {
                         SymbolKind::Param => target.writes == 0,
                         SymbolKind::Const => target.writes <= 1 && target.reads >= 2,
-                        SymbolKind::Import => target.writes == 0 && target.reads >= 2,
+                        SymbolKind::Import | SymbolKind::Function | SymbolKind::LexicalFunction => target.writes == 0 && target.reads >= 2,
+                        SymbolKind::Class => target.writes == 0,
                         _ => false,
                     };
                     if !steady || target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
-                        continue 'calls;
+                        return None;
                     }
                     for n in read_here {
                         uses.push((n, arg));
                     }
                     symbols.push((psym, asym));
                 }
-                None => continue 'calls,
+                None => return None,
             }
         }
-        out.push(Collapse { call, value, uses, symbols });
+        Some(Collapse { call, value, uses, symbols })
     }
-    out
 }
 
 /// Whether the function declared at `decl` may be written where `call` calls it: the call is not inside the function, and no `with`, `eval` or
@@ -1185,6 +1206,8 @@ pub(crate) fn local_values(ast: &Ast, sem: &Semantic, tree: &Walk) -> crate::fxh
 pub(crate) struct Unused {
     pub declarators: crate::fxhash::FastSet<NodeId>,
     pub statements: crate::fxhash::FastSet<NodeId>,
+    /// The calls the plan wrote as their value (only filled for the verifier).
+    pub collapsed: crate::fxhash::FastSet<NodeId>,
 }
 
 /// Names declared inside a function that nothing reads (`unused_items`, then `unused_from`): `const t = 'x';` that no code uses, a helper function nobody calls, a class never
@@ -1375,7 +1398,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), renames: shared.renames, anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1402,7 +1425,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
             }
         }
     }
-    let collapsed = ctx.collapse_calls(shared.tree, shared.renames);
+    let collapsed = ctx.collapse_calls(shared.tree);
     if let Some(h) = shared.collapse {
         h.put(collapsed.clone());
     }
@@ -1466,7 +1489,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls }, late)
 }
 
 struct Ctx<'a> {
@@ -1519,6 +1542,11 @@ struct Ctx<'a> {
     anchor_at: crate::fxhash::FastMap<usize, usize>,
     /// The first tokens of the values `move_values` takes to where a name is read.
     moved: crate::fxhash::FastSet<usize>,
+    /// Parameters that take the name of their argument (see `collapsible_calls`).
+    collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+    collapsed_calls: Vec<NodeId>,
+    /// Names are chosen afterward.
+    renames: bool,
     texts: Vec<String>,
     text_index: crate::fxhash::FastMap<String, u32>,
 }
@@ -1591,38 +1619,40 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether the value of a collapsed call can stand where the call stands as it is written: see `collapsible_calls`.
+    fn collapse_fits(&self, call: NodeId, value: NodeId) -> bool {
+        let ast = self.ast;
+        let Some(parent) = self.parent[call.index()] else { return false };
+        // Where the value would be called or deleted, or would be read for something else than its value.
+        let blocked = match ast[parent].kind {
+            NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee == call,
+            NodeKind::TaggedTemplate { tag, .. } => tag == call,
+            NodeKind::Unary { op: crate::ast::UnaryOp::Delete, .. } => true,
+            _ => false,
+        };
+        if blocked || self.in_new_callee(call) || self.in_for_head(call) {
+            return false;
+        }
+        let starts_a_declaration = matches!(self.text(self.first_tok(ast[value].span.start)), "function" | "class" | "{" | "async" | "let");
+        if starts_a_declaration && self.starts_statement(call) {
+            return false;
+        }
+        // The value stands where the call stood: what is written around it was decided for a call.
+        self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
+            NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
+            NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
+            _ => false,
+        }
+    }
+
     /// A call of a function that is only its returned value is written as the value: see `collapsible_calls`. The parameters that stand for
     /// arguments, with those.
-    fn collapse_calls(&mut self, tree: &Walk, renames: bool) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
+    fn collapse_calls(&mut self, tree: &Walk) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
         let ast = self.ast;
-        let mut out = Vec::new();
-        for c in collapsible_calls(ast, self.sem, tree) {
+        let mut out = std::mem::take(&mut self.collapsed);
+        for c in collapsible_calls(ast, self.sem, tree, &[]) {
             let (call, value) = (c.call, c.value);
-            if !renames && !c.symbols.is_empty() {
-                continue;
-            }
-            let Some(parent) = self.parent[call.index()] else { continue };
-            // Where the value would be called or deleted, or would be read for something else than its value.
-            let blocked = match ast[parent].kind {
-                NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee == call,
-                NodeKind::TaggedTemplate { tag, .. } => tag == call,
-                NodeKind::Unary { op: crate::ast::UnaryOp::Delete, .. } => true,
-                _ => false,
-            };
-            if blocked || self.in_new_callee(call) || self.in_for_head(call) {
-                continue;
-            }
-            let starts_a_declaration = matches!(self.text(self.first_tok(ast[value].span.start)), "function" | "class" | "{" | "async" | "let");
-            if starts_a_declaration && self.starts_statement(call) {
-                continue;
-            }
-            // The value stands where the call stood: what is written around it was decided for a call.
-            let plain = self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
-                NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
-                NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
-                _ => false,
-            };
-            if !plain {
+            if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, value) {
                 continue;
             }
             let lead = (self.first_tok(ast[call].span.start), self.first_tok(ast[value].span.start));
@@ -1632,9 +1662,40 @@ impl Ctx<'_> {
             }
             self.dead.push(lead);
             self.dead.push(trail);
+            self.collapsed_calls.push(call);
             out.extend(c.symbols.iter().copied());
         }
         out
+    }
+
+    /// A function that is called once, where it is written (see `single_use_values`), and is only its returned value: the value is written there,
+    /// with the call's arguments for its parameters.
+    fn collapse_relocated(&mut self, decl: NodeId, usage: NodeId, moves: &mut Moves) -> bool {
+        let ast = self.ast;
+        let Some(call) = self.parent[usage.index()] else { return false };
+        if !matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == usage) {
+            return false;
+        }
+        let Some(c) = collapse_shape(ast, self.sem, call, decl) else { return false };
+        if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, c.value) {
+            return false;
+        }
+        let (from, to) = (self.first_tok(ast[c.value].span.start), self.last_tok(ast[c.value].span.end) + 1);
+        let (start, end) = (self.first_tok(ast[decl].span.start), self.last_tok(ast[decl].span.end) + 1);
+        let at = self.first_tok(ast[usage].span.start);
+        let rest = (at + 1, self.last_tok(ast[call].span.end) + 1);
+        if rest.0 >= rest.1 || (rest.0..rest.1).any(|i| self.locked[i]) || moves.from.contains_key(&from) || moves.to.keys().any(|&k| k >= rest.0 && k < rest.1) {
+            return false;
+        }
+        self.dead.push((start, from));
+        self.dead.push((to, end));
+        self.dead.push(rest);
+        self.removed.insert(decl);
+        moves.to.insert(at, (from, to, false));
+        moves.from.insert(from, to);
+        self.collapsed.extend(c.symbols.iter().copied());
+        self.collapsed_calls.push(call);
+        true
     }
 
     /// A function, object or array that is named once is written there: see `single_use_values`.
@@ -1645,6 +1706,9 @@ impl Ctx<'_> {
             let (start, end) = (self.first_tok(self.ast[decl].span.start), self.last_tok(self.ast[decl].span.end) + 1);
             let at = self.first_tok(self.ast[usage].span.start);
             if self.locked[at] || self.removed.contains(&decl) || moves.from.contains_key(&from) || moves.to.contains_key(&at) {
+                continue;
+            }
+            if value == decl && self.collapse_relocated(decl, usage, moves) {
                 continue;
             }
             if value == decl {
