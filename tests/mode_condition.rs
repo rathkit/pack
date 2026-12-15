@@ -32,5 +32,11 @@ fn the_mode_picks_the_export_condition() {
         let out = Command::new("node").current_dir(&dir).arg("out.js").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{arguments:?}");
     }
+    // A config file that names one of them is not given the other.
+    std::fs::write(dir.join("webpack.config.js"), "export default { resolve: { conditionNames: ['development', 'import'] } };\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--outfile", "out.js", "--config", "webpack.config.js"]).output().unwrap();
+    assert!(run.status.success(), "config: {}", String::from_utf8_lossy(&run.stderr));
+    let out = Command::new("node").current_dir(&dir).arg("out.js").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "dev any any\n", "config");
     let _ = std::fs::remove_dir_all(&dir);
 }

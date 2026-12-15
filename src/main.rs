@@ -1133,12 +1133,6 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     if mode.is_empty() {
         mode = if serve { "development" } else { "production" }.to_string();
     }
-    // As webpack and Vite: a package's `production` or `development` export follows the mode (not a --define). Naming either one with
-    // --condition takes the choice over.
-    if !options.resolve.conditions.iter().any(|c| c == "production" || c == "development") {
-        let development = mode == "development" || (serve && mode != "production");
-        options.resolve.conditions.push(if development { "development" } else { "production" }.to_string());
-    }
     {
         // `import.meta.env`: the mode, the base, and the `.env` files' names that start with a prefix; a --define of the same expression wins.
         let prefixes = if env_prefixes.is_empty() { vec!["VITE_".to_string()] } else { env_prefixes.clone() };
@@ -1273,6 +1267,12 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             entries = host.info.input.clone();
         }
         options.plugins = Some(host.clone());
+    }
+    // As webpack and Vite: a package's `production` or `development` export follows the mode (not a --define). Naming either one with
+    // --condition, or in a config file, takes the choice over.
+    if !options.resolve.conditions.iter().any(|c| c == "production" || c == "development") {
+        let development = mode == "development" || (serve && mode != "production");
+        options.resolve.conditions.push(if development { "development" } else { "production" }.to_string());
     }
     // A program for a browser (the dev server, a page, `--platform-browser`) has no `process`: as in Vite, `process.env.NODE_ENV` is a constant
     // there (`NODE_ENV` of the environment if it is set), and a `--define` of it wins.
