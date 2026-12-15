@@ -1189,6 +1189,56 @@ fn drop_silent_else(source: &str, parsed: &mut parser::Parsed) -> Vec<(u32, u32)
     gone
 }
 
+/// Takes the statements that never run out of the lists inside functions and blocks, as the minifier does.
+fn drop_unreachable(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
+    // All are decided on the tree as written: a `var` counts the reads that stand elsewhere, taken out or not.
+    // What is inside an `if` that goes as a whole stays as written, since whether it goes depends on those reads too.
+    let whole: Vec<crate::ast::Span> = (1..=parsed.ast.node_count())
+        .map(|i| parsed.ast.node_id(i))
+        .filter(|&n| matches!(parsed.ast[n].kind, NodeKind::If { .. }) && removable(parsed, defines, n))
+        .map(|n| parsed.ast[n].span)
+        .collect();
+    let shorter: Vec<(NodeId, Vec<NodeId>)> = (1..=parsed.ast.node_count())
+        .map(|i| parsed.ast.node_id(i))
+        .filter(|&n| !whole.iter().any(|w| w.start <= parsed.ast[n].span.start && parsed.ast[n].span.end <= w.end))
+        .filter_map(|n| {
+            let (NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. }) = parsed.ast[n].kind else { return None };
+            let items = parsed.ast.list(list);
+            let gone = crate::compress::unreachable_statements(&parsed.ast, &parsed.semantic, defines, items);
+            (!gone.is_empty()).then(|| (n, items.iter().copied().filter(|item| !gone.contains(item)).collect()))
+        })
+        .collect();
+    for (n, stay) in shorter {
+        let stay = parsed.ast.alloc_list(&stay);
+        match &mut parsed.ast.node_mut(n).kind {
+            NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. } => *list = stay,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Takes the items that do nothing out of the sequences the minifier takes them out of.
+fn drop_idle(parsed: &mut parser::Parsed, defines: &crate::define::Defines) {
+    for i in 1..=parsed.ast.node_count() {
+        let n = parsed.ast.node_id(i);
+        let (Some(value), idle) = crate::compress::idle_items(&parsed.ast, &parsed.semantic, defines, n) else { continue };
+        let NodeKind::Sequence(list) = parsed.ast[value].kind else { continue };
+        if idle.is_empty() {
+            continue;
+        }
+        let stay: Vec<NodeId> = parsed.ast.list(list).iter().copied().filter(|item| !idle.contains(item)).collect();
+        if let [only] = stay[..] {
+            match &mut parsed.ast.node_mut(n).kind {
+                NodeKind::Return(Some(v)) | NodeKind::Throw(v) | NodeKind::ExprStmt(v) => *v = only,
+                _ => unreachable!(),
+            }
+        } else {
+            let stay = parsed.ast.alloc_list(&stay);
+            parsed.ast.node_mut(value).kind = NodeKind::Sequence(stay);
+        }
+    }
+}
+
 /// An `if` with nothing in either branch (`{}`).
 fn empty_if(a: &parser::Parsed, defines: &crate::define::Defines, cons: NodeId, alt: Option<NodeId>) -> bool {
     let empty = |s: NodeId| matches!(a.ast[s].kind, NodeKind::Block(_)) && silent(a, defines, s);
@@ -1603,6 +1653,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let db = crate::define::Defines::default();
     if syntax {
         drop_silent_else(source, &mut a);
+        drop_unreachable(&mut a, &da);
+        drop_idle(&mut a, &da);
     }
     let no_unused = crate::compress::Unused::default();
     let mut forward: HashMap<SymbolId, SymbolId> = HashMap::default();
@@ -2123,7 +2175,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 // `if (a) return b; else c();` as `if (a) return b; c();`: the `else` goes when the first branch leaves, and what was in it follows.
                 if in_list && item.declarators.is_none() {
                     if let (NodeKind::If { test, cons, alt: Some(alt) }, NodeKind::If { test: t2, cons: c2, alt: None }) = (a.ast[item.id].kind, b.ast[other.id].kind) {
-                        if crate::compress::statement_leaves(&a.ast, cons) {
+                        // (A constant condition is for the rule that drops branches: only one of the two is written.)
+                        if crate::compress::statement_leaves(&a.ast, cons) && constant_test(&a, &da, test).is_none() {
                             aligned.push((Side::node(test), Side::node(t2)));
                             aligned.push((Side::node(cons), Side::node(c2)));
                             ca.insert(i, Side::node(alt));
@@ -2203,6 +2256,50 @@ mod tests {
         let options = Options { whitespace: true, syntax: true, ..Options::default() };
         verify(source, &options).unwrap_or_else(|e| panic!("{e}\n{source}"));
         minify(source, &options).unwrap()
+    }
+
+    #[test]
+    fn a_value_a_sequence_throws_away_is_left_out() {
+        assert_eq!(syntax("function f(c) { return (void 0 || void 0) && (c.x = 1), g(c), c; }"), "function f(c){return g(c),c}");
+        assert_eq!(syntax("function f(c) { return !1, c; }"), "function f(c){return c}");
+        assert_eq!(syntax("function f(c) { throw void 0, 1, c; }"), "function f(c){throw c}");
+        assert_eq!(syntax("function f(c) { g(), false && c(), c(); }"), "function f(c){g(),c()}");
+        // The first item of a statement stays, and so does a sequence that is not all of its statement.
+        assert_eq!(syntax("function f(c) { void 0, { a: c }.a; }"), "function f(c){void 0,{a:c}.a}");
+        assert_eq!(syntax("function f(c) { return (0, c.f)() + g((0, c)); }"), "function f(c){return(0,c.f)()+g((0,c))}");
+        assert_eq!(syntax("function f(c) { return (0, eval)(c); }"), "function f(c){return(0,eval)(c)}");
+        // A value is only known when working it out runs nothing: whatever calls something stays.
+        assert_eq!(syntax("function f(c) { return void g(), c; }"), "function f(c){return void g(),c}");
+        assert_eq!(syntax("function f(c) { return !g(), typeof g(), c; }"), "function f(c){return!g(),typeof g(),c}");
+        assert_eq!(syntax("function f(c) { return g() && false, g() == 1, c; }"), "function f(c){return g()&&!1,g()==1,c}");
+    }
+
+    #[test]
+    fn what_comes_after_a_statement_that_leaves_is_left_out() {
+        assert_eq!(syntax("function f(a) { return a; g(); h(a); }"), "function f(a){return a}");
+        assert_eq!(syntax("function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "function f(a){throw a}");
+        assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){{a();return}}");
+        assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
+        assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
+        // A switch keeps its other cases, and a label what is inside it.
+        assert_eq!(syntax("function f(a) { switch (a) { case 1: return 2; g(); case 3: h(); break; g(); } }"), "function f(a){switch(a){case 1:return 2;case 3:h();break}}");
+        // What declares a name is found by the rest of the function, run or not.
+        assert_eq!(syntax("function f() { return g(); function g() { return 1; } }"), "function f(){return g();function g(){return 1}}");
+        assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
+        assert_eq!(syntax("function f() { return x; var x; }"), "function f(){return x;var x}");
+        assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){return}");
+        assert_eq!(syntax("function f() { if (0) { return; (v); var v } }"), "function f(){}");
+        // A branch that never runs, before an `else if`: what is written is the other `if` alone.
+        assert_eq!(syntax("function f(b) { if (!1) return; else if (b) { l: ; } else {} }"), "function f(b){if(b){l:;}}");
+        assert_eq!(syntax("function f(a) { if (false) return; else if (a) throw 1; }"), "function f(a){if(a)throw 1}");
+        // A block with one statement left loses its braces, and the statement keeps a `;` before what follows.
+        assert_eq!(syntax("function f(a) { while (a) { continue; g(); } k(); }"), "function f(a){while(a)continue;k()}");
+        assert_eq!(syntax("function f(a) { for (;a;) { break; g(); } k(); }"), "function f(a){for(;a;)break;k()}");
+        assert_eq!(syntax("function f(a) { for (;a;) { break\n g() } k(); }"), "function f(a){for(;a;)break;k()}");
+        // A `var` whose only reads are never run goes with them.
+        assert_eq!(syntax("function f() { return; { { var v; return } g(v) } }"), "function f(){}");
+        // The top level is left alone.
+        assert_eq!(syntax("throw 1; g();"), "throw 1;g()");
     }
 
     #[test]
@@ -2697,7 +2794,7 @@ mod tests {
         assert_eq!(syntax("function f(a) { if (a) { false && g(); } else { h(); } }"), "function f(a){if(a){}else h()}");
         assert_eq!(syntax("function f(a) { while (a()) { null; } for (;;) { void 0 || 1; break } }"), "function f(a){while(a()){}for(;;){break}}");
         assert_eq!(syntax("function f() { if (a) if (true) return 1; else return 2; else return 3 }"), "function f(){if(a)return 1;else return 3}");
-        assert_eq!(syntax("function f() { return undefined; return void 0 }"), "function f(){return}");
+        assert_eq!(syntax("function f() { return undefined; return void 0 }"), "function f(){}");
     }
 
     #[test]

@@ -3,8 +3,6 @@
 .pnpm/@npmcli+fs@6.0.0/node_modules/@npmcli/fs/lib/cp/polyfill.js
 .pnpm/@originjs+vite-plugin-federation@1.4.1/node_modules/@originjs/vite-plugin-federation/dist/index.js
 .pnpm/@originjs+vite-plugin-federation@1.4.1/node_modules/@originjs/vite-plugin-federation/dist/index.mjs
-.pnpm/@vue+reactivity@3.5.43/node_modules/@vue/reactivity/dist/reactivity.cjs.prod.js
-.pnpm/@vue+runtime-core@3.5.43/node_modules/@vue/runtime-core/dist/runtime-core.cjs.prod.js
 .pnpm/@webassemblyjs+wasm-parser@1.14.1/node_modules/@webassemblyjs/wasm-parser/esm/decoder.js
 .pnpm/@webassemblyjs+wasm-parser@1.14.1/node_modules/@webassemblyjs/wasm-parser/lib/decoder.js
 .pnpm/argparse@2.0.1/node_modules/argparse/argparse.js
