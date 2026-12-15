@@ -4366,7 +4366,7 @@ impl Bundler<'_> {
             let opened = self.open_replacement(&mut out, id, edit.start, edit.end);
             match &edit.shorthand {
                 Some(written) if *written != strip_tags(&text) => {
-                    out.push_str(written);
+                    out.push_str(crate::minify::shorthand_key(written));
                     out.push_str(": ");
                     out.push_str(&text);
                 }
