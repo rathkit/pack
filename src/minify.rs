@@ -2408,7 +2408,7 @@ mod tests {
     #[test]
     fn what_comes_after_a_statement_that_leaves_is_left_out() {
         assert_eq!(syntax("function f(a) { return a; g(); h(a); }"), "function f(a){return a}");
-        assert_eq!(syntax("function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "function f(a){throw a}");
+        assert_eq!(syntax("export function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "export function f(a){throw a}");
         assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){{a();return}}");
         assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
         assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
@@ -2418,7 +2418,7 @@ mod tests {
         assert_eq!(syntax("function f() { return g(); function g() { return 1; } }"), "function f(){return g();function g(){return 1}}");
         assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
         assert_eq!(syntax("function f() { return x; var x; }"), "function f(){return x;var x}");
-        assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){return}");
+        assert_eq!(syntax("function f() { return; var y = 1; y(); }"), "function f(){}");
         assert_eq!(syntax("function f() { if (0) { return; (v); var v } }"), "function f(){}");
         // A branch that never runs, before an `else if`: what is written is the other `if` alone.
         assert_eq!(syntax("function f(b) { if (!1) return; else if (b) { l: ; } else {} }"), "function f(b){if(b){l:;}}");

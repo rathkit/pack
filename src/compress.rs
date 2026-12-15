@@ -1178,7 +1178,9 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
             // A top-level name that another piece reads is not this text's to remove.
             let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
             // At the top level only what was read and no longer is: what nothing ever read is tree shaking's to judge.
-            if elsewhere || (symbol.scope == root && symbol.reads == 0) || left != 0 || symbol.writes != items[k].writes || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            // A script's top level is the global object: what it declares can be read by anything that runs after it.
+            let global = symbol.scope == root && sem.scope(root).kind != crate::semantic::ScopeKind::Module;
+            if elsewhere || global || (symbol.scope == root && symbol.reads == 0) || left != 0 || symbol.writes != items[k].writes || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
                 continue;
             }
             items[k].gone = true;
