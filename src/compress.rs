@@ -1327,7 +1327,9 @@ impl Ctx<'_> {
                 let first = self.first_tok(ast[init].span.start);
                 matches!(self.text(first), "function" | "class" | "{" | "async")
             };
-            let plain = match ast[init].kind {
+            // Where the read stands, what the parent allows decides whether the value needs them.
+            let fits = !in_new_callee && !(starts_a_declaration && self.starts_statement(usage)) && !ast[usage].has(flags::PARENTHESIZED) && !self.in_for_head(usage) && self.parent[usage.index()].is_some_and(|p| self.fits(init, usage, p) && !matches!(ast[init].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }));
+            let plain = fits || match ast[init].kind {
                 NodeKind::Ident(_) => true,
                 _ if in_new_callee || starts_a_declaration => false,
                 NodeKind::Str(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
@@ -2146,6 +2148,12 @@ impl Ctx<'_> {
                         self.force(if_tok, Action::Skip);
                         self.force(open, Action::Skip);
                         self.force(bang, Action::Skip);
+                        // What `!` needed parentheses for stands beside `||` without them.
+                        let (inner_open, inner_close) = (self.first_tok(ast[arg].span.start).wrapping_sub(1), self.last_tok(ast[arg].span.end) + 1);
+                        if ast[arg].has(flags::PARENTHESIZED) && self.is(inner_open, Punct::LParen) && self.is(inner_close, Punct::RParen) && inner_open > bang {
+                            self.force(inner_open, Action::Skip);
+                            self.force(inner_close, Action::Skip);
+                        }
                         self.force_text(close, if closer.is_some() { "||(" } else { "||" });
                         if let Some(semi) = closer {
                             self.set_closer(semi);
@@ -2792,6 +2800,11 @@ impl Ctx<'_> {
 
     /// Whether `n`, written without its parentheses, still parses as `n` in the place its parent puts it.
     fn parens_unneeded(&self, n: NodeId, parent: NodeId) -> bool {
+        self.fits(n, n, parent)
+    }
+
+    /// Whether `n` fits without parentheses in the place `slot` has under `parent`: `slot` is `n` itself, or a name that a value moves to.
+    fn fits(&self, n: NodeId, slot: NodeId, parent: NodeId) -> bool {
         let ast = self.ast;
         let p = self.precedence(n);
         // A logical operator mixed with `??` needs them either way.
@@ -2809,13 +2822,13 @@ impl Ctx<'_> {
                 let own = self.precedence(parent);
                 if op == crate::ast::BinOp::Exp {
                     // `(-1) ** 2` and `(await x) ** 2` are errors without them; the operator groups to the right.
-                    if n == left {
+                    if slot == left {
                         return p > own && !matches!(ast[n].kind, NodeKind::Unary { .. } | NodeKind::Await(_));
                     }
                     return p >= own;
                 }
                 // `a + (b + c)` is not `a + b + c` for strings and floats: the right side needs strictly tighter.
-                if n == left { p >= own } else { p > own }
+                if slot == left { p >= own } else { p > own }
             }
             NodeKind::Unary { op, .. } => {
                 if p < 16 {
@@ -2829,16 +2842,16 @@ impl Ctx<'_> {
             NodeKind::Await(_) => p >= 16,
             NodeKind::Update { .. } => false,
             NodeKind::Conditional { test, .. } => {
-                if n == test {
+                if slot == test {
                     p > 3
                 } else {
                     p >= 2 && !matches!(ast[n].kind, NodeKind::Sequence(_))
                 }
             }
-            NodeKind::Assign { target, .. } => n != target && p >= 2,
+            NodeKind::Assign { target, .. } => slot != target && p >= 2,
             // An argument, element or value is an assignment expression: a comma would split it.
             NodeKind::Call { callee, .. } => {
-                if n == callee {
+                if slot == callee {
                     // `(a?.b)()` and `(a.b)()` differ from `a?.b()` only for chains; a call or member is fine.
                     matches!(ast[n].kind, NodeKind::Ident(_)) || (matches!(ast[n].kind, NodeKind::Function { .. }) && !ast[n].has(flags::ARROW)) || (matches!(ast[n].kind, NodeKind::Member { .. } | NodeKind::Call { .. }) && !self.has_chain_or_new(n))
                 } else {
@@ -2846,7 +2859,7 @@ impl Ctx<'_> {
                 }
             }
             NodeKind::New { callee, .. } => {
-                if n == callee {
+                if slot == callee {
                     // `new (a.b)()` is `new a.b()`, but a call or an optional link inside would change what is built.
                     matches!(ast[n].kind, NodeKind::Ident(_)) || (matches!(ast[n].kind, NodeKind::Member { .. }) && !self.has_call_or_chain(n))
                 } else {
@@ -2854,9 +2867,9 @@ impl Ctx<'_> {
                 }
             }
             NodeKind::Member { object, prop } => {
-                if n == prop {
+                if slot == prop {
                     false
-                } else if n == object {
+                } else if slot == object {
                     // `(1).x` would read `1.x`; `(new A).x` is `new A.x`; chains end where the parentheses end;
                     // and under `new`, `new (f()).x()` is not `new f().x()`.
                     matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::This | NodeKind::Str(_) | NodeKind::Array(_) | NodeKind::Template { .. }) || (matches!(ast[n].kind, NodeKind::Member { .. } | NodeKind::Call { .. }) && !self.has_chain_or_new(n) && !self.under_new(parent))
@@ -2865,11 +2878,12 @@ impl Ctx<'_> {
                 }
             }
             NodeKind::Array(_) | NodeKind::ObjectPattern(_) | NodeKind::ArrayPattern(_) => p >= 2,
-            NodeKind::Property { value, .. } => n == value && p >= 2 && !ast[parent].has(flags::COMPUTED),
+            NodeKind::Property { value, .. } => slot == value && p >= 2 && !ast[parent].has(flags::COMPUTED),
             NodeKind::ExprStmt(_) => !ast[parent].has(flags::DIRECTIVE),
-            NodeKind::VarDeclarator { init, .. } => init == Some(n) && p >= 2,
-            NodeKind::Function { body, .. } if ast[parent].has(flags::ARROW) && ast[parent].has(flags::EXPR_BODY) => body == n && p >= 2,
+            NodeKind::VarDeclarator { init, .. } => init == Some(slot) && p >= 2,
+            NodeKind::Function { body, .. } if ast[parent].has(flags::ARROW) && ast[parent].has(flags::EXPR_BODY) => body == slot && p >= 2,
             NodeKind::Spread(_) => p >= 2,
+            NodeKind::Template { .. } => true,
             NodeKind::Sequence(_) => p >= 1,
             _ => false,
         }
