@@ -132,33 +132,58 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
 /// read there are only literals, function expressions and reads of locals that already have their value and keep it. The read is evaluated
 /// exactly once. A function or class is left alone (it would lose its name), and a method value is not called (it would get another `this`).
 ///
-/// `gone`: declarators and statements that are not written for other reasons.
-pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>) -> crate::fxhash::FastMap<NodeId, NodeId> {
-    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+/// The same within one declaration: `var p = Object.prototype, has = p.hasOwnProperty;` is `var has = Object.prototype.hasOwnProperty;`.
+///
+/// `gone`: declarators and statements that are not written for other reasons. `shared_top`: as for `single_use_values`, the top-level
+/// names that only this text reads.
+pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+    use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let root = sem.root_scope();
+    let module = sem.scope(root).kind == ScopeKind::Module;
     let mut out = crate::fxhash::FastMap::default();
     // The functions whose parameters can change through `arguments`.
     let with_arguments: crate::fxhash::FastSet<crate::semantic::ScopeId> = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect();
+    // Whether the declarator `d` of the declaration `declaration` can move into `first`, the expression that runs next.
+    let consider = |out: &mut crate::fxhash::FastMap<NodeId, NodeId>, declaration: NodeId, d: NodeId, first: NodeId| {
+        let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { return };
+        if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || matches!(ast[init].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) || defines.fold(ast, sem, init).is_some() {
+            return;
+        }
+        let Some(sym) = sem.symbol_of(target) else { return };
+        let symbol = sem.symbol(sym);
+        // A top-level name of a script is a property of the global object; one that another piece reads is not this text's to remove.
+        let kept = symbol.scope == root && (!module || shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))));
+        if kept || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            return;
+        }
+        let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init };
+        if let Reached::Use(usage) = search.visit(first, 0) {
+            out.insert(d, usage);
+        }
+    };
     for &n in &tree.order {
         let list = match ast[n].kind {
-            NodeKind::Block(list) => list,
+            NodeKind::Program(list) | NodeKind::Block(list) => list,
             NodeKind::Case { body, .. } => body,
             _ => continue,
         };
+        for &statement in ast.list(list) {
+            let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[statement].kind else { continue };
+            let decls = ast.list(decls);
+            if gone.contains(&statement) || decls.iter().any(|d| gone.contains(d)) {
+                continue;
+            }
+            for pair in decls.windows(2) {
+                if let NodeKind::VarDeclarator { init: Some(next), .. } = ast[pair[1]].kind {
+                    consider(&mut out, statement, pair[0], next);
+                }
+            }
+        }
         for pair in ast.list(list).windows(2) {
             let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { continue };
             let decls = ast.list(decls);
             let Some(&declarator) = decls.last() else { continue };
             if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
-                continue;
-            }
-            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[declarator].kind else { continue };
-            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || matches!(ast[init].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) || defines.eval(ast, sem, init).is_some() {
-                continue;
-            }
-            let Some(sym) = sem.symbol_of(target) else { continue };
-            let symbol = sem.symbol(sym);
-            if symbol.scope == root || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
                 continue;
             }
             // `let n = x; return n;` has its own rule (`inline_returned`).
@@ -179,10 +204,11 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
                 }
                 _ => continue,
             };
-            let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[pair[0]].span.start, init };
-            if let Reached::Use(usage) = search.visit(first, 0) {
-                out.insert(declarator, usage);
+            // Not when the others have moved into it: the declaration would be left with nothing.
+            if decls.len() > 1 && decls[..decls.len() - 1].iter().all(|d| out.contains_key(d)) {
+                continue;
             }
+            consider(&mut out, pair[0], declarator, first);
         }
     }
     out
@@ -1208,8 +1234,9 @@ impl Ctx<'_> {
         let ast = self.ast;
         gone.extend(unused.declarators.iter().copied());
         gone.extend(unused.statements.iter().copied());
-        let mut found: Vec<(NodeId, NodeId)> = movable_values(ast, self.sem, tree, &crate::define::Defines::default(), &gone).into_iter().collect();
+        let mut found: Vec<(NodeId, NodeId)> = movable_values(ast, self.sem, tree, &crate::define::Defines::default(), &gone, self.shared_top).into_iter().collect();
         found.sort_unstable_by_key(|&(d, _)| d.index());
+        let moved: crate::fxhash::FastSet<NodeId> = found.iter().map(|&(d, _)| d).collect();
         let mut moves = Moves::default();
         for (declarator, usage) in found {
             let (Some(statement), NodeKind::VarDeclarator { init: Some(init), .. }) = (self.parent[declarator.index()], ast[declarator].kind) else { continue };
@@ -1222,8 +1249,14 @@ impl Ctx<'_> {
                 self.removed.insert(statement);
             } else {
                 let (start, end) = (self.first_tok(ast[declarator].span.start), self.last_tok(ast[declarator].span.end) + 1);
-                self.dead.push((start - 1, from));
-                self.dead.push((to, end));
+                // The comma that goes is the one toward a declarator that stays: after this one if any does there, else before it.
+                if ast.list(decls).iter().skip_while(|&&d| d != declarator).skip(1).any(|d| !moved.contains(d)) {
+                    self.dead.push((start, from));
+                    self.dead.push((to, end + 1));
+                } else {
+                    self.dead.push((start - 1, from));
+                    self.dead.push((to, end));
+                }
             }
             // Anything but a name, a plain member or call, a string or an array is put in parentheses: what is written around the read
             // was decided for a name.

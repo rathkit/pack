@@ -61,3 +61,19 @@ fn the_self_check_follows_an_operator_with_a_constant_left_side() {
     let out = small("export {}; const a = [1]; function main() { var none = null; console.log([null ?? none], 0 || a, null ?? 2); } main();");
     assert!(out.contains("[null]"), "{out}");
 }
+
+#[test]
+fn a_value_read_by_the_next_declarator_moves_into_it() {
+    let out = small("export {}; var p = Object.prototype, has = p.hasOwnProperty; console.log(has, has);");
+    assert_eq!(out, "export{};var t=Object.prototype.hasOwnProperty;console.log(t,t)");
+    // Neighbors that move leave one comma between those that stay, wherever they are in the list.
+    for source in [
+        "export function f(x) { let k = x.k, a = x.a, b = a.text, i = b.index, s = i.size; return [k, k, s, s]; }",
+        "export function f(x) { let k = x.k, a = x.a, b = a.text; return b.index + k + k; }",
+        "export function f(x) { let a = x.a, b = a.text, k = x.k, c = x.c; return c.d + k + k + b + b; }",
+        "export {}; const k = Math, a = k.max, b = a.call(k, 1, 2); console.log(b, b);",
+        "export {}; let a = Math, b = a.max, c = b.length; console.log(c);",
+    ] {
+        small(source);
+    }
+}

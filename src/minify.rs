@@ -1563,7 +1563,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     if syntax {
         let mut gone: crate::fxhash::FastSet<NodeId> = inlined.keys().copied().collect();
         gone.extend(unused.declarators.iter().chain(unused.statements.iter()).copied());
-        for (declarator, usage) in crate::compress::movable_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &crate::define::Defines::default(), &gone) {
+        for (declarator, usage) in crate::compress::movable_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &crate::define::Defines::default(), &gone, None) {
             let NodeKind::VarDeclarator { init: Some(init), .. } = a.ast[declarator].kind else { continue };
             inlined.insert(declarator, usage);
             moved.insert(usage, init);
