@@ -897,7 +897,11 @@ impl<'a> Parser<'a> {
         }
         let ids = self.ast.list(items.list);
         let inner = if ids.len() == 1 {
-            ids[0]
+            let only = ids[0];
+            if self.ts {
+                self.ts_unwrap_cast_array(start, only, items.last_end);
+            }
+            only
         } else {
             let span = Span { start: items.first_start, end: items.last_end };
             self.ast.alloc(NodeKind::Sequence(items.list), span, 0)

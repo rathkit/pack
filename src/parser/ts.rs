@@ -664,13 +664,36 @@ impl<'a> Parser<'a> {
 
     /// `x as T` and `x satisfies T` after an operand. The cursor is on `as` or `satisfies`.
     pub(super) fn ts_cast(&mut self) -> PResult<()> {
-        let start = self.tok.start;
+        let mut start = self.tok.start;
+        let operand_end = self.prev_end;
         self.ts_in_type(|p| {
             p.next()?;
             p.ts_type()
         })?;
+        // The space before `as` goes with it, unless what follows the type would then run into the operand.
+        let word_follows = self.src[self.prev_end as usize..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+        if !word_follows && self.src[operand_end as usize..start as usize].bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            start = operand_end;
+        }
         self.ts_erase_from(start);
         Ok(())
+    }
+
+    /// `([a, b] as T)` is `[a, b]` without the types: the parentheses held the cast. Only an array literal, which nothing rewrites, and
+    /// only after punctuation that neither ends an operand (the `[` would read its member) nor a statement.
+    pub(super) fn ts_unwrap_cast_array(&mut self, open: u32, inner: NodeId, last_end: u32) {
+        let node = &self.ast[inner];
+        let end = node.span.end;
+        if !matches!(node.kind, NodeKind::Array(_)) || last_end <= end {
+            return;
+        }
+        let cast = self.src[end as usize..last_end as usize].trim_start();
+        let cast_word = cast.starts_with("as ") || cast.starts_with("satisfies ");
+        let before = self.src[..open as usize].trim_end().bytes().next_back();
+        if cast_word && before.is_some_and(|b| b"=([,:?&|!+-*%<>^~.".contains(&b)) && self.src[last_end as usize..].starts_with(')') {
+            self.ast.erase(open, open + 1);
+            self.ast.erase(last_end, last_end + 1);
+        }
     }
 
     /// Cursor on `<` at the start of an operand in a `.ts` file: `<T>(x) => x` or `<T>expr`.
@@ -996,7 +1019,10 @@ impl<'a> Parser<'a> {
         }
         let start = self.tok.start;
         self.next()?;
-        self.ts_erase_from(start);
+        // With the space after it, so that none is left in front of the name.
+        let gap = &self.src[self.prev_end as usize..self.tok.start as usize];
+        let end = if gap.bytes().all(|b| matches!(b, b' ' | b'\t')) { self.tok.start } else { self.prev_end };
+        self.ast.erase(start, end);
         Ok(Some(word))
     }
 
