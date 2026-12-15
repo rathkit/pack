@@ -910,13 +910,16 @@ pub(crate) struct Item {
 
 /// The names inside functions that could go when nothing reads them: found once, then asked about with `unused_from`.
 pub(crate) fn unused_items(source: &str, ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<Item> {
-    use crate::semantic::SymbolKind;
+    use crate::semantic::{ScopeKind, SymbolKind};
+    // The top level of a module is private to it, but for what it exports.
+    let module = sem.scope(sem.root_scope()).kind == ScopeKind::Module;
     let purity = crate::purity::Purity { source, ast, semantic: sem, defines: None, pure_calls: &[], functions: None, consts: None, world: None, depth: std::cell::Cell::new(0), primitives: Vec::new() };
     let mut items: Vec<Item> = Vec::new();
     for &n in &tree.order {
         let list = match ast[n].kind {
             NodeKind::Block(list) => list,
             NodeKind::Case { body, .. } => body,
+            NodeKind::Program(list) if module => list,
             _ => continue,
         };
         for &stmt in ast.list(list) {
@@ -954,7 +957,7 @@ pub(crate) fn unused_items(source: &str, ast: &Ast, sem: &Semantic, tree: &Walk)
 }
 
 /// Which of `items` go, when the reads in `gone` (a name read by code the minifier leaves out) are not counted.
-pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crate::fxhash::FastSet<NodeId>) -> Unused {
+pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Unused {
     use crate::semantic::{SymbolId, scope_flags, symbol_flags};
     let root = sem.root_scope();
     let mut items: Vec<Item> = items.to_vec();
@@ -978,7 +981,10 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
             }
             let symbol = sem.symbol(items[k].sym);
             let left = reads.get(&items[k].sym).copied().unwrap_or_else(|| symbol.reads.saturating_sub(gone_reads.get(&items[k].sym).copied().unwrap_or(0)));
-            if symbol.scope == root || left != 0 || symbol.writes != items[k].writes || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            // A top-level name that another piece reads is not this text's to remove.
+            let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+            // At the top level only what was read and no longer is: what nothing ever read is tree shaking's to judge.
+            if elsewhere || (symbol.scope == root && symbol.reads == 0) || left != 0 || symbol.writes != items[k].writes || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
                 continue;
             }
             items[k].gone = true;
@@ -1054,7 +1060,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
-    let mut unused = unused_from(shared.items, ast, sem, &Default::default());
+    let mut unused = unused_from(shared.items, ast, sem, &Default::default(), shared_top);
     unused.declarators.extend(extra.declarators.iter().copied());
     unused.statements.extend(extra.statements.iter().copied());
     wanted.extend(ctx.remove_unused_locals(&unused));
@@ -1132,7 +1138,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
                 }
             }
         }
-        unused_from(shared.items, ast, sem, &gone)
+        unused_from(shared.items, ast, sem, &gone, shared_top)
     });
     (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at }, late)
 }
