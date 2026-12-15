@@ -1878,7 +1878,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         }
         // A shorthand `{__proto__}` that was renamed is written with a computed key, which is a string there.
         if let (NodeKind::PropName(na), NodeKind::Str(nb)) = (nx.kind, ny.kind) {
-            if a.ast.atom(na) == "__proto__" && b.ast.atom(nb) == "__proto__" && !source[nx.span.end as usize..].trim_start().starts_with(':') {
+            if a.ast.atom(na) == "__proto__" && b.ast.atom(nb) == "__proto__" && !source[nx.span.end as usize..].trim_start().starts_with(':') && minified[..ny.span.start as usize].ends_with('[') {
                 continue;
             }
         }
