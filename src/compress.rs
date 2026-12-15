@@ -421,6 +421,15 @@ impl Search<'_> {
 }
 
 /// Whether control never goes on past the statement `s`: it is a `return`, `throw`, `break` or `continue`, or a block that ends in one.
+/// `return;` and `continue;`, alone or alone in a block.
+fn bare_jump(ast: &Ast, s: NodeId) -> bool {
+    match ast[s].kind {
+        NodeKind::Return(None) | NodeKind::Continue(None) => true,
+        NodeKind::Block(list) => matches!(ast.list(list), [only] if bare_jump(ast, *only)),
+        _ => false,
+    }
+}
+
 pub(crate) fn statement_leaves(ast: &Ast, s: NodeId) -> bool {
     match ast[s].kind {
         NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Break(_) | NodeKind::Continue(_) => true,
@@ -2005,6 +2014,7 @@ impl Ctx<'_> {
         self.inline_returned_values(items);
         self.merge_declarations(items);
         self.declarations_into_loops(items);
+        self.merge_guards(items);
         self.merge_returns(items);
         if let Some(&last) = items.last() {
             self.drop_trailing_return(owner, last);
@@ -2015,6 +2025,57 @@ impl Ctx<'_> {
             if braces_stay && matches!(self.ast[s].kind, NodeKind::If { alt: Some(_), .. }) {
                 self.drop_else(s);
             }
+        }
+    }
+
+    /// `if (a) { f(); continue } if (b) { f(); continue }` is `if (a || b) { f(); continue }`: when the first body always leaves, the second
+    /// condition is only looked at where the first one was false, so two guards that do the same are one. The bodies are the same text.
+    fn merge_guards(&mut self, items: &[NodeId]) {
+        use crate::ast::BinOp;
+        let ast = self.ast;
+        let tight = |s: &Self, t: NodeId| -> bool {
+            // Written beside `||` without parentheses: `a || b` and what binds tighter, no `??`, and no parentheses of its own that a rewrite may drop.
+            !ast[t].has(flags::PARENTHESIZED) && s.precedence(t) >= 5 && !matches!(ast[t].kind, NodeKind::Binary { op: BinOp::Nullish, .. })
+        };
+        for (i, pair) in items.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            let (NodeKind::If { test: ta, cons: ca, alt: None }, NodeKind::If { test: tb, cons: cb, alt: None }) = (ast[a].kind, ast[b].kind) else { continue };
+            if !statement_leaves(ast, ca) || !tight(self, ta) || !tight(self, tb) || self.constant(ta).is_some() || self.constant(tb).is_some() {
+                continue;
+            }
+            // The last guard of a body that goes on with expressions is made the start of them (`a||b()`): the same length.
+            if !items[i + 2..].is_empty() && items[i + 2..].iter().all(|&x| matches!(ast[x].kind, NodeKind::ExprStmt(_))) && bare_jump(ast, cb) {
+                continue;
+            }
+            // A `return` is joined with the `return` after it by another rewrite, which must find the `if` as it stands.
+            if matches!(ast[cb].kind, NodeKind::Return(_)) || matches!(ast[cb].kind, NodeKind::Block(l) if ast.list(l).iter().any(|&x| matches!(ast[x].kind, NodeKind::Return(_)))) {
+                if items[i + 2..].iter().any(|&x| matches!(ast[x].kind, NodeKind::Return(Some(_)))) {
+                    continue;
+                }
+            }
+            let text = |n: NodeId| &self.source[ast[n].span.start as usize..ast[n].span.end as usize];
+            // Next to each other in the source too: what stood between them, and went elsewhere, may have been read by the second condition.
+            if text(ca) != text(cb) || !self.source[ast[a].span.end as usize..ast[b].span.start as usize].trim().is_empty() {
+                continue;
+            }
+            if [a, b].iter().any(|s| self.done.contains(s) || self.consumed.contains(s) || self.joined_ifs.contains(s) || self.as_expr.contains(s) || self.removed.contains(s)) {
+                continue;
+            }
+            let (if_a, if_b) = (self.first_tok(ast[a].span.start), self.first_tok(ast[b].span.start));
+            let (close_a, close_b) = (self.first_tok(ast[ca].span.start).wrapping_sub(1), self.first_tok(ast[cb].span.start).wrapping_sub(1));
+            let body = self.first_tok(ast[ca].span.start)..self.last_tok(ast[ca].span.end) + 1;
+            let ok = self.kw(if_a, Kw::If) && self.kw(if_b, Kw::If) && self.is(if_a + 1, Punct::LParen) && self.is(if_b + 1, Punct::LParen) && self.is(close_a, Punct::RParen) && self.is(close_b, Punct::RParen);
+            let free = [if_b, if_b + 1, close_a].iter().chain(body.clone().collect::<Vec<_>>().iter()).all(|&k| self.actions[k] == Action::Keep && !self.locked[k]);
+            if !ok || !free {
+                continue;
+            }
+            self.force_text(close_a, "||");
+            self.force(if_b, Action::Skip);
+            self.force(if_b + 1, Action::Skip);
+            for k in body {
+                self.force(k, Action::Skip);
+            }
+            self.done.insert(a);
         }
     }
 
@@ -2881,6 +2942,10 @@ impl Ctx<'_> {
         let jump_tok = self.first_tok(ast[jump].span.start);
         let Some(jump_semi) = self.semi_of(jump) else { return };
         if !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || self.starts_statement_badly(test) || self.actions[jump_semi] != Action::Keep {
+            return;
+        }
+        // A guard that another rewrite took as the second of two (`merge_guards`) is not this one's to write again.
+        if self.locked[if_tok] || self.actions[if_tok] != Action::Keep {
             return;
         }
         // Every statement after it ends with a `;` that is written.

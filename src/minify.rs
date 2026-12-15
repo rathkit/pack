@@ -1160,6 +1160,36 @@ fn separator_needed(last: u8, first: u8, out: &str, whole_number: bool) -> bool 
 
 /// An `if` whose branches return, written as the conditional `e`: what pairs of nodes to compare, and `Some(None)` when the chain ends in an `else`, or
 /// `Some(Some(last))` when it goes on in the branch `last` (the statement after the `if` is what that branch returns). `None` when the shapes differ.
+/// What a tree is, apart from where its nodes are: the kind of each, in order, with the numbers that name other nodes and places left out.
+fn tree_signature(ast: &Ast, n: NodeId) -> String {
+    // `NodeId(12)` and `List { start: 3, len: 4 }` name other nodes (the children are visited on their own); a number is a value.
+    fn mask(text: &str, open: &str, close: char, out: &mut String) {
+        let mut rest = text;
+        while let Some(at) = rest.find(open) {
+            out.push_str(&rest[..at]);
+            out.push('#');
+            let after = &rest[at + open.len()..];
+            rest = after.find(close).map_or("", |c| &after[c + 1..]);
+        }
+        out.push_str(rest);
+    }
+    let mut out = String::new();
+    let mut todo = vec![n];
+    while let Some(x) = todo.pop() {
+        let (mut one, mut two) = (String::new(), String::new());
+        mask(&format!("{:?}", ast[x].kind), "NodeId(", ')', &mut one);
+        mask(&one, "List { ", '}', &mut two);
+        out.push_str(&two);
+        out.push('/');
+        out.push_str(&ast[x].flags.to_string());
+        out.push('|');
+        let mut children = Vec::new();
+        ast.for_each_child(x, |c| children.push(c));
+        todo.extend(children.into_iter().rev());
+    }
+    out
+}
+
 fn walk(a: &parser::Parsed, b: &parser::Parsed, s: NodeId, e: NodeId, out: &mut Vec<(Side, Side)>) -> Option<Option<NodeId>> {
     let NodeKind::If { test, cons, alt } = a.ast[s].kind else { return None };
     let NodeKind::Conditional { test: ct, cons: cc, alt: ca } = b.ast[e].kind else { return None };
@@ -2311,6 +2341,77 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                             aligned.push((Side::node(test), Side::node(t2)));
                             aligned.push((Side::node(cons), Side::node(c2)));
                             ca.insert(i, Side::node(alt));
+                            j += 1;
+                            continue;
+                        }
+                    }
+                }
+                // `if (a) { f(); continue } if (b) { f(); continue }` as `if (a || b) { f(); continue }`: guards with one body.
+                if in_list && item.declarators.is_none() {
+                    if let (NodeKind::If { test: t1, cons: c1, alt: None }, NodeKind::If { test: tt, cons: cc, alt: None }) = (a.ast[item.id].kind, b.ast[other.id].kind) {
+                        // The tests of the guards, `a`, `b`, `c`, are the operands of `a || b || c`, each one rewritten as it stands.
+                        fn operands(a: &parser::Parsed, b: &parser::Parsed, tests: &[NodeId], whole: NodeId) -> Option<Vec<(Side, Side)>> {
+                            // The operands of a chain of `||`, each with the `||` it is an operand of.
+                            fn leaves(p: &parser::Parsed, n: NodeId, owner: NodeId, out: &mut Vec<(NodeId, NodeId)>) {
+                                if let NodeKind::Binary { op: crate::ast::BinOp::LogOr, left, right } = p.ast[n].kind {
+                                    leaves(p, left, n, out);
+                                    leaves(p, right, n, out);
+                                } else {
+                                    out.push((n, owner));
+                                }
+                            }
+                            let (mut from, mut to) = (Vec::new(), Vec::new());
+                            for &t in tests {
+                                leaves(a, t, t, &mut from);
+                            }
+                            leaves(b, whole, whole, &mut to);
+                            let (mut i, mut j) = (0, 0);
+                            let mut pairs = Vec::new();
+                            while i < from.len() && j < to.len() {
+                                let (x, owner) = from[i];
+                                let y = to[j].0;
+                                let sibling = i + 1 < from.len() && from[i + 1].1 == owner && owner != x;
+                                if sibling && matches!(a.ast[x].kind, NodeKind::Binary { op: crate::ast::BinOp::StrictEq, .. }) && matches!(b.ast[y].kind, NodeKind::Binary { op: crate::ast::BinOp::Eq, .. }) {
+                                    // `x === null || x === void 0` is `x == null`.
+                                    pairs.push((Side::node(owner), Side::node(y)));
+                                    i += 2;
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) {
+                                    pairs.push((Side::node(x), Side::node(y)));
+                                    i += 1;
+                                } else {
+                                    return None;
+                                }
+                                j += 1;
+                            }
+                            (i == from.len() && j == to.len()).then_some(pairs)
+                        }
+                        // The longest run of guards, and the most of it that is one condition.
+                        let mut tests = vec![t1];
+                        let mut bodies = vec![c1];
+                        let mut k = i;
+                        while crate::compress::statement_leaves(&a.ast, *bodies.last().expect("a body")) && ca.get(k).is_some_and(|n| n.declarators.is_none()) {
+                            let NodeKind::If { test, cons, alt: None } = a.ast[ca[k].id].kind else { break };
+                            // One body: the same tree, not only the same number of statements.
+                            if tree_signature(&a.ast, cons) != tree_signature(&a.ast, c1) {
+                                break;
+                            }
+                            tests.push(test);
+                            bodies.push(cons);
+                            k += 1;
+                        }
+                        let mut found = None;
+                        for count in (2..=bodies.len()).rev() {
+                            if let Some(pairs) = operands(&a, &b, &tests[..count], tt) {
+                                tests.truncate(count);
+                                bodies.truncate(count);
+                                found = Some((pairs, i + count - 1));
+                                break;
+                            }
+                        }
+                        if let Some((pairs, end)) = found {
+                            aligned.extend(pairs);
+                            aligned.extend(bodies.into_iter().map(|c| (Side::node(c), Side::node(cc))));
+                            i = end;
                             j += 1;
                             continue;
                         }
