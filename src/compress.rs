@@ -68,6 +68,8 @@ pub(crate) struct Moves {
     pub to: crate::fxhash::FastMap<usize, (usize, usize, bool)>,
     /// By the first token of a value that is written elsewhere: where it ends.
     pub from: crate::fxhash::FastMap<usize, usize>,
+    /// The tokens of `to` that are a shorthand property: the key stays, and the value is written after it.
+    pub keyed: crate::fxhash::FastSet<usize>,
 }
 
 /// `barriers` are source offsets (in order) where declarations on either side are not merged.
@@ -130,33 +132,58 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
 /// read there are only literals, function expressions and reads of locals that already have their value and keep it. The read is evaluated
 /// exactly once. A function or class is left alone (it would lose its name), and a method value is not called (it would get another `this`).
 ///
-/// `gone`: declarators and statements that are not written for other reasons.
-pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>) -> crate::fxhash::FastMap<NodeId, NodeId> {
-    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+/// The same within one declaration: `var p = Object.prototype, has = p.hasOwnProperty;` is `var has = Object.prototype.hasOwnProperty;`.
+///
+/// `gone`: declarators and statements that are not written for other reasons. `shared_top`: as for `single_use_values`, the top-level
+/// names that only this text reads.
+pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+    use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let root = sem.root_scope();
+    let module = sem.scope(root).kind == ScopeKind::Module;
     let mut out = crate::fxhash::FastMap::default();
     // The functions whose parameters can change through `arguments`.
     let with_arguments: crate::fxhash::FastSet<crate::semantic::ScopeId> = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect();
+    // Whether the declarator `d` of the declaration `declaration` can move into `first`, the expression that runs next.
+    let consider = |out: &mut crate::fxhash::FastMap<NodeId, NodeId>, declaration: NodeId, d: NodeId, first: NodeId| {
+        let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { return };
+        if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || matches!(ast[init].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) || defines.fold(ast, sem, init).is_some() {
+            return;
+        }
+        let Some(sym) = sem.symbol_of(target) else { return };
+        let symbol = sem.symbol(sym);
+        // A top-level name of a script is a property of the global object; one that another piece reads is not this text's to remove.
+        let kept = symbol.scope == root && (!module || shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))));
+        if kept || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            return;
+        }
+        let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init };
+        if let Reached::Use(usage) = search.visit(first, 0) {
+            out.insert(d, usage);
+        }
+    };
     for &n in &tree.order {
         let list = match ast[n].kind {
-            NodeKind::Block(list) => list,
+            NodeKind::Program(list) | NodeKind::Block(list) => list,
             NodeKind::Case { body, .. } => body,
             _ => continue,
         };
+        for &statement in ast.list(list) {
+            let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[statement].kind else { continue };
+            let decls = ast.list(decls);
+            if gone.contains(&statement) || decls.iter().any(|d| gone.contains(d)) {
+                continue;
+            }
+            for pair in decls.windows(2) {
+                if let NodeKind::VarDeclarator { init: Some(next), .. } = ast[pair[1]].kind {
+                    consider(&mut out, statement, pair[0], next);
+                }
+            }
+        }
         for pair in ast.list(list).windows(2) {
             let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { continue };
             let decls = ast.list(decls);
             let Some(&declarator) = decls.last() else { continue };
             if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
-                continue;
-            }
-            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[declarator].kind else { continue };
-            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || matches!(ast[init].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) || defines.eval(ast, sem, init).is_some() {
-                continue;
-            }
-            let Some(sym) = sem.symbol_of(target) else { continue };
-            let symbol = sem.symbol(sym);
-            if symbol.scope == root || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
                 continue;
             }
             // `let n = x; return n;` has its own rule (`inline_returned`).
@@ -177,10 +204,11 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
                 }
                 _ => continue,
             };
-            let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[pair[0]].span.start, init };
-            if let Reached::Use(usage) = search.visit(first, 0) {
-                out.insert(declarator, usage);
+            // Not when the others have moved into it: the declaration would be left with nothing.
+            if decls.len() > 1 && decls[..decls.len() - 1].iter().all(|d| out.contains_key(d)) {
+                continue;
             }
+            consider(&mut out, pair[0], declarator, first);
         }
     }
     out
@@ -428,6 +456,165 @@ pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_
             Some((class, usage))
         })
         .collect()
+}
+
+/// Function and class expressions whose name nothing reads (`x = function f() {}`): the name is left out.
+pub(crate) fn unread_names(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<(NodeId, NodeId)> {
+    use crate::semantic::symbol_flags;
+    let mut out = Vec::new();
+    for &n in &tree.order {
+        let (NodeKind::Function { name: Some(name), .. } | NodeKind::Class { name: Some(name), .. }) = ast[n].kind else { continue };
+        if ast[n].has(flags::DECL) || tree.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::ExportDefault(_))) {
+            continue;
+        }
+        let Some(sym) = sem.symbol_of(name) else { continue };
+        let symbol = sem.symbol(sym);
+        if symbol.reads == 0 && symbol.writes == 0 && symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) == 0 {
+            out.push((n, name));
+        }
+    }
+    out
+}
+
+/// Functions, objects and arrays declared once and named once: they are written where that name stands (`function f(){}
+/// a.filter(f)` is `a.filter(function(){})`, `let o={k:1};g({o:o})` is `g({o:{k:1}})`). By declaration (a function, or a `let`,
+/// `const` or `var` with one declarator), the value that moves and the name that reads it.
+///
+/// The value is made once either way: no function, loop or block stands between the declaration and the read, and the read
+/// comes after it. Making it runs nothing, and what it reads at once keeps its value. A function stays where it is called.
+pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId, NodeId)> {
+    use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
+    let parent = &tree.parent;
+    let root = sem.root_scope();
+    // The declarations that could move, by symbol.
+    let mut found: crate::fxhash::FastMap<crate::semantic::SymbolId, (NodeId, NodeId)> = Default::default();
+    for &n in &tree.order {
+        let Some(list) = parent[n.index()] else { continue };
+        let body = match ast[list].kind {
+            NodeKind::Program(_) => true,
+            NodeKind::Block(_) => parent[list.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Function { .. })),
+            _ => false,
+        };
+        if !body {
+            continue;
+        }
+        let (name, value) = match ast[n].kind {
+            NodeKind::Function { name: Some(name), .. } if ast[n].has(flags::DECL) => (name, n),
+            NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
+                let [declarator] = *ast.list(decls) else { continue };
+                let NodeKind::VarDeclarator { target, init: Some(init) } = ast[declarator].kind else { continue };
+                if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || !(matches!(ast[init].kind, NodeKind::Function { name: None, .. } | NodeKind::Object(_) | NodeKind::Array(_) | NodeKind::Regex) || matches!(ast[init].kind, NodeKind::Str(_) | NodeKind::Template { .. })) || ast[init].has(flags::PARENTHESIZED) {
+                    continue;
+                }
+                (target, init)
+            }
+            _ => continue,
+        };
+        let Some(sym) = sem.symbol_of(name) else { continue };
+        let symbol = sem.symbol(sym);
+        let written = if value == n { 0 } else { 1 };
+        let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
+        let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+        if symbol.reads != 1 || symbol.writes != written || global || elsewhere || symbol.kind == SymbolKind::Import || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            continue;
+        }
+        if value != n && !inert(ast, sem, tree, value, ast[n].span.start) {
+            continue;
+        }
+        found.insert(sym, (n, value));
+    }
+    let mut out = Vec::new();
+    if found.is_empty() {
+        return out;
+    }
+    // A name declared twice (`function f(){} function f(){}`, `var a; var a = []`) stays: which declaration counts is not looked at.
+    let mut declared: crate::fxhash::FastSet<crate::semantic::SymbolId> = Default::default();
+    for &n in &tree.order {
+        if matches!(ast[n].kind, NodeKind::BindingIdent(_)) {
+            if let Some(sym) = sem.symbol_of(n) {
+                if found.contains_key(&sym) && !declared.insert(sym) {
+                    found.remove(&sym);
+                }
+            }
+        }
+    }
+    for &usage in &tree.order {
+        if !matches!(ast[usage].kind, NodeKind::Ident(_)) || ast[usage].has(flags::PARENTHESIZED) {
+            continue;
+        }
+        let Some(sym) = sem.symbol_of(usage) else { continue };
+        let Some(&(decl, value)) = found.get(&sym) else { continue };
+        let Some(holder) = parent[usage.index()] else { continue };
+        if ast[usage].span.start < ast[decl].span.end {
+            continue;
+        }
+        // Where a function, an object or an array may stand as it is written. None of these places begins a statement.
+        match ast[holder].kind {
+            // Called where it is written, a function needs parentheses and no longer reads like its neighbors: it keeps its name.
+            NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } if callee == usage => continue,
+            NodeKind::Call { .. } | NodeKind::New { .. } | NodeKind::Array(_) | NodeKind::Return(_) | NodeKind::Throw(_) => (),
+            NodeKind::VarDeclarator { init: Some(i), .. } if i == usage => (),
+            NodeKind::Assign { value: v, .. } if v == usage => (),
+            NodeKind::Conditional { cons, alt, .. } if (cons == usage || alt == usage) => (),
+            // An arrow function needs parentheses as an operand.
+            NodeKind::Binary { right, .. } if right == usage && !ast[value].has(flags::ARROW) => (),
+            // `{a}` is a shorthand: its one token is the key too, and `{__proto__:x}` would set the prototype where `{__proto__}` does not.
+            NodeKind::Property { key, value: v, .. } if v == usage && (ast[key].span.start != ast[usage].span.start || !matches!(ast[usage].kind, NodeKind::Ident(a) if ast.atom(a) == "__proto__")) => (),
+            _ => continue,
+        }
+        let list = parent[decl.index()];
+        let mut up = holder;
+        let once = loop {
+            if Some(up) == list {
+                break true;
+            }
+            if matches!(ast[up].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Block(_) | NodeKind::Switch { .. } | NodeKind::Catch { .. } | NodeKind::For { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } | NodeKind::While { .. } | NodeKind::DoWhile { .. }) {
+                break false;
+            }
+            let Some(next) = parent[up.index()] else { break false };
+            up = next;
+        };
+        if once {
+            out.push((decl, value, usage));
+        }
+    }
+    out
+}
+
+/// Whether making the value of `n` runs nothing and gives the same wherever after `before` it is made.
+fn inert(ast: &Ast, sem: &Semantic, tree: &Walk, n: NodeId, before: u32) -> bool {
+    use crate::semantic::{SymbolKind, symbol_flags};
+    match ast[n].kind {
+        NodeKind::Num(_) | NodeKind::BigInt(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null | NodeKind::Regex | NodeKind::Function { .. } => true,
+        NodeKind::Template { exprs, .. } => ast.list(exprs).is_empty(),
+        NodeKind::Unary { op: crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::Void, arg } => matches!(ast[arg].kind, NodeKind::Num(_)),
+        NodeKind::Array(items) => ast.list(items).iter().all(|&i| inert(ast, sem, tree, i, before)),
+        NodeKind::Object(properties) => ast.list(properties).iter().all(|&p| match ast[p].kind {
+            NodeKind::Property { key, value, .. } => !ast[p].has(flags::COMPUTED) && !ast[key].has(flags::COMPUTED) && inert(ast, sem, tree, value, before),
+            _ => false,
+        }),
+        NodeKind::Ident(_) => {
+            let Some(s) = sem.symbol_of(n) else { return false };
+            let symbol = sem.symbol(s);
+            if symbol.flags & symbol_flags::DYNAMIC != 0 {
+                return false;
+            }
+            match symbol.kind {
+                SymbolKind::Function | SymbolKind::LexicalFunction => symbol.writes == 0,
+                // Written once, by its own declaration's value, which is there before the moved one is; a `case` can be entered past
+                // it. An import is a live binding, which its module can change.
+                SymbolKind::Var | SymbolKind::Let | SymbolKind::Const => {
+                    let Some(target) = symbol.decl else { return false };
+                    let Some(declarator) = tree.parent[target.index()] else { return false };
+                    let NodeKind::VarDeclarator { target: t, init: Some(_) } = ast[declarator].kind else { return false };
+                    let holder = tree.parent[declarator.index()].and_then(|statement| tree.parent[statement.index()]);
+                    symbol.writes == 1 && t == target && ast[declarator].span.end <= before && holder.is_some_and(|o| !matches!(ast[o].kind, NodeKind::Case { .. }))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Declarations `const name = 5;` (a number or a string) of a name that is read once, after the declaration, and never assigned: the declarator
@@ -826,6 +1013,13 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     // `unnamed`: what a class is called may change.
     if unnamed {
         ctx.move_classes(shared.tree, &mut moves);
+        ctx.move_single_uses(shared.tree, &mut moves);
+        for (_, name) in unread_names(ctx.ast, ctx.sem, shared.tree) {
+            let at = ctx.first_tok(ctx.ast[name].span.start);
+            if !ctx.locked[at] {
+                ctx.dead.push((at, at + 1));
+            }
+        }
     }
     for &n in &shared.tree.order {
         ctx.visit(n);
@@ -1009,13 +1203,40 @@ impl Ctx<'_> {
         }
     }
 
+    /// A function, object or array that is named once is written there: see `single_use_values`.
+    fn move_single_uses(&mut self, tree: &Walk, moves: &mut Moves) {
+        for (decl, value, usage) in single_use_values(self.ast, self.sem, tree, self.shared_top) {
+            let (from, to) = (self.first_tok(self.ast[value].span.start), self.last_tok(self.ast[value].span.end) + 1);
+            let (start, end) = (self.first_tok(self.ast[decl].span.start), self.last_tok(self.ast[decl].span.end) + 1);
+            let at = self.first_tok(self.ast[usage].span.start);
+            if self.locked[at] || self.removed.contains(&decl) || moves.from.contains_key(&from) || moves.to.contains_key(&at) {
+                continue;
+            }
+            if value == decl {
+                let NodeKind::Function { name: Some(name), .. } = self.ast[decl].kind else { continue };
+                let named = self.first_tok(self.ast[name].span.start);
+                self.dead.push((named, named + 1));
+            } else {
+                self.dead.push((start, from));
+                self.dead.push((to, end));
+            }
+            self.removed.insert(decl);
+            if self.ast[usage].has(flags::SHORTHAND) || self.parent[usage.index()].is_some_and(|p| matches!(self.ast[p].kind, NodeKind::Property { key, .. } if self.ast[key].span.start == self.ast[usage].span.start)) {
+                moves.keyed.insert(at);
+            }
+            moves.to.insert(at, (from, to, false));
+            moves.from.insert(from, to);
+        }
+    }
+
     /// `let a = f(); g(a);` is `g(f());`: see `movable_values`.
     fn move_values(&mut self, tree: &Walk, mut gone: crate::fxhash::FastSet<NodeId>, unused: &Unused) -> Moves {
         let ast = self.ast;
         gone.extend(unused.declarators.iter().copied());
         gone.extend(unused.statements.iter().copied());
-        let mut found: Vec<(NodeId, NodeId)> = movable_values(ast, self.sem, tree, &crate::define::Defines::default(), &gone).into_iter().collect();
+        let mut found: Vec<(NodeId, NodeId)> = movable_values(ast, self.sem, tree, &crate::define::Defines::default(), &gone, self.shared_top).into_iter().collect();
         found.sort_unstable_by_key(|&(d, _)| d.index());
+        let moved: crate::fxhash::FastSet<NodeId> = found.iter().map(|&(d, _)| d).collect();
         let mut moves = Moves::default();
         for (declarator, usage) in found {
             let (Some(statement), NodeKind::VarDeclarator { init: Some(init), .. }) = (self.parent[declarator.index()], ast[declarator].kind) else { continue };
@@ -1028,8 +1249,14 @@ impl Ctx<'_> {
                 self.removed.insert(statement);
             } else {
                 let (start, end) = (self.first_tok(ast[declarator].span.start), self.last_tok(ast[declarator].span.end) + 1);
-                self.dead.push((start - 1, from));
-                self.dead.push((to, end));
+                // The comma that goes is the one toward a declarator that stays: after this one if any does there, else before it.
+                if ast.list(decls).iter().skip_while(|&&d| d != declarator).skip(1).any(|d| !moved.contains(d)) {
+                    self.dead.push((start, from));
+                    self.dead.push((to, end + 1));
+                } else {
+                    self.dead.push((start - 1, from));
+                    self.dead.push((to, end));
+                }
             }
             // Anything but a name, a plain member or call, a string or an array is put in parentheses: what is written around the read
             // was decided for a name.

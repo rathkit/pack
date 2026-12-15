@@ -1,0 +1,79 @@
+//! A function, object or array declared once and named once is written where the name stands.
+
+use rathkit_pack::minify::{Options, minify, verify};
+
+fn small(source: &str) -> String {
+    let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+    verify(source, &options).unwrap_or_else(|e| panic!("{source}: {e}"));
+    minify(source, &options).unwrap().trim_end().to_string()
+}
+
+#[test]
+fn a_function_an_object_and_an_array_move_to_their_one_read() {
+    let out = small("export const r = 1; function big(a) { return a > 1; } const table = { x: [1, 2], y: null }; const list = [3]; console.log([1, 2].filter(big), { t: table }, list);");
+    assert_eq!(out, "export let r=1;console.log([1,2].filter(function(t){return t>1}),{t:{x:[1,2],y:null}},[3])");
+}
+
+#[test]
+fn a_value_stays_when_it_would_be_made_again_or_read_too_early() {
+    for (source, kept) in [
+        // Read in a loop, where it would be a new value each time.
+        ("export {}; const o = {}; for (const a of [1, 2]) console.log(o);", "={}"),
+        // Read in a function.
+        ("export {}; const o = []; export const f = () => o;", "=[]"),
+        // Read before the declaration.
+        ("export {}; console.log(late); function late() {}", "function "),
+        // Called: it keeps its name.
+        ("export {}; function f() { return 1; } console.log(f());", "function e("),
+        // Declared twice.
+        ("export function g() { function f() { return 1; } function f() { return 2; } return [f]; }", "return["),
+        // What it reads can change before the read.
+        ("export {}; let n = 1; const o = [n]; n = 2; console.log(o, n);", "=[e]"),
+        // Its one write comes later.
+        ("export {}; let x; const o = [x]; x = 7; console.log(o, x);", "=[e]"),
+        // An import is a live binding.
+        ("import { x, bump } from 'm'; const o = [x]; bump(); console.log(o);", "=[e]"),
+        // Making it runs something.
+        ("export {}; import { g, h } from 'x'; const o = [g()]; h(); console.log(o);", "=[e()]"),
+    ] {
+        let out = small(source);
+        assert!(out.contains(kept), "{source}: {out}");
+    }
+}
+
+#[test]
+fn a_shorthand_property_keeps_its_key_and_literals_that_run_nothing_move() {
+    let out = small("export {}; const era = [/^b/i, -1, `t`, void 0]; function ordinal(n) { return n; } console.log({ ordinal, era });");
+    assert!(out.contains("console.log({ordinal:function("), "{out}");
+    assert!(out.contains(",era:[/^b/i,-1,`t`,void 0]})"), "{out}");
+}
+
+#[test]
+fn a_value_moves_into_a_branch_or_an_operand_and_an_unread_name_goes() {
+    let out = small("export {}; const tail = \"a long tail\"; function other(x) { return x; } console.log(Math.random() < 2 ? other : null, \"head \" + tail, function unread() {});");
+    assert!(out.contains("?function("), "{out}");
+    assert!(out.contains("\"head \"+\"a long tail\",function(){}"), "{out}");
+}
+
+#[test]
+fn the_self_check_follows_an_operator_with_a_constant_left_side() {
+    // `small` verifies what it minifies.
+    let out = small("export {}; const a = [1]; function main() { var none = null; console.log([null ?? none], 0 || a, null ?? 2); } main();");
+    assert!(out.contains("[null]"), "{out}");
+}
+
+#[test]
+fn a_value_read_by_the_next_declarator_moves_into_it() {
+    let out = small("export {}; var p = Object.prototype, has = p.hasOwnProperty; console.log(has, has);");
+    assert_eq!(out, "export{};var t=Object.prototype.hasOwnProperty;console.log(t,t)");
+    // Neighbors that move leave one comma between those that stay, wherever they are in the list.
+    for source in [
+        "export function f(x) { let k = x.k, a = x.a, b = a.text, i = b.index, s = i.size; return [k, k, s, s]; }",
+        "export function f(x) { let k = x.k, a = x.a, b = a.text; return b.index + k + k; }",
+        "export function f(x) { let a = x.a, b = a.text, k = x.k, c = x.c; return c.d + k + k + b + b; }",
+        "export {}; const k = Math, a = k.max, b = a.call(k, 1, 2); console.log(b, b);",
+        "export {}; let a = Math, b = a.max, c = b.length; console.log(c);",
+    ] {
+        small(source);
+    }
+}

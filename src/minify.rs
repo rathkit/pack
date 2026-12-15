@@ -984,7 +984,9 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 continue;
             }
         }
+        let keyed = moved.is_some() && moves.is_some_and(|m| m.keyed.contains(&i));
         let bytes: &[u8] = match moved {
+            _ if keyed => &source.as_bytes()[tok.start as usize..tok.end as usize],
             Some((_, _, true)) => b"(",
             Some((from, _, false)) => &source.as_bytes()[tokens[from].start as usize..tokens[from].end as usize],
             None => text.as_bytes(),
@@ -999,6 +1001,10 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         }
         pending_asi = false;
         if let Some((from, to, parens)) = moved {
+            if keyed {
+                out.push_str(&source[tok.start as usize..tok.end as usize]);
+                out.push(':');
+            }
             if parens {
                 out.push('(');
             }
@@ -1563,7 +1569,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     if syntax {
         let mut gone: crate::fxhash::FastSet<NodeId> = inlined.keys().copied().collect();
         gone.extend(unused.declarators.iter().chain(unused.statements.iter()).copied());
-        for (declarator, usage) in crate::compress::movable_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &crate::define::Defines::default(), &gone) {
+        for (declarator, usage) in crate::compress::movable_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &crate::define::Defines::default(), &gone, None) {
             let NodeKind::VarDeclarator { init: Some(init), .. } = a.ast[declarator].kind else { continue };
             inlined.insert(declarator, usage);
             moved.insert(usage, init);
@@ -1576,6 +1582,19 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             moved.insert(usage, class);
             inlined.insert(class, usage);
             unnamed.insert(class);
+        }
+        unnamed.extend(crate::compress::unread_names(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)).into_iter().map(|(n, _)| n));
+        for (decl, value, usage) in crate::compress::single_use_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None) {
+            if moved.contains_key(&usage) || inlined.contains_key(&decl) {
+                continue;
+            }
+            moved.insert(usage, value);
+            if value == decl {
+                inlined.insert(decl, usage);
+                unnamed.insert(decl);
+            } else if let NodeKind::VarDecl { decls, .. } = a.ast[decl].kind {
+                inlined.insert(a.ast.list(decls)[0], usage);
+            }
         }
     }
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
@@ -1610,6 +1629,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     NodeKind::Conditional { test, cons, alt } if constant_test(&a, &da, test).is_some() && !matches!(ny.kind, NodeKind::Conditional { test: t, .. } if constant_test(&b, &db, t).is_some()) => {
                         let v = constant_test(&a, &da, test).expect("constant");
                         sx = Side::node(if v { cons } else { alt });
+                    }
+                    // `0 || x`, `1 && x` and `null ?? x` are written as the side that decides them.
+                    NodeKind::Binary { op: op @ (crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr | crate::ast::BinOp::Nullish), left, right }
+                        if da.fold(&a.ast, &a.semantic, left).is_some() && (da.fold(&a.ast, &a.semantic, sx.id).is_none() || db.fold(&b.ast, &b.semantic, sy.id).is_none()) && !matches!(ny.kind, NodeKind::Binary { op: o2, left: l2, .. } if o2 == op && db.fold(&b.ast, &b.semantic, l2).is_some()) =>
+                    {
+                        let v = da.fold(&a.ast, &a.semantic, left).expect("constant");
+                        let takes_right = match op {
+                            crate::ast::BinOp::LogAnd => v.truthy(),
+                            crate::ast::BinOp::LogOr => !v.truthy(),
+                            _ => matches!(v, crate::define::Const::Null | crate::define::Const::Undefined),
+                        };
+                        sx = Side::node(if takes_right { right } else { left });
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
@@ -1963,7 +1994,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         let mut ca = children(&a, &sx, syntax, true, options.legacy, &inlined, &unused, &da);
         let mut cb = children(&b, &sy, syntax, false, options.legacy, &no_inlined, &no_unused, &db);
         if unnamed.contains(&x) {
-            let NodeKind::Class { name, .. } = nx.kind else { unreachable!() };
+            let (NodeKind::Class { name, .. } | NodeKind::Function { name, .. }) = nx.kind else { unreachable!() };
             ca.retain(|c| Some(c.id) != name);
         }
         if syntax {
