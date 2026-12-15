@@ -63,6 +63,47 @@ pub(crate) struct Plan {
     /// A token that stands where another one was, for a source map: `Error` of `Error(m)` is where `new` of `new Error(m)` was (that is the
     /// position a stack trace gives).
     pub anchor_at: crate::fxhash::FastMap<usize, usize>,
+    /// The functions written where they are called, with the name that calls them (see `functions_called_in_place`).
+    pub called: Vec<(NodeId, NodeId)>,
+}
+
+/// A value that one thread makes and another waits for.
+pub(crate) struct Handoff<T> {
+    slot: std::sync::Mutex<Option<std::sync::Arc<T>>>,
+    ready: std::sync::Condvar,
+}
+
+impl<T: Default> Handoff<T> {
+    pub fn new() -> Handoff<T> {
+        Handoff { slot: std::sync::Mutex::new(None), ready: std::sync::Condvar::new() }
+    }
+
+    fn put(&self, value: T) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(std::sync::Arc::new(value));
+        }
+        self.ready.notify_all();
+    }
+
+    pub fn wait(&self) -> std::sync::Arc<T> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(value) = slot.as_ref() {
+                return value.clone();
+            }
+            slot = self.ready.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Puts an empty value in a handoff that was not filled, so that a thread that fails does not leave another waiting.
+struct Filler<'a, T: Default>(&'a Handoff<T>);
+
+impl<T: Default> Drop for Filler<'_, T> {
+    fn drop(&mut self) {
+        self.0.put(T::default());
+    }
 }
 
 #[derive(Default)]
@@ -658,13 +699,6 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
     out
 }
 
-/// The functions that `single_use_values` writes where they are called, with the name that calls them. The names of the scopes the call stands in
-/// must not be the names the function uses.
-pub(crate) fn functions_called_in_place(ast: &Ast, sem: &Semantic, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId)> {
-    let tree = walk(ast);
-    single_use_values(ast, sem, &tree, shared_top).into_iter().filter(|&(d, v, _)| d == v).map(|(d, _, usage)| (d, usage)).collect()
-}
-
 /// The scope each node that makes one stands for, and the references of names that mean a global: built when the first function asks.
 #[derive(Default)]
 struct NameScopes {
@@ -1190,17 +1224,31 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
 }
 
 pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> Plan {
+    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, None)
+}
+
+/// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>) -> Plan {
+    let _filler = handoff.map(Filler);
     let tree = walk(ast);
+    let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
+    let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
+    if let Some(h) = handoff {
+        h.put(called.clone());
+    }
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
-    let shared = Shared { tree: &tree, values: &values, items: &items };
+    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
-    match late {
+    let mut plan = match late {
         Some(late) if late.declarators.len() + late.statements.len() > first.unused.declarators.len() + first.unused.statements.len() => plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &late, gone, unnamed, strict).0,
         _ => first,
-    }
+    };
+    plan.called = called;
+    plan
 }
 
 /// What every plan of one text needs.
@@ -1208,6 +1256,8 @@ struct Shared<'a> {
     tree: &'a Walk,
     values: &'a std::sync::Arc<crate::fxhash::FastMap<NodeId, crate::define::Const>>,
     items: &'a [Item],
+    /// What `single_use_values` found.
+    uses: &'a [(NodeId, NodeId, NodeId)],
 }
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
@@ -1232,7 +1282,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     // `unnamed`: what a class is called may change.
     if unnamed {
         ctx.move_classes(shared.tree, &mut moves);
-        ctx.move_single_uses(shared.tree, &mut moves);
+        ctx.move_single_uses(shared.uses, &mut moves);
         for (_, name) in unread_names(ctx.ast, ctx.sem, shared.tree) {
             let at = ctx.first_tok(ctx.ast[name].span.start);
             if !ctx.locked[at] {
@@ -1300,7 +1350,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new() }, late)
 }
 
 struct Ctx<'a> {
@@ -1426,9 +1476,9 @@ impl Ctx<'_> {
     }
 
     /// A function, object or array that is named once is written there: see `single_use_values`.
-    fn move_single_uses(&mut self, tree: &Walk, moves: &mut Moves) {
+    fn move_single_uses(&mut self, uses: &[(NodeId, NodeId, NodeId)], moves: &mut Moves) {
         let by_start: crate::fxhash::FastMap<usize, usize> = moves.to.iter().map(|(&at, &(from, _, _))| (from, at)).collect();
-        for (decl, value, usage) in single_use_values(self.ast, self.sem, tree, self.shared_top) {
+        for &(decl, value, usage) in uses {
             let (from, to) = (self.first_tok(self.ast[value].span.start), self.last_tok(self.ast[value].span.end) + 1);
             let (start, end) = (self.first_tok(self.ast[decl].span.start), self.last_tok(self.ast[decl].span.end) + 1);
             let at = self.first_tok(self.ast[usage].span.start);

@@ -114,8 +114,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     let mut facts = Facts::default();
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
+    let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict)));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, Some(&called))));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -124,8 +125,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             let prep = facts.prepare(&parsed.ast, &parsed.semantic, options);
             let avoid = facts.avoid(&parsed.ast, &prep);
             lap("prepare");
-            let called = if options.unnames_classes() { crate::compress::functions_called_in_place(&parsed.ast, &parsed.semantic, (!barriers.is_empty()).then(Default::default).as_ref()) } else { Vec::new() };
-            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called, &mut renames);
+            // The plan finds them; what the names are called must not depend on when the plan is done.
+            let called_in_place = if options.syntax { called.wait() } else { std::sync::Arc::new(Vec::new()) };
+            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &mut renames);
             lap("plan renames");
         }
         syntax.map(|handle| handle.join().expect("the syntax plan"))
