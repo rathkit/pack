@@ -493,8 +493,25 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             found.insert((module.id, candidate.symbol), candidate);
         }
     }
+    // `export default false`, `true` or `null`: the importers' reads take the value, so that what it decides can be left out. The
+    // declaration has no declarator to drop here and may stay (a namespace object reads it), so a longer value is not written: it
+    // would be in the output twice.
+    let mut defaults: HashMap<(ModuleId, NodeId), (String, Vec<(ModuleId, SymbolId, u32)>)> = HashMap::new();
+    for module in &graph.modules {
+        let Some(parsed) = module.parsed.as_ref() else { continue };
+        if module.kind != ModuleKind::Esm || !shaken.modules[module.id.index()].included {
+            continue;
+        }
+        for export in &module.record.exports {
+            if let crate::module::ExportSource::DefaultValue(node) = export.source {
+                if let Some(text) = literal(&parsed.ast, &module.source, node).filter(|_| matches!(parsed.ast[node].kind, NodeKind::Bool(_) | NodeKind::Null)) {
+                    defaults.insert((module.id, node), (text, Vec::new()));
+                }
+            }
+        }
+    }
     let mut table = TopConsts::default();
-    if found.is_empty() {
+    if found.is_empty() && defaults.is_empty() {
         return table;
     }
     // The names other modules read it by: what an import of it binds.
@@ -507,6 +524,13 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
         let Some(parsed) = importer.parsed.as_ref() else { continue };
         for (&symbol, binding) in imports {
+            if let Binding::DefaultValue { module: at, node } = binding {
+                // In a cycle the importer may run before the value is there.
+                if let Some(default) = defaults.get_mut(&(*at, *node)).filter(|_| comp[m] != comp[at.index()] && !blocked.contains(&(importer.id, symbol))) {
+                    default.1.push((importer.id, symbol, parsed.semantic.symbol(symbol).reads));
+                }
+                continue;
+            }
             let Binding::Symbol { module: at, symbol: target } = binding else { continue };
             if !found.contains_key(&(*at, *target)) {
                 continue;
@@ -536,6 +560,14 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         table.dropped.insert((at, candidate.declarator));
         for (m, s, _) in imports {
             table.values.insert((m, s), candidate.text.clone());
+        }
+    }
+    for (text, imports) in defaults.into_values() {
+        let reads = imports.iter().map(|r| r.2).sum::<u32>();
+        if reads > 0 && worth(reads, if matches!(text.as_str(), "true" | "false") { 2 } else { text.len() }) {
+            for (m, s, _) in imports {
+                table.values.insert((m, s), text.clone());
+            }
         }
     }
     table
