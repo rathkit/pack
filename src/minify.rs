@@ -978,7 +978,9 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 continue;
             }
         }
+        let keyed = moved.is_some() && moves.is_some_and(|m| m.keyed.contains(&i));
         let bytes: &[u8] = match moved {
+            _ if keyed => &source.as_bytes()[tok.start as usize..tok.end as usize],
             Some((_, _, true)) => b"(",
             Some((from, _, false)) => &source.as_bytes()[tokens[from].start as usize..tokens[from].end as usize],
             None => text.as_bytes(),
@@ -993,6 +995,10 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         }
         pending_asi = false;
         if let Some((from, to, parens)) = moved {
+            if keyed {
+                out.push_str(&source[tok.start as usize..tok.end as usize]);
+                out.push(':');
+            }
             if parens {
                 out.push('(');
             }

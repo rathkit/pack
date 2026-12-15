@@ -68,6 +68,8 @@ pub(crate) struct Moves {
     pub to: crate::fxhash::FastMap<usize, (usize, usize, bool)>,
     /// By the first token of a value that is written elsewhere: where it ends.
     pub from: crate::fxhash::FastMap<usize, usize>,
+    /// The tokens of `to` that are a shorthand property: the key stays, and the value is written after it.
+    pub keyed: crate::fxhash::FastSet<usize>,
 }
 
 /// `barriers` are source offsets (in order) where declarations on either side are not merged.
@@ -509,8 +511,8 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
             NodeKind::Call { .. } | NodeKind::New { .. } | NodeKind::Array(_) | NodeKind::Return(_) | NodeKind::Throw(_) => (),
             NodeKind::VarDeclarator { init: Some(i), .. } if i == usage => (),
             NodeKind::Assign { value: v, .. } if v == usage => (),
-            // `{a}` is a shorthand: its one token is the key too.
-            NodeKind::Property { key, value: v, .. } if v == usage && ast[key].span.start != ast[usage].span.start => (),
+            // `{a}` is a shorthand: its one token is the key too, and `{__proto__:x}` would set the prototype where `{__proto__}` does not.
+            NodeKind::Property { key, value: v, .. } if v == usage && (ast[key].span.start != ast[usage].span.start || !matches!(ast[usage].kind, NodeKind::Ident(a) if ast.atom(a) == "__proto__")) => (),
             _ => continue,
         }
         let list = parent[decl.index()];
@@ -536,7 +538,9 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
 fn inert(ast: &Ast, sem: &Semantic, tree: &Walk, n: NodeId, before: u32) -> bool {
     use crate::semantic::{SymbolKind, symbol_flags};
     match ast[n].kind {
-        NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null | NodeKind::Function { .. } => true,
+        NodeKind::Num(_) | NodeKind::BigInt(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null | NodeKind::Regex | NodeKind::Function { .. } => true,
+        NodeKind::Template { exprs, .. } => ast.list(exprs).is_empty(),
+        NodeKind::Unary { op: crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::Void, arg } => matches!(ast[arg].kind, NodeKind::Num(_)),
         NodeKind::Array(items) => ast.list(items).iter().all(|&i| inert(ast, sem, tree, i, before)),
         NodeKind::Object(properties) => ast.list(properties).iter().all(|&p| match ast[p].kind {
             NodeKind::Property { key, value, .. } => !ast[p].has(flags::COMPUTED) && !ast[key].has(flags::COMPUTED) && inert(ast, sem, tree, value, before),
@@ -1164,6 +1168,9 @@ impl Ctx<'_> {
                 self.dead.push((to, end));
             }
             self.removed.insert(decl);
+            if self.ast[usage].has(flags::SHORTHAND) || self.parent[usage.index()].is_some_and(|p| matches!(self.ast[p].kind, NodeKind::Property { key, .. } if self.ast[key].span.start == self.ast[usage].span.start)) {
+                moves.keyed.insert(at);
+            }
             moves.to.insert(at, (from, to, false));
             moves.from.insert(from, to);
         }
