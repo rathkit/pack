@@ -30,3 +30,9 @@ fn a_line_break_after_a_left_out_statement_is_not_a_semicolon() {
     let out = small("export function f(m, g, o) {\n  for (const k in m) {\n    const v = m[k]\n    if (g(v)) {\n      o.push(k)\n    }\n  }\n}\n");
     assert!(!out.contains(");"), "{out}");
 }
+
+#[test]
+fn a_guard_and_the_return_after_it_in_a_body_are_one_return() {
+    assert_eq!(small("export function f(a, r, u) { for (;;) { if (a) { if (r >= u) return a; return a * 2 } } }"), "export function f(e,t,n){for(;;)if(e)return t>=n?e:e*2}");
+    assert_eq!(small("export function f(a, r, u) { if (a) { if (r >= u) return a; return a * 2 } return 5 }"), "export function f(e,t,n){if(e)return t>=n?e:e*2;return 5}");
+}

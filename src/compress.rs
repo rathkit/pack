@@ -1759,12 +1759,12 @@ impl Ctx<'_> {
         items.iter().copied().filter(|s| !gone.contains(s)).collect()
     }
 
-    /// The rewrites that look at the statements of one list, once: names returned, declarations joined, returns joined.
-    /// The statements of `list` that are written: not a declaration whose value moved away or that nothing reads.
+    /// The statements of `list` that are written: not a declaration whose value moved away or that nothing reads, nor a `return` that an `if` took in.
     fn written(&self, list: &[NodeId]) -> Vec<NodeId> {
-        list.iter().copied().filter(|s| !self.removed.contains(s)).collect()
+        list.iter().copied().filter(|s| !self.removed.contains(s) && !self.consumed.contains(s)).collect()
     }
 
+    /// The rewrites that look at the statements of one list, once: names returned, declarations joined, returns joined.
     fn rewrite_statements(&mut self, owner: NodeId, items: &[NodeId]) {
         if !self.listed.insert(owner) {
             return;
@@ -2980,6 +2980,7 @@ impl Ctx<'_> {
     fn ends_open(&self, mut s: NodeId) -> bool {
         loop {
             match self.ast[s].kind {
+                NodeKind::If { .. } if self.joined_ifs.contains(&s) => return false,
                 NodeKind::If { alt: None, .. } => return true,
                 NodeKind::If { alt: Some(alt), .. } => s = alt,
                 NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::With { body, .. } | NodeKind::Labeled { body, .. } => s = body,
@@ -3018,6 +3019,8 @@ impl Ctx<'_> {
         let all = self.ast.list(list);
         let gone = self.unreachable(block, all);
         let reachable: Vec<NodeId> = all.iter().copied().filter(|item| !gone.contains(item)).collect();
+        // What the block's own statements come to (a guard and a return joined) decides whether it is one.
+        self.rewrite_statements(block, all);
         let items = self.written(&reachable);
         let [s] = &items[..] else { return self.block_sequence(block) };
         let s = *s;
@@ -3038,7 +3041,8 @@ impl Ctx<'_> {
         self.bodies[at] = open.wrapping_sub(1) as u32;
         // The statement's own `;` stays; one that a line break or the `}` stood for is written. The last token of the statement is not always the
         // one before the `}`: an empty `else` that was taken out lies between them.
-        if self.is(self.last_tok(self.ast[s].span.end), Punct::Semi) || !self.needs_semicolon(s) {
+        let ends = if self.joined_ifs.contains(&s) { self.written_semi_before(open, close).is_some() } else { self.is(self.last_tok(self.ast[s].span.end), Punct::Semi) || !self.needs_semicolon(s) };
+        if ends {
             self.set(close, Action::Skip);
         } else {
             self.set(close, Action::Semi);

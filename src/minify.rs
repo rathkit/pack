@@ -1926,6 +1926,20 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     }
                     continue;
                 }
+                // `{ if (a) return b; return c; }` as `return a ? b : c;`: the guards and the return that follows them are the parts of the conditional.
+                (NodeKind::Block(list), NodeKind::Return(Some(ey)))
+                    if matches!(a.ast.list(*list).first().map(|&f| &a.ast[f].kind), Some(NodeKind::If { .. }))
+                        && matches!(b.ast[*ey].kind, NodeKind::Conditional { .. })
+                        && {
+                            let sides: Vec<Side> = a.ast.list(*list).iter().map(|&s| Side::node(s)).collect();
+                            join_returns_model(&a, &b, &sides, 0, *ey).is_some_and(|(_, extra)| extra + 1 == sides.len())
+                        } =>
+                {
+                    let sides: Vec<Side> = a.ast.list(*list).iter().map(|&s| Side::node(s)).collect();
+                    let (pairs, _) = join_returns_model(&a, &b, &sides, 0, *ey).expect("joined returns");
+                    stack.extend(pairs);
+                    continue;
+                }
                 (NodeKind::Block(list), NodeKind::ExprStmt(_) | NodeKind::Return(Some(_)) | NodeKind::Throw(_)) if a.ast.list(*list).len() > 1 => {
                     let joined = match ny.kind {
                         NodeKind::ExprStmt(e) | NodeKind::Return(Some(e)) | NodeKind::Throw(e) => e,
