@@ -1268,6 +1268,12 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         options.plugins = Some(host.clone());
     }
+    // As webpack and Vite: a package's `production` or `development` export follows the mode (not a --define). Naming either one with
+    // --condition, or in a config file, takes the choice over.
+    if !options.resolve.conditions.iter().any(|c| c == "production" || c == "development") {
+        let development = mode == "development" || (serve && mode != "production");
+        options.resolve.conditions.push(if development { "development" } else { "production" }.to_string());
+    }
     // A program for a browser (the dev server, a page, `--platform-browser`) has no `process`: as in Vite, `process.env.NODE_ENV` is a constant
     // there (`NODE_ENV` of the environment if it is set), and a `--define` of it wins.
     if serve || !options.node_builtins || entries.iter().any(|e| e.to_ascii_lowercase().ends_with(".html")) {

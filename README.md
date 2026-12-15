@@ -53,6 +53,8 @@ rkp bundle src/main.ts --outfile dist/app.mjs
 - Resolves like Node does (`exports`/`imports` maps with conditions, `node_modules`, `main`
   fields, `sideEffects`) plus the usual bundler extras: `tsconfig.json` `paths` and
   `baseUrl`, `.js` that means `.ts`, `--alias`.
+  A build matches a package's `production` export condition and `rkp serve` its `development` one (`--mode` says otherwise;
+  `--condition production` or `--condition development` overrides both).
 - Options in the style of esbuild's: `--banner:js=TEXT` / `--banner:css=TEXT` (`--banner=TEXT` is for scripts) and the same for
   `--footer`, put around every file of that kind (source maps are moved to match; a banner goes before a `#!` line too, so a
   script that needs one should put it in the banner); `--drop:console` (every `console.*(...)` call of the global `console`
