@@ -2198,6 +2198,7 @@ impl Ctx<'_> {
             NodeKind::Binary { op, left, right } => {
                 self.typeof_undefined(op, left, right);
                 self.loose_string_equality(op, left, right);
+                self.zero_bit_test(n);
                 self.nullish_check(n);
             }
             NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::DoWhile { body, .. } => self.unbrace(body),
@@ -3291,6 +3292,48 @@ impl Ctx<'_> {
         }
     }
 
+    /// `(a & 16) === 0` is `!(a & 16)`, and `(a & 16) !== 0` is `a & 16` where only whether it is zero matters.
+    fn zero_bit_test(&mut self, n: NodeId) {
+        let Some((operand, zero_first, equal)) = bit_zero_test(self.ast, n) else { return };
+        let tested = !equal && self.tested(n);
+        if !equal && !tested {
+            return;
+        }
+        let open = self.first_tok(self.ast[operand].span.start).wrapping_sub(1);
+        let close = self.last_tok(self.ast[operand].span.end) + 1;
+        if !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || self.locked[open] || self.locked[close] {
+            return;
+        }
+        // The tokens of the comparison that go: `0 ===` before the operand, or `=== 0` after it.
+        let (from, to) = if zero_first { (open - 2, open) } else { (close + 1, close + 3) };
+        if from + 2 != to || to > self.tokens.len() || (from..to).any(|i| self.locked[i] || self.actions[i] != Action::Keep) {
+            return;
+        }
+        if equal {
+            self.force_text(open, "!(");
+        } else if self.parent[n.index()].is_some_and(|p| !matches!(self.ast[p].kind, NodeKind::Unary { .. })) {
+            // The bit operation binds tighter than `&&`, `||`, `?:` and the condition's own parentheses.
+            self.force(open, Action::Skip);
+            self.force(close, Action::Skip);
+        }
+        for i in from..to {
+            self.force(i, Action::Skip);
+        }
+    }
+
+    /// Whether only the truthiness of `n` is used: a condition, an operand of `!`, a statement of its own, or an operand of `&&` or `||` that is.
+    fn tested(&self, n: NodeId) -> bool {
+        let Some(p) = self.parent[n.index()] else { return false };
+        match self.ast[p].kind {
+            NodeKind::ExprStmt(_) => true,
+            NodeKind::If { test, .. } | NodeKind::While { test, .. } | NodeKind::DoWhile { test, .. } | NodeKind::Conditional { test, .. } => test == n,
+            NodeKind::For { test, .. } => test == Some(n),
+            NodeKind::Unary { op: UnaryOp::Not, .. } => true,
+            NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr, .. } => !self.ast[p].has(flags::PARENTHESIZED) && self.tested(p),
+            _ => false,
+        }
+    }
+
     /// `typeof x === "string"` is `typeof x == "string"`: both sides are strings, so `==` and `===` agree and the operator is a byte shorter.
     fn loose_string_equality(&mut self, op: crate::ast::BinOp, left: NodeId, right: NodeId) {
         use crate::ast::BinOp::*;
@@ -4292,6 +4335,27 @@ pub(crate) fn redundant_cases(ast: &Ast, cases: crate::ast::List) -> Vec<NodeId>
 }
 
 /// `a === null || a === void 0` (either order, `undefined` too) or `a !== null && a !== void 0`, where `a` is a name: the check of `a` for both.
+/// `(a & 16) === 0` (or `0 == (a | b)`): a bit operation with a number written in it is a number that is never `NaN`, so comparing it with
+/// `0` is `!` of it, and `!== 0` of it, where only whether it is zero is asked, is it. The operand, whether the `0` is written first, and whether
+/// the test is for equal.
+pub(crate) fn bit_zero_test(ast: &Ast, n: NodeId) -> Option<(NodeId, bool, bool)> {
+    use crate::ast::BinOp::*;
+    let NodeKind::Binary { op: op @ (StrictEq | Eq | StrictNe | Ne), left, right } = ast[n].kind else { return None };
+    if ast[n].has(flags::PARENTHESIZED) {
+        return None;
+    }
+    let zero = |x: NodeId| matches!(ast[x].kind, NodeKind::Num(v) if v.get() == 0.0) && !ast[x].has(flags::PARENTHESIZED);
+    let (operand, zero_first) = match (zero(left), zero(right)) {
+        (false, true) => (left, false),
+        (true, false) => (right, true),
+        _ => return None,
+    };
+    // Written in parentheses: the operators bind more loosely than a comparison, so they are there when the operand is one of them.
+    let NodeKind::Binary { op: BitAnd | BitOr | BitXor, left: l, right: r } = ast[operand].kind else { return None };
+    let number = |x: NodeId| matches!(ast[x].kind, NodeKind::Num(_)) && !ast[x].has(flags::PARENTHESIZED);
+    (ast[operand].has(flags::PARENTHESIZED) && (number(l) || number(r))).then_some((operand, zero_first, matches!(op, StrictEq | Eq)))
+}
+
 pub(crate) struct NullishPair {
     /// The name that is checked, on the first side.
     pub operand: NodeId,
