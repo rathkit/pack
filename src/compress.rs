@@ -231,43 +231,51 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
                 }
             }
         }
-        // From the last declaration to the first: `let a = f(); let b = g(); h(a, b);` moves `b` into the call, and then `a` stands next to it.
+        // From the last declaration to the first, so that what is known of the later ones is there for the earlier ones: `let a = f(); let b = g(); h(a, b);`
+        // moves `b` into the call, and then `a` stands next to it. The statement right after is always tried first, as it was before.
         let statements = ast.list(list);
         for at in (0..statements.len().saturating_sub(1)).rev() {
             let mut next = at + 1;
+            let mut tries = vec![next];
             while next + 1 < statements.len() && moved_declaration(ast, statements[next], &out) {
                 next += 1;
+                tries = vec![at + 1, next];
             }
-            let pair = [statements[at], statements[next]];
-            let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { continue };
-            let decls = ast.list(decls);
-            let Some(&declarator) = decls.last() else { continue };
-            if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
-                continue;
-            }
-            // `let n = x; return n;` has its own rule (`inline_returned`).
-            if inline_returned(ast, sem, pair[0], pair[1]).is_some() {
-                continue;
-            }
-            let first = match ast[pair[1]].kind {
-                NodeKind::Return(Some(arg)) | NodeKind::Throw(arg) => arg,
-                NodeKind::ExprStmt(e) if !ast[pair[1]].has(flags::DIRECTIVE) => e,
-                NodeKind::If { test, .. } => test,
-                NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
-                    let Some(&d) = ast.list(decls).first() else { continue };
-                    let NodeKind::VarDeclarator { init: Some(i), .. } = ast[d].kind else { continue };
-                    if gone.contains(&d) {
-                        continue;
-                    }
-                    i
+            for next in tries {
+                let pair = [statements[at], statements[next]];
+                let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { break };
+                let decls = ast.list(decls);
+                let Some(&declarator) = decls.last() else { break };
+                if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
+                    continue;
                 }
-                _ => continue,
-            };
-            // Not when the others have moved into it: the declaration would be left with nothing.
-            if decls.len() > 1 && decls[..decls.len() - 1].iter().all(|d| out.contains_key(d)) {
-                continue;
+                // `let n = x; return n;` has its own rule (`inline_returned`).
+                if inline_returned(ast, sem, pair[0], pair[1]).is_some() {
+                    continue;
+                }
+                let first = match ast[pair[1]].kind {
+                    NodeKind::Return(Some(arg)) | NodeKind::Throw(arg) => arg,
+                    NodeKind::ExprStmt(e) if !ast[pair[1]].has(flags::DIRECTIVE) => e,
+                    NodeKind::If { test, .. } => test,
+                    NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
+                        let Some(&d) = ast.list(decls).first() else { continue };
+                        let NodeKind::VarDeclarator { init: Some(i), .. } = ast[d].kind else { continue };
+                        if gone.contains(&d) {
+                            continue;
+                        }
+                        i
+                    }
+                    _ => continue,
+                };
+                // Not when the others have moved into it: the declaration would be left with nothing.
+                if decls.len() > 1 && decls[..decls.len() - 1].iter().all(|d| out.contains_key(d)) {
+                    continue;
+                }
+                consider(&mut out, pair[0], declarator, first);
+                if out.contains_key(&declarator) {
+                    break;
+                }
             }
-            consider(&mut out, pair[0], declarator, first);
         }
     }
     out

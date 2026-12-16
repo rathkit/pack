@@ -176,3 +176,16 @@ console.log(inOrder(o), swapped(o), between(o), log.join());
     let out = same_as_node("chain", source);
     assert!(out.contains(".x(),") && out.contains(".y())"), "{out}");
 }
+
+#[test]
+fn a_chain_where_the_second_reads_the_first_still_moves_all_the_way() {
+    // `r` is read in the initializer of `p`, which is read in the return: the value of `r` is written there and `p` is written after it.
+    let source = r#"
+function s(x) { return [x]; }
+function a(...x) { return x.join('|'); }
+function chain(n) { const r = n(); const p = s(r); return a(p, 1); }
+console.log(chain(() => 'v'));
+"#;
+    let out = same_as_node("chain-reads", source);
+    assert!(!out.contains("let "), "{out}");
+}
