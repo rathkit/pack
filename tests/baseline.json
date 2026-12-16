@@ -27,7 +27,7 @@
     "rxjs/plain": {
       "bytes": 60793,
       "gzip": 11173,
-      "rssKb": 9616
+      "rssKb": 11400
     },
     "rxjs/min": {
       "bytes": 24598,
