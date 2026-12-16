@@ -70,6 +70,25 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
         return run(source, options, anchors, &barriers, None);
     }
+    // Functions that only another piece calls are moved there (`relocate`).
+    let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
+    let scan_keys: Vec<PieceKey> = if keep_scans { par_map(ranges.len(), |i| piece_key(&source[ranges[i].clone()], options)) } else { Vec::new() };
+    if let Some(moved) = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64) {
+        let mut found = anchors.is_some().then(Vec::new);
+        match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut()) {
+            Ok(out) => {
+                if let (Some(list), Some(mut found)) = (anchors, found) {
+                    for a in &mut found {
+                        a.inp = moved.old_offset(a.inp as usize) as u32;
+                    }
+                    *list = found;
+                }
+                return Ok(out);
+            }
+            Err(e) if mode == "strict" => return Err(e),
+            Err(_) => {}
+        }
+    }
     let mut local = anchors.is_some().then(Vec::new);
     match in_pieces(source, layout, &ranges, options, local.as_mut()) {
         Ok(out) => {
@@ -138,7 +157,7 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Runs `f` for `0..n` on several threads, results in order.
-fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(super) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<Option<T>>> = Mutex::new((0..n).map(|_| None).collect());
     std::thread::scope(|scope| {
