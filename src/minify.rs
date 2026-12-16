@@ -2427,7 +2427,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                                     // `x === null || x === void 0` is `x == null`.
                                     pairs.push((Side::node(owner), Side::node(y)));
                                     i += 2;
-                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || matches!(a.ast[x].kind, NodeKind::Ident(_)) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
                                     pairs.push((Side::node(x), Side::node(y)));
                                     i += 1;
                                 } else {
