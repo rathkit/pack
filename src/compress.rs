@@ -3900,6 +3900,21 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether every statement of the list between `a` and `b` is not written, and nothing else stands there: `last` is the last token of `a`,
+    /// `next` the first of `b`.
+    fn only_unwritten_between(&self, a: NodeId, b: NodeId, last: usize, next: usize) -> bool {
+        let Some(owner) = self.parent[a.index()] else { return false };
+        let list = match self.ast[owner].kind {
+            NodeKind::Program(l) | NodeKind::Block(l) | NodeKind::StaticBlock(l) => l,
+            NodeKind::Case { body, .. } => body,
+            _ => return false,
+        };
+        let (end, start) = (self.ast[a].span.end, self.ast[b].span.start);
+        let between: Vec<NodeId> = self.ast.list(list).iter().copied().filter(|s| self.ast[*s].span.start >= end && self.ast[*s].span.end <= start).collect();
+        let (Some(&first), Some(&final_)) = (between.first(), between.last()) else { return false };
+        between.iter().all(|s| self.removed.contains(s) || self.consumed.contains(s)) && self.first_tok(self.ast[first].span.start) - last <= 2 && next - self.last_tok(self.ast[final_].span.end) <= 2
+    }
+
     /// `var a = 1; var b = 2;` is `var a = 1, b = 2;`.
     fn merge_declarations(&mut self, items: &[NodeId]) {
         for pair in items.windows(2) {
@@ -3920,7 +3935,12 @@ impl Ctx<'_> {
             }
             let last = self.last_tok(self.ast[pair[0]].span.end);
             let next = self.first_tok(self.ast[pair[1]].span.start);
-            if next <= last || next - last > 2 {
+            if next <= last {
+                continue;
+            }
+            // Next to each other, or with only statements that are not written between them (a function that is written where it is called).
+            let apart = next - last > 2 && self.only_unwritten_between(pair[0], pair[1], last, next);
+            if next - last > 2 && !apart {
                 continue;
             }
             let (end, start) = (self.ast[pair[0]].span.end, self.ast[pair[1]].span.start);
@@ -3936,7 +3956,7 @@ impl Ctx<'_> {
             } else {
                 None
             };
-            if semi.is_none() && next != last + 1 {
+            if semi.is_none() && next != last + 1 && !apart {
                 continue;
             }
             if let Some(semi) = semi {
