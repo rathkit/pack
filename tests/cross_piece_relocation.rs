@@ -65,3 +65,11 @@ fn a_function_called_twice_or_read_as_a_value_stays() {
     let main = format!("import {{ twice, value, pad1 }} from './lib.js';\nconsole.log(pad1(1));\n{}console.log(twice(1), twice(2), [1, 2].map(value));\n", "console.log('z'.repeat(40));\n".repeat(8));
     both("stays", &[("main.js", &main), ("lib.js", &lib)]);
 }
+
+#[test]
+fn a_function_assigned_to_in_its_own_piece_stays() {
+    // `helper = ...` writes the binding the declaration makes; moved into another piece, the write would have no binding.
+    let lib = format!("{}export function helper(x) {{ return x + 5; }}\nexport function swap() {{ helper = function (x) {{ return x - 5; }}; }}\n", padding(10));
+    let main = format!("import {{ helper, swap, pad1 }} from './lib.js';\nconsole.log(pad1(1));\n{}swap();\nconsole.log(helper(20));\n", "console.log('w'.repeat(40));\n".repeat(8));
+    both("assigned", &[("main.js", &main), ("lib.js", &lib)]);
+}
