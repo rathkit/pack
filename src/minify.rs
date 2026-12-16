@@ -766,7 +766,7 @@ impl Facts {
             }
             let mut index = 0usize;
             let mut assigned: Vec<(usize, String)> = Vec::with_capacity(todo.len());
-            let declared: HashMap<usize, usize> = if todo.len() > FIRST.len() && scope.parent.is_none() { scope.symbols().iter().map(|s| canon[s.index()]).enumerate().map(|(i, c)| (c, i)).fold(HashMap::default(), |mut m, (i, c)| { m.entry(c).or_insert(i); m }) } else { HashMap::default() };
+            let declared: HashMap<usize, usize> = if todo.len() > FIRST.len() { scope.symbols().iter().map(|s| canon[s.index()]).enumerate().map(|(i, c)| (c, i)).fold(HashMap::default(), |mut m, (i, c)| { m.entry(c).or_insert(i); m }) } else { HashMap::default() };
             for c in todo {
                 let name = loop {
                     let candidate = name_at(index);
