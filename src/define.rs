@@ -371,7 +371,7 @@ impl Defines {
                 _ => None,
             },
             // `a?.b.c` is `undefined` when what stands before the first `?.` that can be told is `null` or `undefined`.
-            NodeKind::Chain(inner) if full => {
+            NodeKind::Chain(inner) => {
                 let mut at = inner;
                 loop {
                     let next = match ast[at].kind {
