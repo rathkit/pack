@@ -49,7 +49,7 @@ pub struct Layout {
 }
 
 /// Bundles smaller than this are not worth cutting.
-const MIN_BYTES: usize = 300 * 1024;
+const MIN_BYTES: usize = 96 * 1024;
 
 /// How many pieces a bundle is cut into, on every machine. The cuts decide what is written (a declaration is never joined to one on the other
 /// side of a cut, and the names are chosen by group), so they must not depend on the number of cores: the same bundle gives the same text on a
@@ -1009,11 +1009,11 @@ export { counter as total, bump };
     }
 
     #[test]
-    fn a_bundle_of_four_hundred_kilobytes_is_cut_and_a_small_one_is_not() {
+    fn a_bundle_of_a_hundred_kilobytes_is_cut_and_a_small_one_is_not() {
         // Lines of 1 KB, each a statement.
         let layout = |len: usize| Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
-        assert!(pieces(400 * 1024, &layout(400 * 1024)).len() > 1);
-        assert!(pieces(200 * 1024, &layout(200 * 1024)).is_empty());
+        assert!(pieces(120 * 1024, &layout(120 * 1024)).len() > 1);
+        assert!(pieces(60 * 1024, &layout(60 * 1024)).is_empty());
     }
 
     #[test]
