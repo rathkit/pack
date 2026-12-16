@@ -38,7 +38,7 @@ fn scan(text: &str) -> Option<Scan> {
         let NodeKind::Function { name: Some(name), .. } = ast[s].kind else { continue };
         let Some(sym) = sem.symbol_of(name) else { continue };
         let symbol = sem.symbol(sym);
-        if symbol.reads != 0 || symbol.writes > 1 {
+        if symbol.reads != 0 || symbol.writes != 0 || symbol.flags & (crate::semantic::symbol_flags::DYNAMIC | crate::semantic::symbol_flags::EXPORTED) != 0 {
             continue;
         }
         let (NodeKind::BindingIdent(atom) | NodeKind::Ident(atom)) = ast[name].kind else { continue };
@@ -143,6 +143,9 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
             let Some(&(n, to, at, call)) = counts.get(d.name.as_str()) else { continue };
             if n != 1 || !call || to == from || word_in(&outside, &d.name) {
                 continue;
+            }
+            if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
+                eprintln!("relocate {} ({} bytes) piece {from} -> {to}", d.name, d.span.len());
             }
             edits[from].push((d.span.start, Edit::Cut(d.span.end)));
             edits[to].push((at, Edit::Put(d.span.start + ranges[from].start..d.span.end + ranges[from].start)));
