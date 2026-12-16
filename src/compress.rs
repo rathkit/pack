@@ -1430,7 +1430,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1513,7 +1513,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         let symbols: crate::fxhash::FastSet<crate::semantic::SymbolId> = shared.items.iter().filter(|i| !ctx.inlined.contains(&i.stmt)).map(|i| i.sym).collect();
         let mut gone: crate::fxhash::FastSet<NodeId> = Default::default();
         for &n in &shared.tree.order {
-            if matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && sem.symbol_of(n).is_some_and(|s| symbols.contains(&s)) {
+            if matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && !ctx.rescued.contains(&n) && sem.symbol_of(n).is_some_and(|s| symbols.contains(&s)) {
                 let at = tokens.partition_point(|t| t.start < ast[n].span.start);
                 if at < tokens.len() && matches!(ctx.actions[at], Action::Skip | Action::Text(_)) {
                     gone.insert(n);
@@ -1578,6 +1578,8 @@ struct Ctx<'a> {
     /// Parameters that take the name of their argument (see `collapsible_calls`).
     collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
     collapsed_calls: Vec<NodeId>,
+    /// The arguments of calls that were written as their value: the parameter's reads stand for them, so the name is still read.
+    rescued: crate::fxhash::FastSet<NodeId>,
     /// Function declarations written as arrow functions where they are called.
     arrow_decls: crate::fxhash::FastSet<NodeId>,
     /// Names are chosen afterward.
@@ -1706,6 +1708,7 @@ impl Ctx<'_> {
             self.dead.push(lead);
             self.dead.push(trail);
             self.collapsed_calls.push(call);
+            self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
             out.extend(c.symbols.iter().copied());
         }
         out
@@ -1738,6 +1741,7 @@ impl Ctx<'_> {
         moves.from.insert(from, to);
         self.collapsed.extend(c.symbols.iter().copied());
         self.collapsed_calls.push(call);
+        self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
         true
     }
 
