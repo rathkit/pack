@@ -115,8 +115,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // Which tokens the syntax rewrites change does not depend on the names, so the two plans
     // are made side by side.
     let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
+    let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
     let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, Some(&called))));
+        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed))));
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -127,7 +128,8 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             lap("prepare");
             // The plan finds them; what the names are called must not depend on when the plan is done.
             let called_in_place = if options.syntax { called.wait() } else { std::sync::Arc::new(Vec::new()) };
-            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &mut renames);
+            let collapsed_calls = if options.syntax { collapsed.wait() } else { std::sync::Arc::new(Vec::new()) };
+            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &collapsed_calls, &mut renames);
             lap("plan renames");
         }
         syntax.map(|handle| handle.join().expect("the syntax plan"))
@@ -135,6 +137,8 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     if let (Some(out), Some(plan)) = (unused_out, plan.as_ref()) {
         *out = plan.unused.clone();
         out.statements.extend(plan.dropped.iter().copied());
+        out.collapsed.extend(plan.collapsed_calls.iter().copied());
+        out.constants.extend(plan.constants.iter().copied());
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
@@ -527,7 +531,7 @@ impl Facts {
     /// each identifier token becomes. In a fragment of a bundle, `roots` holds the new names
     /// of the names that stand at the top level of the whole bundle.
     #[allow(clippy::too_many_arguments)]
-    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], renames: &mut Renames) {
+    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], collapsed: &[(SymbolId, SymbolId)], renames: &mut Renames) {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some() && roots.is_none();
         let mut clock = std::time::Instant::now();
         let mut lap = |what: &str| {
@@ -537,7 +541,28 @@ impl Facts {
             }
         };
         let symbol_count = sem.symbols().count();
-        let (canon, uses, fixed) = (&prep.canon, &prep.uses, &prep.fixed);
+        // A parameter of a call written as its value is named as the argument is.
+        let aliased: Option<(Vec<usize>, Vec<u32>)> = (!collapsed.is_empty()).then(|| {
+            let (mut canon, mut uses) = (prep.canon.clone(), prep.uses.clone());
+            for &(param, arg) in collapsed {
+                canon[param.index()] = arg.index();
+            }
+            for i in 0..canon.len() {
+                let mut c = canon[i];
+                while canon[c] != c {
+                    c = canon[c];
+                }
+                canon[i] = c;
+            }
+            for &(param, _) in collapsed {
+                uses[canon[param.index()]] += prep.uses[param.index()];
+            }
+            (canon, uses)
+        });
+        let (canon, uses, fixed) = match &aliased {
+            Some((canon, uses)) => (canon, uses, &prep.fixed),
+            None => (&prep.canon, &prep.uses, &prep.fixed),
+        };
         let symbol_ids: Vec<SymbolId> = sem.symbols().map(|(id, _)| id).collect();
 
         let scope_count = sem.scopes().count();
@@ -629,10 +654,12 @@ impl Facts {
                 }
             };
             let mut extra: Vec<(ScopeId, usize)> = Vec::new();
+            let takes_name: crate::fxhash::FastSet<SymbolId> = collapsed.iter().map(|&(param, _)| param).collect();
             for &(node, sym, _) in &self.occurrences {
                 let at = ast[node].span.start;
-                let home = sem.symbol(sym).decl.map(|d| ast[d].span.start);
                 let c = canon[sym.index()];
+                // A parameter that takes the name of its argument is declared where that is.
+                let home = sem.symbol(if takes_name.contains(&sym) { symbol_ids[c] } else { sym }).decl.map(|d| ast[d].span.start);
                 holding(at, &mut |k| {
                     // Declared inside the function: not what it takes from outside, and not what the function it is written in takes either.
                     if home.is_some_and(|h| h >= spans[k].0 && h < spans[k].1) {
@@ -1160,6 +1187,36 @@ fn separator_needed(last: u8, first: u8, out: &str, whole_number: bool) -> bool 
 
 /// An `if` whose branches return, written as the conditional `e`: what pairs of nodes to compare, and `Some(None)` when the chain ends in an `else`, or
 /// `Some(Some(last))` when it goes on in the branch `last` (the statement after the `if` is what that branch returns). `None` when the shapes differ.
+/// What a tree is, apart from where its nodes are: the kind of each, in order, with the numbers that name other nodes and places left out.
+fn tree_signature(ast: &Ast, n: NodeId) -> String {
+    // `NodeId(12)` and `List { start: 3, len: 4 }` name other nodes (the children are visited on their own); a number is a value.
+    fn mask(text: &str, open: &str, close: char, out: &mut String) {
+        let mut rest = text;
+        while let Some(at) = rest.find(open) {
+            out.push_str(&rest[..at]);
+            out.push('#');
+            let after = &rest[at + open.len()..];
+            rest = after.find(close).map_or("", |c| &after[c + 1..]);
+        }
+        out.push_str(rest);
+    }
+    let mut out = String::new();
+    let mut todo = vec![n];
+    while let Some(x) = todo.pop() {
+        let (mut one, mut two) = (String::new(), String::new());
+        mask(&format!("{:?}", ast[x].kind), "NodeId(", ')', &mut one);
+        mask(&one, "List { ", '}', &mut two);
+        out.push_str(&two);
+        out.push('/');
+        out.push_str(&ast[x].flags.to_string());
+        out.push('|');
+        let mut children = Vec::new();
+        ast.for_each_child(x, |c| children.push(c));
+        todo.extend(children.into_iter().rev());
+    }
+    out
+}
+
 fn walk(a: &parser::Parsed, b: &parser::Parsed, s: NodeId, e: NodeId, out: &mut Vec<(Side, Side)>) -> Option<Option<NodeId>> {
     let NodeKind::If { test, cons, alt } = a.ast[s].kind else { return None };
     let NodeKind::Conditional { test: ct, cons: cc, alt: ca } = b.ast[e].kind else { return None };
@@ -1722,8 +1779,9 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let syntax = options.syntax;
     let mut a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
     let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
-    let inlined: HashMap<NodeId, NodeId> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().collect() } else { HashMap::default() };
-    let inlined_uses: HashMap<NodeId, NodeId> = inlined.iter().map(|(&d, &u)| (u, d)).collect();
+    let constants: Vec<(NodeId, Vec<NodeId>)> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().filter(|(d, _)| unused.constants.contains(d)).collect() } else { Vec::new() };
+    let inlined: HashMap<NodeId, NodeId> = constants.iter().map(|(d, uses)| (*d, uses[0])).collect();
+    let inlined_uses: HashMap<NodeId, NodeId> = constants.iter().flat_map(|(d, uses)| uses.iter().map(move |&u| (u, *d))).collect();
     // Values written where the name that held them was read.
     let mut inlined = inlined;
     let mut moved: HashMap<NodeId, NodeId> = HashMap::default();
@@ -1736,6 +1794,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             moved.insert(usage, init);
         }
     }
+    let mut relocated: Vec<(NodeId, NodeId, NodeId)> = Vec::new();
     // Classes written where they are created, without their names.
     let mut unnamed: crate::fxhash::FastSet<NodeId> = Default::default();
     if options.unnames_classes() {
@@ -1749,6 +1808,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             if moved.contains_key(&usage) || inlined.contains_key(&decl) {
                 continue;
             }
+            relocated.push((decl, value, usage));
             moved.insert(usage, value);
             if value == decl {
                 inlined.insert(decl, usage);
@@ -1758,6 +1818,9 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             }
         }
     }
+    // Calls written as their value: the call stands for the value, and a parameter for the argument.
+    let collapsible: HashMap<NodeId, crate::compress::Collapse> = if syntax { crate::compress::collapsible_calls(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &relocated).into_iter().map(|c| (c.call, c)).collect() } else { HashMap::default() };
+    let mut arguments: HashMap<NodeId, NodeId> = HashMap::default();
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))) } else { crate::define::Defines::default() };
@@ -1813,6 +1876,12 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
+                    NodeKind::Ident(_) if arguments.contains_key(&sx.id) => sx = Side::node(arguments[&sx.id]),
+                    NodeKind::Call { .. } if collapsible.contains_key(&sx.id) && unused.collapsed.contains(&sx.id) => {
+                        let c = &collapsible[&sx.id];
+                        arguments.extend(c.uses.iter().copied());
+                        sx = Side::node(c.value);
+                    }
                     _ => break,
                 }
             }
@@ -2183,7 +2252,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         if syntax {
             match (&nx.kind, &ny.kind) {
                 // `=> { return x; }` and `=> x`.
-                (NodeKind::Function { .. }, NodeKind::Function { .. }) if nx.has(flags::ARROW) && !nx.has(flags::EXPR_BODY) && ny.has(flags::EXPR_BODY) => {
+                (NodeKind::Function { .. }, NodeKind::Function { .. }) if !nx.has(flags::EXPR_BODY) && ny.has(flags::EXPR_BODY) => {
                     if let Some(last) = ca.pop() {
                         let body = &a.ast[last.id];
                         match body.kind {
@@ -2311,6 +2380,77 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                             aligned.push((Side::node(test), Side::node(t2)));
                             aligned.push((Side::node(cons), Side::node(c2)));
                             ca.insert(i, Side::node(alt));
+                            j += 1;
+                            continue;
+                        }
+                    }
+                }
+                // `if (a) { f(); continue } if (b) { f(); continue }` as `if (a || b) { f(); continue }`: guards with one body.
+                if in_list && item.declarators.is_none() {
+                    if let (NodeKind::If { test: t1, cons: c1, alt: None }, NodeKind::If { test: tt, cons: cc, alt: None }) = (a.ast[item.id].kind, b.ast[other.id].kind) {
+                        // The tests of the guards, `a`, `b`, `c`, are the operands of `a || b || c`, each one rewritten as it stands.
+                        fn operands(a: &parser::Parsed, b: &parser::Parsed, tests: &[NodeId], whole: NodeId) -> Option<Vec<(Side, Side)>> {
+                            // The operands of a chain of `||`, each with the `||` it is an operand of.
+                            fn leaves(p: &parser::Parsed, n: NodeId, owner: NodeId, out: &mut Vec<(NodeId, NodeId)>) {
+                                if let NodeKind::Binary { op: crate::ast::BinOp::LogOr, left, right } = p.ast[n].kind {
+                                    leaves(p, left, n, out);
+                                    leaves(p, right, n, out);
+                                } else {
+                                    out.push((n, owner));
+                                }
+                            }
+                            let (mut from, mut to) = (Vec::new(), Vec::new());
+                            for &t in tests {
+                                leaves(a, t, t, &mut from);
+                            }
+                            leaves(b, whole, whole, &mut to);
+                            let (mut i, mut j) = (0, 0);
+                            let mut pairs = Vec::new();
+                            while i < from.len() && j < to.len() {
+                                let (x, owner) = from[i];
+                                let y = to[j].0;
+                                let sibling = i + 1 < from.len() && from[i + 1].1 == owner && owner != x;
+                                if sibling && matches!(a.ast[x].kind, NodeKind::Binary { op: crate::ast::BinOp::StrictEq, .. }) && matches!(b.ast[y].kind, NodeKind::Binary { op: crate::ast::BinOp::Eq, .. }) {
+                                    // `x === null || x === void 0` is `x == null`.
+                                    pairs.push((Side::node(owner), Side::node(y)));
+                                    i += 2;
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) {
+                                    pairs.push((Side::node(x), Side::node(y)));
+                                    i += 1;
+                                } else {
+                                    return None;
+                                }
+                                j += 1;
+                            }
+                            (i == from.len() && j == to.len()).then_some(pairs)
+                        }
+                        // The longest run of guards, and the most of it that is one condition.
+                        let mut tests = vec![t1];
+                        let mut bodies = vec![c1];
+                        let mut k = i;
+                        while crate::compress::statement_leaves(&a.ast, *bodies.last().expect("a body")) && ca.get(k).is_some_and(|n| n.declarators.is_none()) {
+                            let NodeKind::If { test, cons, alt: None } = a.ast[ca[k].id].kind else { break };
+                            // One body: the same tree, not only the same number of statements.
+                            if tree_signature(&a.ast, cons) != tree_signature(&a.ast, c1) {
+                                break;
+                            }
+                            tests.push(test);
+                            bodies.push(cons);
+                            k += 1;
+                        }
+                        let mut found = None;
+                        for count in (2..=bodies.len()).rev() {
+                            if let Some(pairs) = operands(&a, &b, &tests[..count], tt) {
+                                tests.truncate(count);
+                                bodies.truncate(count);
+                                found = Some((pairs, i + count - 1));
+                                break;
+                            }
+                        }
+                        if let Some((pairs, end)) = found {
+                            aligned.extend(pairs);
+                            aligned.extend(bodies.into_iter().map(|c| (Side::node(c), Side::node(cc))));
+                            i = end;
                             j += 1;
                             continue;
                         }
@@ -2462,7 +2602,7 @@ mod tests {
         assert_eq!(syntax("function f(x) { const k = 864e5; return x / k; } f(1);"), "function f(x){return x/864e5}f(1)");
         assert_eq!(syntax("function f(x) { const a = 'one', b = x, c = 'two'; return [a, b, c]; } f(1);"), "function f(x){let b=x;return[\"one\",b,\"two\"]}f(1)");
         // Read twice, assigned, read before the declaration, in a shorthand property, or by a member of a number: not touched.
-        assert!(syntax("function f(x) { const k = 5; return [k, k, x]; } f(1);").contains("let"));
+        assert!(syntax("function f(x) { const k = 123456; return [k, k, x]; } f(1);").contains("let"));
         // Read twice, and both reads decide a sum: the sum is worked out and the declaration is not needed.
         assert_eq!(syntax("function f(x) { const k = 5; return k + k + x; } f(1);"), "function f(x){return 10+x}f(1)");
         assert!(syntax("function f(x) { let k = 5; k = x; return k; } f(1);").contains("let"));
@@ -2643,12 +2783,12 @@ mod tests {
 
     #[test]
     fn a_function_that_comes_to_stand_first_keeps_its_parentheses() {
-        assert_eq!(syntax("function f(a) { if ((function () {})()) a(); }"), "function f(a){(function(){})()&&a()}");
-        assert_eq!(syntax("function f(a) { if (!(function () {})()) a(); }"), "function f(a){(function(){})()||a()}");
+        assert_eq!(syntax("function f(a) { if ((function () { this.z })()) a(); }"), "function f(a){(function(){this.z})()&&a()}");
+        assert_eq!(syntax("function f(a) { if (!(function () { this.z })()) a(); }"), "function f(a){(function(){this.z})()||a()}");
         // The verifier does not model these two folds, so only the text is compared.
-        assert_eq!(minify("function f(a) { false || (function () {})(); }", &SYNTAX).unwrap(), "function e(t){(function(){})()}");
-        assert_eq!(minify("function f(a) { true ? (function () {})() : a(); }", &SYNTAX).unwrap(), "function e(t){(function(){})()}");
-        assert_eq!(syntax("function f(a) { if ((function () {})()) a = 1; else a = 2; return a }"), "function f(a){(function(){})()?a=1:a=2;return a}");
+        assert_eq!(minify("function f(a) { false || (function () { this.z })(); }", &SYNTAX).unwrap(), "function e(t){(function(){this.z})()}");
+        assert_eq!(minify("function f(a) { true ? (function () { this.z })() : a(); }", &SYNTAX).unwrap(), "function e(t){(function(){this.z})()}");
+        assert_eq!(syntax("function f(a) { if ((function () { this.z })()) a = 1; else a = 2; return a }"), "function f(a){(function(){this.z})()?a=1:a=2;return a}");
     }
 
     #[test]
@@ -2737,7 +2877,7 @@ mod tests {
         assert_eq!(syntax("if (a) { if (b) c() } else d()"), "if(a){b&&c()}else d()");
         assert_eq!(syntax("if (a) { for (;;) { if (b) c() } } else d()"), "if(a){for(;;)b&&c()}else d()");
         assert_eq!(syntax("if (a) { let x = h(); f(x) }"), "if(a){let x=h();f(x)}");
-        assert_eq!(syntax("if (a) { let x = 1; f(x); g(x) }"), "if(a){let x=1;f(x);g(x)}");
+        assert_eq!(syntax("if (a) { let x = 1; f(x); g(x) }"), "if(a)f(1),g(1)");
         assert_eq!(syntax("for (;;) { x() }\ny()"), "for(;;)x();y()");
         assert_eq!(syntax("do { x() } while (y)"), "do x();while(y)");
     }
@@ -2865,9 +3005,9 @@ mod tests {
 
     #[test]
     fn a_function_called_where_it_is_written_needs_no_parentheses_inside_an_expression() {
-        assert_eq!(syntax("var a = (function (b) { return b; }(1)); var c = (function () { return 2; })(); d = (function () {})()"), "var a=function(b){return b}(1),c=function(){return 2}();d=function(){}()");
+        assert_eq!(syntax("var a = (function (b) { return this.b; }(1)); var c = (function () { return 2; })(); d = (function () { this.z })()"), "var a=function(b){return this.b}(1),c=2;d=function(){this.z}()");
         // At the start of a statement or of an arrow's body it would be a declaration or a block.
-        assert_eq!(syntax("(function () { f(); })(); (function () { g(); })() || h(); var k = () => (function () {})()"), "(function(){f()})();(function(){g()})()||h();var k=()=>(function(){})()");
+        assert_eq!(syntax("(function () { f(this); })(); (function () { g(this); })() || h(); var k = () => (function () { this.z })()"), "(function(){f(this)})();(function(){g(this)})()||h();var k=()=>(function(){this.z})()");
     }
 
     #[test]

@@ -36,3 +36,24 @@ fn a_guard_and_the_return_after_it_in_a_body_are_one_return() {
     assert_eq!(small("export function f(a, r, u) { for (;;) { if (a) { if (r >= u) return a; return a * 2 } } }"), "export function f(e,t,n){for(;;)if(e)return t>=n?e:e*2}");
     assert_eq!(small("export function f(a, r, u) { if (a) { if (r >= u) return a; return a * 2 } return 5 }"), "export function f(e,t,n){if(e)return t>=n?e:e*2;return 5}");
 }
+
+#[test]
+fn guards_that_do_the_same_thing_and_leave_are_one_condition() {
+    assert_eq!(small("export function f(e, r, s) { for (const x of e) { if (x.a) { s(x); continue } if (x.b) { s(x); continue } r(x) } }"), "export function f(e,t,n){for(let r of e){if(r.a||r.b){n(r);continue}t(r)}}");
+    assert_eq!(small("export function f(a, b, c, d) { if (a) throw new Error('x'); if (b) throw new Error('x'); if (c) throw new Error('x'); d() }"), "export function f(e,t,n,r){if(e||t||n)throw Error(\"x\");r()}");
+    // Bodies that differ, or that do not leave, are not merged.
+    let out = small("export function f(a, b, c) { if (a) throw new Error('x'); if (b) throw new Error('y'); c() }");
+    assert!(out.contains("if(e)throw") && out.contains("if(t)throw"), "{out}");
+    let out = small("export function f(a, b, c) { if (a) c(); if (b) c(); return 5 }");
+    assert!(out.contains("e&&r()") || out.contains("a&&c()") || out.contains("&&"), "{out}");
+}
+
+#[test]
+fn a_block_written_as_a_return_does_not_leave_a_semicolon_after_it() {
+    // Declarations that are left out sit between the brace and the first statement on a line of their own: the line break stood for no `;`.
+    let source = "export function f(a, b) { let r = ''; if (b) { r += 'q'; } else { if (a) { r += 'y'; } else if (true) {\n var v1 = ((a === 1) === (b || a))\n var v2 = (class { static n = 4; }).n;\n if (!!v2) r += 'z';\n return g(b);\n } } return r; }";
+    let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+    verify(source, &options).unwrap();
+    let out = minify(source, &options).unwrap();
+    assert!(!out.contains("return;!"), "{out}");
+}

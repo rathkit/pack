@@ -438,12 +438,13 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         }
         let unit = units[i].as_ref().or(again[i].as_ref()).expect("a piece that is not reused was parsed");
         let own: crate::fxhash::FastSet<String> = private[i].iter().map(|n| n.to_string()).collect();
-        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&own), &unit.gone, options.unnames_classes(), options.strict));
+        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&own), &unit.gone, options.unnames_classes(), options.strict, options.identifiers));
         let tokens = &unit.parsed.tokens;
         let mut renames = Renames::new(tokens.len());
         if let (Some(prep), Some(top)) = (&unit.prep, &shared) {
             let called = plan.as_ref().map(|p| p.called.as_slice()).unwrap_or_default();
-            unit.facts.plan_renames(&unit.parsed.ast, &unit.parsed.semantic, tokens, unit.source, prep, &top.avoid, Some(&top.names[unit.group]), called, &mut renames);
+            let collapsed = plan.as_ref().map(|p| p.collapsed.as_slice()).unwrap_or_default();
+            unit.facts.plan_renames(&unit.parsed.ast, &unit.parsed.semantic, tokens, unit.source, prep, &top.avoid, Some(&top.names[unit.group]), called, collapsed, &mut renames);
         }
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
         let mut found = anchors.is_some().then(Vec::new);

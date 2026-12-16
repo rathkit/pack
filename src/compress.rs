@@ -65,6 +65,12 @@ pub(crate) struct Plan {
     pub anchor_at: crate::fxhash::FastMap<usize, usize>,
     /// The functions written where they are called, with the name that calls them (see `functions_called_in_place`).
     pub called: Vec<(NodeId, NodeId)>,
+    /// The parameters of calls that are written as their value (see `collapsible_calls`), each with the name it takes from the argument.
+    pub collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+    /// The calls written as their value.
+    pub collapsed_calls: Vec<NodeId>,
+    /// The declarators of constants written at their reads.
+    pub constants: Vec<NodeId>,
 }
 
 /// A value that one thread makes and another waits for.
@@ -421,6 +427,15 @@ impl Search<'_> {
 }
 
 /// Whether control never goes on past the statement `s`: it is a `return`, `throw`, `break` or `continue`, or a block that ends in one.
+/// `return;` and `continue;`, alone or alone in a block.
+fn bare_jump(ast: &Ast, s: NodeId) -> bool {
+    match ast[s].kind {
+        NodeKind::Return(None) | NodeKind::Continue(None) => true,
+        NodeKind::Block(list) => matches!(ast.list(list), [only] if bare_jump(ast, *only)),
+        _ => false,
+    }
+}
+
 pub(crate) fn statement_leaves(ast: &Ast, s: NodeId) -> bool {
     match ast[s].kind {
         NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Break(_) | NodeKind::Continue(_) => true,
@@ -757,6 +772,119 @@ fn free_names(ast: &Ast, sem: &Semantic, decl: NodeId, cache: &NameScopes) -> Ve
     out
 }
 
+/// A call of a function that is only `return` of a value, whose arguments are names that no one writes: the call is that value, with the names
+/// of the arguments where the parameters were (`(function (a, b) { return f(a, b, 1) })(x, y)` is `f(x, y, 1)`).
+pub(crate) struct Collapse {
+    pub call: NodeId,
+    pub value: NodeId,
+    /// Where a parameter is read, and the argument name that stands there instead.
+    pub uses: Vec<(NodeId, NodeId)>,
+    /// The parameters that are read, with the symbols of the arguments.
+    pub symbols: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+}
+
+pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk, relocated: &[(NodeId, NodeId, NodeId)]) -> Vec<Collapse> {
+    let mut out = Vec::new();
+    for &call in &tree.order {
+        let NodeKind::Call { callee, .. } = ast[call].kind else { continue };
+        if matches!(ast[callee].kind, NodeKind::Function { name: None, .. }) {
+            out.extend(collapse_shape(ast, sem, call, callee));
+        }
+    }
+    // A function that is called once, where it is written (see `single_use_values`).
+    for &(decl, value, usage) in relocated {
+        let Some(call) = tree.parent[usage.index()] else { continue };
+        if decl == value && matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == usage) {
+            out.extend(collapse_shape(ast, sem, call, decl));
+        }
+    }
+    out
+}
+
+/// `call` calls `func`: whether the call is its value, and what stands for what.
+pub(crate) fn collapse_shape(ast: &Ast, sem: &Semantic, call: NodeId, func: NodeId) -> Option<Collapse> {
+    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+    let NodeKind::Call { args, .. } = ast[call].kind else { return None };
+    let NodeKind::Function { params, body, .. } = ast[func].kind else { return None };
+    {
+        let callee = func;
+        if ast[call].has(flags::OPTIONAL) || ast[callee].has(flags::ASYNC) || ast[callee].has(flags::GENERATOR) {
+            return None;
+        }
+        let value = if ast[callee].has(flags::EXPR_BODY) {
+            body
+        } else {
+            let NodeKind::Block(list) = ast[body].kind else { return None };
+            let [only] = *ast.list(list) else { return None };
+            let NodeKind::Return(Some(value)) = ast[only].kind else { return None };
+            value
+        };
+        let (params, args) = (ast.list(params), ast.list(args));
+        if args.len() > params.len() {
+            return None;
+        }
+        // Nothing in the value may mean something else where the call stands, or hold a name that could be taken.
+        let mut stack = vec![value];
+        let mut reads: Vec<(NodeId, crate::semantic::SymbolId)> = Vec::new();
+        while let Some(n) = stack.pop() {
+            match ast[n].kind {
+                NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::This | NodeKind::Super | NodeKind::NewTarget | NodeKind::Yield(_) | NodeKind::Await(_) => return None,
+                NodeKind::Ident(a) => {
+                    if matches!(ast.atom(a), "arguments" | "eval") {
+                        return None;
+                    }
+                    if let Some(sym) = sem.symbol_of(n) {
+                        reads.push((n, sym));
+                    }
+                }
+                _ => {}
+            }
+            ast.for_each_child(n, |c| stack.push(c));
+        }
+        let mut uses = Vec::new();
+        let mut symbols = Vec::new();
+        for (i, &param) in params.iter().enumerate() {
+            let NodeKind::BindingIdent(_) = ast[param].kind else { return None };
+            let Some(psym) = sem.symbol_of(param) else { return None };
+            let symbol = sem.symbol(psym);
+            if symbol.writes != 0 || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 {
+                return None;
+            }
+            let read_here: Vec<NodeId> = reads.iter().filter(|&&(_, s)| s == psym).map(|&(n, _)| n).collect();
+            match args.get(i) {
+                None if read_here.is_empty() => {}
+                Some(&arg) if read_here.is_empty() && matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_)) => {}
+                Some(&arg) => {
+                    // A name that is not read is still evaluated by the call (a name not yet declared throws).
+                    let NodeKind::Ident(_) = ast[arg].kind else { return None };
+                    if read_here.is_empty() || ast[arg].has(flags::PARENTHESIZED) {
+                        return None;
+                    }
+                    let Some(asym) = sem.symbol_of(arg) else { return None };
+                    let target = sem.symbol(asym);
+                    // A name that nothing assigns, and that no other rewrite takes the value of (a name that is read once is moved or inlined).
+                    let steady = match target.kind {
+                        SymbolKind::Param => target.writes == 0,
+                        SymbolKind::Const => target.writes <= 1 && target.reads >= 2,
+                        SymbolKind::Import | SymbolKind::Function | SymbolKind::LexicalFunction => target.writes == 0 && target.reads >= 2,
+                        SymbolKind::Class => target.writes == 0,
+                        _ => false,
+                    };
+                    if !steady || target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
+                        return None;
+                    }
+                    for n in read_here {
+                        uses.push((n, arg));
+                    }
+                    symbols.push((psym, asym));
+                }
+                None => return None,
+            }
+        }
+        Some(Collapse { call, value, uses, symbols })
+    }
+}
+
 /// Whether the function declared at `decl` may be written where `call` calls it: the call is not inside the function, and no `with`, `eval` or
 /// `new` stands in the way (what a name means, or what a callee is, would change).
 fn called_in_place(ast: &Ast, parent: &[Option<NodeId>], decl: NodeId, call: NodeId) -> bool {
@@ -871,7 +999,7 @@ pub(crate) fn idle_items(ast: &Ast, sem: &Semantic, defines: &crate::define::Def
 ///
 /// `shared_top`: the text is a piece of a bundle, so what it declares at its top level may be read by the other pieces, and the one read
 /// this text holds is not all of them. Such names are left alone, except those it lists: names no other piece declares or reads.
-pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, Vec<NodeId>> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -901,12 +1029,13 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
             continue;
         }
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
-        if global || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+        if global || symbol.reads == 0 || (symbol.reads > 1 && !repeatable(ast, init, symbol.reads)) || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             continue;
         }
         candidates.insert(sym, n);
     }
-    let mut out = crate::fxhash::FastMap::default();
+    let mut out: crate::fxhash::FastMap<NodeId, Vec<NodeId>> = crate::fxhash::FastMap::default();
+    let mut bad: crate::fxhash::FastSet<NodeId> = Default::default();
     if candidates.is_empty() {
         return out;
     }
@@ -917,6 +1046,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
         let Some(&declarator) = sem.symbol_of(n).and_then(|sym| candidates.get(&sym)) else { continue };
         let NodeKind::VarDeclarator { init: Some(init), .. } = ast[declarator].kind else { continue };
         if ast[n].span.start < ast[declarator].span.end || ast[n].has(flags::PARENTHESIZED) {
+            bad.insert(declarator);
             continue;
         }
         // A `var` read in a function declaration: the function is there from the start and may run before the declaration does.
@@ -941,6 +1071,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
                 up = parent[p.index()];
             }
             if hoisted {
+                bad.insert(declarator);
                 continue;
             }
         }
@@ -952,11 +1083,36 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
             _ => true,
         });
         if ok {
-            out.insert(declarator, n);
+            out.entry(declarator).or_default().push(n);
+        } else {
+            bad.insert(declarator);
         }
     }
+    // Every read goes or none does.
+    out.retain(|d, uses| {
+        !bad.contains(d)
+            && match ast[*d].kind {
+                NodeKind::VarDeclarator { target, .. } => sem.symbol_of(target).is_some_and(|sym| sem.symbol(sym).reads as usize == uses.len()),
+                _ => false,
+            }
+    });
     out
 }
+
+/// A literal that is written at each of its `reads` reads, and still costs less than the declaration it makes unneeded: one or two characters,
+/// as a name is.
+fn repeatable(ast: &Ast, init: NodeId, reads: u32) -> bool {
+    match ast[init].kind {
+        NodeKind::Num(v) => {
+            let v = v.get();
+            let len = if v.fract() == 0.0 && (0.0..10.0).contains(&v) { 1 } else if v.fract() == 0.0 && (10.0..100.0).contains(&v) { 2 } else { return false };
+            len == 1 || reads <= 4
+        }
+        _ => false,
+    }
+}
+
+
 
 /// `a === "x"` (or `!==`) with a literal on the right: the left side and the literal. `a` is all that matters when the result is not used.
 pub(crate) fn strict_comparison_with_literal(ast: &Ast, test: NodeId) -> Option<(NodeId, NodeId)> {
@@ -1080,6 +1236,10 @@ pub(crate) fn local_values(ast: &Ast, sem: &Semantic, tree: &Walk) -> crate::fxh
 pub(crate) struct Unused {
     pub declarators: crate::fxhash::FastSet<NodeId>,
     pub statements: crate::fxhash::FastSet<NodeId>,
+    /// The calls the plan wrote as their value (only filled for the verifier).
+    pub collapsed: crate::fxhash::FastSet<NodeId>,
+    /// The declarators of constants the plan wrote at their reads (only filled for the verifier).
+    pub constants: crate::fxhash::FastSet<NodeId>,
 }
 
 /// Names declared inside a function that nothing reads (`unused_items`, then `unused_from`): `const t = 'x';` that no code uses, a helper function nobody calls, a class never
@@ -1225,14 +1385,15 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> Plan {
-    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, None)
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
+    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, None, None)
 }
 
 /// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>) -> Plan {
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
     let _filler = handoff.map(Filler);
+    let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
     let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
     let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
@@ -1241,7 +1402,7 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
     }
     let values = std::sync::Arc::new(local_values(ast, sem, &tree));
     let items = unused_items(source, ast, sem, &tree);
-    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses };
+    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses, collapse, renames };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
@@ -1260,18 +1421,23 @@ struct Shared<'a> {
     items: &'a [Item],
     /// What `single_use_values` found.
     uses: &'a [(NodeId, NodeId, NodeId)],
+    /// Where the names of collapsed calls go as soon as they are known.
+    collapse: Option<&'a Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>,
+    /// Names are chosen afterward: a parameter can take the name of its argument.
+    renames: bool,
 }
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
+    let constants: Vec<NodeId> = wanted.iter().copied().collect();
     let mut unused = unused_from(shared.items, ast, sem, &Default::default(), shared_top);
     unused.declarators.extend(extra.declarators.iter().copied());
     unused.statements.extend(extra.statements.iter().copied());
@@ -1291,6 +1457,10 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
                 ctx.dead.push((at, at + 1));
             }
         }
+    }
+    let collapsed = ctx.collapse_calls(shared.tree);
+    if let Some(h) = shared.collapse {
+        h.put(collapsed.clone());
     }
     for &n in &shared.tree.order {
         ctx.visit(n);
@@ -1352,7 +1522,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new() }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants }, late)
 }
 
 struct Ctx<'a> {
@@ -1405,6 +1575,13 @@ struct Ctx<'a> {
     anchor_at: crate::fxhash::FastMap<usize, usize>,
     /// The first tokens of the values `move_values` takes to where a name is read.
     moved: crate::fxhash::FastSet<usize>,
+    /// Parameters that take the name of their argument (see `collapsible_calls`).
+    collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+    collapsed_calls: Vec<NodeId>,
+    /// Function declarations written as arrow functions where they are called.
+    arrow_decls: crate::fxhash::FastSet<NodeId>,
+    /// Names are chosen afterward.
+    renames: bool,
     texts: Vec<String>,
     text_index: crate::fxhash::FastMap<String, u32>,
 }
@@ -1417,29 +1594,37 @@ impl Ctx<'_> {
         if found.is_empty() {
             return Default::default();
         }
-        let mut by_decl: crate::fxhash::FastMap<NodeId, Vec<NodeId>> = Default::default();
-        let mut ordered: Vec<(NodeId, NodeId)> = found.into_iter().collect();
-        ordered.sort_by_key(|&(d, _)| d.index());
-        let mut kept: Vec<(NodeId, NodeId)> = Vec::new();
-        for (declarator, usage) in ordered {
+        let mut ordered: Vec<(NodeId, Vec<NodeId>)> = found.into_iter().collect();
+        ordered.sort_by_key(|(d, _)| d.index());
+        let mut wanted: crate::fxhash::FastSet<NodeId> = Default::default();
+        for (declarator, usages) in ordered {
             let NodeKind::VarDeclarator { init: Some(init), .. } = ast[declarator].kind else { continue };
-            let (lit, at) = (self.first_tok(ast[init].span.start), self.first_tok(ast[usage].span.start));
-            if !matches!(tokens[lit].kind, Kind::Number | Kind::String) || tokens[at].kind != Kind::Ident || self.last_tok(ast[usage].span.end) != at || self.locked[at] {
+            let lit = self.first_tok(ast[init].span.start);
+            if !matches!(tokens[lit].kind, Kind::Number | Kind::String) {
+                continue;
+            }
+            // Every read is written as the literal, or the declaration stays.
+            let spots: Vec<(usize, NodeId)> = usages.iter().map(|&u| (self.first_tok(ast[u].span.start), u)).collect();
+            if spots.iter().any(|&(at, u)| tokens[at].kind != Kind::Ident || self.last_tok(ast[u].span.end) != at || self.locked[at]) {
+                continue;
+            }
+            // A read that is part of an expression of constants is worked out with the others (`k + k` is `10`), not written as the literal.
+            if usages.len() > 1 && usages.iter().any(|&u| self.parent[u.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Binary { .. } | NodeKind::Unary { .. } | NodeKind::Conditional { .. } | NodeKind::Template { .. }) && self.defines.fold(ast, self.sem, p).is_some())) {
                 continue;
             }
             let text = self.text(lit).to_string();
-            let better = match tokens[lit].kind {
-                Kind::Number => shorten_number(&text),
-                // A template stays one (its line breaks cost one byte, not two).
-                _ if text.starts_with('`') => None,
-                _ => (if self.string_may_be_template(usage) { as_template(&text) } else { None }).or_else(|| requote(&text)),
+            for (at, usage) in spots {
+                let better = match tokens[lit].kind {
+                    Kind::Number => shorten_number(&text),
+                    // A template stays one (its line breaks cost one byte, not two).
+                    _ if text.starts_with('`') => None,
+                    _ => (if self.string_may_be_template(usage) { as_template(&text) } else { None }).or_else(|| requote(&text)),
+                }
+                .unwrap_or_else(|| text.clone());
+                self.force_text(at, &better);
             }
-            .unwrap_or(text);
-            self.force_text(at, &better);
-            kept.push((declarator, usage));
+            wanted.insert(declarator);
         }
-        let wanted: crate::fxhash::FastSet<NodeId> = kept.iter().map(|&(d, _)| d).collect();
-        let _ = &mut by_decl;
         wanted
     }
 
@@ -1477,6 +1662,85 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether the value of a collapsed call can stand where the call stands as it is written: see `collapsible_calls`.
+    fn collapse_fits(&self, call: NodeId, value: NodeId) -> bool {
+        let ast = self.ast;
+        let Some(parent) = self.parent[call.index()] else { return false };
+        // Where the value would be called or deleted, or would be read for something else than its value.
+        let blocked = match ast[parent].kind {
+            NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee == call,
+            NodeKind::TaggedTemplate { tag, .. } => tag == call,
+            NodeKind::Unary { op: crate::ast::UnaryOp::Delete, .. } => true,
+            _ => false,
+        };
+        if blocked || self.in_new_callee(call) || self.in_for_head(call) {
+            return false;
+        }
+        let starts_a_declaration = matches!(self.text(self.first_tok(ast[value].span.start)), "function" | "class" | "{" | "async" | "let");
+        if starts_a_declaration && self.starts_statement(call) {
+            return false;
+        }
+        // The value stands where the call stood: what is written around it was decided for a call.
+        self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
+            NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
+            NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
+            _ => false,
+        }
+    }
+
+    /// A call of a function that is only its returned value is written as the value: see `collapsible_calls`. The parameters that stand for
+    /// arguments, with those.
+    fn collapse_calls(&mut self, tree: &Walk) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
+        let ast = self.ast;
+        let mut out = std::mem::take(&mut self.collapsed);
+        for c in collapsible_calls(ast, self.sem, tree, &[]) {
+            let (call, value) = (c.call, c.value);
+            if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, value) {
+                continue;
+            }
+            let lead = (self.first_tok(ast[call].span.start), self.first_tok(ast[value].span.start));
+            let trail = (self.last_tok(ast[value].span.end) + 1, self.last_tok(ast[call].span.end) + 1);
+            if lead.0 >= lead.1 || trail.0 >= trail.1 || (lead.0..lead.1).chain(trail.0..trail.1).any(|i| self.locked[i]) {
+                continue;
+            }
+            self.dead.push(lead);
+            self.dead.push(trail);
+            self.collapsed_calls.push(call);
+            out.extend(c.symbols.iter().copied());
+        }
+        out
+    }
+
+    /// A function that is called once, where it is written (see `single_use_values`), and is only its returned value: the value is written there,
+    /// with the call's arguments for its parameters.
+    fn collapse_relocated(&mut self, decl: NodeId, usage: NodeId, moves: &mut Moves) -> bool {
+        let ast = self.ast;
+        let Some(call) = self.parent[usage.index()] else { return false };
+        if !matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == usage) {
+            return false;
+        }
+        let Some(c) = collapse_shape(ast, self.sem, call, decl) else { return false };
+        if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, c.value) {
+            return false;
+        }
+        let (from, to) = (self.first_tok(ast[c.value].span.start), self.last_tok(ast[c.value].span.end) + 1);
+        let (start, end) = (self.first_tok(ast[decl].span.start), self.last_tok(ast[decl].span.end) + 1);
+        let at = self.first_tok(ast[usage].span.start);
+        let rest = (at + 1, self.last_tok(ast[call].span.end) + 1);
+        if rest.0 >= rest.1 || (rest.0..rest.1).any(|i| self.locked[i]) || moves.from.contains_key(&from) || moves.to.keys().any(|&k| k >= rest.0 && k < rest.1) {
+            return false;
+        }
+        self.dead.push((start, from));
+        self.dead.push((to, end));
+        self.dead.push(rest);
+        self.removed.insert(decl);
+        moves.to.insert(at, (from, to, false));
+        moves.from.insert(from, to);
+        self.collapsed.extend(c.symbols.iter().copied());
+        self.collapsed_calls.push(call);
+        true
+    }
+
     /// A function, object or array that is named once is written there: see `single_use_values`.
     fn move_single_uses(&mut self, uses: &[(NodeId, NodeId, NodeId)], moves: &mut Moves) {
         let by_start: crate::fxhash::FastMap<usize, usize> = moves.to.iter().map(|(&at, &(from, _, _))| (from, at)).collect();
@@ -1485,6 +1749,9 @@ impl Ctx<'_> {
             let (start, end) = (self.first_tok(self.ast[decl].span.start), self.last_tok(self.ast[decl].span.end) + 1);
             let at = self.first_tok(self.ast[usage].span.start);
             if self.locked[at] || self.removed.contains(&decl) || moves.from.contains_key(&from) || moves.to.contains_key(&at) {
+                continue;
+            }
+            if value == decl && self.collapse_relocated(decl, usage, moves) {
                 continue;
             }
             if value == decl {
@@ -1515,7 +1782,12 @@ impl Ctx<'_> {
                     }
                 }
             };
-            moves.to.insert(at, (from, to, parens));
+            // A function that is only called where it is written is an arrow function (in parentheses, as the callee of its call).
+            let arrow = called && self.arrowed(decl, false);
+            if arrow {
+                self.arrow_decls.insert(decl);
+            }
+            moves.to.insert(at, (from, to, parens || arrow));
             moves.from.insert(from, to);
         }
     }
@@ -1938,6 +2210,8 @@ impl Ctx<'_> {
             NodeKind::Case { body, .. } => self.rewrite_statements(n, ast.list(body)),
             NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::ExprStmt(_) if self.leave_out_idle(n) => {}
             NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.arrow_expression(n, body),
+            NodeKind::Function { body, .. } if self.arrow_decls.contains(&n) => self.written_arrow_body(n, body),
+            NodeKind::Function { name: None, .. } if !node.has(flags::ARROW) && !node.has(flags::DECL) => self.iife_arrow(n),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
             NodeKind::Conditional { test, cons, alt } => {
                 if let Some(value) = self.constant(test) {
@@ -2005,6 +2279,7 @@ impl Ctx<'_> {
         self.inline_returned_values(items);
         self.merge_declarations(items);
         self.declarations_into_loops(items);
+        self.merge_guards(items);
         self.merge_returns(items);
         if let Some(&last) = items.last() {
             self.drop_trailing_return(owner, last);
@@ -2015,6 +2290,57 @@ impl Ctx<'_> {
             if braces_stay && matches!(self.ast[s].kind, NodeKind::If { alt: Some(_), .. }) {
                 self.drop_else(s);
             }
+        }
+    }
+
+    /// `if (a) { f(); continue } if (b) { f(); continue }` is `if (a || b) { f(); continue }`: when the first body always leaves, the second
+    /// condition is only looked at where the first one was false, so two guards that do the same are one. The bodies are the same text.
+    fn merge_guards(&mut self, items: &[NodeId]) {
+        use crate::ast::BinOp;
+        let ast = self.ast;
+        let tight = |s: &Self, t: NodeId| -> bool {
+            // Written beside `||` without parentheses: `a || b` and what binds tighter, no `??`, and no parentheses of its own that a rewrite may drop.
+            !ast[t].has(flags::PARENTHESIZED) && s.precedence(t) >= 5 && !matches!(ast[t].kind, NodeKind::Binary { op: BinOp::Nullish, .. })
+        };
+        for (i, pair) in items.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            let (NodeKind::If { test: ta, cons: ca, alt: None }, NodeKind::If { test: tb, cons: cb, alt: None }) = (ast[a].kind, ast[b].kind) else { continue };
+            if !statement_leaves(ast, ca) || !tight(self, ta) || !tight(self, tb) || self.constant(ta).is_some() || self.constant(tb).is_some() {
+                continue;
+            }
+            // The last guard of a body that goes on with expressions is made the start of them (`a||b()`): the same length.
+            if !items[i + 2..].is_empty() && items[i + 2..].iter().all(|&x| matches!(ast[x].kind, NodeKind::ExprStmt(_))) && bare_jump(ast, cb) {
+                continue;
+            }
+            // A `return` is joined with the `return` after it by another rewrite, which must find the `if` as it stands.
+            if matches!(ast[cb].kind, NodeKind::Return(_)) || matches!(ast[cb].kind, NodeKind::Block(l) if ast.list(l).iter().any(|&x| matches!(ast[x].kind, NodeKind::Return(_)))) {
+                if items[i + 2..].iter().any(|&x| matches!(ast[x].kind, NodeKind::Return(Some(_)))) {
+                    continue;
+                }
+            }
+            let text = |n: NodeId| &self.source[ast[n].span.start as usize..ast[n].span.end as usize];
+            // Next to each other in the source too: what stood between them, and went elsewhere, may have been read by the second condition.
+            if text(ca) != text(cb) || !self.source[ast[a].span.end as usize..ast[b].span.start as usize].trim().is_empty() {
+                continue;
+            }
+            if [a, b].iter().any(|s| self.done.contains(s) || self.consumed.contains(s) || self.joined_ifs.contains(s) || self.as_expr.contains(s) || self.removed.contains(s)) {
+                continue;
+            }
+            let (if_a, if_b) = (self.first_tok(ast[a].span.start), self.first_tok(ast[b].span.start));
+            let (close_a, close_b) = (self.first_tok(ast[ca].span.start).wrapping_sub(1), self.first_tok(ast[cb].span.start).wrapping_sub(1));
+            let body = self.first_tok(ast[ca].span.start)..self.last_tok(ast[ca].span.end) + 1;
+            let ok = self.kw(if_a, Kw::If) && self.kw(if_b, Kw::If) && self.is(if_a + 1, Punct::LParen) && self.is(if_b + 1, Punct::LParen) && self.is(close_a, Punct::RParen) && self.is(close_b, Punct::RParen);
+            let free = [if_b, if_b + 1, close_a].iter().chain(body.clone().collect::<Vec<_>>().iter()).all(|&k| self.actions[k] == Action::Keep && !self.locked[k]);
+            if !ok || !free {
+                continue;
+            }
+            self.force_text(close_a, "||");
+            self.force(if_b, Action::Skip);
+            self.force(if_b + 1, Action::Skip);
+            for k in body {
+                self.force(k, Action::Skip);
+            }
+            self.done.insert(a);
         }
     }
 
@@ -2883,6 +3209,10 @@ impl Ctx<'_> {
         if !self.kw(if_tok, Kw::If) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || self.starts_statement_badly(test) || self.actions[jump_semi] != Action::Keep {
             return;
         }
+        // A guard that another rewrite took as the second of two (`merge_guards`) is not this one's to write again.
+        if self.locked[if_tok] || self.actions[if_tok] != Action::Keep {
+            return;
+        }
         // Every statement after it ends with a `;` that is written.
         let mut semis = Vec::with_capacity(rest.len());
         for &r in rest {
@@ -3404,18 +3734,20 @@ impl Ctx<'_> {
             return;
         }
         let first_at = self.first_tok(ast[before[0]].span.start);
-        self.bodies[first_at] = open.wrapping_sub(1) as u32;
         if let Some(kw) = keyword {
             let at = self.first_tok(ast[last].span.start);
             if !self.kw(at, kw) || self.actions[at] != Action::Keep {
                 return;
             }
+            // The `{` is written as `return` (or `throw`), so what was written before the first statement is that.
+            self.bodies[first_at] = open as u32;
             if kw == Kw::Return {
                 self.seq_returns.insert(block);
             }
             self.set_text(open, if kw == Kw::Return { "return" } else { "throw" });
             self.set(at, Action::Skip);
         } else {
+            self.bodies[first_at] = open.wrapping_sub(1) as u32;
             self.set(open, Action::Skip);
         }
         for semi in commas {
@@ -3543,6 +3875,120 @@ impl Ctx<'_> {
                 self.set(semi, Action::Skip);
             }
             self.set(next, Action::Joiner);
+        }
+    }
+
+    /// A function that is called where it is written is an arrow function: `function (a) { return b }(c)` is `((a) => b)(c)`. Nothing can make it
+    /// anything but a call, so a missing `prototype` and a different `this` matter only where the body reads them. `wrap`: it is not in parentheses
+    /// yet. Writes the head; the body is the caller's.
+    fn arrowed(&mut self, f: NodeId, wrap: bool) -> bool {
+        let ast = self.ast;
+        if self.legacy {
+            return false;
+        }
+        let NodeKind::Function { name, params, body } = ast[f].kind else { return false };
+        if ast[f].has(flags::GENERATOR) || ast[f].has(flags::ARROW) {
+            return false;
+        }
+        let NodeKind::Block(list) = ast[body].kind else { return false };
+        if ast.list(list).first().is_some_and(|&s| ast[s].has(flags::DIRECTIVE) && matches!(ast[s].kind, NodeKind::ExprStmt(_))) {
+            return false;
+        }
+        // What an arrow takes from the outside instead of having of its own.
+        let mut stack = vec![f];
+        while let Some(n) = stack.pop() {
+            match ast[n].kind {
+                NodeKind::This | NodeKind::Super | NodeKind::NewTarget => return false,
+                NodeKind::Ident(a) | NodeKind::BindingIdent(a) if matches!(ast.atom(a), "arguments" | "eval") => return false,
+                // What a function inside has of its own is not looked at, but a class may read the outer ones in its heritage and keys.
+                NodeKind::Function { .. } if n != f && !ast[n].has(flags::ARROW) => continue,
+                _ => {}
+            }
+            ast.for_each_child(n, |c| stack.push(c));
+        }
+        let first = self.first_tok(ast[f].span.start);
+        let is_async = ast[f].has(flags::ASYNC);
+        let kw = first + usize::from(is_async);
+        let open = self.first_tok(ast[body].span.start);
+        let lparen = kw + 1 + usize::from(name.is_some());
+        if open == 0 || !self.kw(kw, Kw::Function) || !self.is(lparen, Punct::LParen) || !self.is(open - 1, Punct::RParen) || !self.is(open, Punct::LBrace) {
+            return false;
+        }
+        let rparen = open - 1;
+        let touched = [first, kw, lparen, rparen];
+        if touched.iter().any(|&i| self.locked[i] || self.actions[i] != Action::Keep) {
+            return false;
+        }
+        let plain = matches!(ast.list(params), [p] if matches!(ast[*p].kind, NodeKind::BindingIdent(_))) && self.is(lparen + 2, Punct::RParen);
+        if wrap {
+            if is_async {
+                self.set_text(first, "(async");
+                self.set(kw, Action::Skip);
+            } else {
+                self.set_text(kw, "(");
+            }
+        } else {
+            self.set(kw, Action::Skip);
+        }
+        if plain {
+            self.set(lparen, Action::Skip);
+            self.set_text(rparen, "=>");
+        } else {
+            self.set_text(rparen, ")=>");
+        }
+        true
+    }
+
+    /// A function that is written where it is called (`(function () { ... })()`) is an arrow function: see `arrowed`.
+    fn iife_arrow(&mut self, f: NodeId) {
+        let ast = self.ast;
+        let Some(call) = self.parent[f.index()] else { return };
+        if !matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == f) || ast[call].has(flags::OPTIONAL) {
+            return;
+        }
+        let wrap = !ast[f].has(flags::PARENTHESIZED);
+        let (before, after) = (self.first_tok(ast[f].span.start).wrapping_sub(1), self.last_tok(ast[f].span.end) + 1);
+        let args = if wrap { after } else { after + 1 };
+        if wrap && (!self.is(args, Punct::LParen) || self.locked[args] || self.actions[args] != Action::Keep) {
+            return;
+        }
+        // The parentheses that stand there already are the ones an arrow needs.
+        if !wrap && !(self.is(before, Punct::LParen) && self.is(after, Punct::RParen) && self.is(args, Punct::LParen)) {
+            return;
+        }
+        let NodeKind::Function { body, .. } = ast[f].kind else { return };
+        if !self.arrowed(f, wrap) {
+            return;
+        }
+        if wrap {
+            self.set_text(args, ")(");
+        } else {
+            self.force(before, Action::Keep);
+            self.force(after, Action::Keep);
+        }
+        self.written_arrow_body(f, body);
+    }
+
+    /// The body of a function that was made an arrow function: `{ return y }` is `y`. What ended the last statement is not written either, as nothing
+    /// follows it (the statement the arrow stands in has its own end).
+    fn written_arrow_body(&mut self, f: NodeId, body: NodeId) {
+        self.arrow_expression(f, body);
+        let open = self.first_tok(self.ast[body].span.start);
+        if !matches!(self.actions[open], Action::Skip | Action::Text(_)) {
+            return;
+        }
+        let close = self.last_tok(self.ast[body].span.end);
+        let mut k = close;
+        while k > open + 1 {
+            k -= 1;
+            match self.actions[k] {
+                Action::Skip => {}
+                Action::Semi => {
+                    self.force(k, Action::Skip);
+                    break;
+                }
+                _ => break,
+            }
         }
     }
 
