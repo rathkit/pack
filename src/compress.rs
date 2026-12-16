@@ -231,7 +231,14 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
                 }
             }
         }
-        for pair in ast.list(list).windows(2) {
+        // From the last declaration to the first: `let a = f(); let b = g(); h(a, b);` moves `b` into the call, and then `a` stands next to it.
+        let statements = ast.list(list);
+        for at in (0..statements.len().saturating_sub(1)).rev() {
+            let mut next = at + 1;
+            while next + 1 < statements.len() && moved_declaration(ast, statements[next], &out) {
+                next += 1;
+            }
+            let pair = [statements[at], statements[next]];
             let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { continue };
             let decls = ast.list(decls);
             let Some(&declarator) = decls.last() else { continue };
@@ -264,6 +271,12 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
         }
     }
     out
+}
+
+/// A declaration of one name whose value is written where the name is read (`movable_values`), so it runs no earlier than there.
+fn moved_declaration(ast: &Ast, statement: NodeId, out: &crate::fxhash::FastMap<NodeId, NodeId>) -> bool {
+    let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[statement].kind else { return false };
+    matches!(ast.list(decls), [only] if out.contains_key(only))
 }
 
 /// How far the evaluation of an expression gets on the way to the read of a name.

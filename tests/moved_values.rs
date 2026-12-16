@@ -159,3 +159,20 @@ console.log(call(k({ n: 1, log: [] })), call(k({ n: 3, log: [] })), literal(k({ 
 "#;
     same_as_node("statement-start", source);
 }
+
+#[test]
+fn declarations_in_a_row_move_into_the_one_statement_that_reads_them_in_order() {
+    // `a` and `b` are read once, in the order they are declared: both are written in the call. In the other order they are not (it would swap the two calls).
+    let source = r#"
+const log = [];
+const note = (s) => (log.push(s), s);
+function f(...a) { return a.join('+'); }
+function inOrder(o) { const a = o.x(); const b = o.y(); return f(a, b); }
+function swapped(o) { const a = o.x(); const b = o.y(); return f(b, a); }
+function between(o) { const a = o.x(); const b = o.y(); o.z(); return f(a, b); }
+const o = { x: () => note('x'), y: () => note('y'), z: () => note('z') };
+console.log(inOrder(o), swapped(o), between(o), log.join());
+"#;
+    let out = same_as_node("chain", source);
+    assert!(out.contains(".x(),") && out.contains(".y())"), "{out}");
+}
