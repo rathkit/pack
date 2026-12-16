@@ -2076,6 +2076,19 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     stack.push((Side::node(pair.operand), Side::node(name)));
                     continue;
                 }
+                // `(a & 16) === 0` as `!(a & 16)`, and `(a & 16) !== 0` as `a & 16`.
+                (NodeKind::Binary { .. }, NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }) if crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2) => {
+                    let (operand, ..) = crate::compress::bit_zero_test(&a.ast, x).expect("a test");
+                    stack.push((Side::node(operand), Side::node(*arg)));
+                    continue;
+                }
+                (NodeKind::Binary { .. }, NodeKind::Binary { op: ob @ (crate::ast::BinOp::BitAnd | crate::ast::BinOp::BitOr | crate::ast::BinOp::BitXor), .. })
+                    if crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| !t.2 && matches!(a.ast[t.0].kind, NodeKind::Binary { op, .. } if op == *ob)) =>
+                {
+                    let (operand, ..) = crate::compress::bit_zero_test(&a.ast, x).expect("a test");
+                    stack.push((Side::node(operand), sy));
+                    continue;
+                }
                 (NodeKind::Binary { op, left, right }, NodeKind::Binary { op: ob, left: lb, right: rb }) => {
                     use crate::ast::BinOp::*;
                     let is_undefined_text = matches!(a.ast[*right].kind, NodeKind::Str(t) if a.ast.atom(t) == "undefined") && matches!(b.ast[*rb].kind, NodeKind::Str(t) if b.ast.atom(t) == "u");
@@ -2414,7 +2427,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                                     // `x === null || x === void 0` is `x == null`.
                                     pairs.push((Side::node(owner), Side::node(y)));
                                     i += 2;
-                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) {
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
                                     pairs.push((Side::node(x), Side::node(y)));
                                     i += 1;
                                 } else {
