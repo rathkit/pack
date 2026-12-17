@@ -1713,6 +1713,18 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
     if !(syntax && is_list) {
         return kids.into_iter().map(Side::node).collect();
     }
+    // A block that stands as a statement and declares nothing scoped to it is written without its braces.
+    if original {
+        let mut flat = Vec::with_capacity(kids.len());
+        let mut stack: Vec<NodeId> = kids.iter().rev().copied().collect();
+        while let Some(c) = stack.pop() {
+            match ast[c].kind {
+                NodeKind::Block(list) if !crate::compress::bare_block_scoped(ast, ast.list(list)) => stack.extend(ast.list(list).iter().rev().copied()),
+                _ => flat.push(c),
+            }
+        }
+        kids = flat;
+    }
     let mut out: Vec<Side> = Vec::new();
     let mut run_kind = None;
     let mut index = 0;

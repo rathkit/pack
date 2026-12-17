@@ -1406,6 +1406,16 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
     out
 }
 
+/// Whether the bare block with the statements `list` declares something that is scoped to it (`let`, `const`, a class or a function), or has a
+/// labeled statement that might: its braces stay.
+pub(crate) fn bare_block_scoped(ast: &Ast, statements: &[NodeId]) -> bool {
+    statements.iter().any(|&t| match ast[t].kind {
+        NodeKind::VarDecl { kind, .. } => kind != VarKind::Var,
+        NodeKind::Class { .. } | NodeKind::Function { .. } | NodeKind::Labeled { .. } => true,
+        _ => false,
+    })
+}
+
 pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
     plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, None, None)
 }
@@ -2293,6 +2303,28 @@ impl Ctx<'_> {
         list.iter().copied().filter(|s| !self.removed.contains(s) && !self.consumed.contains(s)).collect()
     }
 
+    /// `{ a(); b(); }` standing as a statement of a list is `a(); b();` when it declares nothing that is scoped to it (`let`, `const`, a class or a function).
+    fn unwrap_bare_blocks(&mut self, items: &[NodeId]) {
+        for &s in items {
+            let NodeKind::Block(list) = self.ast[s].kind else { continue };
+            let inner = self.written(self.ast.list(list));
+            if bare_block_scoped(self.ast, &inner) {
+                continue;
+            }
+            let open = self.first_tok(self.ast[s].span.start);
+            let close = self.last_tok(self.ast[s].span.end);
+            if !self.is(open, Punct::LBrace) || !self.is(close, Punct::RBrace) || open >= close || self.locked[open] || self.locked[close] || self.actions[open] != Action::Keep || self.actions[close] != Action::Keep {
+                continue;
+            }
+            self.set(open, Action::Skip);
+            let ends = match inner.last() {
+                Some(&last) => self.is(self.last_tok(self.ast[last].span.end), Punct::Semi) || !self.needs_semicolon(last),
+                None => true,
+            };
+            self.set(close, if ends { Action::Skip } else { Action::Semi });
+        }
+    }
+
     /// The rewrites that look at the statements of one list, once: names returned, declarations joined, returns joined.
     fn rewrite_statements(&mut self, owner: NodeId, items: &[NodeId]) {
         if !self.listed.insert(owner) {
@@ -2307,6 +2339,7 @@ impl Ctx<'_> {
         self.declarations_into_loops(items);
         self.merge_guards(items);
         self.merge_returns(items);
+        self.unwrap_bare_blocks(items);
         if let Some(&last) = items.last() {
             self.drop_trailing_return(owner, last);
         }
