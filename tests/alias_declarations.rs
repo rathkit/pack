@@ -108,3 +108,12 @@ fn without_renaming_the_declaration_stays() {
     let out = Command::new("node").current_dir(&dir).arg("o.mjs").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "[3,3]\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn a_source_that_is_only_read_through_aliases_is_kept() {
+    let text = esm(
+        "only-aliases",
+        "function w() { const MAP = 'ABC'; function a(d) { const m = MAP; let n = 0; for (let i = 0; i < d.length; i++) { if (m.indexOf(d[i]) >= 0 && m.length) n++; } return n; } function b(d) { const m = MAP; return d.filter((x) => m[x] && m.length).length; } return [a, b]; }\nconst [a, b] = w();\nlog.push(a('AB'), b([0, 1, 7]));",
+    );
+    assert!(text.contains("ABC"), "{text}");
+}
