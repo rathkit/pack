@@ -1,4 +1,4 @@
-//! `let n = t;` where `t` is never assigned and `n` is read more than once: the declaration goes and the reads are `t`. Every program prints
+//! `let n = t;` where `t` is never assigned: the declaration goes and the reads are `t`, one read or more. Every program prints
 //! the same minified as written, for each shape where that must not happen too.
 
 use std::process::Command;
@@ -116,4 +116,22 @@ fn a_source_that_is_only_read_through_aliases_is_kept() {
         "function w() { const MAP = 'ABC'; function a(d) { const m = MAP; let n = 0; for (let i = 0; i < d.length; i++) { if (m.indexOf(d[i]) >= 0 && m.length) n++; } return n; } function b(d) { const m = MAP; return d.filter((x) => m[x] && m.length).length; } return [a, b]; }\nconst [a, b] = w();\nlog.push(a('AB'), b([0, 1, 7]));",
     );
     assert!(text.contains("ABC"), "{text}");
+}
+
+#[test]
+fn an_alias_that_is_read_once_is_the_source_even_when_the_read_is_far_off() {
+    let text = esm(
+        "once",
+        "function f(a, b) { const c = a; const d = b; let n = 0; n += d; log.push(n); const g = (x) => x + c; return [g(1), n]; }\nlog.push(f(1, 2), f(5, 7));\nfunction h(a) { const c = a; a = a + 1; return [c, a]; }\nlog.push(h(3));\nfunction k(a, fn) { const m = fn; return a.map((v) => m(v)); }\nlog.push(k([1, 2], (v) => v * 2));",
+    );
+    assert!(!text.contains("const"), "{text}");
+}
+
+#[test]
+fn a_var_that_is_declared_twice_keeps_its_alias() {
+    let text = esm(
+        "twice",
+        "function f(k, extra) { var kw; var d = extra ? 1 : 2; var kw = k; var other = k; return [kw || 'x', d, other, kw]; }\nlog.push(f('a', 0), f('b', 1));\nfunction g(k) { var kw = k; var kw = k; return [kw, kw]; }\nlog.push(g(3));",
+    );
+    assert!(!text.is_empty());
 }

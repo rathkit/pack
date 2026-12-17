@@ -1155,7 +1155,7 @@ pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         if symbol.scope == root && (shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) || sem.scope(root).kind != ScopeKind::Module) {
             continue;
         }
-        if symbol.reads < 2 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || (symbol.flags | source.flags) & (symbol_flags::EXPORTED | symbol_flags::DYNAMIC) != 0 {
+        if symbol.reads == 0 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || (symbol.flags | source.flags) & (symbol_flags::EXPORTED | symbol_flags::DYNAMIC) != 0 {
             continue;
         }
         if sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 || sem.scope(source.scope).flags & scope_flags::HAS_EVAL != 0 {
@@ -1181,6 +1181,15 @@ pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
     let mut bad: crate::fxhash::FastSet<NodeId> = Default::default();
     let mut scopes = NameScopes::default();
     for &n in order.iter() {
+        // A `var` declared again (`var a; ... var a = b;`): the other declaration would be left without the name's reads.
+        if matches!(ast[n].kind, NodeKind::BindingIdent(_)) {
+            if let Some(&(declarator, _)) = sem.symbol_of(n).and_then(|sym| candidates.get(&sym)) {
+                if !matches!(ast[declarator].kind, NodeKind::VarDeclarator { target, .. } if target == n) {
+                    bad.insert(declarator);
+                }
+            }
+            continue;
+        }
         if !matches!(ast[n].kind, NodeKind::Ident(_)) {
             continue;
         }
