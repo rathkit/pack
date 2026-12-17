@@ -1083,6 +1083,12 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             pending_asi = false;
             whole_number = false;
         }
+        // `c?!1:y` is `!c&&y`: the `!` comes in front of what was the first token of `c`.
+        if plan.is_some_and(|p| p.bangs[i]) {
+            out.push('!');
+            pending_asi = false;
+            whole_number = false;
+        }
         // A `;` that ends a statement just before `}` or the end of the text can go.
         let is_semi = match action {
             Action::Keep => tok.is(Punct::Semi) && !facts.empty_statements.contains(&tok.start),
@@ -1713,6 +1719,18 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
     if !(syntax && is_list) {
         return kids.into_iter().map(Side::node).collect();
     }
+    // A block that stands as a statement and declares nothing scoped to it is written without its braces.
+    if original {
+        let mut flat = Vec::with_capacity(kids.len());
+        let mut stack: Vec<NodeId> = kids.iter().rev().copied().collect();
+        while let Some(c) = stack.pop() {
+            match ast[c].kind {
+                NodeKind::Block(list) if !crate::compress::bare_block_scoped(ast, ast.list(list)) => stack.extend(ast.list(list).iter().rev().copied()),
+                _ => flat.push(c),
+            }
+        }
+        kids = flat;
+    }
     let mut out: Vec<Side> = Vec::new();
     let mut run_kind = None;
     let mut index = 0;
@@ -1941,6 +1959,30 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     let value = crate::compress::strict_comparison_with_literal(&a.ast, test).map_or(test, |(left, _)| left);
                     stack.push((Side::node(value), Side::node(target)));
                     continue;
+                }
+            }
+            // `c ? false : y` is `!c && y`, and `c ? y : true` is `!c || y`.
+            if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Binary { op, left, right }) = (&nx.kind, &ny.kind) {
+                let literal = |e: NodeId| match a.ast[e].kind {
+                    NodeKind::Bool(v) => Some(v),
+                    NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => match a.ast[arg].kind {
+                        NodeKind::Num(n) if n.get() == 1.0 => Some(false),
+                        NodeKind::Num(n) if n.get() == 0.0 => Some(true),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } = b.ast[*left].kind {
+                    let other = match op {
+                        crate::ast::BinOp::LogAnd if literal(*cons) == Some(false) => Some(*alt),
+                        crate::ast::BinOp::LogOr if literal(*alt) == Some(true) => Some(*cons),
+                        _ => None,
+                    };
+                    if let Some(other) = other {
+                        stack.push((Side::node(*test), Side::node(arg)));
+                        stack.push((Side::node(other), Side::node(*right)));
+                        continue;
+                    }
                 }
             }
             // The expression an `if` became: the one of an expression statement, or a part of a sequence (an `if` joined to the statements around it).
@@ -2562,7 +2604,7 @@ mod tests {
     fn what_comes_after_a_statement_that_leaves_is_left_out() {
         assert_eq!(syntax("function f(a) { return a; g(); h(a); }"), "function f(a){return a}");
         assert_eq!(syntax("export function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "export function f(a){throw a}");
-        assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){{a();return}}");
+        assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){a();return}");
         assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
         assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
         // A switch keeps its other cases, and a label what is inside it.
@@ -2887,7 +2929,7 @@ mod tests {
     #[test]
     fn braces_go_unless_an_else_would_move() {
         assert_eq!(syntax("if (a) { b() } else { c() }"), "a?b():c()");
-        assert_eq!(syntax("if (a) { if (b) c() } else d()"), "if(a){b&&c()}else d()");
+        assert_eq!(syntax("if (a) { if (b) c() } else d()"), "if(a)b&&c();else d()");
         assert_eq!(syntax("if (a) { for (;;) { if (b) c() } } else d()"), "if(a){for(;;)b&&c()}else d()");
         assert_eq!(syntax("if (a) { let x = h(); f(x) }"), "if(a){let x=h();f(x)}");
         assert_eq!(syntax("if (a) { let x = 1; f(x); g(x) }"), "if(a)f(1),g(1)");
