@@ -63,3 +63,9 @@ fn a_test_that_is_not_a_plain_operand_is_left_alone() {
 fn chains_nest() {
     same_as_node("chain", &table("const c1 = (a, b) => (a ? false : b ? false : a), c2 = (a, b) => (a ? (b ? false : true) : true), c3 = (a, b) => (a ? (b ? true : false) : true);", &["c1", "c2", "c3"]));
 }
+
+#[test]
+fn a_test_that_is_a_value_moved_into_place_is_not_negated_by_its_first_token() {
+    // `looks` is read once, so its value is written where it is read; a `!` in front of the name would only reach the start of that value.
+    same_as_node("moved", &table("const m1 = (a, b) => { const k = a || b; return k ? false : null; }, m2 = (a, b) => { const k = a || b; return k ? b : true; }, m3 = (a, b) => { const k = a !== 0 && !b; return k ? false : 'y'; };", &["m1", "m2", "m3"]));
+}

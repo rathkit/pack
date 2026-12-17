@@ -2604,7 +2604,7 @@ mod tests {
     fn what_comes_after_a_statement_that_leaves_is_left_out() {
         assert_eq!(syntax("function f(a) { return a; g(); h(a); }"), "function f(a){return a}");
         assert_eq!(syntax("export function f(a) { if (!false) throw a; if (a) g(); return a.then(f); }"), "export function f(a){throw a}");
-        assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){{a();return}}");
+        assert_eq!(syntax("function f(a) { { a(); return; } g(); }"), "function f(a){a();return}");
         assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
         assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
         // A switch keeps its other cases, and a label what is inside it.
@@ -2929,7 +2929,7 @@ mod tests {
     #[test]
     fn braces_go_unless_an_else_would_move() {
         assert_eq!(syntax("if (a) { b() } else { c() }"), "a?b():c()");
-        assert_eq!(syntax("if (a) { if (b) c() } else d()"), "if(a){b&&c()}else d()");
+        assert_eq!(syntax("if (a) { if (b) c() } else d()"), "if(a)b&&c();else d()");
         assert_eq!(syntax("if (a) { for (;;) { if (b) c() } } else d()"), "if(a){for(;;)b&&c()}else d()");
         assert_eq!(syntax("if (a) { let x = h(); f(x) }"), "if(a){let x=h();f(x)}");
         assert_eq!(syntax("if (a) { let x = 1; f(x); g(x) }"), "if(a)f(1),g(1)");
