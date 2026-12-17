@@ -1083,6 +1083,12 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             pending_asi = false;
             whole_number = false;
         }
+        // `c?!1:y` is `!c&&y`: the `!` comes in front of what was the first token of `c`.
+        if plan.is_some_and(|p| p.bangs[i]) {
+            out.push('!');
+            pending_asi = false;
+            whole_number = false;
+        }
         // A `;` that ends a statement just before `}` or the end of the text can go.
         let is_semi = match action {
             Action::Keep => tok.is(Punct::Semi) && !facts.empty_statements.contains(&tok.start),
@@ -1953,6 +1959,30 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     let value = crate::compress::strict_comparison_with_literal(&a.ast, test).map_or(test, |(left, _)| left);
                     stack.push((Side::node(value), Side::node(target)));
                     continue;
+                }
+            }
+            // `c ? false : y` is `!c && y`, and `c ? y : true` is `!c || y`.
+            if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Binary { op, left, right }) = (&nx.kind, &ny.kind) {
+                let literal = |e: NodeId| match a.ast[e].kind {
+                    NodeKind::Bool(v) => Some(v),
+                    NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => match a.ast[arg].kind {
+                        NodeKind::Num(n) if n.get() == 1.0 => Some(false),
+                        NodeKind::Num(n) if n.get() == 0.0 => Some(true),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } = b.ast[*left].kind {
+                    let other = match op {
+                        crate::ast::BinOp::LogAnd if literal(*cons) == Some(false) => Some(*alt),
+                        crate::ast::BinOp::LogOr if literal(*alt) == Some(true) => Some(*cons),
+                        _ => None,
+                    };
+                    if let Some(other) = other {
+                        stack.push((Side::node(*test), Side::node(arg)));
+                        stack.push((Side::node(other), Side::node(*right)));
+                        continue;
+                    }
                 }
             }
             // The expression an `if` became: the one of an expression statement, or a part of a sequence (an `if` joined to the statements around it).
