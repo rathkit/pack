@@ -1798,11 +1798,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let mut a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
     let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
     let constants: Vec<(NodeId, Vec<NodeId>)> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().filter(|(d, _)| unused.constants.contains(d)).collect() } else { Vec::new() };
-    let inlined: HashMap<NodeId, NodeId> = constants.iter().map(|(d, uses)| (*d, uses[0])).collect();
+    let aliases: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = if syntax { crate::compress::inlinable_aliases(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None, false).into_iter().filter(|(d, _)| unused.constants.contains(d)).collect() } else { Vec::new() };
+    let inlined: HashMap<NodeId, NodeId> = constants.iter().map(|(d, uses)| (*d, uses[0])).chain(aliases.iter().map(|(d, (uses, _))| (*d, uses[0]))).collect();
     let inlined_uses: HashMap<NodeId, NodeId> = constants.iter().flat_map(|(d, uses)| uses.iter().map(move |&u| (u, *d))).collect();
     // Values written where the name that held them was read.
     let mut inlined = inlined;
     let mut moved: HashMap<NodeId, NodeId> = HashMap::default();
+    // A name that stands for another one, written as that one.
+    for (declarator, (uses, _)) in &aliases {
+        if let NodeKind::VarDeclarator { init: Some(init), .. } = a.ast[*declarator].kind {
+            moved.extend(uses.iter().map(|&u| (u, init)));
+        }
+    }
     if syntax {
         let mut gone: crate::fxhash::FastSet<NodeId> = inlined.keys().copied().collect();
         gone.extend(unused.declarators.iter().chain(unused.statements.iter()).copied());

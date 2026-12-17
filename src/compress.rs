@@ -1122,6 +1122,118 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
     out
 }
 
+/// Declarations `let n = t;` of a name that is read more than once and never assigned, where `t` is a name that is never assigned either (a
+/// parameter, or a `let` or `const` that is set where it is declared and comes before): the declarator by the nodes that read `n` and the
+/// symbol of `t`. Every read is the name `t`, and the declarator is left out; the names are tied so that both are written alike.
+pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>, strict: bool) -> crate::fxhash::FastMap<NodeId, (Vec<NodeId>, crate::semantic::SymbolId)> {
+    use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
+    let (parent, order) = (&tree.parent, &tree.order);
+    let root = sem.root_scope();
+    let mut candidates: crate::fxhash::FastMap<crate::semantic::SymbolId, (NodeId, crate::semantic::SymbolId)> = Default::default();
+    for &n in order.iter() {
+        let NodeKind::VarDeclarator { target, init: Some(init) } = ast[n].kind else { continue };
+        if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || !matches!(ast[init].kind, NodeKind::Ident(_)) || ast[init].has(flags::PARENTHESIZED) {
+            continue;
+        }
+        let Some(decl) = parent[n.index()] else { continue };
+        let NodeKind::VarDecl { kind: decl_kind, .. } = ast[decl].kind else { continue };
+        // A `var` in a branch may not run before a read elsewhere (a dead `if`): only the top of a program or a function body is sure.
+        let sure = parent[decl.index()].is_some_and(|o| match ast[o].kind {
+            NodeKind::Program(_) => true,
+            NodeKind::Block(_) => decl_kind != crate::ast::VarKind::Var || parent[o.index()].is_some_and(|f| matches!(ast[f].kind, NodeKind::Function { .. })),
+            _ => false,
+        });
+        if !sure {
+            continue;
+        }
+        let (Some(sym), Some(src)) = (sem.symbol_of(target), sem.symbol_of(init)) else { continue };
+        if sym == src {
+            continue;
+        }
+        let (symbol, source) = (sem.symbol(sym), sem.symbol(src));
+        // The alias: set once, here, read more than once, and nothing else can see it.
+        if symbol.scope == root && (shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) || sem.scope(root).kind != ScopeKind::Module) {
+            continue;
+        }
+        if symbol.reads < 2 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || (symbol.flags | source.flags) & (symbol_flags::EXPORTED | symbol_flags::DYNAMIC) != 0 {
+            continue;
+        }
+        if sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 || sem.scope(source.scope).flags & scope_flags::HAS_EVAL != 0 {
+            continue;
+        }
+        // The source: never assigned after it is set. A parameter of a function that is not strict is its `arguments` too.
+        let fixed = match source.kind {
+            SymbolKind::Param => source.writes == 0 && (strict || sem.scope(root).kind == ScopeKind::Module || sem.scope(source.scope).flags & scope_flags::ARROW != 0),
+            SymbolKind::Const | SymbolKind::Let => {
+                // Read here and somewhere else: a name read only here is written where it is read (see `movable_values`), and its declaration is not there.
+                source.reads >= 2 && source.writes == 1 && !(source.scope == root && sem.scope(root).kind != ScopeKind::Module) && source.decl.is_some_and(|d| ast[d].span.end <= ast[n].span.start)
+            }
+            _ => false,
+        };
+        if fixed {
+            candidates.insert(sym, (n, src));
+        }
+    }
+    let mut out: crate::fxhash::FastMap<NodeId, (Vec<NodeId>, crate::semantic::SymbolId)> = crate::fxhash::FastMap::default();
+    if candidates.is_empty() {
+        return out;
+    }
+    let mut bad: crate::fxhash::FastSet<NodeId> = Default::default();
+    let mut scopes = NameScopes::default();
+    for &n in order.iter() {
+        if !matches!(ast[n].kind, NodeKind::Ident(_)) {
+            continue;
+        }
+        let Some(&(declarator, src)) = sem.symbol_of(n).and_then(|sym| candidates.get(&sym)) else { continue };
+        if ast[n].span.start < ast[declarator].span.end || ast[n].has(flags::PARENTHESIZED) {
+            bad.insert(declarator);
+            continue;
+        }
+        // A `var` read in a function declaration: the function is there from the start and may run before the declaration does.
+        if sem.symbol_of(n).is_some_and(|sym| sem.symbol(sym).kind == SymbolKind::Var) {
+            let mut holder = parent[declarator.index()];
+            while let Some(p) = holder {
+                if matches!(ast[p].kind, NodeKind::Function { .. }) {
+                    break;
+                }
+                holder = parent[p.index()];
+            }
+            let mut up = parent[n.index()];
+            let mut hoisted = false;
+            while let Some(p) = up {
+                if Some(p) == holder {
+                    break;
+                }
+                if matches!(ast[p].kind, NodeKind::Function { .. }) && ast[p].has(flags::DECL) {
+                    hoisted = true;
+                    break;
+                }
+                up = parent[p.index()];
+            }
+            if hoisted {
+                bad.insert(declarator);
+                continue;
+            }
+        }
+        let fine = parent[n.index()].is_some_and(|p| !matches!(ast[p].kind, NodeKind::ExportSpecifier { .. } | NodeKind::ImportSpecifier { .. } | NodeKind::Property { .. } if ast[p].has(flags::SHORTHAND) || matches!(ast[p].kind, NodeKind::ExportSpecifier { .. } | NodeKind::ImportSpecifier { .. })));
+        // What the name of the source means where `n` is read.
+        let here = scope_at(sem, parent, n, &mut scopes);
+        if !fine || sem.lookup(here, sem.symbol(src).name) != Some(src) {
+            bad.insert(declarator);
+            continue;
+        }
+        out.entry(declarator).or_insert_with(|| (Vec::new(), src)).0.push(n);
+    }
+    out.retain(|d, (uses, _)| {
+        !bad.contains(d)
+            && match ast[*d].kind {
+                NodeKind::VarDeclarator { target, .. } => sem.symbol_of(target).is_some_and(|sym| sem.symbol(sym).reads as usize == uses.len()),
+                _ => false,
+            }
+    });
+    out
+}
+
 /// A literal that is written at each of its `reads` reads, and still costs less than the declaration it makes unneeded: one or two characters,
 /// as a name is.
 fn repeatable(ast: &Ast, init: NodeId, reads: u32) -> bool {
@@ -1463,13 +1575,14 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
     let mut wanted = ctx.inline_constants(shared.tree);
+    ctx.inline_aliases(shared.tree, &mut wanted);
     let constants: Vec<NodeId> = wanted.iter().copied().collect();
     let mut unused = unused_from(shared.items, ast, sem, &Default::default(), shared_top);
     unused.declarators.extend(extra.declarators.iter().copied());
@@ -1595,6 +1708,7 @@ struct Ctx<'a> {
     inlined: crate::fxhash::FastSet<NodeId>,
     /// Blocks written as `return a, b;` (the braces and the `;` of each statement but the last are replaced; see `block_sequence`).
     seq_returns: crate::fxhash::FastSet<NodeId>,
+    aliased: crate::fxhash::FastSet<NodeId>,
     closers: Vec<bool>,
     bangs: Vec<bool>,
     landings: crate::fxhash::FastSet<usize>,
@@ -1665,6 +1779,29 @@ impl Ctx<'_> {
             wanted.insert(declarator);
         }
         wanted
+    }
+
+    /// `let n = t; f(n); g(n);` is `f(t); g(t);`: see `inlinable_aliases`. The names are tied, so the reads stay as they are.
+    fn inline_aliases(&mut self, tree: &Walk, wanted: &mut crate::fxhash::FastSet<NodeId>) {
+        let found = inlinable_aliases(self.ast, self.sem, tree, self.shared_top, self.strict);
+        let mut ordered: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = found.into_iter().collect();
+        ordered.sort_by_key(|(d, _)| d.index());
+        for (declarator, (uses, src)) in ordered {
+            let NodeKind::VarDeclarator { target, .. } = self.ast[declarator].kind else { continue };
+            let Some(sym) = self.sem.symbol_of(target) else { continue };
+            // The reads are written with the name of the source, so each must be one token that nothing else holds.
+            if uses.iter().any(|&u| { let at = self.first_tok(self.ast[u].span.start); self.tokens[at].kind != Kind::Ident || self.last_tok(self.ast[u].span.end) != at || self.locked[at] }) {
+                continue;
+            }
+            // A constant that is written at its reads has no declaration to take the name from.
+            let source_declarator = self.sem.symbol(src).decl.and_then(|d| self.parent[d.index()]);
+            if source_declarator.is_some_and(|d| wanted.contains(&d)) {
+                continue;
+            }
+            self.collapsed.push((sym, src));
+            self.aliased.insert(declarator);
+            wanted.insert(declarator);
+        }
     }
 
     /// Whether `node` is a part of what a `new` is applied to: the callee itself, or the object of a member, the callee of a call or the
