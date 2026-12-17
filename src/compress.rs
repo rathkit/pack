@@ -1805,6 +1805,10 @@ impl Ctx<'_> {
             self.collapsed.push((sym, src));
             self.aliased.insert(declarator);
             wanted.insert(declarator);
+            // The read that goes with the declarator is the one the reads of the alias stand in for: the source is not unused for it.
+            if let NodeKind::VarDeclarator { init: Some(init), .. } = self.ast[declarator].kind {
+                self.rescued.insert(init);
+            }
         }
     }
 
