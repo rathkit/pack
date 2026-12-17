@@ -96,3 +96,15 @@ fn a_constant_that_is_written_where_it_is_read_leaves_nothing_to_take_a_name_fro
     esm("const_object", "function f(a) { const o = { v: a }; const p = o; return [p.v, p.v, p]; }\nlog.push(f(1));");
     esm("const_chain", "function f(a) { const o = a; const p = o; const q = p; return [q, q, p, p, o]; }\nlog.push(f(1));");
 }
+
+#[test]
+fn without_renaming_the_declaration_stays() {
+    let dir = std::env::temp_dir().join(format!("rkp-alias-syntax-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.mjs"), "function f(a) { const k = a; return [k, k]; }\nconsole.log(JSON.stringify(f(3)));\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "a.mjs", "--format=esm", "--minify-syntax", "--outfile", "o.mjs"]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let out = Command::new("node").current_dir(&dir).arg("o.mjs").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[3,3]\n", "{}", String::from_utf8_lossy(&out.stderr));
+}

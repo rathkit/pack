@@ -1783,6 +1783,10 @@ impl Ctx<'_> {
 
     /// `let n = t; f(n); g(n);` is `f(t); g(t);`: see `inlinable_aliases`. The names are tied, so the reads stay as they are.
     fn inline_aliases(&mut self, tree: &Walk, wanted: &mut crate::fxhash::FastSet<NodeId>) {
+        // The reads keep their names and are tied to the source's by the renamer: without one the declaration would be missing.
+        if !self.renames {
+            return;
+        }
         let found = inlinable_aliases(self.ast, self.sem, tree, self.shared_top, self.strict);
         let mut ordered: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = found.into_iter().collect();
         ordered.sort_by_key(|(d, _)| d.index());
