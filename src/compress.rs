@@ -3690,7 +3690,7 @@ impl Ctx<'_> {
     fn ends_open(&self, mut s: NodeId) -> bool {
         loop {
             match self.ast[s].kind {
-                NodeKind::If { .. } if self.joined_ifs.contains(&s) => return false,
+                NodeKind::If { .. } if self.joined_ifs.contains(&s) || self.as_expr.contains(&s) => return false,
                 NodeKind::If { alt: None, .. } => return true,
                 NodeKind::If { alt: Some(alt), .. } => s = alt,
                 NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::With { body, .. } | NodeKind::Labeled { body, .. } => s = body,
@@ -3734,6 +3734,10 @@ impl Ctx<'_> {
         let items = self.written(&reachable);
         let [s] = &items[..] else { return self.block_sequence(block) };
         let s = *s;
+        // An `if` that is written as an expression (`if (a) b()` is `a&&b()`) does not end open, so the `else` after it stays its own.
+        if matches!(self.ast[s].kind, NodeKind::If { .. }) {
+            self.visit_if(s);
+        }
         if !self.can_stand_alone(s) || (self.ends_open(s) && self.else_follows(block)) {
             return;
         }
