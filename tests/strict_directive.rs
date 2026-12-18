@@ -12,7 +12,7 @@ fn small(source: &str, strict: bool) -> String {
 fn the_directive_goes_when_the_output_is_strict() {
     assert_eq!(small("export function f(a) { 'use strict'; return a + 1 }", true), "export function f(e){return e+1}");
     assert_eq!(small("export function f(a) { 'use strict'; 'use asm'; return a + 1 }", true), "export function f(e){'use asm';return e+1}");
-    assert_eq!(small("export const g = () => { 'use strict'; h() }; function h() { h() }", true), "export let g=()=>{e()};function e(){e()}");
+    assert_eq!(small("export const g = () => { 'use strict'; h() }; function h() { h() }", true), "export let g=()=>{r()};function r(){r()}");
 }
 
 #[test]

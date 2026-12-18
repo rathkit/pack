@@ -11,7 +11,7 @@ fn small(source: &str) -> String {
 #[test]
 fn a_function_an_object_and_an_array_move_to_their_one_read() {
     let out = small("export const r = 1; function big(a) { return a > 1; } const table = { x: [1, 2], y: null }; const list = [3]; console.log([1, 2].filter(big), { t: table }, list);");
-    assert_eq!(out, "export let r=1;console.log([1,2].filter(function(t){return t>1}),{t:{x:[1,2],y:null}},[3])");
+    assert_eq!(out, "export let r=1;console.log([1,2].filter(function(e){return e>1}),{t:{x:[1,2],y:null}},[3])");
 }
 
 #[test]
@@ -24,17 +24,17 @@ fn a_value_stays_when_it_would_be_made_again_or_read_too_early() {
         // Read before the declaration.
         ("export {}; console.log(late); function late() {}", "function "),
         // Called twice: it keeps its name.
-        ("export {}; function f() { return 1; } console.log(f(), f());", "function e("),
+        ("export {}; function f() { return 1; } console.log(f(), f());", "function r("),
         // Declared twice.
         ("export function g() { function f() { return 1; } function f() { return 2; } return [f]; }", "return["),
         // What it reads can change before the read.
-        ("export {}; let n = 1; const o = [n]; n = 2; console.log(o, n);", "=[e]"),
+        ("export {}; let n = 1; const o = [n]; n = 2; console.log(o, n);", "=[r]"),
         // Its one write comes later.
-        ("export {}; let x; const o = [x]; x = 7; console.log(o, x);", "=[e]"),
+        ("export {}; let x; const o = [x]; x = 7; console.log(o, x);", "=[r]"),
         // An import is a live binding.
-        ("import { x, bump } from 'm'; const o = [x]; bump(); console.log(o);", "=[e]"),
+        ("import { x, bump } from 'm'; const o = [x]; bump(); console.log(o);", "=[r]"),
         // Making it runs something.
-        ("export {}; import { g, h } from 'x'; const o = [g()]; h(); console.log(o);", "=[e()]"),
+        ("export {}; import { g, h } from 'x'; const o = [g()]; h(); console.log(o);", "=[r()]"),
     ] {
         let out = small(source);
         assert!(out.contains(kept), "{source}: {out}");
@@ -65,7 +65,7 @@ fn the_self_check_follows_an_operator_with_a_constant_left_side() {
 #[test]
 fn a_value_read_by_the_next_declarator_moves_into_it() {
     let out = small("export {}; var p = Object.prototype, has = p.hasOwnProperty; console.log(has, has);");
-    assert_eq!(out, "export{};var t=Object.prototype.hasOwnProperty;console.log(t,t)");
+    assert_eq!(out, "export{};var i=Object.prototype.hasOwnProperty;console.log(i,i)");
     // Neighbors that move leave one comma between those that stay, wherever they are in the list.
     for source in [
         "export function f(x) { let k = x.k, a = x.a, b = a.text, i = b.index, s = i.size; return [k, k, s, s]; }",
@@ -81,7 +81,7 @@ fn a_value_read_by_the_next_declarator_moves_into_it() {
 #[test]
 fn a_function_called_once_is_written_where_it_is_called_with_its_names_kept_apart() {
     let out = small("let v = 1, w = 2; function f() { v += 1; return v + w } export function g(p, q, r) { return f() + p + q + r }; export function s() { v++; w++ }");
-    assert!(out.contains("(()=>(e+=1,e+t))()"), "{out}");
+    assert!(out.contains("(()=>(r+=1,r+i))()"), "{out}");
     // At the start of a statement it needs parentheses.
     let out = small("export function g(x) { function f(a) { a.k = 2; return a } f(x); }");
     assert!(out.contains("(e=>"), "{out}");

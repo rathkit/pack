@@ -217,6 +217,6 @@ fn an_argument_keeps_its_name_where_that_is_shorter_than_void_0() {
     let out = bundle(&dir, "main.js");
     assert_eq!(node(&dir, &["o.mjs"]), expected);
     // The argument is the name. The comparison is decided all the same.
-    assert!(out.contains("(t):") && !out.contains("(void 0):"), "{out}");
+    assert!(out.contains("(e):") && !out.contains("(void 0):"), "{out}");
     assert!(!out.contains("==="), "{out}");
 }
