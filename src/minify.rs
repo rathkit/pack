@@ -915,6 +915,9 @@ fn names_a_value(ast: &Ast, node: NodeId) -> bool {
 
 /// How many of the shortest names the top level of a bundle leaves to the locals of the functions in it.
 pub(crate) const TOP_LEVEL_SKIP: usize = 3;
+/// The same for the top level of a function body that holds a module (a wrapper of the bundle's modules): its names are read from the functions of one module,
+/// which are many, and the next module's wrapper starts again from the shortest names.
+pub(crate) const BODY_SKIP: usize = 14;
 const FIRST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$";
 const REST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$0123456789";
 
