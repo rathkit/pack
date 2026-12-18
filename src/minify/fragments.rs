@@ -742,7 +742,7 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             }
         }
         // The top level leaves the shortest names to the locals of the functions (see `TOP_LEVEL_SKIP`).
-        let mut next = super::TOP_LEVEL_SKIP;
+        let mut next = if scope == 0 { super::TOP_LEVEL_SKIP } else { super::BODY_SKIP };
         // The names there are, shortest first; the most used declarations take the shortest.
         let chosen: Vec<String> = list
             .iter()
@@ -1185,7 +1185,7 @@ export { counter as total, bump };
         // The wrapper's own name and parameters are named with the rest (`exports` is `r` inside, where `module` is `i`); the body reuses
         // a name of the bundle it does not read (`mod` is `t` outside and `a` is `t` inside) but not one it reads (`go` is `e`).
         // Outside the function `exports` and `f` mean globals, and stay. The wrapper's `var` joins the declaration before it.
-        assert_eq!(out, "var r=1,i=__cjs(function(o,u){var i=1;function s(e){return e+i+r}o.f=s});console.log(r,i,exports,f)");
+        assert_eq!(out, "var r=1,i=__cjs(function(m,g){var d=1;function v(e){return e+d+r}m.f=v});console.log(r,i,exports,f)");
     }
 
     #[test]
@@ -1205,7 +1205,7 @@ export { counter as total, bump };
         ranges.retain(|r| !layout.fixed.iter().any(|f| f.start <= r.start && r.end <= f.end));
         let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found)).unwrap();
         // One declaration from `go` to `more`, though the wrapper and several cuts are in it.
-        assert_eq!(out, "var r=1,o=__cjs(function(o,u){var i=1;function s(e){return e+i+r}o.f=s}),i=o,s=i+r;console.log(s,i)");
+        assert_eq!(out, "var r=1,o=__cjs(function(m,g){var d=1;function v(e){return e+d+r}m.f=v}),i=o,s=i+r;console.log(s,i)");
         assert_eq!(out.matches("var ").count(), 2, "{out}");
         // Every anchor names text that is there, in order.
         assert!(found.windows(2).all(|w| w[0].out <= w[1].out && w[0].inp <= w[1].inp), "anchors in order");
@@ -1240,7 +1240,7 @@ export { counter as total, bump };
         };
         let ranges = vec![body_at..body_at + "var a = 1;\n".len(), body_at + "var a = 1;\n".len()..close_at];
         let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
-        assert_eq!(out, "var r=__cjs(function(r,i){var a=1;r.a=a},{a:1});");
+        assert_eq!(out, "var r=__cjs(function(d,v){var a=1;d.a=a},{a:1});");
     }
 
     #[test]
