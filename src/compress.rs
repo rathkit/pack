@@ -195,6 +195,7 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
     let root = sem.root_scope();
     let module = sem.scope(root).kind == ScopeKind::Module;
     let mut out = crate::fxhash::FastMap::default();
+    let captured = std::cell::OnceCell::new();
     // The functions whose parameters can change through `arguments`.
     let with_arguments: crate::fxhash::FastSet<crate::semantic::ScopeId> = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect();
     // Whether the declarator `d` of the declaration `declaration` can move into `first`, the expression that runs next.
@@ -210,7 +211,7 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
         if kept || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             return;
         }
-        let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init };
+        let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init, captured: &captured };
         if let Reached::Use(usage) = search.visit(first, 0) {
             out.insert(d, usage);
         }
@@ -308,6 +309,8 @@ struct Search<'a> {
     /// Where the declaration that is to be moved starts.
     before: u32,
     init: NodeId,
+    /// The names that a function other than the one that declares them reads or writes (worked out when a search first needs them).
+    captured: &'a std::cell::OnceCell<crate::fxhash::FastSet<crate::semantic::SymbolId>>,
 }
 
 impl Search<'_> {
@@ -333,6 +336,66 @@ impl Search<'_> {
             }
             _ => false,
         }
+    }
+
+    /// The names that a function other than the one that declares them reads or writes: nothing that runs in between can change the others.
+    fn captured(&self) -> &crate::fxhash::FastSet<crate::semantic::SymbolId> {
+        self.captured.get_or_init(|| {
+            let ast = self.ast;
+            let boundary = |mut n: NodeId| -> Option<NodeId> {
+                while let Some(p) = self.tree.parent[n.index()] {
+                    if matches!(ast[p].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_)) {
+                        return Some(p);
+                    }
+                    n = p;
+                }
+                None
+            };
+            let mut home: crate::fxhash::FastMap<crate::semantic::SymbolId, Option<NodeId>> = Default::default();
+            let mut out = crate::fxhash::FastSet::default();
+            for &n in &self.tree.order {
+                if !matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::BindingIdent(_)) {
+                    continue;
+                }
+                let Some(sym) = self.sem.symbol_of(n) else { continue };
+                let declared = *home.entry(sym).or_insert_with(|| self.sem.symbol(sym).decl.and_then(boundary));
+                // A parameter is declared in its function, not outside it: its declaration is inside the function that holds it.
+                if boundary(n) != declared && !out.contains(&sym) {
+                    out.insert(sym);
+                }
+            }
+            out
+        })
+    }
+
+    /// Whether `target` of a compound assignment is a local that nothing but this function touches, and the value that moves does not write.
+    fn private_local(&self, target: NodeId) -> bool {
+        use crate::semantic::{SymbolKind, symbol_flags};
+        if !matches!(self.ast[target].kind, NodeKind::Ident(_)) {
+            return false;
+        }
+        let Some(s) = self.sem.symbol_of(target) else { return false };
+        let symbol = self.sem.symbol(s);
+        // A name of the top level can also be reached from outside the text (a script's globals), so only names of functions are looked at.
+        if s == self.sym || symbol.flags & symbol_flags::DYNAMIC != 0 || symbol.scope == self.sem.root_scope() || self.captured().contains(&s) {
+            return false;
+        }
+        match symbol.kind {
+            SymbolKind::Var | SymbolKind::Let => {}
+            SymbolKind::Param if !self.with_arguments.contains(&symbol.scope) => {}
+            _ => return false,
+        }
+        // The value is evaluated after the read of the name instead of before it: it must not write it.
+        let mut stack = vec![self.init];
+        while let Some(n) = stack.pop() {
+            match self.ast[n].kind {
+                NodeKind::Assign { target: t, .. } if self.sem.symbol_of(t) == Some(s) => return false,
+                NodeKind::Update { arg, .. } if self.sem.symbol_of(arg) == Some(s) => return false,
+                _ => {}
+            }
+            self.ast.for_each_child(n, |c| stack.push(c));
+        }
+        true
     }
 
     /// The read is `n` or in it, or nothing.
@@ -385,6 +448,8 @@ impl Search<'_> {
             },
             NodeKind::Conditional { test, .. } => self.only(test, depth),
             NodeKind::Sequence(list) => self.each(ast.list(list), depth),
+            // `a += v`: `a` is read first, so a value that is evaluated later cannot change it when nothing else reaches it.
+            NodeKind::Assign { op: AssignOp::Op(op), target, value } if !matches!(op, BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish) && self.private_local(target) => self.only(value, depth),
             NodeKind::Assign { op: AssignOp::Assign, target, value } => match ast[target].kind {
                 NodeKind::Ident(_) | NodeKind::BindingIdent(_) if self.sem.symbol_of(target).is_some_and(|s| self.sem.symbol(s).flags & crate::semantic::symbol_flags::DYNAMIC == 0) => self.only(value, depth),
                 NodeKind::Member { object, prop } => match self.visit(object, depth) {
