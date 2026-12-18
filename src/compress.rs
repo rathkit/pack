@@ -4647,6 +4647,25 @@ impl Ctx<'_> {
             self.dead.push((j, end + 1));
         }
         self.dead.push((start, keep_first));
+        self.body_follows_header_before(n, keep, keep_first);
+    }
+
+    /// The braces of `keep` were taken off (`unbrace`), and the `if` that held it is left out up to them: what stood before the braces is no
+    /// longer written, so the one statement in it follows whatever is written before that `if` (the `)` of the header it is the body of).
+    fn body_follows_header_before(&mut self, n: NodeId, keep: NodeId, keep_first: usize) {
+        // Only a body that is not in a list has nothing before it but its header: among statements, the one before may end with a line break.
+        let NodeKind::Block(list) = self.ast[keep].kind else { return };
+        if self.in_statement_list(n) {
+            return;
+        }
+        let Some(before) = self.first_tok(self.ast[n].span.start).checked_sub(1) else { return };
+        let Some(open) = keep_first.checked_sub(1) else { return };
+        let items = self.written(self.ast.list(list));
+        let [only] = &items[..] else { return };
+        let at = self.first_tok(self.ast[*only].span.start);
+        if self.actions[keep_first] == Action::Skip && self.bodies[at] == open as u32 {
+            self.bodies[at] = before as u32;
+        }
     }
 
     /// `true ? a : b` is `a`.

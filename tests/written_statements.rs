@@ -57,3 +57,11 @@ fn a_block_written_as_a_return_does_not_leave_a_semicolon_after_it() {
     let out = minify(source, &options).unwrap();
     assert!(!out.contains("return;!"), "{out}");
 }
+
+#[test]
+fn a_line_break_after_a_left_out_statement_is_not_a_semicolon_behind_a_decided_else() {
+    // The `else` before the block is left out with its decided `if`, so the body keeps the `if` that holds it, and the line break between the
+    // two declarations (the first one is gone) must not become the `;` that ends that `if`.
+    let out = small("export function f(a) {\n  if (a) if (false) g(); else {\n    var x = typeof true\n    var y = h()\n  }\n  return 0\n}\n");
+    assert_eq!(out, "export function f(e){if(e)var n=h();return 0}");
+}
