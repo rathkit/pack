@@ -3190,6 +3190,17 @@ impl Ctx<'_> {
             return None;
         }
         let semi = self.written_semi_before(open, close)?;
+        // A statement after the last written one that is left out later (a declaration nothing reads) still has its `;` kept at this point, and
+        // that one would be written as the `)`. The last written statement's own `;` is the one.
+        let end = self.last_tok(self.ast[last].span.end);
+        let semi = if semi > end {
+            if !(self.is(end, Punct::Semi) && self.actions[end] == Action::Keep) {
+                return None;
+            }
+            end
+        } else {
+            semi
+        };
         Some((open, semi, close))
     }
 

@@ -65,3 +65,10 @@ fn a_line_break_after_a_left_out_statement_is_not_a_semicolon_behind_a_decided_e
     let out = small("export function f(a) {\n  if (a) if (false) g(); else {\n    var x = typeof true\n    var y = h()\n  }\n  return 0\n}\n");
     assert_eq!(out, "export function f(e){if(e)var n=h();return 0}");
 }
+
+#[test]
+fn a_declaration_left_out_after_a_sequence_does_not_take_its_closing_parenthesis() {
+    // The `;` of `var v = 5` is kept when the `else` body is written as a sequence, and the declaration is left out afterwards.
+    let out = small("export function f(a, b, r) { if (a) { r += 1 } else { r += 2; r += g(b); var v = 5; } return r }");
+    assert_eq!(out, "export function f(e,t,n){e?n+=1:(n+=2,n+=g(t));return n}");
+}
