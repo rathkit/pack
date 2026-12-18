@@ -40,7 +40,7 @@ fn an_argument_that_is_not_used_is_still_evaluated() {
 #[test]
 fn a_function_called_once_that_is_only_its_value_is_written_as_the_value_with_the_arguments() {
     let source = "class A { constructor(x) { this.x = x } } function mk(C, p) { return new C({ type: 'a', ...p }) } export const api = { one(p) { return this.check(mk(A, p)) } }; export const keep = [A, A];";
-    assert_eq!(small(source), "class e{constructor(e){this.x=e}}export let api={one(n){return this.check(new e({type:\"a\",...n}))}};export let keep=[e,e]");
+    assert_eq!(small(source), "class r{constructor(e){this.x=e}}export let api={one(e){return this.check(new r({type:\"a\",...e}))}};export let keep=[r,r]");
 }
 
 #[test]

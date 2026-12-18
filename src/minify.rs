@@ -764,7 +764,9 @@ impl Facts {
                 todo.sort_by_key(|&c| std::cmp::Reverse(uses[c]));
                 todo[FIRST.len()..].sort_by_key(|c| position[c]);
             }
-            let mut index = 0usize;
+            // The names of a module's top level are read from inside every function, and a function may not give a name to a local that it also
+            // reads from outside. The commonest letters belong to the locals, which are far more, so the top level starts after them.
+            let mut index = if scope_id == root && roots.is_none() { TOP_LEVEL_SKIP } else { 0 };
             let mut assigned: Vec<(usize, String)> = Vec::with_capacity(todo.len());
             let declared: HashMap<usize, usize> = if todo.len() > FIRST.len() { scope.symbols().iter().map(|s| canon[s.index()]).enumerate().map(|(i, c)| (c, i)).fold(HashMap::default(), |mut m, (i, c)| { m.entry(c).or_insert(i); m }) } else { HashMap::default() };
             for c in todo {
@@ -910,6 +912,8 @@ fn names_a_value(ast: &Ast, node: NodeId) -> bool {
     matches!(ast[node].kind, NodeKind::Function { name: None, .. } | NodeKind::Class { name: None, .. })
 }
 
+/// How many of the shortest names the top level of a bundle leaves to the locals of the functions in it.
+pub(crate) const TOP_LEVEL_SKIP: usize = 3;
 const FIRST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$";
 const REST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$0123456789";
 
@@ -2848,8 +2852,8 @@ mod tests {
         assert_eq!(syntax("function f(a) { if ((function () { this.z })()) a(); }"), "function f(a){(function(){this.z})()&&a()}");
         assert_eq!(syntax("function f(a) { if (!(function () { this.z })()) a(); }"), "function f(a){(function(){this.z})()||a()}");
         // The verifier does not model these two folds, so only the text is compared.
-        assert_eq!(minify("function f(a) { false || (function () { this.z })(); }", &SYNTAX).unwrap(), "function e(t){(function(){this.z})()}");
-        assert_eq!(minify("function f(a) { true ? (function () { this.z })() : a(); }", &SYNTAX).unwrap(), "function e(t){(function(){this.z})()}");
+        assert_eq!(minify("function f(a) { false || (function () { this.z })(); }", &SYNTAX).unwrap(), "function r(e){(function(){this.z})()}");
+        assert_eq!(minify("function f(a) { true ? (function () { this.z })() : a(); }", &SYNTAX).unwrap(), "function r(e){(function(){this.z})()}");
         assert_eq!(syntax("function f(a) { if ((function () { this.z })()) a = 1; else a = 2; return a }"), "function f(a){(function(){this.z})()?a=1:a=2;return a}");
     }
 

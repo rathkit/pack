@@ -741,7 +741,8 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
                 }
             }
         }
-        let mut next = 0usize;
+        // The top level leaves the shortest names to the locals of the functions (see `TOP_LEVEL_SKIP`).
+        let mut next = super::TOP_LEVEL_SKIP;
         // The names there are, shortest first; the most used declarations take the shortest.
         let chosen: Vec<String> = list
             .iter()
@@ -1062,13 +1063,13 @@ export { counter as total, bump };
         };
         // Declared and read in one piece, like one pass does: the declaration goes.
         let alone = pieces("const limit = 42;\nfunction check(n) { return n > limit; }\nconsole.log(check(3));\n");
-        assert!(alone.contains("n>42") && !alone.contains("=42"), "{alone}");
+        assert!(alone.contains(">42") && !alone.contains("=42"), "{alone}");
         // Read by the other piece too: the declaration stays.
         let shared = pieces("const limit = 42;\nfunction check(n) { return n > limit; }\nconsole.log(check(3), limit);\n");
-        assert!(!shared.contains("n>42") && shared.contains("=42"), "{shared}");
+        assert!(!shared.contains(">42") && shared.contains("=42"), "{shared}");
         // Declared by the other piece as well: either may be read after the other ran.
         let twice = pieces("var limit = 42;\nfunction check(n) { return n > limit; }\nvar limit = 7;\nconsole.log(check(3));\n");
-        assert!(!twice.contains("n>42"), "{twice}");
+        assert!(!twice.contains(">42"), "{twice}");
     }
 
     #[test]
@@ -1079,7 +1080,7 @@ export { counter as total, bump };
         let c = cuts(source);
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..source.len()];
         let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
-        assert_eq!(out, "function e(t){return t+1}var t=e(2);console.log(t,e(3))");
+        assert_eq!(out, "function r(e){return e+1}var i=r(2);console.log(i,r(3))");
     }
 
     #[test]
@@ -1113,7 +1114,7 @@ export { counter as total, bump };
         let ranges = vec![head..head + 14, head + 14..head + 27, head + 27..tail];
         let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
         // The two `var` statements are cut apart and written as one declaration, as one pass would.
-        assert_eq!(out, "var Lib=(()=>{\"use strict\";var e=1,t=e+1;return{two:t}})()");
+        assert_eq!(out, "var Lib=(()=>{\"use strict\";var r=1,i=r+1;return{two:i}})()");
     }
 
     #[test]
@@ -1184,7 +1185,7 @@ export { counter as total, bump };
         // The wrapper's own name and parameters are named with the rest (`exports` is `r` inside, where `module` is `i`); the body reuses
         // a name of the bundle it does not read (`mod` is `t` outside and `a` is `t` inside) but not one it reads (`go` is `e`).
         // Outside the function `exports` and `f` mean globals, and stay. The wrapper's `var` joins the declaration before it.
-        assert_eq!(out, "var e=1,t=__cjs(function(r,i){var t=1;function n(r){return r+t+e}r.f=n});console.log(e,t,exports,f)");
+        assert_eq!(out, "var r=1,i=__cjs(function(o,u){var i=1;function s(e){return e+i+r}o.f=s});console.log(r,i,exports,f)");
     }
 
     #[test]
@@ -1204,7 +1205,7 @@ export { counter as total, bump };
         ranges.retain(|r| !layout.fixed.iter().any(|f| f.start <= r.start && r.end <= f.end));
         let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found)).unwrap();
         // One declaration from `go` to `more`, though the wrapper and several cuts are in it.
-        assert_eq!(out, "var e=1,r=__cjs(function(r,i){var t=1;function n(r){return r+t+e}r.f=n}),t=r,n=t+e;console.log(n,t)");
+        assert_eq!(out, "var r=1,o=__cjs(function(o,u){var i=1;function s(e){return e+i+r}o.f=s}),i=o,s=i+r;console.log(s,i)");
         assert_eq!(out.matches("var ").count(), 2, "{out}");
         // Every anchor names text that is there, in order.
         assert!(found.windows(2).all(|w| w[0].out <= w[1].out && w[0].inp <= w[1].inp), "anchors in order");
@@ -1212,7 +1213,7 @@ export { counter as total, bump };
             assert!((a.out + a.out_len) as usize <= out.len() && (a.inp + a.in_len) as usize <= source.len());
         }
         let r = found.iter().find(|a| &source[a.inp as usize..(a.inp + a.in_len) as usize] == "more" && a.out_len > 0).unwrap();
-        assert_eq!(&out[r.out as usize..(r.out + r.out_len) as usize], "n", "{out}");
+        assert_eq!(&out[r.out as usize..(r.out + r.out_len) as usize], "s", "{out}");
     }
 
     #[test]
@@ -1239,7 +1240,7 @@ export { counter as total, bump };
         };
         let ranges = vec![body_at..body_at + "var a = 1;\n".len(), body_at + "var a = 1;\n".len()..close_at];
         let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
-        assert_eq!(out, "var e=__cjs(function(e,t){var a=1;e.a=a},{a:1});");
+        assert_eq!(out, "var r=__cjs(function(r,i){var a=1;r.a=a},{a:1});");
     }
 
     #[test]
