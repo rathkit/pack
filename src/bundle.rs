@@ -3596,6 +3596,13 @@ impl<'a> Scanner<'_, 'a> {
                 }
             }
         }
+        // A constant made by joining strings of constants: the one string it makes (see `topconst`).
+        if !self.bundler.top_consts.joined.is_empty() && matches!(ast[node].kind, NodeKind::Binary { .. }) && !self.written.contains(&node) {
+            if let Some(text) = self.bundler.top_consts.joined.get(&(self.module.id, node)) {
+                self.push_ident_edit(node, vec![Piece::Text(text.clone())]);
+                return;
+            }
+        }
         // A top-level constant read: its value is written there (see `topconst`).
         if !self.bundler.top_consts.is_empty() && matches!(ast[node].kind, NodeKind::Ident(_)) && !self.written.contains(&node) && !ast[node].has(crate::ast::flags::ASSIGNED) {
             if let Some(text) = self.semantic.symbol_of(node).and_then(|s| self.bundler.top_consts.values.get(&(self.module.id, s))) {

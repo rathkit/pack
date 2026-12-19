@@ -31,11 +31,13 @@ pub struct TopConsts {
     pub values: HashMap<(ModuleId, SymbolId), String>,
     /// The declarators (by module) of constants that every read is written as the value of: they are not written.
     pub dropped: HashSet<(ModuleId, NodeId)>,
+    /// The expressions (by module) that join strings of constants, by the one string they make: written as it where the constant is declared.
+    pub joined: HashMap<(ModuleId, NodeId), String>,
 }
 
 impl TopConsts {
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.joined.is_empty()
     }
 }
 
@@ -48,6 +50,10 @@ struct Candidate {
     reads: u32,
     /// Its declarator.
     declarator: NodeId,
+    /// For a value made by joining strings: the expression that does, which is written as the joined string where the constant stays.
+    joined: Option<NodeId>,
+    /// Other modules may read it by name: its value is not written where it is read for this module only.
+    shared: bool,
 }
 
 /// One declarator, function, class or other statement of the top level, in text order.
@@ -202,6 +208,49 @@ fn folded(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<String> {
     }
 }
 
+/// Strings and names of earlier string constants joined with `+` (`'[' + astral + ']'`), as the one string they make. Every piece has the
+/// same quote, so the text between the quotes is joined as it stands. Only names declared before this value (their declarator ends before it
+/// starts) and written once are used: the value is the same wherever it is read.
+fn joined_strings(ast: &Ast, sem: &Semantic, source: &str, n: NodeId, candidates: &[Candidate], by_symbol: &HashMap<SymbolId, usize>) -> Option<String> {
+    fn pieces(ast: &Ast, sem: &Semantic, source: &str, n: NodeId, start: u32, candidates: &[Candidate], by_symbol: &HashMap<SymbolId, usize>, out: &mut Vec<String>) -> Option<()> {
+        match ast[n].kind {
+            NodeKind::Binary { op: crate::ast::BinOp::Add, left, right } => {
+                pieces(ast, sem, source, left, start, candidates, by_symbol, out)?;
+                pieces(ast, sem, source, right, start, candidates, by_symbol, out)
+            }
+            NodeKind::Str(_) => {
+                out.push(literal(ast, source, n)?);
+                Some(())
+            }
+            NodeKind::Ident(_) if !ast[n].has(flags::PARENTHESIZED) => {
+                let c = candidates.get(*by_symbol.get(&sem.symbol_of(n)?)?)?;
+                let text = c.text.as_str();
+                // A string constant (not a number or a boolean), whose declaration comes first.
+                (text.starts_with('"') || text.starts_with('\'')).then_some(())?;
+                (ast[c.declarator].span.end <= start).then_some(())?;
+                // Written here only if this is the one place it is read, and nothing else can read it.
+                (c.reads <= 1 && !c.shared).then_some(())?;
+                out.push(c.text.clone());
+                Some(())
+            }
+            _ => None,
+        }
+    }
+    if !matches!(ast[n].kind, NodeKind::Binary { op: crate::ast::BinOp::Add, .. }) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    pieces(ast, sem, source, n, ast[n].span.start, candidates, by_symbol, &mut parts)?;
+    let quote = parts.first()?.chars().next()?;
+    let mut text = String::from(quote);
+    for part in &parts {
+        (part.len() >= 2 && part.starts_with(quote) && part.ends_with(quote)).then_some(())?;
+        text.push_str(&part[1..part.len() - 1]);
+    }
+    text.push(quote);
+    Some(text)
+}
+
 /// What a module's constants are, and which of them every read of is safe to write as the value.
 fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleShake, leaves: &HashSet<(ModuleId, SymbolId)>, blocked: &HashSet<(ModuleId, SymbolId)>, cyclic: bool) -> Vec<Candidate> {
     let Some(parsed) = module.parsed.as_ref() else { return Vec::new() };
@@ -246,9 +295,12 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
             if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes - removed_writes.get(&sym).copied().unwrap_or(0) != 1 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
                 continue;
             }
-            let Some(text) = literal(ast, &module.source, init).or_else(|| folded(ast, sem, init)) else { continue };
+            let single = literal(ast, &module.source, init).or_else(|| folded(ast, sem, init));
+            let joined = if single.is_none() { joined_strings(ast, sem, &module.source, init, &candidates, &by_symbol) } else { None };
+            let is_joined = joined.is_some();
+            let Some(text) = single.or(joined) else { continue };
             by_symbol.insert(sym, candidates.len());
-            candidates.push(Candidate { symbol: sym, text, reads: symbol.reads, declarator: d });
+            candidates.push(Candidate { symbol: sym, text, reads: symbol.reads, declarator: d, joined: is_joined.then_some(init), shared: matches!(ast[stmt].kind, NodeKind::ExportNamed(_)) || symbol.flags & symbol_flags::EXPORTED != 0 });
         }
     }
     if candidates.is_empty() {
@@ -546,6 +598,9 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     for ((at, symbol), candidate) in found {
         if rejected.contains(&(at, symbol)) {
             continue;
+        }
+        if let Some(init) = candidate.joined {
+            table.joined.insert((at, init), candidate.text.clone());
         }
         let imports = readers.remove(&(at, symbol)).unwrap_or_default();
         let reads = candidate.reads + imports.iter().map(|r| r.2).sum::<u32>();
