@@ -841,9 +841,17 @@ type Free = (crate::ast::Atom, Option<crate::semantic::SymbolId>, u32);
 fn free_names(ast: &Ast, sem: &Semantic, decl: NodeId, cache: &NameScopes) -> Vec<Free> {
     let inside = |at: u32| at >= ast[decl].span.start && at < ast[decl].span.end;
     let mut out = Vec::new();
+    // The functions (not arrows) inside, by their span: `arguments` in one of them is its own, not a name from outside.
+    let mut own_arguments: Vec<(u32, u32)> = Vec::new();
     let mut stack = vec![decl];
     while let Some(n) = stack.pop() {
+        if n != decl && matches!(ast[n].kind, NodeKind::Function { .. }) && !ast[n].has(flags::ARROW) {
+            own_arguments.push((ast[n].span.start, ast[n].span.end));
+        }
         if let NodeKind::Ident(name) = ast[n].kind {
+            if ast.atom(name) == "arguments" && own_arguments.iter().any(|&(a, b)| ast[n].span.start >= a && ast[n].span.end <= b) {
+                continue;
+            }
             match sem.symbol_of(n) {
                 Some(sym) => {
                     let at = sem.symbol(sym).decl.map_or(u32::MAX, |d| ast[d].span.start);
