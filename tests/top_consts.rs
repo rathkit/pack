@@ -172,3 +172,30 @@ fn a_flag_is_a_constant_only_when_nothing_in_the_bundle_sets_it() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_string_made_of_constants_is_written_as_the_one_string() {
+    for (name, main, expect) in [
+        // The pieces are read once each: the joined string stands where it is read, and no name is left.
+        ("pieces read once", "const A = 'LONG_A_x';\nconst B = '[' + A + ']';\nconst C = 'p-' + B + '-q';\nfunction f() { return C; }\nconsole.log(f());\n", &["p-[LONG_A_x]-q"][..]),
+        // The joined string is read twice, so it stays declared, as one string.
+        ("joined read twice", "const A = 'LONG_A_y';\nconst B = '[' + A + ']';\nfunction f() { return B + B; }\nconsole.log(f());\n", &["[LONG_A_y]"][..]),
+        // A piece that two constants read stays a name: its text is not written twice.
+        ("piece read twice", "const A = 'LONG_A_z';\nconst B = '[' + A + ']';\nconst C = '(' + A + ')';\nfunction f() { return B + C + B + C; }\nconsole.log(f());\n", &[][..]),
+        // A piece declared after the join is not there yet when the join runs: nothing is folded.
+        ("piece declared later", "function f() { return B; }\nvar B = 'x' + A + 'y';\nvar A = 'LONG_A_w';\nconsole.log(String(f()));\n", &[][..]),
+    ] {
+        let dir = std::env::temp_dir().join(format!("rkp-topconst-join-{}-{}", std::process::id(), name.replace(' ', "-")));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.mjs"), main).unwrap();
+        let pack = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.mjs", "--minify", "--format=esm", "--outfile", "o.mjs"]).output().unwrap();
+        assert!(pack.status.success(), "{name}: {}", String::from_utf8_lossy(&pack.stderr));
+        let output = std::fs::read_to_string(dir.join("o.mjs")).unwrap();
+        assert_eq!(run(&dir, "main.mjs"), run(&dir, "o.mjs"), "{name}\n{output}");
+        for text in expect {
+            assert!(output.contains(text), "{name}: the output should hold `{text}` as one string\n{output}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
