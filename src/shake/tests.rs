@@ -117,10 +117,16 @@ fn barrel_files_only_pull_in_what_is_used() {
 #[test]
 fn namespace_member_access_keeps_only_that_export() {
     let r = run(&[
-        ("main.js", "import * as ns from './lib.js'; ns.a(); ns.b;"),
+        ("main.js", "import * as ns from './lib.js'; ns.a(); use(ns.b);"),
         ("lib.js", "export function a() {} export function b() {} export function c() {}"),
     ]);
     assert_eq!(r.live("lib.js"), ["a", "b"]);
+    // A bare read of a member runs nothing: it does not keep the export.
+    let r = run(&[
+        ("main.js", "import * as ns from './lib.js'; ns.a(); ns.b;"),
+        ("lib.js", "export function a() {} export function b() {} export function c() {}"),
+    ]);
+    assert_eq!(r.live("lib.js"), ["a"]);
     // Using the namespace as a value needs everything.
     let r = run(&[
         ("main.js", "import * as ns from './lib.js'; use(ns); ns.a();"),
