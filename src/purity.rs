@@ -202,7 +202,7 @@ impl Purity<'_> {
             // A call the author marked as free of effects: only evaluating its arguments can matter.
             NodeKind::Call { args, .. } | NodeKind::New { args, .. } => (self.is_marked_pure(id) && ast.list(args).iter().all(|&a| self.expr_is_pure(a))) || self.is_known_pure_call(id) || self.is_pure_function_call(id) || (matches!(ast[id].kind, NodeKind::Call { .. }) && self.is_primitive(id)),
             // `Object.keys`, `Array.prototype.indexOf`: reading a member of a built-in that is there in every environment.
-            NodeKind::Member { .. } => self.is_builtin_member(id),
+            NodeKind::Member { .. } => self.is_builtin_member(id) || self.is_namespace_member(id),
             // A tagged template of a name given to --pure (`styled.div`...``): free of effects when what is in it is too.
             NodeKind::TaggedTemplate { tag, quasi } => {
                 !self.pure_calls.is_empty()
@@ -468,6 +468,20 @@ impl Purity<'_> {
         }
         // `X.prototype`.
         plain(id) == Some("prototype") && root_of(object).is_some_and(|r| PROTOTYPE_HOLDERS.contains(&r))
+    }
+
+    /// `ns.name` where `ns` is `import * as ns` of a module of the bundle: reading an export of it runs nothing (it is a binding of that
+    /// module, as `name` imported by name would be).
+    fn is_namespace_member(&self, id: NodeId) -> bool {
+        let ast = self.ast;
+        let NodeKind::Member { object, prop } = ast[id].kind else { return false };
+        if ast[id].has(flags::COMPUTED) || ast[id].has(flags::OPTIONAL) || ast[object].has(flags::PARENTHESIZED) || !matches!(ast[object].kind, NodeKind::Ident(_)) {
+            return false;
+        }
+        let NodeKind::PropName(name) = ast[prop].kind else { return false };
+        let (Some((world, module)), Some(sym)) = (self.world, self.semantic.symbol_of(object)) else { return false };
+        let Some(crate::link::Binding::Namespace(target)) = world.linked.binding(module, sym) else { return false };
+        crate::link::resolve_export(world.graph, *target, ast.atom(name)).is_some()
     }
 
     /// Whether a `/* @__PURE__ */` or `/* #__PURE__ */` comment comes right before the expression
