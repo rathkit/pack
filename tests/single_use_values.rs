@@ -92,3 +92,13 @@ fn a_function_called_once_is_written_where_it_is_called_with_its_names_kept_apar
     let out = small("function F() { this.x = 1 } export const o = new F();");
     assert!(out.contains("new "), "{out}");
 }
+
+#[test]
+fn the_arguments_of_a_function_inside_belong_to_it_and_do_not_keep_the_outer_function_in_place_of_its_call() {
+    // `arguments` is the inner function's own: the outer one can be written where it is called.
+    let out = small("function wrap(fn) { return function () { return fn.apply(this, arguments); }; } export function g(f) { return wrap(f); }");
+    assert!(!out.contains("function r(") && out.contains("=>"), "{out}");
+    // Read by the function itself, it would be the arguments of the function it is written in: it stays.
+    let out = small("function count() { return arguments.length; } export function g(a, b) { return count(a, b); }");
+    assert!(out.contains("arguments"), "{out}");
+}
