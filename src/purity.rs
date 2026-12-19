@@ -239,6 +239,10 @@ impl Purity<'_> {
         if ast[id].has(flags::OPTIONAL) || !ast.list(args).iter().all(|&a| !matches!(ast[a].kind, NodeKind::Spread(_)) && self.expr_is_pure(a)) {
             return false;
         }
+        // A function written where it is called, `(function (x) { ... })(1)`, is followed the same way.
+        if matches!(ast[callee].kind, NodeKind::Function { .. }) {
+            return self.function_makes_a_value(callee);
+        }
         self.with_function(callee, |at, function| at.function_makes_a_value(function)).unwrap_or(false)
     }
 
@@ -335,7 +339,28 @@ impl Purity<'_> {
         if !ast.list(params).iter().all(|&p| matches!(ast[p].kind, NodeKind::BindingIdent(_))) {
             return false;
         }
+        // An arrow function with an expression body is that expression.
+        if ast[function].has(flags::ARROW) && !matches!(ast[body].kind, NodeKind::Block(_)) {
+            return self.expr_is_pure(body);
+        }
         let NodeKind::Block(list) = ast[body].kind else { return false };
+        // What the body makes itself: a function it declares, or a name it gives an object, array or function. Setting a property of one of
+        // these changes nothing outside the call, as long as nothing runs in between that could hand it to other code.
+        let mut made: Vec<SymbolId> = Vec::new();
+        for &s in ast.list(list) {
+            match ast[s].kind {
+                NodeKind::Function { name: Some(n), .. } => made.extend(self.semantic.symbol_of(n)),
+                NodeKind::VarDecl { decls, .. } => {
+                    for &d in ast.list(decls) {
+                        let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+                        if matches!(ast[init].kind, NodeKind::Function { .. } | NodeKind::Object(_) | NodeKind::Array(_)) {
+                            made.extend(self.semantic.symbol_of(target));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         ast.list(list).iter().all(|&s| match ast[s].kind {
             NodeKind::Return(value) => value.is_none_or(|v| self.expr_is_pure(v)),
             NodeKind::Function { .. } => true,
@@ -343,8 +368,23 @@ impl Purity<'_> {
                 let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return false };
                 matches!(ast[target].kind, NodeKind::BindingIdent(_)) && init.is_none_or(|i| self.expr_is_pure(i))
             }),
+            NodeKind::ExprStmt(e) => self.sets_property_of(e, &made),
             _ => false,
         })
+    }
+
+    /// `made.prop = value` where `made` is one of the symbols (an object, array or function the call made) and `value` is free of effects. The
+    /// properties a function has of its own that cannot be set (`name`, `length`) or that change what it is are left out.
+    fn sets_property_of(&self, e: NodeId, made: &[SymbolId]) -> bool {
+        let ast = self.ast;
+        let NodeKind::Assign { op: crate::ast::AssignOp::Assign, target, value } = ast[e].kind else { return false };
+        let NodeKind::Member { object, prop } = ast[target].kind else { return false };
+        if ast[target].has(flags::COMPUTED) || ast[target].has(flags::OPTIONAL) || !matches!(ast[object].kind, NodeKind::Ident(_)) {
+            return false;
+        }
+        let Some(sym) = self.semantic.symbol_of(object) else { return false };
+        let NodeKind::PropName(name) = ast[prop].kind else { return false };
+        !matches!(ast.atom(name), "name" | "length" | "prototype" | "caller" | "arguments" | "__proto__" | "constructor") && made.contains(&sym) && self.expr_is_pure(value)
     }
 
     /// A call of the language itself that only makes a value: `Symbol("name")`, and `new Map`, `new Set`, `new WeakMap` or `new WeakSet` with no
@@ -612,6 +652,28 @@ mod tests {
         let NodeKind::Program(body) = parsed.ast[parsed.ast.root].kind else { unreachable!() };
         let analysis = Purity { source: src, ast: &parsed.ast, semantic: &parsed.semantic, defines: None, pure_calls: &[], functions: None, consts: None, world: None, depth: Cell::new(0), primitives: Vec::new() };
         analysis.statement_is_pure(parsed.ast.list(body)[0])
+    }
+
+    #[test]
+    fn a_function_called_where_it_is_written_is_pure_when_it_only_makes_a_value() {
+        for src in [
+            "export default (function (beta) { function bundle(c) { return c + beta } bundle.beta = function (b) { return b }; return bundle })(0.85);",
+            "const a = (function () { var o = {}; o.k = 1; o.j = [2]; return o })();",
+            "const b = (x => { function f() {} f.tag = x; return f })(1);",
+            "const c = (x => x)(1);",
+        ] {
+            assert!(pure(src), "{src}");
+        }
+        for src in [
+            "const a = (function () { g.k = 1; return 1 })();",
+            "const b = (function () { function f() {} f.name = 'x'; return f })();",
+            "const c = (function (o) { o.k = 1; return o })({});",
+            "const d = (function () { var o = {}; o.k = side(); return o })();",
+            "const e = (function () { var o = make(); o.k = 1; return o })();",
+            "const f = (function () { function f() {} f[k] = 1; return f })();",
+        ] {
+            assert!(!pure(src), "{src}");
+        }
     }
 
     #[test]
