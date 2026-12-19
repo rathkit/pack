@@ -2398,6 +2398,9 @@ impl Ctx<'_> {
                     }
                 }
             }
+            // `Number.POSITIVE_INFINITY` is `1/0`, `Number.NEGATIVE_INFINITY` is `-1/0` and `Number.MAX_SAFE_INTEGER` is its digits, where the global
+            // `Number` is read and the value stands in a place that takes them as they are.
+            NodeKind::Member { object, prop } if !node.has(flags::COMPUTED) && !node.has(flags::OPTIONAL) && self.number_constant(n, object, prop) => {}
             NodeKind::Member { prop, .. } if node.has(flags::COMPUTED) => self.dot_access(prop),
             NodeKind::Property { key, .. } if !node.has(flags::COMPUTED) && !node.has(flags::SHORTHAND) => {
                 if let NodeKind::Str(_) = ast[key].kind {
@@ -2837,6 +2840,57 @@ impl Ctx<'_> {
         } else {
             self.set_text(i, text);
         }
+    }
+
+    /// `Number.POSITIVE_INFINITY` and its kin written as the value they hold, when that is shorter and reads the same where it stands. Returns
+    /// whether the member was rewritten.
+    fn number_constant(&mut self, n: NodeId, object: NodeId, prop: NodeId) -> bool {
+        let ast = self.ast;
+        let (NodeKind::Ident(name), NodeKind::PropName(key)) = (ast[object].kind, ast[prop].kind) else { return false };
+        if ast.atom(name) != "Number" || !self.is_global_undefined(object) || ast[object].has(flags::PARENTHESIZED) || ast[n].has(flags::PARENTHESIZED) {
+            return false;
+        }
+        let Some(parent) = self.parent[n.index()] else { return false };
+        // Not where something is written to it, called, or read a member of.
+        let used_as_value = match ast[parent].kind {
+            NodeKind::Member { object: o, .. } => o != n,
+            NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee != n,
+            NodeKind::Assign { target, .. } => target != n,
+            NodeKind::Update { .. } | NodeKind::TaggedTemplate { .. } | NodeKind::Unary { op: UnaryOp::Delete, .. } => false,
+            NodeKind::Unary { .. } | NodeKind::Spread(_) | NodeKind::Template { .. } => false,
+            _ => true,
+        };
+        if !used_as_value {
+            return false;
+        }
+        // A sign in front of a sign or after one reads as a different operator, so a negative value stands only where nothing like that is beside it.
+        let negative_ok = match ast[parent].kind {
+            NodeKind::Binary { op, .. } => !matches!(op, crate::ast::BinOp::Add | crate::ast::BinOp::Sub | crate::ast::BinOp::Exp | crate::ast::BinOp::Mul | crate::ast::BinOp::Div | crate::ast::BinOp::Rem),
+            _ => true,
+        };
+        let text = match ast.atom(key) {
+            "POSITIVE_INFINITY" => {
+                if self.division_may_stand_here(n) {
+                    "1/0"
+                } else {
+                    "(1/0)"
+                }
+            }
+            "NEGATIVE_INFINITY" if negative_ok && self.division_may_stand_here(n) => "-1/0",
+            "MAX_SAFE_INTEGER" => "9007199254740991",
+            "MIN_SAFE_INTEGER" if negative_ok && !matches!(ast[parent].kind, NodeKind::Binary { op: crate::ast::BinOp::Exp, .. }) => "-9007199254740991",
+            _ => return false,
+        };
+        let first = self.first_tok(ast[n].span.start);
+        let last = self.last_tok(ast[n].span.end);
+        // `Number`, `.`, and the name: three tokens that are written as one.
+        if last != first + 2 || !self.is(first + 1, Punct::Dot) || self.tokens[first].kind != Kind::Ident {
+            return false;
+        }
+        self.set_text(first, text);
+        self.set(first + 1, Action::Skip);
+        self.set(first + 2, Action::Skip);
+        true
     }
 
     /// Whether `a / b` can stand where `n` stands without parentheses: its parent is not an operator or a form that binds tighter than `/`.

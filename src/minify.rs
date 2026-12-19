@@ -1645,6 +1645,15 @@ fn is_global_infinity(parsed: &parser::Parsed, n: NodeId) -> bool {
     matches!(parsed.ast[n].kind, NodeKind::Ident(a) if parsed.ast.atom(a) == "Infinity") && parsed.semantic.symbol_of(n).is_none()
 }
 
+/// `Number.<name>` where `Number` is the global.
+fn is_global_number_member(parsed: &parser::Parsed, n: NodeId, name: &str) -> bool {
+    let NodeKind::Member { object, prop } = parsed.ast[n].kind else { return false };
+    !parsed.ast[n].has(crate::ast::flags::COMPUTED)
+        && matches!(parsed.ast[object].kind, NodeKind::Ident(a) if parsed.ast.atom(a) == "Number")
+        && parsed.semantic.symbol_of(object).is_none()
+        && matches!(parsed.ast[prop].kind, NodeKind::PropName(k) if parsed.ast.atom(k) == name)
+}
+
 fn is_one_over_zero(ast: &Ast, n: NodeId) -> bool {
     matches!(ast[n].kind, NodeKind::Binary { op: crate::ast::BinOp::Div, left, right } if matches!(ast[left].kind, NodeKind::Num(v) if v.get() == 1.0) && matches!(ast[right].kind, NodeKind::Num(v) if v.get() == 0.0))
 }
@@ -2232,6 +2241,23 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         stack.extend(found);
                         continue;
                     }
+                }
+                // `Number.POSITIVE_INFINITY` as `1/0`, `Number.NEGATIVE_INFINITY` as `-1/0`, `Number.MAX_SAFE_INTEGER` and `Number.MIN_SAFE_INTEGER` as their digits.
+                (NodeKind::Member { .. }, NodeKind::Binary { op: crate::ast::BinOp::Div, left, right })
+                    if matches!(b.ast[*right].kind, NodeKind::Num(v) if v.get() == 0.0)
+                        && ((is_global_number_member(&a, x, "POSITIVE_INFINITY") && matches!(b.ast[*left].kind, NodeKind::Num(v) if v.get() == 1.0))
+                            || (is_global_number_member(&a, x, "NEGATIVE_INFINITY")
+                                && matches!(b.ast[*left].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Neg, arg: one } if matches!(b.ast[one].kind, NodeKind::Num(v) if v.get() == 1.0)))) =>
+                {
+                    continue;
+                }
+                (NodeKind::Member { .. }, NodeKind::Num(v)) if v.get() == 9007199254740991.0 && is_global_number_member(&a, x, "MAX_SAFE_INTEGER") => {
+                    continue;
+                }
+                (NodeKind::Member { .. }, NodeKind::Unary { op: crate::ast::UnaryOp::Neg, arg })
+                    if is_global_number_member(&a, x, "MIN_SAFE_INTEGER") && matches!(b.ast[*arg].kind, NodeKind::Num(v) if v.get() == 9007199254740991.0) =>
+                {
+                    continue;
                 }
                 // `-Infinity` as `-1/0`: the sign goes with the one.
                 (NodeKind::Unary { op, arg }, NodeKind::Binary { op: crate::ast::BinOp::Div, left, right })
@@ -2909,6 +2935,15 @@ mod tests {
         // A statement that is not an expression, or a return of nothing, keeps its block.
         assert_eq!(syntax("const f = (a, b) => { if (a) return; return b; };"), "let f=(a,b)=>{if(a)return;return b}");
         assert_eq!(syntax("const f = (a, b) => { let c = b(); if (a) return c; return 1; };"), "let f=(a,b)=>{let c=b();return a?c:1}");
+    }
+
+    #[test]
+    fn number_constants_are_written_as_their_values() {
+        assert_eq!(syntax("x = [Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER]; y = a ?? Number.NEGATIVE_INFINITY;"), "x=[1/0,9007199254740991];y=a??-1/0");
+        // Beside an operator that binds tighter, or a sign, they stay as written or take parentheses.
+        assert_eq!(syntax("x = a * Number.POSITIVE_INFINITY; y = a - Number.NEGATIVE_INFINITY; z = Number.MAX_SAFE_INTEGER.toString();"), "x=a*(1/0);y=a-Number.NEGATIVE_INFINITY;z=Number.MAX_SAFE_INTEGER.toString()");
+        // Another `Number`, an assignment and a call are not touched.
+        assert_eq!(syntax("function f(Number) { return Number.POSITIVE_INFINITY } Number.MAX_SAFE_INTEGER = 1; g(Number.MIN_SAFE_INTEGER);"), "function f(Number){return Number.POSITIVE_INFINITY}Number.MAX_SAFE_INTEGER=1;g(-9007199254740991)");
     }
 
     #[test]
