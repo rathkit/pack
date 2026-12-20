@@ -1646,7 +1646,20 @@ fn truth(ast: &Ast, n: NodeId) -> Option<bool> {
 
 /// Whether a condition is the same every time: `true`, `!1`, `"a" === "a"`.
 fn constant_test(parsed: &parser::Parsed, defines: &crate::define::Defines, n: NodeId) -> Option<bool> {
-    truth(&parsed.ast, n).or_else(|| defines.eval(&parsed.ast, &parsed.semantic, n).map(|c| c.truthy())).or_else(|| defines.builtin_function(&parsed.ast, &parsed.semantic, n).then_some(true))
+    truth(&parsed.ast, n)
+        .or_else(|| defines.eval(&parsed.ast, &parsed.semantic, n).map(|c| c.truthy()))
+        .or_else(|| defines.fold(&parsed.ast, &parsed.semantic, n).map(|c| c.truthy()))
+        .or_else(|| defines.builtin_function(&parsed.ast, &parsed.semantic, n).then_some(true))
+        .or_else(|| match parsed.ast[n].kind {
+            // `a || b` and `a && b` when both are the same every time.
+            NodeKind::Binary { op: op @ (crate::ast::BinOp::LogOr | crate::ast::BinOp::LogAnd), left, right } => {
+                let (l, r) = (constant_test(parsed, defines, left)?, constant_test(parsed, defines, right)?);
+                Some(if op == crate::ast::BinOp::LogOr { l || r } else { l && r })
+            }
+            // `!Reflect.construct` is false when `Reflect.construct` is a built-in function.
+            NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => constant_test(parsed, defines, arg).map(|t| !t),
+            _ => None,
+        })
 }
 
 /// A statement the minifier removes from a list: `;` and `if (false) ...;` without an `else`.
@@ -1901,7 +1914,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))).with_builtins(!options.legacy) } else { crate::define::Defines::default() };
-    let db = crate::define::Defines::default();
+    let db = crate::define::Defines::default().with_builtins(syntax && !options.legacy);
     if syntax {
         drop_silent_else(source, &mut a);
         drop_unreachable(&mut a, &da);

@@ -40,3 +40,10 @@ fn a_built_in_after_es2015_is_still_tested() {
     let (text, _) = run("console.log(typeof Object.fromEntries === 'function', typeof Array.prototype.flat === 'function');\n");
     assert!(text.contains("fromEntries"), "{text}");
 }
+
+#[test]
+fn objects_and_symbols_of_es2015_are_what_typeof_says() {
+    let (text, out) = run("const a = typeof Reflect === 'object' ? 'r' : 'no';\nconst b = typeof Symbol.iterator === 'symbol' ? 's' : 'no';\nconst c = typeof Uint8Array !== 'undefined' ? 'u' : 'no';\nconsole.log(a, b, c, typeof JSON, typeof Math);\n");
+    assert_eq!(out, "r s u object object\n");
+    assert!(!text.contains("typeof"), "{text}");
+}

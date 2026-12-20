@@ -261,6 +261,25 @@ impl Defines {
         self
     }
 
+    /// What `typeof` says of a built-in of ES2015 that is not a function: `Reflect`, `Math` and `JSON` are objects, `Symbol.iterator` is a symbol.
+    fn builtin_kind(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<&'static str> {
+        if !self.builtins {
+            return None;
+        }
+        let global = |n: NodeId| match ast[n].kind {
+            NodeKind::Ident(a) if sem.symbol_of(n).is_none() && self.lookup(ast, sem, n).is_none() => Some(ast.atom(a)),
+            _ => None,
+        };
+        match ast[node].kind {
+            NodeKind::Ident(_) => global(node).and_then(|name| matches!(name, "Reflect" | "Math" | "JSON").then_some("object")),
+            NodeKind::Member { object, prop } if !ast[node].has(flags::COMPUTED) && !ast[node].has(flags::OPTIONAL) => {
+                let (Some("Symbol"), NodeKind::PropName(p)) = (global(object), ast[prop].kind) else { return None };
+                matches!(ast.atom(p), "iterator" | "hasInstance" | "toPrimitive" | "toStringTag" | "species" | "isConcatSpreadable" | "unscopables" | "match" | "replace" | "search" | "split").then_some("symbol")
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `node` is a name or a static member that is a function in every engine of ES2015 and later, with nothing declared by that name:
     /// `Object.is`, `Math.clz32`, `Symbol`, `Promise.resolve`. Only the plain functions that a library tests for before it uses a polyfill.
     pub(crate) fn builtin_function(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> bool {
@@ -272,7 +291,7 @@ impl Defines {
             _ => None,
         };
         match ast[node].kind {
-            NodeKind::Ident(_) => global(node).is_some_and(|name| matches!(name, "Symbol" | "Promise" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Proxy")),
+            NodeKind::Ident(_) => global(node).is_some_and(|name| matches!(name, "Symbol" | "Promise" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Proxy" | "ArrayBuffer" | "DataView" | "Int8Array" | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array" | "Float64Array")),
             NodeKind::Member { object, prop } if !ast[node].has(flags::COMPUTED) && !ast[node].has(flags::OPTIONAL) => {
                 let (Some(object), NodeKind::PropName(p)) = (global(object), ast[prop].kind) else { return false };
                 let prop = ast.atom(p);
@@ -371,6 +390,7 @@ impl Defines {
             NodeKind::Unary { op, arg } => match op {
                 UnaryOp::Not => Some(Const::Bool(!self.value(ast, sem, arg, full, depth + 1)?.truthy())),
                 UnaryOp::Typeof if self.builtin_function(ast, sem, arg) => Some(Const::Str("function".to_string())),
+                UnaryOp::Typeof if self.builtin_kind(ast, sem, arg).is_some() => self.builtin_kind(ast, sem, arg).map(|k| Const::Str(k.to_string())),
                 UnaryOp::Typeof => Some(Const::Str(self.value(ast, sem, arg, full, depth + 1)?.type_name().to_string())),
                 UnaryOp::Void => self.value(ast, sem, arg, full, depth + 1).map(|_| Const::Undefined),
                 UnaryOp::Neg => match self.value(ast, sem, arg, full, depth + 1)? {
