@@ -34,3 +34,10 @@ fn a_member_that_is_called_keeps_its_arrow() {
     assert_eq!(out, "no\n");
     assert!(text.contains("=>"), "{text}");
 }
+
+#[test]
+fn a_called_arrow_with_an_operation_is_it_where_a_condition_or_value_stands() {
+    let (text, out) = run("const a = process.argv.length;\nif ((() => !!a)()) console.log('yes');\nfunction f(x) { return (() => x + 1)(); }\nconst v = (() => a > 100)();\nconsole.log(f(1), v, 2 * (() => a)());\n");
+    assert_eq!(out, "yes\n2 false 4\n");
+    assert!(!text.contains("=>!!"), "{text}");
+}

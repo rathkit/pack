@@ -4440,10 +4440,26 @@ impl Ctx<'_> {
             return;
         }
         let NodeKind::Function { name: None, params, body } = ast[callee].kind else { return };
-        if !ast.list(params).is_empty() || !matches!(ast[body].kind, NodeKind::Call { .. } | NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_)) || ast[body].has(flags::PARENTHESIZED) || ast[body].has(flags::OPTIONAL) {
+        if !ast.list(params).is_empty() || ast[body].has(flags::PARENTHESIZED) || ast[body].has(flags::OPTIONAL) {
             return;
         }
         let Some(parent) = self.parent[call.index()] else { return };
+        // A call, a name or a literal fits wherever the call stood; a member, an operation or an assignment only where nothing around it binds tighter.
+        let loose = match ast[body].kind {
+            NodeKind::Call { .. } | NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) => false,
+            NodeKind::Member { .. } | NodeKind::Unary { .. } | NodeKind::Binary { .. } | NodeKind::Conditional { .. } | NodeKind::Assign { .. } => true,
+            _ => return,
+        };
+        if loose
+            && !match ast[parent].kind {
+                NodeKind::If { test, .. } | NodeKind::While { test, .. } | NodeKind::DoWhile { test, .. } => test == call,
+                NodeKind::ExprStmt(_) | NodeKind::Return(_) => true,
+                NodeKind::VarDeclarator { init, .. } => init == Some(call),
+                _ => false,
+            }
+        {
+            return;
+        }
         if matches!(ast[parent].kind, NodeKind::Call { callee: c, .. } | NodeKind::New { callee: c, .. } if c == call) || matches!(ast[parent].kind, NodeKind::TaggedTemplate { .. }) {
             return;
         }
