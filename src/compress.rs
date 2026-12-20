@@ -73,6 +73,9 @@ pub(crate) struct Plan {
     pub collapsed_calls: Vec<NodeId>,
     /// The declarators of constants written at their reads.
     pub constants: Vec<NodeId>,
+    /// Two token ranges written in each other's place, by the first token of the first: where the second starts and ends, and where the
+    /// first ends (the tokens between them stay between them: `!a ? b : c` is `a ? c : b`).
+    pub swaps: crate::fxhash::FastMap<usize, (usize, usize, usize)>,
 }
 
 /// A value that one thread makes and another waits for.
@@ -1657,7 +1660,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1737,6 +1740,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
             ctx.actions[i] = Action::KeptSemi;
         }
     }
+    ctx.swap_branches(&shared.tree.order);
     ctx.join_expressions(&shared.tree.order);
     // The reads the plan leaves out or writes as something else, of the names that could go.
     let late = (extra.declarators.is_empty() && extra.statements.is_empty() && !shared.items.is_empty()).then(|| {
@@ -1753,7 +1757,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bangs: ctx.bangs, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants }, late)
+    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bangs: ctx.bangs, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants, swaps: ctx.swaps }, late)
 }
 
 struct Ctx<'a> {
@@ -1807,6 +1811,7 @@ struct Ctx<'a> {
     /// The `return;` statements that end a function body and are not written (see `drop_trailing_return`).
     dropped: Vec<NodeId>,
     anchor_at: crate::fxhash::FastMap<usize, usize>,
+    swaps: crate::fxhash::FastMap<usize, (usize, usize, usize)>,
     /// The first tokens of the values `move_values` takes to where a name is read.
     moved: crate::fxhash::FastSet<usize>,
     /// Parameters that take the name of their argument (see `collapsible_calls`).
@@ -4319,6 +4324,27 @@ impl Ctx<'_> {
         let between: Vec<NodeId> = self.ast.list(list).iter().copied().filter(|s| self.ast[*s].span.start >= end && self.ast[*s].span.end <= start).collect();
         let (Some(&first), Some(&final_)) = (between.first(), between.last()) else { return false };
         between.iter().all(|s| self.removed.contains(s) || self.consumed.contains(s)) && self.first_tok(self.ast[first].span.start) - last <= 2 && next - self.last_tok(self.ast[final_].span.end) <= 2
+    }
+
+    /// `!a ? b : c` is `a ? c : b`: the same value for one byte less. Done last, over what the other rewrites left standing.
+    fn swap_branches(&mut self, order: &[NodeId]) {
+        let ast = self.ast;
+        for &n in order {
+            let NodeKind::Conditional { test, cons, alt } = ast[n].kind else { continue };
+            let NodeKind::Unary { op: UnaryOp::Not, arg } = ast[test].kind else { continue };
+            if ast[n].has(flags::PARENTHESIZED) || ast[test].has(flags::PARENTHESIZED) || ast[cons].has(flags::PARENTHESIZED) || ast[alt].has(flags::PARENTHESIZED) || matches!(ast[arg].kind, NodeKind::Unary { op: UnaryOp::Not, .. }) {
+                continue;
+            }
+            let bang = self.first_tok(ast[test].span.start);
+            let (x0, x1) = (self.first_tok(ast[cons].span.start), self.last_tok(ast[cons].span.end) + 1);
+            let (y0, y1) = (self.first_tok(ast[alt].span.start), self.last_tok(ast[alt].span.end) + 1);
+            let plain = (x0..y1).all(|i| !self.locked[i] && !matches!(self.actions[i], Action::Skip | Action::Text(_)));
+            if !self.is(bang, Punct::Bang) || self.actions[bang] != Action::Keep || self.locked[bang] || self.bangs[bang] || !self.is(x1, Punct::Colon) || y0 != x1 + 1 || !plain || x0 == 0 || !self.is(x0 - 1, Punct::Question) || self.swaps.contains_key(&x0) {
+                continue;
+            }
+            self.force(bang, Action::Skip);
+            self.swaps.insert(x0, (y0, y1, x1));
+        }
     }
 
     /// `a(); b();` is `a(), b();`: the `;` between two expression statements that stand next to each other is a `,`. Done last, when every
