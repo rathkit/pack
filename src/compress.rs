@@ -2204,6 +2204,18 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether a template at `n` is where a string stands as a value and cannot be taken for a directive or a key.
+    fn template_stands_as_value(&self, n: NodeId) -> bool {
+        let Some(parent) = self.parent[n.index()] else { return false };
+        match self.ast[parent].kind {
+            NodeKind::VarDeclarator { init, .. } => init == Some(n),
+            NodeKind::Assign { value, .. } | NodeKind::Property { value, .. } => value == n && !self.ast[parent].has(flags::SHORTHAND),
+            NodeKind::Array(_) | NodeKind::Return(_) => true,
+            NodeKind::Call { callee, .. } => callee != n,
+            _ => false,
+        }
+    }
+
     /// The action that writes `text` in place of a token.
     fn text_action(&mut self, text: &str) -> Action {
         if let Some(&id) = self.text_index.get(text) {
@@ -2392,6 +2404,15 @@ impl Ctx<'_> {
             NodeKind::ExprStmt(_) if self.is_void_statement(n) => {
                 let (from, to) = (self.first_tok(node.span.start), self.last_tok(node.span.end) + 1);
                 self.dead.push((from, to));
+            }
+            // A template with nothing in it is a string where one stands as a value, when that is no longer.
+            NodeKind::Template { exprs, .. } if ast.list(exprs).is_empty() && self.template_stands_as_value(n) => {
+                let i = self.first_tok(node.span.start);
+                if self.tokens.get(i).is_some_and(|t| t.kind == Kind::NoSubTemplate) && self.actions.get(i) == Some(&Action::Keep) {
+                    if let Some(string) = template_as_string(self.text(i)) {
+                        self.set_text(i, &string);
+                    }
+                }
             }
             NodeKind::Num(_) => {
                 let i = self.first_tok(node.span.start);
@@ -5214,6 +5235,42 @@ pub(crate) fn as_template(token: &str) -> Option<String> {
     // One byte saved is not worth it: the many strings that save a single byte (`"\n"`) make a program that is smaller by that byte and
     // worse for gzip and brotli, which match a string quote as well as the rest of a line.
     (out.len() + 2 <= token.len()).then_some(out)
+}
+
+/// A template literal with no substitution (backticks included) as a string literal, when that is not longer: the text of a template that
+/// has no line break and no escape of its own is the same in quotes. `None` when it would be longer (a line break is `\n` in a string),
+/// holds a carriage return or a line continuation, or is already written best.
+pub(crate) fn template_as_string(token: &str) -> Option<String> {
+    let body = token.get(1..token.len().checked_sub(1)?)?;
+    if body.contains('\r') {
+        return None;
+    }
+    let mut out = String::with_capacity(token.len() + 2);
+    out.push('"');
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => return None,
+                '`' => out.push('`'),
+                '$' => out.push('$'),
+                '"' => out.push_str("\\\""),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            },
+            '\n' => out.push_str("\\n"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    // A string that would need the other quote stays a template: a program with one kind of quote compresses better.
+    if requote(&out).is_some() {
+        return None;
+    }
+    (out.len() <= token.len()).then_some(out)
 }
 
 /// A string token with the quote that needs the fewest escapes: `"say \"hi\""` is `'say "hi"'`. A tie goes to `"`, so that a program has one
