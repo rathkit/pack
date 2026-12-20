@@ -64,7 +64,24 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     let mode = std::env::var("RATHKIT_FRAGMENTS").unwrap_or_default();
     let ranges = if mode == "off" { Vec::new() } else { pieces(source.len(), layout) };
     if ranges.len() < 2 || !options.any() {
-        return run(source, options, anchors, &[], None);
+        // A bundle that is not cut is one text, whose top level nothing else reads: the second look is the whole of it, as for a piece.
+        let second = options.syntax && options.identifiers && std::env::var_os("RATHKIT_SECOND_ROUND").is_none_or(|v| v != "off");
+        let mut anchors = anchors;
+        let out = run(source, options, anchors.as_deref_mut(), &[], None)?;
+        if second {
+            let again = Options { identifiers: false, ..*options };
+            let mut places = anchors.is_some().then(Vec::new);
+            if let Ok(next) = super::run_text(&out, &again, places.as_mut(), false) {
+                if next.len() < out.len() {
+                    if let (Some(list), Some(mut places)) = (anchors, places) {
+                        super::compose_anchors(list, &mut places);
+                        *list = places;
+                    }
+                    return Ok(next);
+                }
+            }
+        }
+        return Ok(out);
     }
     if mode == "whole" {
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
@@ -403,6 +420,30 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
     Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
 }
 
+/// What one set of rewrites leaves to do (a constant now written in place, a name now unused, a sum of two numbers) shows only in the text
+/// they made. One more look at the written piece, with the names as they are and the top level left alone (other pieces read it), finds those.
+fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>) -> String {
+    if !(options.syntax && options.identifiers) || std::env::var_os("RATHKIT_SECOND_ROUND").is_some_and(|v| v == "off") {
+        return out;
+    }
+    let again = Options { identifiers: false, keep_top_level: true, ..*options };
+    let mut places = found.is_some().then(Vec::new);
+    match super::run_text(&out, &again, places.as_mut(), true) {
+        Ok(mut next) if next.len() < out.len() => {
+            if let (Some(list), Some(mut places)) = (found, places) {
+                super::compose_anchors(list, &mut places);
+                *list = places;
+            }
+            // The piece was written to end a statement when something follows it.
+            if out.ends_with(';') && !next.ends_with(';') {
+                next.push(';');
+            }
+            next
+        }
+        _ => out,
+    }
+}
+
 fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
@@ -475,6 +516,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
         let mut found = anchors.is_some().then(Vec::new);
         let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i]);
+        let out = second_look(out, &options, found.as_mut());
         (out, found.unwrap_or_default())
     });
     lap("name and write (pieces)");

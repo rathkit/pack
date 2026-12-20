@@ -115,7 +115,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "a name used by typeof and by delete-free reads stays",
-        source: "function f() { const a = 'KEPT_a'; return typeof a; }\nconsole.log(f());",
+        source: "function f() { const a = 'KEPT_a'; return typeof a + a; }\nconsole.log(f());",
         gone: &[],
         kept: &["KEPT_a"],
     },
