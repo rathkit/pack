@@ -93,10 +93,27 @@ pub fn minify_with_anchors(source: &str, options: &Options) -> Result<(String, V
     Ok((out, anchors))
 }
 
-/// One run on a text, for what is written again.
-pub(crate) fn run_text(source: &str, options: &Options) -> Result<String, String> {
-    // A barrier no token is at: the top level is then not private to this text (other pieces read it), so nothing declared there is dropped or written in place.
-    run(source, options, None, &[u32::MAX], None)
+/// One run on a text, for what is written again. The top level is shared with other texts when `shared` is set: nothing declared there is dropped
+/// or written in place.
+pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: bool) -> Result<String, String> {
+    // A barrier no token is at: the top level is then not private to this text (other pieces read it).
+    run(source, options, anchors, if shared { &[u32::MAX] } else { &[] }, None)
+}
+
+/// The places of a text made from the one `first` describes: `second` says where its tokens came from in that text, and `first` where
+/// the tokens of that text came from. A token with no place of its own stands where the one before it does.
+pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {
+    second.retain_mut(|a| {
+        let i = first.partition_point(|f| f.out <= a.inp);
+        match i.checked_sub(1).map(|i| first[i]) {
+            Some(f) => {
+                a.inp = f.inp;
+                a.in_len = f.in_len;
+                true
+            }
+            None => false,
+        }
+    });
 }
 
 /// `barriers`: see `compress::plan`.

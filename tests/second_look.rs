@@ -33,3 +33,28 @@ fn a_constant_written_in_place_is_folded_with_what_is_around_it() {
     let (on, _) = bundle(true, &src);
     assert!(on.len() < off.len(), "{} !< {}\n{on}", on.len(), off.len());
 }
+
+#[test]
+fn a_bundle_that_is_not_cut_is_looked_at_again_as_a_whole() {
+    // Small enough to be written in one piece: the constants of the top level are read only here.
+    let src = "const A = 7;\nconst B = 3;\nfunction f(x) { const C = 5; return x * (C + B) + (A - 1); }\nconsole.log(f(2));\n";
+    let dir = std::env::temp_dir().join(format!("rkp-second-look-whole-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\":\"module\"}").unwrap();
+    std::fs::write(dir.join("main.js"), src).unwrap();
+    let run = |off: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rkp"));
+        c.current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--minify", "--outfile", "o.js"]).env("RATHKIT_CACHE", "off");
+        if off {
+            c.env("RATHKIT_SECOND_ROUND", "off");
+        }
+        assert!(c.output().unwrap().status.success());
+        let node = Command::new("node").current_dir(&dir).arg("o.js").output().unwrap();
+        (std::fs::read_to_string(dir.join("o.js")).unwrap(), String::from_utf8_lossy(&node.stdout).into_owned())
+    };
+    let ((off, off_out), (on, on_out)) = (run(true), run(false));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(off_out, on_out);
+    assert!(on.len() <= off.len(), "{on} / {off}");
+}
