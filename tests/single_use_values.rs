@@ -45,7 +45,7 @@ fn a_value_stays_when_it_would_be_made_again_or_read_too_early() {
 fn a_shorthand_property_keeps_its_key_and_literals_that_run_nothing_move() {
     let out = small("export {}; const era = [/^b/i, -1, `t`, void 0]; function ordinal(n) { return n; } console.log({ ordinal, era });");
     assert!(out.contains("console.log({ordinal:function("), "{out}");
-    assert!(out.contains(",era:[/^b/i,-1,`t`,void 0]})"), "{out}");
+    assert!(out.contains(",era:[/^b/i,-1,\"t\",void 0]})"), "{out}");
 }
 
 #[test]
