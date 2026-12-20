@@ -210,6 +210,9 @@ pub struct Defines {
     frozen: Option<std::sync::Arc<crate::frozen::ModuleTable>>,
     /// Reads of names inside one function that have one value (`const mode = 'fast'`), by the node that reads: see `compress::local_values`.
     idents: Option<std::sync::Arc<crate::fxhash::FastMap<NodeId, Const>>>,
+    /// The functions and constructors every JavaScript engine that runs ES2015 has (`typeof Object.is` is `"function"`): set where the output is not ES5.
+    /// Nothing newer than ES2015 is in the table, as the target is not known to be more than that.
+    builtins: bool,
 }
 
 /// A branch that never runs, and what stands in its place.
@@ -244,12 +247,50 @@ impl Defines {
 
     /// These definitions, and in one module the properties of the objects that nothing writes.
     pub fn with_frozen(&self, table: &std::sync::Arc<crate::frozen::ModuleTable>) -> Defines {
-        Defines { list: self.list.clone(), frozen: Some(table.clone()), idents: self.idents.clone() }
+        Defines { list: self.list.clone(), frozen: Some(table.clone()), idents: self.idents.clone(), builtins: self.builtins }
     }
 
     /// These definitions, and the value of each read of a name that has one (`compress::local_values`).
     pub fn with_idents(&self, idents: std::sync::Arc<crate::fxhash::FastMap<NodeId, Const>>) -> Defines {
-        Defines { list: self.list.clone(), frozen: self.frozen.clone(), idents: (!idents.is_empty()).then_some(idents) }
+        Defines { list: self.list.clone(), frozen: self.frozen.clone(), idents: (!idents.is_empty()).then_some(idents), builtins: self.builtins }
+    }
+
+    /// These definitions know the built-ins of ES2015 (see `builtin_function`).
+    pub fn with_builtins(mut self, on: bool) -> Defines {
+        self.builtins = on;
+        self
+    }
+
+    /// Whether `node` is a name or a static member that is a function in every engine of ES2015 and later, with nothing declared by that name:
+    /// `Object.is`, `Math.clz32`, `Symbol`, `Promise.resolve`. Only the plain functions that a library tests for before it uses a polyfill.
+    pub(crate) fn builtin_function(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> bool {
+        if !self.builtins {
+            return false;
+        }
+        let global = |n: NodeId| match ast[n].kind {
+            NodeKind::Ident(a) if sem.symbol_of(n).is_none() && self.lookup(ast, sem, n).is_none() => Some(ast.atom(a)),
+            _ => None,
+        };
+        match ast[node].kind {
+            NodeKind::Ident(_) => global(node).is_some_and(|name| matches!(name, "Symbol" | "Promise" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Proxy")),
+            NodeKind::Member { object, prop } if !ast[node].has(flags::COMPUTED) && !ast[node].has(flags::OPTIONAL) => {
+                let (Some(object), NodeKind::PropName(p)) = (global(object), ast[prop].kind) else { return false };
+                let prop = ast.atom(p);
+                match object {
+                    "Object" => matches!(prop, "is" | "assign" | "keys" | "create" | "freeze" | "getPrototypeOf" | "setPrototypeOf" | "defineProperty" | "defineProperties" | "getOwnPropertyNames" | "getOwnPropertyDescriptor" | "getOwnPropertySymbols" | "isFrozen"),
+                    "Array" => matches!(prop, "isArray" | "from" | "of"),
+                    "Math" => matches!(prop, "clz32" | "trunc" | "sign" | "imul" | "fround" | "hypot" | "log2" | "log10" | "log1p" | "expm1" | "cbrt" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"),
+                    "Number" => matches!(prop, "isNaN" | "isFinite" | "isInteger" | "isSafeInteger" | "parseFloat" | "parseInt"),
+                    "String" => matches!(prop, "fromCodePoint" | "raw"),
+                    "Symbol" => matches!(prop, "for" | "keyFor"),
+                    "Reflect" => matches!(prop, "ownKeys" | "apply" | "construct" | "defineProperty" | "deleteProperty" | "get" | "getOwnPropertyDescriptor" | "getPrototypeOf" | "has" | "isExtensible" | "preventExtensions" | "set" | "setPrototypeOf"),
+                    "Promise" => matches!(prop, "resolve" | "reject" | "all" | "race"),
+                    "JSON" => matches!(prop, "parse" | "stringify"),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// The value of `object.prop` when `object` is a name for an object that nothing writes and the property has a known value.
@@ -329,6 +370,7 @@ impl Defines {
             NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
             NodeKind::Unary { op, arg } => match op {
                 UnaryOp::Not => Some(Const::Bool(!self.value(ast, sem, arg, full, depth + 1)?.truthy())),
+                UnaryOp::Typeof if self.builtin_function(ast, sem, arg) => Some(Const::Str("function".to_string())),
                 UnaryOp::Typeof => Some(Const::Str(self.value(ast, sem, arg, full, depth + 1)?.type_name().to_string())),
                 UnaryOp::Void => self.value(ast, sem, arg, full, depth + 1).map(|_| Const::Undefined),
                 UnaryOp::Neg => match self.value(ast, sem, arg, full, depth + 1)? {
@@ -417,6 +459,9 @@ impl Defines {
         }
         if let Some(value) = self.eval(ast, sem, node) {
             return Some(value.truthy());
+        }
+        if self.builtin_function(ast, sem, node) {
+            return Some(true);
         }
         match ast[node].kind {
             NodeKind::Unary { op: UnaryOp::Not, arg } => self.truth(ast, sem, arg, depth + 1).map(|t| !t),
