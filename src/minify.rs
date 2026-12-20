@@ -2434,6 +2434,36 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 let Some(other) = cb.get(j) else {
                     return Err(format!("{:?} at {} has more children than the result", nx.kind, nx.span.start));
                 };
+                // `a(); b(); c();` as `a(), b(), c();`: the expression statements that stand next to each other are the parts of one sequence.
+                if in_list && item.declarators.is_none() {
+                    if let (NodeKind::ExprStmt(ex), NodeKind::ExprStmt(ey)) = (&a.ast[item.id].kind, &b.ast[other.id].kind) {
+                        if matches!(b.ast[*ey].kind, NodeKind::Sequence(_)) {
+                            let mut to = Vec::new();
+                            flatten_sequence(&b.ast, *ey, &mut to);
+                            let mut from = Vec::new();
+                            flatten_sequence(&a.ast, *ex, &mut from);
+                            let mut k = i;
+                            while from.len() < to.len() {
+                                match ca.get(k) {
+                                    Some(n) if n.declarators.is_none() => match a.ast[n.id].kind {
+                                        NodeKind::ExprStmt(e) => {
+                                            flatten_sequence(&a.ast, e, &mut from);
+                                            k += 1;
+                                        }
+                                        _ => break,
+                                    },
+                                    _ => break,
+                                }
+                            }
+                            if from.len() == to.len() {
+                                aligned.extend(from.into_iter().zip(to).map(|(x, y)| (Side::node(x), Side::node(y))));
+                                i = k;
+                                j += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // `var a = 1; while (c) body` as `for (var a = 1; c;) body`.
                 if in_list && item.declarators.is_some() {
                     if let (NodeKind::VarDecl { kind: crate::ast::VarKind::Var, .. }, Some(next), NodeKind::For { init: Some(init), test: Some(test2), update: None, body: body2 }) = (&a.ast[item.id].kind, ca.get(i), &b.ast[other.id].kind) {
