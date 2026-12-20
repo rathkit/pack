@@ -403,6 +403,25 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
     Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
 }
 
+/// What one set of rewrites leaves to do (a constant now written in place, a name now unused, a sum of two numbers) shows only in the text
+/// they made. One more look at the written piece, with the names as they are and the top level left alone (other pieces read it), finds those.
+fn second_look(out: String, options: &Options) -> String {
+    if !(options.syntax && options.identifiers) || std::env::var_os("RATHKIT_SECOND_ROUND").is_some_and(|v| v == "off") {
+        return out;
+    }
+    let again = Options { identifiers: false, keep_top_level: true, ..*options };
+    match super::run_text(&out, &again) {
+        Ok(mut next) if next.len() < out.len() => {
+            // The piece was written to end a statement when something follows it.
+            if out.ends_with(';') && !next.ends_with(';') {
+                next.push(';');
+            }
+            next
+        }
+        _ => out,
+    }
+}
+
 fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
@@ -475,6 +494,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
         let mut found = anchors.is_some().then(Vec::new);
         let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i]);
+        let out = if anchors.is_none() { second_look(out, &options) } else { out };
         (out, found.unwrap_or_default())
     });
     lap("name and write (pieces)");

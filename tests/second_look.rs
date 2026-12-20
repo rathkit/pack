@@ -1,0 +1,35 @@
+//! A bundle written in pieces is looked at once more, piece by piece: what one set of rewrites leaves to do shows only in the text they made.
+
+use std::process::Command;
+
+fn bundle(second: bool, source: &str) -> (String, String) {
+    let dir = std::env::temp_dir().join(format!("rkp-second-look-{}-{second}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\":\"module\"}").unwrap();
+    std::fs::write(dir.join("main.js"), source).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_rkp"));
+    c.current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--minify", "--outfile", "o.js"]).env("RATHKIT_FRAGMENT_BYTES", "200").env("RATHKIT_CACHE", "off");
+    if !second {
+        c.env("RATHKIT_SECOND_ROUND", "off");
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = |f: &str| String::from_utf8_lossy(&Command::new("node").current_dir(&dir).arg(f).output().unwrap().stdout).into_owned();
+    let (a, b) = (run("main.js"), run("o.js"));
+    assert_eq!(a, b);
+    let text = std::fs::read_to_string(dir.join("o.js")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (text, b)
+}
+
+#[test]
+fn a_constant_written_in_place_is_folded_with_what_is_around_it() {
+    let mut src = String::new();
+    for i in 0..12 {
+        src.push_str(&format!("function f{i}(x) {{ const A = {}; const B = 3; return x * (A + B) + (A - 1); }}\nconsole.log(f{i}({i}));\n", i + 4));
+    }
+    let (off, _) = bundle(false, &src);
+    let (on, _) = bundle(true, &src);
+    assert!(on.len() < off.len(), "{} !< {}\n{on}", on.len(), off.len());
+}

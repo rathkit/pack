@@ -93,6 +93,12 @@ pub fn minify_with_anchors(source: &str, options: &Options) -> Result<(String, V
     Ok((out, anchors))
 }
 
+/// One run on a text, for what is written again.
+pub(crate) fn run_text(source: &str, options: &Options) -> Result<String, String> {
+    // A barrier no token is at: the top level is then not private to this text (other pieces read it), so nothing declared there is dropped or written in place.
+    run(source, options, None, &[u32::MAX], None)
+}
+
 /// `barriers`: see `compress::plan`.
 fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
