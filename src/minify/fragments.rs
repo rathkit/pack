@@ -73,7 +73,14 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     // Functions that only another piece calls are moved there (`relocate`).
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
     let scan_keys: Vec<PieceKey> = if keep_scans { par_map(ranges.len(), |i| piece_key(&source[ranges[i].clone()], options)) } else { Vec::new() };
-    if let Some(moved) = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64) {
+    let first = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, usize::MAX);
+    // A small function that was moved may be the only reader of another: one more round, on the text as it is now, moves that too. Only small
+    // ones: a big function taken away from the code it resembles costs more in the compressed size than the call it saves.
+    let moved = first.map(|moved| match super::relocate::relocate(&moved.text, &moved.ranges, &moved.layout, &[], false, 0, 300) {
+        Some(next) => moved.then(next),
+        None => moved,
+    });
+    if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Vec::new);
         match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut()) {
             Ok(out) => {

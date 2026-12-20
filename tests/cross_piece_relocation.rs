@@ -73,3 +73,12 @@ fn a_function_assigned_to_in_its_own_piece_stays() {
     let main = format!("import {{ helper, swap, pad1 }} from './lib.js';\nconsole.log(pad1(1));\n{}swap();\nconsole.log(helper(20));\n", "console.log('w'.repeat(40));\n".repeat(8));
     both("assigned", &[("main.js", &main), ("lib.js", &lib)]);
 }
+
+#[test]
+fn a_small_function_only_a_moved_function_calls_moves_after_it() {
+    // `inner2` is called only by `outer`, and `outer` only by `main`: both end in the piece of the call, one after the other.
+    let lib = format!("{}export function outer(a, b) {{ return a * 3 + inner2(b); }}\nfunction inner2(b) {{ return b * 11 - b % 3 + b / 13; }}\n", padding(12));
+    let main = format!("import {{ outer, pad1, pad2 }} from './lib.js';\nconsole.log(pad1(1) + pad2(2));\n{}console.log(outer(4, 5));\n", "console.log('v'.repeat(40));\n".repeat(8));
+    let (off, on) = both("chain", &[("main.js", &main), ("lib.js", &lib)]);
+    assert!(on.len() < off.len(), "{} !< {}", on.len(), off.len());
+}

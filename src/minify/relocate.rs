@@ -87,12 +87,40 @@ impl Moved {
     }
 }
 
+impl Moved {
+    /// `self` is the text after one round; `next` is a round made on that text. The result is the text of `next` with the places of the original
+    /// text of `self`.
+    pub fn then(self, next: Moved) -> Moved {
+        let mut map: Vec<(usize, usize, usize)> = Vec::with_capacity(next.map.len());
+        for &(start, len, old) in &next.map {
+            let (mut at, mut left, mut out) = (old, len, start);
+            while left > 0 {
+                let i = self.map.partition_point(|&(s, _, _)| s <= at);
+                match i.checked_sub(1).map(|i| self.map[i]) {
+                    Some((s, l, o)) if at < s + l => {
+                        let take = left.min(s + l - at);
+                        map.push((out, take, o + (at - s)));
+                        at += take;
+                        out += take;
+                        left -= take;
+                    }
+                    _ => {
+                        map.push((out, left, at));
+                        break;
+                    }
+                }
+            }
+        }
+        Moved { text: next.text, ranges: next.ranges, layout: next.layout, map }
+    }
+}
+
 enum Edit {
     Cut(usize),
     Put(Range<usize>),
 }
 
-pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64) -> Option<Moved> {
+pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, max_bytes: usize) -> Option<Moved> {
     if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || !layout.bodies.is_empty() || !layout.fixed.is_empty() || ranges.len() < 2 {
         return None;
     }
@@ -142,6 +170,9 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         for d in &scan.decls {
             let Some(&(n, to, at, call)) = counts.get(d.name.as_str()) else { continue };
             if n != 1 || !call || to == from || word_in(&outside, &d.name) {
+                continue;
+            }
+            if d.span.len() > max_bytes {
                 continue;
             }
             if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
