@@ -1046,6 +1046,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     // that are written somewhere else than where they stand.
     let moves = plan.map(|p| &p.moves);
     let mut frames: Vec<(usize, usize, usize, bool)> = vec![(0, tokens.len(), usize::MAX, false)];
+    // The first tokens of ranges that a swap writes second: they are not swapped again (a swap inside the range written first may nest).
+    let mut skip_swap: crate::fxhash::FastSet<usize> = Default::default();
     while let Some(&(i, end, own, close)) = frames.last() {
         if i >= end {
             frames.pop();
@@ -1069,6 +1071,16 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 frames[top].0 = to;
                 continue;
             }
+        }
+        // Two ranges written in each other's place (see `Plan::swaps`): the second, what stands between, then the first, and on after the second.
+        if skip_swap.remove(&i) {
+        } else if let Some(&(y0, y1, x1)) = plan.and_then(|p| p.swaps.get(&i)) {
+            frames[top].0 = y1;
+            skip_swap.insert(i);
+            frames.push((i, x1, usize::MAX, false));
+            frames.push((x1, y0, usize::MAX, false));
+            frames.push((y0, y1, usize::MAX, false));
+            continue;
         }
         frames[top].0 = i + 1;
         let tok = &tokens[i];
@@ -2006,6 +2018,17 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     let value = crate::compress::strict_comparison_with_literal(&a.ast, test).map_or(test, |(left, _)| left);
                     stack.push((Side::node(value), Side::node(target)));
                     continue;
+                }
+            }
+            // `!a ? b : c` is `a ? c : b`.
+            if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Conditional { test: t2, cons: c2, alt: a2 }) = (&nx.kind, &ny.kind) {
+                if let NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } = a.ast[*test].kind {
+                    if !matches!(b.ast[*t2].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) {
+                        stack.push((Side::node(arg), Side::node(*t2)));
+                        stack.push((Side::node(*cons), Side::node(*a2)));
+                        stack.push((Side::node(*alt), Side::node(*c2)));
+                        continue;
+                    }
                 }
             }
             // `c ? false : y` is `!c && y`, and `c ? y : true` is `!c || y`.
