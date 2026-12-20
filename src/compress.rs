@@ -5145,7 +5145,9 @@ pub(crate) fn as_template(token: &str) -> Option<String> {
         }
     }
     out.push('`');
-    (out.len() < token.len()).then_some(out)
+    // One byte saved is not worth it: the many strings that save a single byte (`"\n"`) make a program that is smaller by that byte and
+    // worse for gzip and brotli, which match a string quote as well as the rest of a line.
+    (out.len() + 2 <= token.len()).then_some(out)
 }
 
 /// A string token with the quote that needs the fewest escapes: `"say \"hi\""` is `'say "hi"'`. A tie goes to `"`, so that a program has one

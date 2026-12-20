@@ -2736,15 +2736,17 @@ mod tests {
     fn a_string_with_line_breaks_is_a_template_when_that_is_shorter() {
         // A line break and a tab are one byte in a template, two in a string; a quote needs no escape.
         assert_eq!(syntax(r#"x = "a\nb\t\"c\"";"#), "x=`a\nb\t\"c\"`");
-        assert_eq!(syntax(r#"f("one\ntwo", ["a\nb"], {k: "c\nd"});"#), "f(`one\ntwo`,[`a\nb`],{k:`c\nd`})");
+        assert_eq!(syntax(r#"f("one\n\ntwo", ["a\n\nb"], {k: "c\n\nd"});"#), "f(`one\n\ntwo`,[`a\n\nb`],{k:`c\n\nd`})");
+        // One byte saved is left as it is: a string that saves one byte costs more in compression than it gains.
+        assert_eq!(syntax(r#"f("one\ntwo");"#), r#"f("one\ntwo")"#);
         // Not shorter, or not the same in a template: left as written.
         assert_eq!(syntax(r#"x = "a\x41b";"#), r#"x="a\x41b""#);
-        assert_eq!(syntax(r#"x = "a\0b\n";"#), "x=`a\\0b\n`");
+        assert_eq!(syntax(r#"x = "a\0b\n\n";"#), "x=`a\\0b\n\n`");
         // `\r` stays an escape (a raw carriage return would be read as a line feed).
-        assert_eq!(syntax(r#"x = "a\r\nb";"#), "x=`a\\r\nb`");
+        assert_eq!(syntax(r#"x = "a\r\n\nb";"#), "x=`a\\r\n\nb`");
         // A backtick or `${` is escaped, which can cost as much as it saves.
         assert_eq!(syntax(r#"x = "a\n${b}";"#), r#"x="a\n${b}""#);
-        assert_eq!(syntax(r#"x = "a\n\n${b}";"#), "x=`a\n\n\\${b}`");
+        assert_eq!(syntax(r#"x = "a\n\n\n${b}";"#), "x=`a\n\n\n\\${b}`");
         // Places a template would not do: a directive, a key, a module name, what `require` is given, an operand.
         assert_eq!(syntax(r#"function f() { "use strict\n"; return 1 }"#), r#"function f(){"use strict\n";return 1}"#);
         assert_eq!(syntax(r#"x = {"a\nb": 1};"#), r#"x={"a\nb":1}"#);
