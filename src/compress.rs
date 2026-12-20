@@ -2485,6 +2485,7 @@ impl Ctx<'_> {
             NodeKind::Function { body, .. } if self.arrow_decls.contains(&n) => self.written_arrow_body(n, body),
             NodeKind::Function { name: None, .. } if !node.has(flags::ARROW) && !node.has(flags::DECL) => self.iife_arrow(n),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
+            NodeKind::Call { callee, args } => self.bare_arrow_call(n, callee, args),
             NodeKind::Conditional { test, cons, alt } => {
                 if let Some(value) = self.constant(test) {
                     self.dead_conditional(n, value, test, cons, alt);
@@ -4428,6 +4429,40 @@ impl Ctx<'_> {
             self.set_text(rparen, ")=>");
         }
         true
+    }
+
+    /// `(() => f(x))()` is `f(x)`: an arrow function without parameters, called without arguments, whose body is one call, name or member
+    /// is the value of that body (an arrow function has the `this` of where it stands, so nothing changes). Not where the call is itself a
+    /// callee, which would take the `this` of a member away or give it one, and not where the value starts a statement.
+    fn bare_arrow_call(&mut self, call: NodeId, callee: NodeId, args: crate::ast::List) {
+        let ast = self.ast;
+        if !ast.list(args).is_empty() || ast[call].has(flags::OPTIONAL) || !ast[callee].has(flags::PARENTHESIZED) || !ast[callee].has(flags::ARROW) || !ast[callee].has(flags::EXPR_BODY) || ast[callee].has(flags::ASYNC) {
+            return;
+        }
+        let NodeKind::Function { name: None, params, body } = ast[callee].kind else { return };
+        if !ast.list(params).is_empty() || !matches!(ast[body].kind, NodeKind::Call { .. } | NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_)) || ast[body].has(flags::PARENTHESIZED) || ast[body].has(flags::OPTIONAL) {
+            return;
+        }
+        let Some(parent) = self.parent[call.index()] else { return };
+        if matches!(ast[parent].kind, NodeKind::Call { callee: c, .. } | NodeKind::New { callee: c, .. } if c == call) || matches!(ast[parent].kind, NodeKind::TaggedTemplate { .. }) {
+            return;
+        }
+        if self.starts_statement_badly(body) && matches!(ast[parent].kind, NodeKind::ExprStmt(_)) {
+            return;
+        }
+        let open = self.first_tok(ast[callee].span.start);
+        let (before, after) = (open.wrapping_sub(1), self.last_tok(ast[callee].span.end) + 1);
+        let end = self.last_tok(ast[call].span.end);
+        if !self.is(before, Punct::LParen) || !self.is(open, Punct::LParen) || !self.is(open + 1, Punct::RParen) || !self.is(open + 2, Punct::Arrow) || self.first_tok(ast[body].span.start) != open + 3 || !self.is(after, Punct::RParen) || !self.is(after + 1, Punct::LParen) || !self.is(after + 2, Punct::RParen) || end != after + 2 {
+            return;
+        }
+        let touched: Vec<usize> = vec![before, open, open + 1, open + 2, after, after + 1, after + 2];
+        if touched.iter().any(|&i| self.locked[i] || self.actions[i] != Action::Keep) || (open + 3..after).any(|i| self.locked[i] && false) {
+            return;
+        }
+        for i in touched {
+            self.force(i, Action::Skip);
+        }
     }
 
     /// A function that is written where it is called (`(function () { ... })()`) is an arrow function: see `arrowed`.
