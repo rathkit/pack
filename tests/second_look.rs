@@ -58,3 +58,36 @@ fn a_bundle_that_is_not_cut_is_looked_at_again_as_a_whole() {
     assert_eq!(off_out, on_out);
     assert!(on.len() <= off.len(), "{on} / {off}");
 }
+
+/// A line that throws, after text the second look changed: the stack trace of the minified file, read through its map, names the source line.
+fn throws_at_the_right_line(fragment_bytes: Option<&str>) {
+    let mut src = String::new();
+    for i in 0..10 {
+        src.push_str(&format!("function f{i}(x) {{\n  const A = {};\n  const B = 3;\n  return x * (A + B) + (A - 1);\n}}\nconsole.log(f{i}({i}));\n", i + 4));
+    }
+    let boom = src.lines().count() + 5;
+    src.push_str("function boom(v) {\n  const A = 5;\n  const B = 6;\n  if (v > A + B - 1) {\n    throw new Error('late');\n  }\n}\n");
+    src.push_str("boom(100);\n");
+    let dir = std::env::temp_dir().join(format!("rkp-second-look-map-{}-{}", std::process::id(), fragment_bytes.is_some()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\":\"module\"}").unwrap();
+    std::fs::write(dir.join("main.js"), &src).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_rkp"));
+    c.current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--minify", "--sourcemap", "--outfile", "o.js"]).env("RATHKIT_CACHE", "off");
+    if let Some(bytes) = fragment_bytes {
+        c.env("RATHKIT_FRAGMENT_BYTES", bytes);
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new("node").current_dir(&dir).args(["--enable-source-maps", "o.js"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(stderr.contains(&format!("main.js:{boom}")), "expected main.js:{boom} in\n{stderr}");
+}
+
+#[test]
+fn the_map_still_points_at_the_source_after_the_second_look() {
+    throws_at_the_right_line(None);
+    throws_at_the_right_line(Some("200"));
+}
