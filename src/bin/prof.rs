@@ -254,7 +254,8 @@ fn main() {
     }
     let phase = args[0].as_str();
     let iterations: usize = args[1].parse().expect("iterations");
-    let sources: Vec<String> = args[2..].iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect();
+    let sources: Vec<String> = if phase == "build" { Vec::new() } else { args[2..].iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect() };
+    let entries: Vec<String> = args[2..].to_vec();
 
     // Inputs for later phases are built before sampling starts. Files that do not parse as
     // modules are skipped for every phase so the numbers are comparable.
@@ -294,6 +295,20 @@ fn main() {
                 let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
                 for s in &usable {
                     checksum += rathkit_pack::minify::minify(s, &options).map_or(0, |m| m.len());
+                }
+            }
+            "build" => {
+                // The whole pipeline from an entry file: graph, link, shake and bundle (minified when PROF_MINIFY is set), with an empty cache.
+                let cwd = std::env::current_dir().unwrap();
+                for entry in &entries {
+                    let graph = rathkit_pack::graph::build(&cwd, std::slice::from_ref(entry), &rathkit_pack::graph::GraphOptions::default());
+                    let linked = rathkit_pack::link::link(&graph);
+                    let shaken = rathkit_pack::shake::shake(&graph, &linked);
+                    let mut options = rathkit_pack::bundle::Options::default();
+                    if std::env::var_os("PROF_MINIFY").is_some() {
+                        options.minify = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: true };
+                    }
+                    checksum += rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).map_or(0, |o| o.code.len());
                 }
             }
             other => panic!("unknown phase {other}"),

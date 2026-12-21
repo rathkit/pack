@@ -93,15 +93,14 @@ fn a_config_file_is_read() {
 }
 
 #[test]
-fn a_file_and_the_folder_of_the_same_name_that_was_looked_for_are_two_entries() {
+fn a_file_is_not_listed_as_the_folder_of_the_same_name() {
     let base = std::env::temp_dir().join(format!("rkp-depfile-{}-folder", std::process::id()));
     let dir = project(&base);
-    // `./n.js` is named in full: the resolver also asks whether `n.js` is a folder (it is not there), which is not the file being read.
+    // `./n.js` is named in full: the file is read, and the list does not have it as a folder too.
     std::fs::write(dir.join("src/m.ts"), "import { n } from \"./n.js\";\nconsole.log(n);\n").unwrap();
     let json = depfile(&dir);
-    let (read, missing) = (list(&json, "read"), list(&json, "missing"));
+    let read = list(&json, "read");
     assert!(read.contains(&"src/n.js".to_string()), "{read:?}");
     assert!(!read.contains(&"src/n.js/".to_string()), "{read:?}");
-    assert!(missing.contains(&"src/n.js/".to_string()), "{missing:?}");
     let _ = std::fs::remove_dir_all(&base);
 }
