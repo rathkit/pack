@@ -324,6 +324,9 @@ pub struct ResolverMemo {
     packages: Mutex<HashMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
     /// The real path of each directory a file was found in: a build asks for hundreds of files in a few directories.
     real_dirs: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    /// What a path that was written out (`./a.js` made absolute) resolved to, with the key saying whether only a directory was meant: a file that
+    /// many modules import is looked for once.
+    paths: Mutex<HashMap<(PathBuf, bool), Resolved>>,
 }
 
 /// What an `exports` target turned out to be. `null` blocks a path, while an unmatched
@@ -366,6 +369,18 @@ impl Resolver {
             let joined = normalize(&if rooted { PathBuf::from(specifier) } else { from_dir.join(specifier) });
             // A trailing slash says "directory"; a bare `.` or `..` does too.
             let directory_only = specifier.ends_with('/') || specifier == "." || specifier == "..";
+            if !self.options.browser_map {
+                let key = (joined, directory_only);
+                if let Some(found) = self.memo.paths.lock().unwrap().get(&key) {
+                    return Ok(found.clone());
+                }
+                let path = self.load_path(&key.0, directory_only)?.ok_or_else(not_found)?;
+                let path = if self.options.preserve_symlinks { path } else { self.real_path(path) };
+                let package = self.package_for_file(&path).unwrap_or(None);
+                let found = Resolved { path, package };
+                self.memo.paths.lock().unwrap().insert(key, found.clone());
+                return Ok(found);
+            }
             self.load_path(&joined, directory_only)?
         } else if specifier.starts_with('#') {
             self.resolve_package_import(from_dir, specifier, kind)?
@@ -376,7 +391,7 @@ impl Resolver {
         let path = if self.options.preserve_symlinks { path } else { self.real_path(path) };
         // A `package.json` that does not parse only costs the file its package metadata: Node
         // too reads it only when it needs something from it. `package_for` reports the error.
-        let package = self.package_for(&path).unwrap_or(None);
+        let package = self.package_for_file(&path).unwrap_or(None);
         if self.options.browser_map {
             if let Some(found) = self.browser_after(&path, package.as_deref(), kind)? {
                 return Ok(found);
@@ -477,9 +492,17 @@ impl Resolver {
         self.fs.canonicalize(&path).unwrap_or(path)
     }
 
+    /// `package_for` for a path that is a file: no look at whether it is a folder first.
+    pub fn package_for_file(&self, path: &Path) -> Result<Option<Arc<Package>>, ResolveError> {
+        self.package_from(path.parent())
+    }
+
     /// The nearest `package.json` at or above `path`'s directory.
     pub fn package_for(&self, path: &Path) -> Result<Option<Arc<Package>>, ResolveError> {
-        let mut dir = if self.fs.is_dir(path) { Some(path) } else { path.parent() };
+        self.package_from(if self.fs.is_dir(path) { Some(path) } else { path.parent() })
+    }
+
+    fn package_from(&self, mut dir: Option<&Path>) -> Result<Option<Arc<Package>>, ResolveError> {
         while let Some(d) = dir {
             // A `node_modules` directory itself is never a package root.
             if d.file_name().is_some_and(|n| n == "node_modules") {

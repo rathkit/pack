@@ -1660,7 +1660,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: block_index(tokens, source.len(), |t, edge| t.start < edge), tok_end_at: block_index(tokens, source.len(), |t, edge| t.end <= edge), barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1760,6 +1760,24 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bangs: ctx.bangs, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants, swaps: ctx.swaps }, late)
 }
 
+const BLOCK_BITS: u32 = 5;
+
+/// For each block of the text, where in the tokens (sorted, not overlapping) the answer to `before(token, start of the block)` stops being true: the
+/// first index for which it is false. The answer for a position inside the block is that index or a little after it.
+fn block_index(tokens: &[Token], len: usize, before: impl Fn(&Token, u32) -> bool) -> Vec<u32> {
+    let blocks = (len >> BLOCK_BITS) + 2;
+    let mut out = Vec::with_capacity(blocks);
+    let mut i = 0;
+    for b in 0..blocks {
+        let edge = (b as u32) << BLOCK_BITS;
+        while i < tokens.len() && before(&tokens[i], edge) {
+            i += 1;
+        }
+        out.push(i as u32);
+    }
+    out
+}
+
 struct Ctx<'a> {
     /// What decides a condition: nothing the build defined, and the names that have one value inside a function (`local_values`).
     defines: crate::define::Defines,
@@ -1771,6 +1789,10 @@ struct Ctx<'a> {
     ast: &'a Ast,
     sem: &'a Semantic,
     tokens: &'a [Token],
+    /// For each block of 32 bytes of the text, the first token that starts at or after it, and the number of tokens that end at or before it: where
+    /// `first_tok` and `last_tok` start looking, instead of a binary search over every token.
+    tok_start_at: Vec<u32>,
+    tok_end_at: Vec<u32>,
     barriers: &'a [u32],
     /// The text is a piece of a bundle: its top-level names may be read by other pieces (see `inlinable_constants`).
     shared_top: Option<&'a crate::fxhash::FastSet<String>>,
@@ -2166,11 +2188,19 @@ impl Ctx<'_> {
     }
 
     fn first_tok(&self, pos: u32) -> usize {
-        self.tokens.partition_point(|t| t.start < pos)
+        let mut i = self.tok_start_at.get((pos >> BLOCK_BITS) as usize).map_or(self.tokens.len(), |&b| b as usize);
+        while i < self.tokens.len() && self.tokens[i].start < pos {
+            i += 1;
+        }
+        i
     }
 
     fn last_tok(&self, end: u32) -> usize {
-        self.tokens.partition_point(|t| t.end <= end).saturating_sub(1)
+        let mut i = self.tok_end_at.get((end >> BLOCK_BITS) as usize).map_or(self.tokens.len(), |&b| b as usize);
+        while i < self.tokens.len() && self.tokens[i].end <= end {
+            i += 1;
+        }
+        i.saturating_sub(1)
     }
 
     fn text(&self, i: usize) -> &str {

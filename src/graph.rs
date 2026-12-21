@@ -775,7 +775,7 @@ impl<'a> Context<'a> {
         let path: &Path = &file_path;
         let error = |message: String, pos: Option<u32>| Diagnostic { severity: Severity::Error, message, file: Some(module_path.to_path_buf()), pos };
         let mut diagnostics = Vec::new();
-        let package = self.resolver.package_for(path).unwrap_or_else(|e| {
+        let package = self.resolver.package_for_file(path).unwrap_or_else(|e| {
             // The same broken file is met once per module under it; the sort in `finish`
             // puts the repeats side by side so they can be dropped.
             diagnostics.push(Diagnostic { severity: Severity::Warning, message: format!("{e}"), file: None, pos: None });
