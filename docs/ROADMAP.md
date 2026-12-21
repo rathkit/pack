@@ -113,13 +113,13 @@ Best on every measure the site shows: Pack is first on every workload of every c
 
 The Nx plugin and the docs for the site: inferred tasks, executors, init, library builds, a repository of its own, tested against Nx versions; a short README, an architecture page, charts.
 
-- [ ] [9.1](https://github.com/rathkit/pack/issues/29) Spike: an Nx workspace builds an app and a library with rkp through a custom executor `P0`
-- [ ] [9.2](https://github.com/rathkit/pack/issues/30) The rathkit/nx-plugin repository and the @rathkit/nx-plugin package *(maintainer)* `P0`
-- [ ] [9.3](https://github.com/rathkit/pack/issues/31) Nx inferred tasks (createNodesV2): build, serve, watch with inputs, outputs, cache and dependsOn `P0`
-- [ ] [9.4](https://github.com/rathkit/pack/issues/32) Nx executors build and serve for project.json `P1`
-- [ ] [9.5](https://github.com/rathkit/pack/issues/33) Nx init generator, so nx add @rathkit/nx-plugin works `P0`
-- [ ] [9.9](https://github.com/rathkit/pack/issues/34) Nx buildable and publishable libraries (library mode, declarations, exports) `P1`
-- [ ] [9.10](https://github.com/rathkit/pack/issues/35) Nx version matrix in CI and cache-correctness tests `P0`
+- [x] [9.1](https://github.com/rathkit/pack/issues/29) Spike: an Nx workspace builds an app and a library with rkp through a custom executor `P0`
+- [x] [9.2](https://github.com/rathkit/pack/issues/30) The rathkit/nx-plugin repository and the @rathkit/nx-plugin package *(maintainer)* `P0`
+- [x] [9.3](https://github.com/rathkit/pack/issues/31) Nx inferred tasks (createNodesV2): build, serve, watch with inputs, outputs, cache and dependsOn `P0`
+- [x] [9.4](https://github.com/rathkit/pack/issues/32) Nx executors build and serve for project.json `P1`
+- [x] [9.5](https://github.com/rathkit/pack/issues/33) Nx init generator, so nx add @rathkit/nx-plugin works `P0`
+- [x] [9.9](https://github.com/rathkit/pack/issues/34) Nx buildable and publishable libraries (library mode, declarations, exports) `P1`
+- [x] [9.10](https://github.com/rathkit/pack/issues/35) Nx version matrix in CI and cache-correctness tests `P0`
 - [ ] [4.7](https://github.com/rathkit/pack/issues/199) A short README, with the detail in pages under docs/ `P1`
 - [ ] [4.8](https://github.com/rathkit/pack/issues/200) An architecture page on how Pack gets its speed, memory use and size `P1`
 - [ ] [4.9](https://github.com/rathkit/pack/issues/201) Charts of the published benchmark results for the site `P1`
