@@ -75,6 +75,7 @@ automatically. `rkp bundle ENTRY... --watch` builds again when a file changes, a
 | Known behavior worth knowing | [docs/known-behavior.md](docs/known-behavior.md) |
 | What Pack writes and deletes | [docs/files-written.md](docs/files-written.md) |
 | Benchmarks, method and results | [docs/benchmarks.md](docs/benchmarks.md) |
+| How Pack is built, and where it trails its goals | [docs/architecture.md](docs/architecture.md) |
 | The plan | [docs/ROADMAP.md](docs/ROADMAP.md) |
 
 ## Requirements
