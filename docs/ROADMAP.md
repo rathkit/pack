@@ -100,7 +100,7 @@ Performance bars met: time, size and memory at or beyond the other benchmarked t
 Best on every measure the site shows: Pack is first on every workload of every chart (build time, build memory, output size, compressed size, rebuilds, dev server start, hot update), from one published benchmark run. The measures where it is not first today each have an item with the workloads behind and by how much.
 
 - [ ] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
-- [ ] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
+- [x] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
 - [ ] [3.19](https://github.com/rathkit/pack/issues/223) Size: first on every workload, minified and gzip `P0`
 - [ ] [3.20](https://github.com/rathkit/pack/issues/224) Size: a statement optimizer (inline single-use functions, track variable values, conditional forms) `P0`
 - [ ] [3.21](https://github.com/rathkit/pack/issues/225) Rebuild, plain: first on every workload `P0`
