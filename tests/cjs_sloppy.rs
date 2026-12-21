@@ -63,8 +63,17 @@ fn a_module_with_its_own_directive_stays_strict() {
 }
 
 #[test]
-fn a_sloppy_module_next_to_an_es_module_still_loads() {
-    same(&[("w.cjs", "var o = {x:1}; with (o) { module.exports = x; }\n"), ("main.mjs", "import v from './w.cjs';\nconsole.log('v', v);\n")], "main.mjs");
+fn an_es_module_next_to_a_sloppy_one_stays_strict() {
+    let main = "import v from './w.cjs';\nfunction f() { return this; }\nconsole.log('v', v, f() === undefined);\n";
+    let text = same(&[("w.cjs", "module.exports = 5;\n"), ("main.mjs", main)], "main.mjs");
+    assert!(text.starts_with("\"use strict\""), "{text}");
+}
+
+#[test]
+fn a_source_with_comments_before_its_directive_is_strict() {
+    let strict = "// header\n/* more */\n'use strict'\nmodule.exports = (function () { return this === undefined ? 'undef' : 'obj'; })();\n";
+    let text = same(&[("s.js", strict), ("main.js", "'use strict';\nconsole.log(require('./s.js'));\n")], "main.js");
+    assert!(text.starts_with("\"use strict\""), "{text}");
 }
 
 #[test]
