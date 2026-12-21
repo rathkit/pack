@@ -49,16 +49,121 @@ pub fn without_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// The real file system.
-pub struct RealFs;
+/// What a folder's listing says a name in it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    File,
+    Dir,
+    /// A link, or anything else the listing cannot answer for: the file system is asked.
+    Other,
+    Absent,
+}
+
+/// A folder that many paths were asked about: read once, in place of one question to the file system for each path.
+#[derive(Default)]
+struct Folder {
+    asked: u32,
+    /// `None` until the folder was asked about often enough to be worth reading; then its names (never filled when it could not be read).
+    names: Option<std::sync::Arc<HashMap<std::ffi::OsString, Listed>>>,
+    unreadable: bool,
+}
+
+/// How many paths of one folder are asked about by name before the folder is listed instead.
+const LIST_AFTER: u32 = 6;
+
+/// The real file system. Where names are matched exactly (Linux), a folder that the build asks about again and again is read once.
+#[derive(Default)]
+pub struct RealFs {
+    folders: Mutex<HashMap<PathBuf, Folder>>,
+}
+
+impl RealFs {
+    pub fn new() -> RealFs {
+        RealFs::default()
+    }
+
+    /// What the listing of `path`'s folder says it is, when that folder is listed (see `Folder`).
+    #[cfg(target_os = "linux")]
+    fn listed(&self, path: &Path) -> Option<Listed> {
+        if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+            return None;
+        }
+        let (dir, name) = (path.parent()?, path.file_name()?);
+        {
+            let mut folders = self.folders.lock().unwrap();
+            let folder = match folders.get_mut(dir) {
+                Some(folder) => folder,
+                None => folders.entry(dir.to_path_buf()).or_default(),
+            };
+            if let Some(names) = &folder.names {
+                return Some(names.get(name).copied().unwrap_or(Listed::Absent));
+            }
+            folder.asked += 1;
+            if folder.unreadable || folder.asked <= LIST_AFTER {
+                return None;
+            }
+        };
+        let read = std::fs::read_dir(dir).ok().map(|entries| {
+            entries
+                .flatten()
+                .map(|e| {
+                    let kind = match e.file_type() {
+                        Ok(t) if t.is_file() => Listed::File,
+                        Ok(t) if t.is_dir() => Listed::Dir,
+                        _ => Listed::Other,
+                    };
+                    (e.file_name(), kind)
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        let mut folders = self.folders.lock().unwrap();
+        let folder = folders.entry(dir.to_path_buf()).or_default();
+        match read {
+            Some(names) => {
+                let answer = names.get(name).copied().unwrap_or(Listed::Absent);
+                folder.names = Some(std::sync::Arc::new(names));
+                Some(answer)
+            }
+            None => {
+                folder.unreadable = true;
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn listed(&self, _path: &Path) -> Option<Listed> {
+        None
+    }
+}
 
 impl FileSystem for RealFs {
     fn is_file(&self, path: &Path) -> bool {
-        crate::reads::is_file(path)
+        match self.listed(path) {
+            Some(Listed::File) => {
+                crate::reads::note(path, true);
+                true
+            }
+            Some(Listed::Dir | Listed::Absent) => {
+                crate::reads::note(path, false);
+                false
+            }
+            _ => crate::reads::is_file(path),
+        }
     }
 
     fn is_dir(&self, path: &Path) -> bool {
-        crate::reads::is_dir(path)
+        match self.listed(path) {
+            Some(Listed::Dir) => {
+                crate::reads::note_dir(path, true);
+                true
+            }
+            Some(Listed::File | Listed::Absent) => {
+                crate::reads::note_dir(path, false);
+                false
+            }
+            _ => crate::reads::is_dir(path),
+        }
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
@@ -94,7 +199,12 @@ impl FileSystem for RealFs {
     // Only where names are matched exactly: elsewhere the real path can spell a name in another case than the one asked for.
     #[cfg(target_os = "linux")]
     fn may_be_link(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink())
+        match self.listed(path) {
+            // A listed file or folder is what it says: a link would have been listed as one.
+            Some(Listed::File | Listed::Dir) => false,
+            Some(Listed::Absent) => true,
+            _ => std::fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink()),
+        }
     }
 }
 
@@ -339,7 +449,7 @@ enum Target {
 
 impl Resolver {
     pub fn new(options: ResolveOptions) -> Resolver {
-        Resolver::with_fs(Box::new(RealFs), options)
+        Resolver::with_fs(Box::new(RealFs::new()), options)
     }
 
     pub fn with_fs(fs: Box<dyn FileSystem>, options: ResolveOptions) -> Resolver {

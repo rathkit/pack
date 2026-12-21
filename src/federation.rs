@@ -1285,7 +1285,7 @@ impl Federation {
                 }
             }
             let entry = format!("{ROOT}/shaken/{key}.js");
-            let fs = Box::new(Overlay { federation: self.clone(), inner: Box::new(crate::resolve::RealFs) });
+            let fs = Box::new(Overlay { federation: self.clone(), inner: Box::new(crate::resolve::RealFs::new()) });
             let graph = crate::graph::build_with_fs(fs, &self.cwd, &[entry], &graph_options);
             if graph.has_errors() {
                 eprintln!("warning: the copy of {key} with only the exports in use was not built: {}", graph.diagnostics.iter().find(|d| d.severity == Severity::Error).map_or(String::new(), |d| d.message.clone()));

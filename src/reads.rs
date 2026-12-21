@@ -56,13 +56,18 @@ pub fn is_file(path: &Path) -> bool {
 
 pub fn is_dir(path: &Path) -> bool {
     let found = path.is_dir();
+    note_dir(path, found);
+    found
+}
+
+/// Notes that `path` was looked at as a folder, and whether it was there.
+pub fn note_dir(path: &Path, found: bool) {
     if ON.load(Ordering::Relaxed) {
         // A folder is told from a file by the trailing slash.
         let mut folder = path.as_os_str().to_os_string();
         folder.push("/");
         note(Path::new(&folder), found);
     }
-    found
 }
 
 /// What was looked at: the files that were there, and the ones that were not (each as an absolute path, in order).
