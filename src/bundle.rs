@@ -81,7 +81,7 @@ enum Piece {
     DynamicChunk(ModuleId),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Edit {
     start: u32,
     end: u32,
@@ -386,6 +386,9 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
         if options.minify.syntax && graph.entries.len() == 1 && !options.splitting && !options.preserve_modules && !options.hmr && options.federation.is_none() && std::env::var_os("RATHKIT_TOPCONST").is_none_or(|v| v != "off") {
             b.top_consts = std::sync::Arc::new(crate::topconst::analyze(graph, linked, shaken));
         }
+        if options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none() && options.format == Format::Esm && std::env::var_os("RATHKIT_CJS_SHAKE").is_none_or(|v| v != "off") {
+            b.cjs_cuts = std::sync::Arc::new(crate::cjs_exports::plan(graph, &|id| shaken.modules[id.index()].included));
+        }
     }
     b.run(options)
 }
@@ -481,6 +484,8 @@ struct Bundler<'a> {
     param_consts: std::sync::Arc<crate::paramconst::ParamConsts>,
     /// Top-level constants written as their values where they are read (`topconst`).
     top_consts: std::sync::Arc<crate::topconst::TopConsts>,
+    /// Statements of CommonJS modules that write exports nothing reads (`cjs_exports`), cut from the text.
+    cjs_cuts: std::sync::Arc<crate::cjs_exports::Cuts>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
     key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
@@ -705,6 +710,7 @@ impl<'a> Bundler<'a> {
             shaken,
             param_consts: Default::default(),
             top_consts: Default::default(),
+            cjs_cuts: Default::default(),
             keys: Vec::new(),
             key_refs: Default::default(),
             code: HashMap::new(),
@@ -4865,6 +4871,15 @@ impl Bundler<'_> {
                 continue;
             }
             let Some(Code::Wrapped { edits, json, require_cases }) = self.code.get(&module.id) else { continue };
+            // The exports that nothing reads are cut with the other edits.
+            let with_cuts: Vec<Edit>;
+            let edits: &Vec<Edit> = match self.cjs_cuts.get(&module.id) {
+                Some(spans) if !*json => {
+                    with_cuts = edits.iter().cloned().chain(spans.iter().map(|&(start, end)| Edit { start, end, pieces: Vec::new(), shorthand: None, transparent: false })).collect();
+                    &with_cuts
+                }
+                _ => edits,
+            };
             let name = &names[&Key::Require(module.id)];
             let nest = if *json { None } else { self.nest_plan(module, edits) };
             let body = if nest.is_some() {

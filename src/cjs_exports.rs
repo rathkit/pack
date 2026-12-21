@@ -1,0 +1,480 @@
+//! The exports of CommonJS modules that nothing reads, left out.
+//!
+//! A CommonJS module is kept whole: `exports.useState = function () {...};` stays in the bundle when the program only ever reads
+//! `React.createElement`. Here the reads of every module's exports are found, and where they all name properties (`require("x").p`, a name
+//! bound to `require("x")` that is only used as `name.p`, `import { p } from "x"`, an `import x from "x"` that is only used as `x.p`), the
+//! statements `exports.q = value;` of the module that name something else, with a value that does nothing when it is evaluated, are cut.
+//! What those statements used goes with them when nothing else uses it (the minifier drops the declarations nothing reads).
+//!
+//! Anything that is not understood keeps everything: a module whose `exports` is read, passed on or reassigned (other than to another
+//! module's exports, `module.exports = require("y")`, which passes the reads on), a `require` that is not a plain call, an object that
+//! is used as a whole (`Object.keys(x)`, `x[name]`, `f(x)`), `import()`, `export * from`, a namespace import, an entry point.
+
+use crate::ast::{Ast, AssignOp, NodeId, NodeKind, PropKind, UnaryOp, flags};
+use crate::graph::{Edge, Graph, Module, ModuleId, ModuleKind};
+use crate::module::{ExportSource, ImportName, RequestKind};
+use crate::semantic::{Semantic, SymbolId, scope_flags};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// The spans of the statements to cut, by module.
+pub type Cuts = HashMap<ModuleId, Vec<(u32, u32)>>;
+
+/// Which exports are read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Used {
+    All,
+    Names(BTreeSet<String>),
+}
+
+impl Used {
+    fn add(&mut self, other: &Used) -> bool {
+        match (&mut *self, other) {
+            (Used::All, _) => false,
+            (me, Used::All) => {
+                *me = Used::All;
+                true
+            }
+            (Used::Names(mine), Used::Names(theirs)) => {
+                let before = mine.len();
+                mine.extend(theirs.iter().cloned());
+                mine.len() != before
+            }
+        }
+    }
+}
+
+/// `exports.name = value;` at the top of a module, which can be left out.
+struct Candidate {
+    name: String,
+    span: (u32, u32),
+}
+
+/// What is known of how a CommonJS module writes its exports.
+#[derive(Default)]
+struct Facts {
+    /// Every use of `exports` and `module` is one of the forms below, so nothing else can read what the statements write.
+    understood: bool,
+    /// `exports.__esModule` is set: an import of the default is not the exports object.
+    esm_marker: bool,
+    /// The requests (specifiers) whose exports are this module's: `module.exports = require("y")`.
+    aliases: Vec<String>,
+    candidates: Vec<Candidate>,
+}
+
+struct Tree<'a> {
+    ast: &'a Ast,
+    parent: Vec<Option<NodeId>>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(ast: &'a Ast) -> Tree<'a> {
+        let mut parent = vec![None; ast.node_count() + 2];
+        for i in 1..=ast.node_count() {
+            let n = ast.node_id(i);
+            ast.for_each_child(n, |c| parent[c.index()] = Some(n));
+        }
+        Tree { ast, parent }
+    }
+
+    fn up(&self, n: NodeId) -> Option<NodeId> {
+        self.parent[n.index()]
+    }
+}
+
+fn is_global(ast: &Ast, sem: &Semantic, n: NodeId, name: &str) -> bool {
+    matches!(ast[n].kind, NodeKind::Ident(a) if ast.atom(a) == name) && sem.symbol_of(n).is_none()
+}
+
+/// `object.name`, written without brackets: the name.
+fn static_member<'a>(ast: &'a Ast, n: NodeId) -> Option<(NodeId, &'a str)> {
+    let NodeKind::Member { object, prop } = ast[n].kind else { return None };
+    if ast[n].has(flags::COMPUTED) || ast[n].has(flags::OPTIONAL) {
+        return None;
+    }
+    let NodeKind::PropName(a) = ast[prop].kind else { return None };
+    Some((object, ast.atom(a)))
+}
+
+/// `require("x")`: the specifier.
+fn require_call<'a>(ast: &'a Ast, sem: &Semantic, n: NodeId) -> Option<&'a str> {
+    let NodeKind::Call { callee, args } = ast[n].kind else { return None };
+    if ast[n].has(flags::OPTIONAL) || !is_global(ast, sem, callee, "require") {
+        return None;
+    }
+    let [arg] = ast.list(args) else { return None };
+    match ast[*arg].kind {
+        NodeKind::Str(a) => Some(ast.atom(a)),
+        _ => None,
+    }
+}
+
+/// A value whose evaluation does nothing but make the value.
+fn plain_value(ast: &Ast, n: NodeId) -> bool {
+    match ast[n].kind {
+        NodeKind::Function { .. } | NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null | NodeKind::BigInt(_) | NodeKind::Ident(_) => true,
+        // `exports.name = other.name;` reads a property of an object that is a name.
+        NodeKind::Member { object, .. } => static_member(ast, n).is_some() && matches!(ast[object].kind, NodeKind::Ident(_)),
+        NodeKind::Template { exprs, .. } => ast.list(exprs).is_empty(),
+        NodeKind::Unary { op, arg } => !matches!(op, UnaryOp::Delete) && matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null),
+        NodeKind::Array(items) => ast.list(items).iter().all(|&e| matches!(ast[e].kind, NodeKind::Hole) || plain_value(ast, e)),
+        NodeKind::Object(props) => ast.list(props).iter().all(|&p| match ast[p].kind {
+            NodeKind::Property { key, value, kind: PropKind::Init | PropKind::Method } => matches!(ast[key].kind, NodeKind::PropName(_) | NodeKind::Str(_) | NodeKind::Num(_)) && !ast[p].has(flags::COMPUTED) && plain_value(ast, value),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// What a CommonJS module does with `exports` and `module`.
+fn facts(module: &Module) -> Facts {
+    let mut facts = Facts::default();
+    let Some(parsed) = &module.parsed else { return facts };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 {
+        return facts;
+    }
+    let tree = Tree::new(ast);
+    let body = match ast[ast.root].kind {
+        NodeKind::Program(l) => ast.list(l).to_vec(),
+        _ => return facts,
+    };
+    // The statements `exports.name = value;` of the top level, and the uses of `exports` they account for.
+    let mut accounted: HashSet<NodeId> = HashSet::new();
+    for &stmt in &body {
+        let NodeKind::ExprStmt(e) = ast[stmt].kind else { continue };
+        if let NodeKind::Assign { op: AssignOp::Assign, target, value } = ast[e].kind {
+            if let Some((object, name)) = static_member(ast, target) {
+                if is_global(ast, sem, object, "exports") {
+                    accounted.insert(object);
+                    if name == "__esModule" {
+                        facts.esm_marker = true;
+                    } else if plain_value(ast, value) {
+                        facts.candidates.push(Candidate { name: name.to_string(), span: (ast[stmt].span.start, ast[stmt].span.end) });
+                    }
+                }
+            }
+        }
+        // `Object.defineProperty(exports, "__esModule", { value: true });`
+        if let NodeKind::Call { callee, args } = ast[e].kind {
+            let list = ast.list(args);
+            if let (Some((obj, "defineProperty")), [first, second, _]) = (static_member(ast, callee), list) {
+                if is_global(ast, sem, obj, "Object") && is_global(ast, sem, *first, "exports") && matches!(ast[*second].kind, NodeKind::Str(a) if ast.atom(a) == "__esModule") {
+                    accounted.insert(*first);
+                    facts.esm_marker = true;
+                }
+            }
+        }
+    }
+    for &n in sem.unresolved() {
+        let NodeKind::Ident(a) = ast[n].kind else { continue };
+        match ast.atom(a) {
+            "exports" => {
+                if !accounted.contains(&n) {
+                    return facts;
+                }
+            }
+            "module" => {
+                // `module.exports = require("y")` anywhere.
+                let alias = tree.up(n).and_then(|m| static_member(ast, m).filter(|(o, name)| *o == n && *name == "exports").map(|_| m)).and_then(|m| tree.up(m).map(|a| (m, a))).and_then(|(m, a)| match ast[a].kind {
+                    NodeKind::Assign { op: AssignOp::Assign, target, value } if target == m => require_call(ast, sem, value),
+                    _ => None,
+                });
+                match alias {
+                    Some(spec) => facts.aliases.push(spec.to_string()),
+                    None => return facts,
+                }
+            }
+            "arguments" => return facts,
+            _ => {}
+        }
+    }
+    // A function written as an export that reads `this` may be calling the other exports.
+    for i in 1..=ast.node_count() {
+        let n = ast.node_id(i);
+        if !matches!(ast[n].kind, NodeKind::This) {
+            continue;
+        }
+        let mut at = n;
+        loop {
+            let Some(p) = tree.up(at) else { return facts };
+            if matches!(ast[p].kind, NodeKind::Function { .. }) && !ast[p].has(flags::ARROW) {
+                // A function that is the value of an assignment to a property of `exports`.
+                let assigned = tree.up(p).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { value, .. } if value == p) && tree.up(a).is_some_and(|s| matches!(ast[s].kind, NodeKind::ExprStmt(_))));
+                if assigned {
+                    return facts;
+                }
+                break;
+            }
+            at = p;
+        }
+    }
+    facts.understood = true;
+    facts
+}
+
+/// How the other modules read the exports of one CommonJS module, from what one module does with its requests.
+enum Read {
+    All,
+    Names(Vec<String>),
+    /// `module.exports = require(..)` of the reader: its exports are this module's.
+    Alias,
+    /// As `Names`, from a default or namespace import or a `require` that is bound to a name: the exports object itself is read.
+    Object(Vec<String>),
+}
+
+/// The names the references of `symbol` read, when they are all `symbol.name`; `None` when it is used in any other way (`defs` are the
+/// references that assign the value this is about).
+fn names_read(tree: &Tree, sem: &Semantic, refs: &HashMap<SymbolId, Vec<NodeId>>, symbol: SymbolId, defs: &HashSet<NodeId>, cut: &dyn Fn(NodeId) -> bool) -> Option<Vec<String>> {
+    let ast = tree.ast;
+    let mut names = Vec::new();
+    for &r in refs.get(&symbol).map(Vec::as_slice).unwrap_or(&[]) {
+        if defs.contains(&r) || cut(r) {
+            continue;
+        }
+        let p = tree.up(r)?;
+        let (object, name) = static_member(ast, p)?;
+        if object != r {
+            return None;
+        }
+        // Deleting it, or writing it, changes what the other readers find.
+        if let Some(g) = tree.up(p) {
+            if matches!(ast[g].kind, NodeKind::Unary { op: UnaryOp::Delete, .. }) || matches!(ast[g].kind, NodeKind::Assign { target, .. } if target == p) || matches!(ast[g].kind, NodeKind::Update { .. }) {
+                return None;
+            }
+        }
+        names.push(name.to_string());
+    }
+    let _ = sem;
+    Some(names)
+}
+
+/// What one module reads of the CommonJS modules it requests or imports, by request.
+fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
+    let mut out: HashMap<usize, Read> = HashMap::new();
+    let Some(parsed) = &module.parsed else { return out };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    let record = &module.record;
+    let all = |out: &mut HashMap<usize, Read>, i: usize| {
+        out.insert(i, Read::All);
+    };
+    let merge = |out: &mut HashMap<usize, Read>, i: usize, add: Read| {
+        let slot = out.remove(&i);
+        let merged = match (slot, add) {
+            (Some(Read::All), _) | (_, Read::All) => Read::All,
+            (Some(Read::Names(mut a)), Read::Names(b)) => {
+                a.extend(b);
+                Read::Names(a)
+            }
+            (Some(Read::Object(mut a)), Read::Object(b)) | (Some(Read::Names(mut a)), Read::Object(b)) | (Some(Read::Object(mut a)), Read::Names(b)) => {
+                a.extend(b);
+                Read::Object(a)
+            }
+            (Some(Read::Alias), Read::Alias) => Read::Alias,
+            // An alias and a read of names in one module: take everything.
+            (Some(_), _) => Read::All,
+            (None, add) => add,
+        };
+        out.insert(i, merged);
+    };
+    for (i, request) in record.requests.iter().enumerate() {
+        if !matches!(request.kind, RequestKind::Static | RequestKind::Require) {
+            all(&mut out, i);
+        }
+    }
+    // The parts of `export ... from` and `export *`.
+    for e in &record.exports {
+        if let ExportSource::Indirect { request, .. } = &e.source {
+            all(&mut out, *request);
+        }
+    }
+    for &i in &record.star_exports {
+        all(&mut out, i);
+    }
+    let tree = Tree::new(ast);
+    // The references to the names the module binds, found once.
+    let mut refs: HashMap<SymbolId, Vec<NodeId>> = HashMap::new();
+    for i in 1..=ast.node_count() {
+        let n = ast.node_id(i);
+        if matches!(ast[n].kind, NodeKind::Ident(_)) {
+            if let Some(s) = sem.symbol_of(n) {
+                refs.entry(s).or_default().push(n);
+            }
+        }
+    }
+    let in_cut = |n: NodeId| cut(ast[n].span.start);
+    // `import`s.
+    for entry in &record.imports {
+        match &entry.name {
+            ImportName::Named(name) => merge(&mut out, entry.request, Read::Names(vec![name.clone()])),
+            ImportName::Default => match names_read(&tree, sem, &refs, entry.local, &HashSet::new(), &in_cut) {
+                Some(names) => merge(&mut out, entry.request, Read::Object(names)),
+                None => all(&mut out, entry.request),
+            },
+            ImportName::Namespace => all(&mut out, entry.request),
+        }
+    }
+    // `require("x")`.
+    let mut by_request: HashMap<usize, ()> = HashMap::new();
+    let mut escapes = false;
+    for i in 1..=ast.node_count() {
+        let n = ast.node_id(i);
+        match ast[n].kind {
+            NodeKind::Ident(a) if ast.atom(a) == "require" && sem.symbol_of(n).is_none() => {
+                // Only `require("x")` is understood.
+                let call = tree.up(n).filter(|&p| matches!(ast[p].kind, NodeKind::Call { callee, .. } if callee == n) && require_call(ast, sem, p).is_some());
+                if call.is_none() {
+                    escapes = true;
+                }
+            }
+            NodeKind::Call { .. } => {
+                let Some(spec) = require_call(ast, sem, n) else { continue };
+                let Some(request) = record.request_index(spec, RequestKind::Require) else { continue };
+                by_request.insert(request, ());
+                if cut(ast[n].span.start) {
+                    merge(&mut out, request, Read::Names(Vec::new()));
+                    continue;
+                }
+                let Some(p) = tree.up(n) else {
+                    all(&mut out, request);
+                    continue;
+                };
+                match ast[p].kind {
+                    NodeKind::Member { object, .. } if object == n => match static_member(ast, p) {
+                        Some((_, name)) => merge(&mut out, request, Read::Names(vec![name.to_string()])),
+                        None => all(&mut out, request),
+                    },
+                    NodeKind::ExprStmt(_) => merge(&mut out, request, Read::Names(Vec::new())),
+                    NodeKind::VarDeclarator { target, init: Some(init) } if init == n && matches!(ast[target].kind, NodeKind::BindingIdent(_)) => match sem.symbol_of(target).and_then(|s| names_read(&tree, sem, &refs, s, &HashSet::new(), &in_cut)) {
+                        Some(names) => merge(&mut out, request, Read::Object(names)),
+                        None => all(&mut out, request),
+                    },
+                    NodeKind::Assign { op: AssignOp::Assign, target, value } if value == n => {
+                        if static_member(ast, target).is_some_and(|(o, name)| name == "exports" && is_global(ast, sem, o, "module")) {
+                            merge(&mut out, request, Read::Alias);
+                        } else if let (NodeKind::Ident(_), Some(s)) = (ast[target].kind, sem.symbol_of(target)) {
+                            // `x = require("y")` in more than one place binds the same name: all the places are what the name is.
+                            let defs: HashSet<NodeId> = refs.get(&s).into_iter().flatten().copied().filter(|&r| tree.up(r).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { target: t, value, .. } if t == r && require_call(ast, sem, value).is_some()))).collect();
+                            match names_read(&tree, sem, &refs, s, &defs, &in_cut) {
+                                Some(names) => merge(&mut out, request, Read::Object(names)),
+                                None => all(&mut out, request),
+                            }
+                        } else {
+                            all(&mut out, request);
+                        }
+                    }
+                    _ => all(&mut out, request),
+                }
+            }
+            _ => {}
+        }
+    }
+    if escapes {
+        for (i, request) in record.requests.iter().enumerate() {
+            if request.kind == RequestKind::Require {
+                all(&mut out, i);
+            }
+        }
+    }
+    // A request that is made some way that is not looked at: everything.
+    for (i, request) in record.requests.iter().enumerate() {
+        if request.kind == RequestKind::Require && !by_request.contains_key(&i) {
+            out.entry(i).or_insert(Read::All);
+        }
+    }
+    out
+}
+
+/// The statements to cut from the CommonJS modules of the bundle. `included` says which modules are in it.
+pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
+    let n = graph.modules.len();
+    let mut facts_of: Vec<Option<Facts>> = (0..n).map(|_| None).collect();
+    for m in &graph.modules {
+        if m.kind == ModuleKind::CommonJs && included(m.id) && !graph.entries.contains(&m.id) {
+            facts_of[m.id.index()] = Some(facts(m));
+        }
+    }
+    // Does `exports.__esModule` possibly make the default import of the module something other than its exports?
+    fn esm_marker(graph: &Graph, facts_of: &[Option<Facts>], id: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
+        if seen.contains(&id) {
+            return true;
+        }
+        seen.push(id);
+        let Some(f) = facts_of[id.index()].as_ref() else { return true };
+        if !f.understood || f.esm_marker {
+            return true;
+        }
+        let module = graph.module(id);
+        f.aliases.iter().any(|spec| match module.record.request_index(spec, RequestKind::Require).map(|i| &module.edges[i]) {
+            Some(Edge::Module(t)) => esm_marker(graph, facts_of, *t, seen),
+            _ => true,
+        })
+    }
+    let mut cuts: Cuts = HashMap::new();
+    // Each round finds what is read, leaving out the reads in the statements the last round cut, and what to cut from that.
+    for _ in 0..8 {
+        let mut used: Vec<Used> = (0..n).map(|_| Used::Names(BTreeSet::new())).collect();
+        for &e in &graph.entries {
+            used[e.index()] = Used::All;
+        }
+        let mut aliases: Vec<(ModuleId, ModuleId)> = Vec::new();
+        for m in &graph.modules {
+            if !included(m.id) {
+                continue;
+            }
+            let own = cuts.get(&m.id);
+            let in_cut = |at: u32| own.is_some_and(|spans| spans.iter().any(|&(a, b)| a <= at && at < b));
+            let read = reads(m, &in_cut);
+            for (i, edge) in m.edges.iter().enumerate() {
+                let Edge::Module(t) = edge else { continue };
+                if graph.module(*t).kind != ModuleKind::CommonJs || !included(*t) {
+                    continue;
+                }
+                match read.get(&i) {
+                    None => {}
+                    Some(Read::All) => {
+                        used[t.index()] = Used::All;
+                    }
+                    Some(Read::Names(names)) => {
+                        used[t.index()].add(&Used::Names(names.iter().cloned().collect()));
+                    }
+                    Some(Read::Object(names)) => {
+                        // The default is the exports object only when `__esModule` is not set anywhere it comes from.
+                        if esm_marker(graph, &facts_of, *t, &mut Vec::new()) && !matches!(m.kind, ModuleKind::CommonJs) {
+                            used[t.index()] = Used::All;
+                        } else {
+                            used[t.index()].add(&Used::Names(names.iter().cloned().collect()));
+                        }
+                    }
+                    Some(Read::Alias) => aliases.push((m.id, *t)),
+                }
+            }
+        }
+        // `module.exports = require("y")`: what is read of the module is read of `y`.
+        loop {
+            let mut changed = false;
+            for &(from, to) in &aliases {
+                let add = used[from.index()].clone();
+                changed |= used[to.index()].add(&add);
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut next: Cuts = HashMap::new();
+        for m in &graph.modules {
+            let (Some(f), Used::Names(names)) = (&facts_of[m.id.index()], &used[m.id.index()]) else { continue };
+            if !f.understood || !f.aliases.is_empty() {
+                continue;
+            }
+            let spans: Vec<(u32, u32)> = f.candidates.iter().filter(|c| !names.contains(&c.name) && c.name != "default").map(|c| c.span).collect();
+            if !spans.is_empty() {
+                next.insert(m.id, spans);
+            }
+        }
+        if next == cuts {
+            break;
+        }
+        cuts = next;
+    }
+    cuts
+}

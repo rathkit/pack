@@ -31,6 +31,7 @@ pub mod metafile;
 pub mod frozen;
 pub mod paramconst;
 pub mod topconst;
+pub mod cjs_exports;
 pub mod module;
 pub mod par;
 pub mod parser;
