@@ -44,7 +44,7 @@ Beyond statements, three passes look for code that is present but cannot matter:
 - Objects that nothing writes (`src/frozen.rs`): a settings object that every module only reads as `config.debug` is replaced by the values
   it holds at the places that read them.
 - Constants and parameters (`src/topconst.rs`, `src/paramconst.rs`): a constant of a module is written as its value where it is read, and a
-  parameter that has the same value at every call is dropped.
+  parameter that has the same value at every call is read as that value (the parameter and the arguments stay; only the reads change).
 - Exports of CommonJS modules (`src/cjs_exports.rs`): where every read of a module's exports is a read of a name, the `exports.x = ...`
   statements for the other names are cut. Any use it does not understand (the exports object passed on or read whole, `this` in an exported
   function, `import()`, a namespace import) keeps everything.
@@ -73,8 +73,9 @@ are what it names and shortens. Two things make it fast and small:
 ## Watch and rebuild
 
 `src/watch.rs` hears of a change through the kernel's file events on Linux (macOS and Windows poll). A rebuild reuses the modules that did not
-change: the graph keeps each module's scan, and the minifier's pieces are keyed by their text (`src/cache.rs`), so a piece it has seen is not
-minified again. A rebuild writes the same bytes as a cold build; `tools/check-rebuild.mjs` checks that.
+change: the graph keeps each module's scan, and when a build is run again (watch, serve) the minifier keeps the pieces of the last bundle, keyed by
+their text and the names they share (`keep_pieces` in `src/minify/fragments.rs`), so a piece that comes out the same is not parsed and written again.
+A chunk the minifier has seen before is also kept on disk between runs, keyed by its whole text and settings (`src/cache.rs`). A rebuild writes the same bytes as a cold build; `tools/check-rebuild.mjs` checks that.
 
 ## Memory
 
@@ -86,8 +87,8 @@ integers. The numbers are in [benchmarks.md](benchmarks.md).
 
 The goal of the 0.6.0 milestones is to be first on every workload of every chart on the site. Today:
 
-- Build time: another bundler is faster on part of the workloads, mostly the large single-file ones, where the parse of one big file and the
-  minifier's pieces phase set the time. Plan: [#223](https://github.com/rathkit/pack/issues/223) and [#224](https://github.com/rathkit/pack/issues/224).
+- Build time: another bundler is faster on part of the workloads, in a minified build. The syntax rewrites of the minifier (`src/compress.rs`) are
+  most of what minifying adds, and on the large single-file workloads the parse of one big file adds to that. Plan: [#223](https://github.com/rathkit/pack/issues/223) and [#224](https://github.com/rathkit/pack/issues/224).
 - Output size: a few cases are within one percent of the smallest, in raw bytes and gzip. Plan: [#190](https://github.com/rathkit/pack/issues/190),
   [#126](https://github.com/rathkit/pack/issues/126) and [#127](https://github.com/rathkit/pack/issues/127).
 - Rebuild, development server start and hot update: [#225](https://github.com/rathkit/pack/issues/225), [#226](https://github.com/rathkit/pack/issues/226),
