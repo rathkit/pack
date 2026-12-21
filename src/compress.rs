@@ -2542,7 +2542,11 @@ impl Ctx<'_> {
             NodeKind::Function { body, .. } if self.arrow_decls.contains(&n) => self.written_arrow_body(n, body),
             NodeKind::Function { name: None, .. } if !node.has(flags::ARROW) && !node.has(flags::DECL) => self.iife_arrow(n),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
-            NodeKind::Call { callee, args } => self.bare_arrow_call(n, callee, args),
+            NodeKind::Call { callee, args } => {
+                if !self.empty_function_call(n, callee, args) {
+                    self.bare_arrow_call(n, callee, args)
+                }
+            }
             NodeKind::Conditional { test, cons, alt } => {
                 if let Some(value) = self.constant(test) {
                     self.dead_conditional(n, value, test, cons, alt);
@@ -4596,6 +4600,50 @@ impl Ctx<'_> {
         for i in touched {
             self.force(i, Action::Skip);
         }
+    }
+
+    /// `(e => {})(g());` as a statement: a function written where it is called whose body is empty does nothing but evaluate its arguments, so the
+    /// statement is the arguments, `g();` (`a(), b();` for several). Parameters are plain names, so nothing in the call can run code of its own.
+    fn empty_function_call(&mut self, call: NodeId, callee: NodeId, args: crate::ast::List) -> bool {
+        let ast = self.ast;
+        let list = ast.list(args);
+        if list.is_empty()
+            || ast[call].has(flags::OPTIONAL)
+            || !ast[callee].has(flags::PARENTHESIZED)
+            || ast[callee].has(flags::ASYNC)
+            || ast[callee].has(flags::GENERATOR)
+            || ast[callee].has(flags::DECL)
+            || list.iter().any(|&a| matches!(ast[a].kind, NodeKind::Spread(_)))
+        {
+            return false;
+        }
+        let NodeKind::Function { name: None, params, body } = ast[callee].kind else { return false };
+        if !ast.list(params).iter().all(|&p| matches!(ast[p].kind, NodeKind::BindingIdent(_))) || !matches!(ast[body].kind, NodeKind::Block(_)) || !self.is_empty_block(body) {
+            return false;
+        }
+        if ast[callee].has(flags::EXPR_BODY) {
+            return false;
+        }
+        let Some(parent) = self.parent[call.index()] else { return false };
+        if !matches!(ast[parent].kind, NodeKind::ExprStmt(_)) || ast[parent].has(flags::DIRECTIVE) || ast[call].has(flags::PARENTHESIZED) {
+            return false;
+        }
+        if self.starts_statement_badly(list[0]) {
+            return false;
+        }
+        let (before, after) = (self.first_tok(ast[callee].span.start).wrapping_sub(1), self.last_tok(ast[callee].span.end) + 1);
+        let end = self.last_tok(ast[call].span.end);
+        if !self.is(before, Punct::LParen) || !self.is(after, Punct::RParen) || !self.is(after + 1, Punct::LParen) || !self.is(end, Punct::RParen) || self.is(end - 1, Punct::Comma) {
+            return false;
+        }
+        // Nothing else may have claimed a token of the part that goes, and the first argument must follow the opening parenthesis of the call.
+        if self.first_tok(ast[list[0]].span.start) != after + 2 || (before..=after + 1).any(|i| self.locked[i] || self.actions[i] != Action::Keep) || self.locked[end] || self.actions[end] != Action::Keep {
+            return false;
+        }
+        for i in (before..=after + 1).chain(std::iter::once(end)) {
+            self.force(i, Action::Skip);
+        }
+        true
     }
 
     /// A function that is written where it is called (`(function () { ... })()`) is an arrow function: see `arrowed`.

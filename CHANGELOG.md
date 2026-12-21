@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Minifying: a function written where it is called whose body is empty (`(a => {})(g());`) is only its arguments, `g();`, with the arguments still run in order. A spread, a default value or a method of the function (`.call`) keeps the call.
 - Package `exports` and `imports` now match the `production` condition in a build and `development` in `rkp serve`, or whichever `--mode` says, as webpack and Vite do. A package with a `development` file for the dev server is now loaded from it, and one with a `production` file (`esm-env`) leaves its development warnings out of a build. `--condition production` or `--condition development` overrides this.
 - `rkp serve --hmr` builds a large program on several threads (the scan, the module table and the parts tree shaking would cut), as a bundle does. The served script and source map are unchanged.
 - `rkp serve --hmr`: a change inside a module is sent to the page as soon as that module is built, before the rest of the build.
