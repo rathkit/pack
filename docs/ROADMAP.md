@@ -120,8 +120,8 @@ The Nx plugin and the docs for the site: inferred tasks, executors, init, librar
 - [x] [9.5](https://github.com/rathkit/pack/issues/33) Nx init generator, so nx add @rathkit/nx-plugin works `P0`
 - [x] [9.9](https://github.com/rathkit/pack/issues/34) Nx buildable and publishable libraries (library mode, declarations, exports) `P1`
 - [x] [9.10](https://github.com/rathkit/pack/issues/35) Nx version matrix in CI and cache-correctness tests `P0`
-- [ ] [4.7](https://github.com/rathkit/pack/issues/199) A short README, with the detail in pages under docs/ `P1`
-- [ ] [4.8](https://github.com/rathkit/pack/issues/200) An architecture page on how Pack gets its speed, memory use and size `P1`
+- [x] [4.7](https://github.com/rathkit/pack/issues/199) A short README, with the detail in pages under docs/ `P1`
+- [x] [4.8](https://github.com/rathkit/pack/issues/200) An architecture page on how Pack gets its speed, memory use and size `P1`
 - [ ] [4.9](https://github.com/rathkit/pack/issues/201) Charts of the published benchmark results for the site `P1`
 
 ### 0.7.0-beta.0
