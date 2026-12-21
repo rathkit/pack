@@ -5,6 +5,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
 - `--watch` builds again when a file the build read changes (and plugins' `addWatchFile` files): plugins hear it. On Linux it hears of changes through file events (inotify); elsewhere it polls the files every 80 ms.
   through `watchChange`, a changed config starts everything again, and Ctrl-C ends it cleanly. Modules whose files
   did not change are kept between builds (no reading, parsing or scanning again; without plugins).
+  With `--minify` a bundle of 16 KB or more is cut into pieces, so that a change minifies only the piece it is in and keeps the others; a
+  build that is run once cuts only from 96 KB. The text of a watched, minified build can therefore be up to one percent larger than the one
+  a single run writes for the same files (the second look at a whole small bundle costs more than the bytes it saves in a rebuild).
 - **Telling a tool that the server or the watcher is up.** These are stable and are tested:
   - `rkp serve` prints `rkp serving at URL` as one line on the standard output when it is listening (`http://HOST:PORT/`, or `https://` with
     `--https`). `--port 0` (or `--port=0`) asks the system for a free port, and `PORT` in that line is the one it got.

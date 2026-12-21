@@ -51,6 +51,10 @@ pub struct Layout {
 /// Bundles smaller than this are not worth cutting.
 const MIN_BYTES: usize = 96 * 1024;
 
+/// In watch mode, bundles from this size are cut, into pieces of at least `WATCH_PIECE_BYTES`.
+const WATCH_MIN_BYTES: usize = 16 * 1024;
+const WATCH_PIECE_BYTES: usize = 8 * 1024;
+
 /// How many pieces a bundle is cut into, on every machine. The cuts decide what is written (a declaration is never joined to one on the other
 /// side of a cut, and the names are chosen by group), so they must not depend on the number of cores: the same bundle gives the same text on a
 /// machine of one core and on one of sixty-four. 32 is what a machine of eight threads cut into (`threads * 4`), the machine of the published runs.
@@ -150,10 +154,14 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     // `RATHKIT_FRAGMENT_BYTES` sets both the least size worth cutting and the size of a piece
     // (the tests use a small one to cut small programs into many pieces).
     let forced = std::env::var("RATHKIT_FRAGMENT_BYTES").ok().and_then(|v| v.parse::<usize>().ok());
-    if forced.is_none() && size < MIN_BYTES {
+    // A build that stays up to rebuild (watch mode) cuts smaller bundles too, so that a change minifies the one piece it is in and keeps the rest: the
+    // second look at a whole small bundle is most of what a minified rebuild costs. The text is up to one percent larger than a build that is run
+    // once makes of the same files, which is never cut under 96 KB.
+    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, 24 * 1024) };
+    if forced.is_none() && size < least {
         return Vec::new();
     }
-    let target = forced.unwrap_or_else(|| (size / PIECES).clamp(24 * 1024, 2 * 1024 * 1024));
+    let target = forced.unwrap_or_else(|| (size / PIECES).clamp(floor, 2 * 1024 * 1024));
     let mut out = Vec::new();
     for region in regions {
         let first = out.len();
