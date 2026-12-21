@@ -4,7 +4,7 @@ Rollup's own plugins for the usual work are what `rkp` does itself: `@rollup/plu
 `exports` maps and conditions), `@rollup/plugin-commonjs` (CommonJS is read), `@rollup/plugin-replace` (`--define`), `@rollup/plugin-terser`
 (`--minify`), `@rollup/plugin-json`, `@rollup/plugin-alias` (`--alias`) and `@rollup/plugin-typescript` (TypeScript is read). Your own plugins, and the
 ones for what `rkp` does not do, stay: Rollup plugin hooks (`resolveId`, `load`, `transform`, `renderChunk`, `generateBundle`, `emitFile`
-and the rest of the README's list) run from `rathkit.config.mjs`.
+and the rest of the list in [plugins.md](../plugins.md)) run from `rathkit.config.mjs`.
 
 Before (`rollup.config.mjs`; Rollup 4.67.5 with the four plugins named; `rollup -c`):
 

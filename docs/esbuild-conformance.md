@@ -89,7 +89,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--serve=`, `--servedir=`, `--serve-fallback=`, `--certfile=`, `--keyfile=` | gap | `rkp serve ENTRY` is a different command with its own options (`--port`, `--host`, `--https`, `--https-cert`, `--https-key`, `--cors-origin`, `--hmr`); gap 9 | `gap-servedir`, `gap-serve-fallback`, `gap-certfile`, `gap-keyfile`, `tools/run-serve.mjs` |
 | standard input as the entry (`--stdin`, `--sourcefile` with it) | gap | gap 6 | `gap-sourcefile` |
 | `--version` | supported | prints `rkp VERSION` | `tools/test-npm-wrapper.mjs` |
-| `--help` | not planned | the usage line is printed when no command is given; the options are in the README | none |
+| `--help` | not planned | the usage line is printed when no command is given; the options are in [options.md](options.md) | none |
 
 ## JavaScript API: `build`
 

@@ -52,7 +52,7 @@ Read: `define`, `resolve.alias`, `plugins`, and what plugins' `config` hooks set
 | `build.rollupOptions.input` (several pages) | `rkp bundle index.html about.html ... --outdir dist`. Pages in different folders keep their folders in the output (`dist/nested/index.html`). |
 | `mode`, `--mode staging` | `--mode staging` |
 | `envDir`, `envPrefix` | `--env-dir DIR`, `--env-prefix PREFIX` |
-| `build.lib` | `--format esm,cjs`, see the README's library mode |
+| `build.lib` | `--format esm,cjs`, see [library mode](../building.md) |
 | `server.port`, `server.host`, `server.https` | `--port`, `--host`, `--https` |
 
 ## What is different
@@ -62,9 +62,9 @@ Read: `define`, `resolve.alias`, `plugins`, and what plugins' `config` hooks set
 - **Vite's own defaults** (minify, a polyfill for `modulepreload`, CSS code splitting) are not repeated: only what the command line
   names is done.
 - **`import.meta.env`**, `import.meta.glob`, `?raw`, `?url`, `?inline`, `?worker`, `?init` for WebAssembly, `.env` files and
-  `*.module.css` work as in Vite (README: "Vite's import forms").
+  `*.module.css` work as in Vite (see "Vite's import forms" in [building.md](../building.md)).
 - **`vite preview`.** Not there; serve the output folder with a static file server.
 - **`process.env.NODE_ENV`.** `--platform=browser` makes it `"production"`; `--define:process.env.NODE_ENV='"development"'` changes it.
 - **SSR** (`build.ssr`) is not supported.
-- **Plugins.** Those checked in CI are listed in the README (`vite-plugin-svgr`, `vite-imagetools`, `@vitejs/plugin-vue` and
+- **Plugins.** Those checked in CI are listed in [plugins.md](../plugins.md) (`vite-plugin-svgr`, `vite-imagetools`, `@vitejs/plugin-vue` and
   `@sveltejs/vite-plugin-svelte` under `--hmr`, among them). A plugin not listed may work; a report with its name is welcome.
