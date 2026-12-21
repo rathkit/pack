@@ -1693,6 +1693,17 @@ fn flatten_sequence(ast: &Ast, e: NodeId, out: &mut Vec<NodeId>) {
     }
 }
 
+/// The arguments of a call of a function written where it is called whose body is empty, and whose parameters are plain names: the call that
+/// the minifier leaves as its arguments.
+fn empty_function_call_arguments(parsed: &parser::Parsed, callee: NodeId, args: crate::ast::List) -> Option<()> {
+    let ast = &parsed.ast;
+    let NodeKind::Function { name: None, params, body } = ast[callee].kind else { return None };
+    let plain = ast.list(params).iter().all(|&p| matches!(ast[p].kind, NodeKind::BindingIdent(_)));
+    let empty = matches!(ast[body].kind, NodeKind::Block(list) if ast.list(list).is_empty());
+    let spread = ast.list(args).iter().any(|&a| matches!(ast[a].kind, NodeKind::Spread(_)));
+    (plain && empty && !spread && !ast.list(args).is_empty()).then_some(())
+}
+
 /// The global `Infinity`, which the minifier writes `1/0`.
 fn is_global_infinity(parsed: &parser::Parsed, n: NodeId) -> bool {
     matches!(parsed.ast[n].kind, NodeKind::Ident(a) if parsed.ast.atom(a) == "Infinity") && parsed.semantic.symbol_of(n).is_none()
@@ -2330,6 +2341,21 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         && matches!(b.ast[*left].kind, NodeKind::Unary { op: o2, arg: one } if o2 == *op && matches!(b.ast[one].kind, NodeKind::Num(v) if v.get() == 1.0))
                         && matches!(b.ast[*right].kind, NodeKind::Num(v) if v.get() == 0.0) =>
                 {
+                    continue;
+                }
+                // `(a => {})(g(), h())` as a statement is `g(), h()`: the function does nothing, the arguments still run.
+                (NodeKind::Call { callee, args }, _)
+                    if empty_function_call_arguments(&a, *callee, *args).is_some()
+                        && !matches!(ny.kind, NodeKind::Call { callee: c, .. } if matches!(b.ast[c].kind, NodeKind::Function { .. })) =>
+                {
+                    let list = a.ast.list(*args);
+                    match (&ny.kind, list.len()) {
+                        (_, 1) => stack.push((Side::node(list[0]), Side::node(y))),
+                        (NodeKind::Sequence(items), n) if b.ast.list(*items).len() == n => {
+                            stack.extend(list.iter().zip(b.ast.list(*items)).map(|(&p, &q)| (Side::node(p), Side::node(q))));
+                        }
+                        _ => return Err(format!("shape differs at {}: {:?} vs {:?}", nx.span.start, nx.kind, ny.kind)),
+                    }
                     continue;
                 }
                 // `new Error(m)` as `Error(m)`.
