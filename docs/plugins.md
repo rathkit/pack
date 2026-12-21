@@ -1,0 +1,48 @@
+# Plugins
+
+Part of the [Rathkit Pack](../README.md) documentation.
+
+- Plugins (`--config FILE`, or `rathkit.config.{mjs,js,cjs}` or a `.parcelrc` next to the project): the config
+  lists plugins and a Node process runs them, so nothing is needed when there is no config. All of these work
+  together in one build:
+  - **Rollup and Vite** plugins: `options`, `buildStart`, `resolveId`, `resolveDynamicImport`, `load`,
+    `transform` (with source map chaining), `moduleParsed`, `buildEnd`, `renderChunk`, `generateBundle`,
+    `writeBundle`, `closeBundle`, `watchChange`, `closeWatcher`, `resolveFileUrl`, `banner`/`footer`/`intro`/`outro`,
+    hook filters, `enforce`, `apply`, and Vite's `config` and `configResolved`. Context: `resolve`, `load`,
+    `emitFile` (assets, chunks and prebuilt chunks, with `import.meta.ROLLUP_FILE_URL_*`), `getFileName`,
+    `getModuleInfo` / `getModuleIds` (import lists, importers, exports), `addWatchFile`, `meta.watchMode`,
+    `parse` (the ESTree comes from this bundler's own parser, nothing needs installing), `warn`/`error`.
+    `renderChunk` and `generateBundle` get real chunk information (modules, imports, dynamic imports, exports).
+  - **esbuild** plugins (`setup(build)` with `onResolve`/`onLoad`/`onStart`/`onEnd`, namespaces, `pluginData`,
+    `resolveDir`, loaders).
+  - **webpack** loaders (`module.rules`: pitching, inline `!!loader!file` requests, `raw`, async, `this.getOptions`,
+    `this.loadModule`/`importModule`, `type: asset/*`) **and plugins written against the compiler**: a real
+    Tapable, `compiler` and `compilation` with the hooks webpack runs in its order (`environment` ... `make`,
+    `finishModules`, `seal`, `processAssets` by stage, `emit`, `afterEmit`, `done`), assets (`emitAsset`,
+    `updateAsset`, `renameAsset`, `deleteAsset`), `webpack-sources`, stats (`getStats().toJson()`), modules,
+    chunks and entrypoints, normal module factory hooks, and child compilers (`createChildCompiler`,
+    `runAsChild`). `DefinePlugin`, `EnvironmentPlugin`, `ProvidePlugin`, `BannerPlugin`, `IgnorePlugin`,
+    `NormalModuleReplacementPlugin` and `EntryPlugin` are built in (so `webpack` need not be installed; `require('webpack')`
+    falls back to this version); `MiniCssExtractPlugin` is done by the bundler's own style sheet pipeline.
+  - **Parcel** plugins from `.parcelrc` (or `parcel` in the config): transformers, resolvers, reporters,
+    optimizers, validators, compressors, namers and runtimes, with `@parcel/plugin` (the real one, or a small
+    stand-in when it is not installed). Parcel's own plugins for JavaScript, CSS, HTML and JSON are what the
+    bundler does itself.
+  - **What is covered by tests.** Plugin support is claimed only as far as this list goes.
+    - Checked in CI on every change: the plugin hooks and contexts above, with small plugins written for the
+      purpose (`tools/run-plugins.mjs`, 10 programs); and these real packages, run from `test-deps/`:
+      `@rollup/plugin-url`, `@svgr/rollup`, `vite-plugin-svgr`, `rollup-plugin-copy`, webpack's `url-loader`,
+      `file-loader` and `@svgr/webpack`, `vite-imagetools`, `vite-plugin-image-optimizer`, `unplugin-fonts` (its style sheet, and the tags it adds to a page in a build and in `serve`), and `vite-plugin-webfont-dl` (downloads from Google Fonts, so it
+      is skipped when the network is down) (`tools/run-assets.mjs`), and `@module-federation/vite` and
+      `@module-federation/enhanced` (`tools/run-federation.mjs`, in Chromium, Firefox and WebKit).
+      `@vitejs/plugin-vue` and `@sveltejs/vite-plugin-svelte`, edited under `--hmr` with no reload (`tools/run-hmr.mjs`, in Chromium, Firefox and WebKit).
+    - Tried by hand, not repeated in CI: `@rollup/plugin-json`, `-image`, `-commonjs`, `-node-resolve`, `-babel`,
+      `-typescript`; babel-loader; css-loader with style-loader; `copy-webpack-plugin`, `html-webpack-plugin`,
+      `mini-css-extract-plugin`, `compression-webpack-plugin`, `webpack-manifest-plugin`,
+      `clean-webpack-plugin`; `@parcel/transformer-sass`, `-less`, `-yaml`, `-toml`, `-graphql` and
+      `@parcel/compressor-gzip`.
+    - Everything else a plugin might do is untested: a plugin not listed may work, and a bug report with
+      the plugin's name is welcome.
+  - Vite's `handleHotUpdate` can stop or add reloads; modules are swapped in place by `--hmr` (see the development server). Not supported: webpack plugins that
+    depend on webpack's own module and chunk graph internals beyond the above (for example `SplitChunksPlugin`
+    settings are ignored), Parcel packagers and bundlers (the bundler's own are used).

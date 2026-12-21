@@ -64,7 +64,7 @@ for their notice to go with copies of the code, so for a build you give to other
   `style-loader`, `file-loader` and `url-loader` are not needed.
 - **Output names.** A webpack page template that says `<script src="./main.js">` still works: with a webpack config and no
   `--outfile` the default entry's file is `main.js`.
-- **Chunk graph internals.** Plugins that depend on webpack's module and chunk graph beyond what the README lists, and
+- **Chunk graph internals.** Plugins that depend on webpack's module and chunk graph beyond what [plugins.md](../plugins.md) lists, and
   `SplitChunksPlugin` settings, do not work.
 - **webpack's `--watch`.** `rkp bundle ... --watch` builds again when a file the build read changes.
-- **Module Federation.** `ModuleFederationPlugin` options are read (`--federation FILE.json`, `federation` in the config); see the README.
+- **Module Federation.** `ModuleFederationPlugin` options are read (`--federation FILE.json`, `federation` in the config); see [module-federation.md](../module-federation.md).
