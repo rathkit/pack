@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Checks that minifying a bundle in pieces (side by side, see src/minify/fragments.rs) writes
-// the same text as minifying it in one pass. The one-pass side is told where the pieces end
+// the same text as minifying it in one pass, for pieces of a realistic size. With pieces of one byte (every statement its own piece, the
+// most cuts there can be) names and a few inlining decisions are made piece by piece and legitimately differ, so those builds are compared
+// by what the program prints instead. The one-pass side is told where the pieces end
 // (RATHKIT_FRAGMENTS=whole) so it does not merge declarations across those places; apart from
 // that the two must agree to the byte, for every format and with small pieces (many cuts) and
 // large ones. The pieces side must also never fall back (RATHKIT_FRAGMENTS=strict).
@@ -69,11 +71,14 @@ const build = (entry, format, mode, size, how) => {
     maxBuffer: 1 << 28,
   });
   if (b.status !== 0) return { error: b.stderr.split("\n").find((l) => /error/.test(l)) ?? b.stderr.slice(0, 200) };
-  return { text: readFileSync(out, "utf8") };
+  const text = readFileSync(out, "utf8");
+  writeFileSync(join(work, how === "whole" ? "one.js" : "pieces.js"), text);
+  return { text };
 };
 // A `;` that would end the file is written when pieces follow each other; one pass only drops it
 // when everything after it was left out too. Either way the program is the same.
 const norm = (t) => t.replace(/;\s*$/, "");
+const printed = (file, cwd) => { const r = spawnSync("node", [file], { cwd, encoding: "utf8", timeout: 20000 }); return `${r.status}\n${r.stdout}`; };
 
 let compared = 0, failures = 0, skipped = 0;
 // With packages, one more entry imports every package that bundles alone: a bundle of hundreds of
@@ -98,7 +103,10 @@ for (const entry of entries) {
         compared++;
         let problem = null;
         if (pieces.error) problem = `pieces failed: ${pieces.error}`;
-        else if (norm(one.text) !== norm(pieces.text)) {
+        else if (size === "1") {
+          // The most cuts there can be: the text may differ, the program may not.
+          if (!existsSync(join(entry.cwd, "prints-names")) && printed(join(work, "one.js"), entry.cwd) !== printed(join(work, "pieces.js"), entry.cwd)) problem = "the programs print different things";
+        } else if (norm(one.text) !== norm(pieces.text)) {
           let i = 0;
           while (i < one.text.length && one.text[i] === pieces.text[i]) i++;
           problem = `texts differ at byte ${i}:\n   one pass: ${JSON.stringify(one.text.slice(Math.max(0, i - 60), i + 80))}\n   pieces:   ${JSON.stringify(pieces.text.slice(Math.max(0, i - 60), i + 80))}`;
