@@ -105,6 +105,10 @@ jobs:
       # fails and is not named in tests/verify-known.txt fails here. This found output that did not parse and a function that returned an undeclared name.
       - if: matrix.baseline
         run: node tools/check-verify.mjs
+      # Minifying a bundle in pieces must write what one pass writes (the programs under tests/fixtures, every format and mode, pieces of 5,000 bytes), and with
+      # a piece for every statement it must print what one pass prints.
+      - if: matrix.baseline
+        run: node tools/check-pieces.mjs
       - run: node tools/run-worstcase.mjs
       - run: node tools/run-writes.mjs
       - run: node tools/run-library.mjs
