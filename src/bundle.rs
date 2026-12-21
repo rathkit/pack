@@ -967,7 +967,7 @@ impl<'a> Bundler<'a> {
         // Frameworks that use decorators read class names at run time (Nest builds its module
         // tokens from them), so shortening them breaks those programs unless asked for.
         let keep_names = options.minify.keep_names.unwrap_or(graph.decorator_metadata || graph.experimental_decorators);
-        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife, keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), strict: self.format != Format::Iife, ..options.minify };
+        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife, keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
@@ -4298,6 +4298,34 @@ fn json_string(text: &str) -> String {
 
 // ---- output ----------------------------------------------------------------------------------
 
+/// Whether the text of a file starts with the directive `"use strict"`: after white space, comments and a `#!` line, a string that says so, ended by
+/// `;`, a line break, `}` or the end of the file.
+fn starts_with_strict_directive(text: &str) -> bool {
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if rest.starts_with("#!") {
+        rest = rest.find('\n').map_or("", |i| &rest[i..]);
+    }
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = after.find('\n').map_or("", |i| &after[i..]);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            match after.find("*/") {
+                Some(i) => rest = &after[i + 2..],
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    for quote in ['"', '\''] {
+        let Some(after) = rest.strip_prefix(quote).and_then(|r| r.strip_prefix("use strict")).and_then(|r| r.strip_prefix(quote)) else { continue };
+        let after = after.trim_start_matches([' ', '\t']);
+        return after.is_empty() || after.starts_with([';', '\n', '\r', '}']);
+    }
+    false
+}
+
 const HELPER_CJS: &str = "var __cjs = (fn, req) => { var m; return () => m ? m.exports : (m = { exports: {} }, fn.call(m.exports, m.exports, m, req), m.exports); };\n";
 const HELPER_ASYNC: &str = "var __async = (__this, __arguments, generator) => new Promise((resolve, reject) => { var fulfilled = (value) => { try { step(generator.next(value)); } catch (e) { reject(e); } }; var rejected = (value) => { try { step(generator.throw(value)); } catch (e) { reject(e); } }; var step = (x) => x.done ? resolve(x.value) : Promise.resolve(x.value).then(fulfilled, rejected); step((generator = generator.apply(__this, __arguments)).next()); });\n";
 const HELPER_FOR_AWAIT: &str = "var __forAwait = (obj) => { var method = obj[Symbol.asyncIterator]; if (method != null) return method.call(obj); var it = obj[Symbol.iterator](); var wrap = (k) => (v) => { var r = it[k](v); return Promise.resolve(r.value).then((value) => ({ value, done: r.done })); }; return { next: wrap('next'), return: it.return && wrap('return') }; };\n";
@@ -4591,6 +4619,24 @@ impl Bundler<'_> {
         out
     }
 
+    /// Whether the file of `chunk` must have no `"use strict"` at its top: a CommonJS module in it has no directive of its own, and no ES
+    /// module is in it (those are strict, and a file cannot be both). The text of the module is read, not its syntax tree, so the answer is the
+    /// same for a build that reuses modules from the cache.
+    fn is_sloppy_chunk(&self, graph: &Graph, chunk: usize) -> bool {
+        let mut sloppy = false;
+        for module in &graph.modules {
+            if !self.included(module.id) || !self.in_chunk(module.id, chunk) {
+                continue;
+            }
+            match module.kind {
+                ModuleKind::Esm => return false,
+                ModuleKind::CommonJs => sloppy |= !starts_with_strict_directive(&module.source),
+                _ => {}
+            }
+        }
+        sloppy
+    }
+
     fn emit_chunk(&mut self, chunk: usize, order: &[Item], exports: &[(String, Vec<Piece>)], names: &Names, links: &ChunkLinks) -> (String, crate::minify::Layout) {
         let graph = self.graph;
         let format = self.format;
@@ -4653,7 +4699,13 @@ impl Bundler<'_> {
                 }
             }
         }
+        // A CommonJS module that has no directive of its own runs in sloppy mode when it runs on its own (`with`, `arguments` tied to the
+        // parameters, `this` the global object in a plain call), and `with` does not even parse in strict code. So a file that holds one has no
+        // directive at the top; a module that has its own keeps it in its wrapper. The ES modules of such a file run sloppy too: the one
+        // difference they can notice is a write to a name that was never declared, which makes a global instead of throwing.
+        let sloppy_only = format != Format::Esm && self.is_sloppy_chunk(graph, chunk);
         match format {
+            Format::Cjs if sloppy_only => {}
             Format::Cjs => out.push_str("\"use strict\";\n"),
             Format::Iife => {
                 match &self.global_name {
@@ -4665,7 +4717,9 @@ impl Bundler<'_> {
                     }
                 }
                 head = out.len();
-                out.push_str("\"use strict\";\n");
+                if !sloppy_only {
+                    out.push_str("\"use strict\";\n");
+                }
             }
             Format::Esm => {}
         }

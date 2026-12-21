@@ -126,7 +126,12 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             clock = std::time::Instant::now();
         }
     };
-    let mut parsed = parser::parse(source, ParseOptions::new(true).with_recorded_tokens()).map_err(|e| format!("cannot minify: {e}"))?;
+    // A file that is not strict as a whole (a bundle with a sloppy CommonJS module in it) is read as a script when it is not a module.
+    let mut parsed = match parser::parse(source, ParseOptions::new(true).with_recorded_tokens()) {
+        Ok(parsed) => parsed,
+        Err(module_error) if !options.strict => parser::parse(source, ParseOptions::new(false).with_recorded_tokens()).map_err(|_| format!("cannot minify: {module_error}"))?,
+        Err(e) => return Err(format!("cannot minify: {e}")),
+    };
     lap("parse");
     let gone = if options.syntax { drop_silent_else(source, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
