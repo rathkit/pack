@@ -316,3 +316,31 @@ fn real_paths_through_linked_folders_and_linked_files() {
     assert_eq!(found(&root, "./link/b.js"), real.join("a.js"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A folder that is asked about again and again is read once; the answers must be the ones the file system gives one by one: files, folders,
+/// links to either, names that are not there, and a name with a slash after it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listed_folder_answers_as_the_file_system_does() {
+    let root = std::env::temp_dir().join(format!("rk-listed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    for i in 0..20 {
+        std::fs::write(root.join(format!("f{i}.js")), "").unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("f1.js"), root.join("link_file")).unwrap();
+    std::os::unix::fs::symlink(root.join("sub"), root.join("link_dir")).unwrap();
+    std::os::unix::fs::symlink(root.join("nothing"), root.join("broken")).unwrap();
+    let fs = RealFs::new();
+    let names: Vec<String> = (0..24).map(|i| format!("f{i}.js")).chain(["sub", "link_file", "link_dir", "broken", "absent", "sub/", "f2.js/"].map(String::from)).collect();
+    // Twice: the first answers come from the file system, the later ones from the listing.
+    for _ in 0..3 {
+        for name in &names {
+            let path = root.join(name);
+            assert_eq!(fs.is_file(&path), path.is_file(), "is_file {name}");
+            assert_eq!(fs.is_dir(&path), path.is_dir(), "is_dir {name}");
+            assert_eq!(fs.may_be_link(&path), std::fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink()), "may_be_link {name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

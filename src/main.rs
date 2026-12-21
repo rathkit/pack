@@ -1154,7 +1154,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
     }
     if let Some(text) = &tsconfig_raw {
-        match rathkit_pack::tsconfig::TsConfig::raw(&rathkit_pack::resolve::RealFs, text, &cwd) {
+        match rathkit_pack::tsconfig::TsConfig::raw(&rathkit_pack::resolve::RealFs::new(), text, &cwd) {
             Ok(config) => config.apply(&mut options),
             Err(message) => {
                 eprintln!("error: --tsconfig-raw: {message}");
@@ -1167,7 +1167,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             None => cwd.ancestors().map(|d| d.join("tsconfig.json")).find(|p| rathkit_pack::reads::is_file(p)),
         };
         restart_files.extend(found);
-        let fs = rathkit_pack::resolve::RealFs;
+        let fs = rathkit_pack::resolve::RealFs::new();
         let config = match &tsconfig_path {
             Some(path) => rathkit_pack::tsconfig::TsConfig::load(&fs, &std::path::absolute(path).unwrap_or_else(|_| path.into())),
             None => rathkit_pack::tsconfig::TsConfig::find(&fs, &cwd),

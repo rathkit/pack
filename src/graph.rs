@@ -415,8 +415,8 @@ impl Default for GraphOptions {
 pub fn build(cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
     match &options.federation {
         // The modules the runtime needs exist only in memory, on top of the real files.
-        Some(federation) => build_with_fs(Box::new(crate::federation::Overlay { federation: federation.clone(), inner: Box::new(RealFs) }), cwd, entries, options),
-        None => build_with_fs(Box::new(RealFs), cwd, entries, options),
+        Some(federation) => build_with_fs(Box::new(crate::federation::Overlay { federation: federation.clone(), inner: Box::new(RealFs::new()) }), cwd, entries, options),
+        None => build_with_fs(Box::new(RealFs::new()), cwd, entries, options),
     }
 }
 
@@ -429,8 +429,8 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     // What the last build learned about the file system, while that is trusted: an entry with hundreds of imports is not looked up again.
     let resolver = match &options.cache {
-        Some(cache) => Resolver::with_memo(Box::new(RealFs), options.resolve.clone(), cache.memo_for_build()),
-        None => Resolver::with_fs(Box::new(RealFs), options.resolve.clone()),
+        Some(cache) => Resolver::with_memo(Box::new(RealFs::new()), options.resolve.clone(), cache.memo_for_build()),
+        None => Resolver::with_fs(Box::new(RealFs::new()), options.resolve.clone()),
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
     let context = Context { cwd, resolver: &resolver, options, state: &state, limit: 1 };
