@@ -171,7 +171,7 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
     for (&(module, symbol), &c) in &by_symbol {
         local[module.index()].insert(symbol, c);
     }
-    for (m, imports) in linked.imports.iter().enumerate() {
+    for (m, imports) in linked.links.imports.iter().enumerate() {
         for (&symbol, binding) in imports {
             if let Binding::Symbol { module, symbol: target } = binding {
                 if let Some(&c) = by_symbol.get(&(*module, *target)) {

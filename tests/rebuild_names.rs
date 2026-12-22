@@ -1,6 +1,6 @@
-//! The names of the last build are taken again while everything they were made from is the same, and not when it is not: each kind of
+//! The names of the last build, and its links, are taken again while everything they were made from is the same, and not when it is not: each kind of
 //! edit that decides a name is followed by a rebuild of the patched graph that must equal a build from nothing. Its own test file, so
-//! that the counts of reused names are this test's alone.
+//! that the counts of what was reused are this test's alone.
 
 use rathkit_pack::bundle::{self, Options};
 use rathkit_pack::graph::{GraphOptions, ModuleCache};
@@ -76,8 +76,49 @@ fn sweep(minified: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What each edit makes of `a.js`, which `main.js` takes `a`, a default and a re-export of `c.js` from, and whether links of the build before hold.
+const LINK_EDITS: &[(&str, &str, bool)] = &[
+    ("a value changed", "import { c, d } from './c.js';\nexport { c as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nexport { one as a };\nexport default one.concat(3);\n", true),
+    ("another declaration exported", "import { c, d } from './c.js';\nexport { c as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nexport { two as a };\nexport default one.concat(3);\n", false),
+    ("another export passed on", "import { c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nexport { two as a };\nexport default one.concat(3);\n", false),
+    ("another name imported", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nexport { two as a };\nexport default one.concat(3);\n", false),
+    ("a statement before the default export", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nglobalThis.z = [one, two];\nexport { two as a };\nexport default one.concat(3);\n", false),
+    ("a function's body", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nglobalThis.z = [one, two];\nexport { two as a };\nexport default one.concat(4);\n", true),
+    ("a re-export by star at the end", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nglobalThis.z = [one, two];\nexport { two as a };\nexport default one.concat(4);\nexport * from './c.js';\n", false),
+    ("one more export after it", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nglobalThis.z = [one, two];\nexport { two as a };\nexport default one.concat(4);\nexport * from './c.js';\nexport { one as f };\n", false),
+    ("that export under another name", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nglobalThis.z = [one, two];\nexport { two as a };\nexport default one.concat(4);\nexport * from './c.js';\nexport { one as g };\n", false),
+    ("the star gone", "import { d as c, d } from './c.js';\nexport { d as e } from './c.js';\nconst one = [c, 1], two = [d, 2];\nglobalThis.z = [one, two];\nexport { two as a };\nexport default one.concat(4);\nexport { one as g };\n", false),
+];
+
+fn sweep_links(minified: bool) {
+    let dir = std::env::temp_dir().join(format!("rkp-rebuild-links-{}-{minified}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), "import z, { a, e } from './a.js';\nimport * as ns from './a.js';\nconsole.log(a, e, z, ns.f);\n").unwrap();
+    std::fs::write(dir.join("c.js"), "export const c = globalThis.c1;\nexport const d = globalThis.d1;\nexport const f = globalThis.f1;\n").unwrap();
+    std::fs::write(dir.join("a.js"), LINK_EDITS[0].1.replace("[c, 1]", "[c, 0]")).unwrap();
+    let cache = Arc::new(ModuleCache::default());
+    cache.reuse_resolutions(true);
+    assert_eq!(build(&dir, Some(cache.clone()), minified), build(&dir, None, minified), "the first build");
+    for (step, text, holds) in LINK_EDITS {
+        std::fs::write(dir.join("a.js"), text).unwrap();
+        cache.changes_are_known(Some([dir.join("a.js")].into_iter().collect()));
+        let (links, graphs) = (link::REUSED_LINKS.load(Ordering::Relaxed), rathkit_pack::graph::PATCHED_BUILDS.load(Ordering::Relaxed));
+        let warm = build(&dir, Some(cache.clone()), minified);
+        let reused = link::REUSED_LINKS.load(Ordering::Relaxed) > links;
+        assert!(rathkit_pack::graph::PATCHED_BUILDS.load(Ordering::Relaxed) > graphs, "{step}: the graph was walked again");
+        assert_eq!(warm, build(&dir, None, minified), "{step} (minified: {minified}): a rebuild differs from a build from nothing");
+        assert_eq!(reused, *holds, "{step} (minified: {minified}): whether the links were taken from the last build");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn names_kept_from_the_last_build_stand_only_while_nothing_they_come_from_changed() {
     sweep(false);
     sweep(true);
+    // In the same test, as the counts are the program's.
+    sweep_links(false);
+    sweep_links(true);
 }

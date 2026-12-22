@@ -569,7 +569,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // The names other modules read it by: what an import of it binds.
     let mut readers: HashMap<(ModuleId, SymbolId), Vec<(ModuleId, SymbolId, u32)>> = HashMap::default();
     let mut rejected: HashSet<(ModuleId, SymbolId)> = HashSet::default();
-    for (m, imports) in linked.imports.iter().enumerate() {
+    for (m, imports) in linked.links.imports.iter().enumerate() {
         let importer = &graph.modules[m];
         if imports.is_empty() || !shaken.modules[m].included {
             continue;

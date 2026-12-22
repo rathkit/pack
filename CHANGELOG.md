@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Watching: where imports lead is taken from the last build when no file that changed imports or exports anything else. A plain rebuild of the monorepo benchmark takes 2.4 ms, from 3.2 ms.
 - Watching: the names given to what modules declare are taken from the last build when everything they are made from is the same, which it is after most edits.
 - Linking, tree shaking and the bundler look things up with the fast hasher everywhere, and the search for CommonJS exports nothing reads is left out when a program has no CommonJS module. A minified rebuild of a project of 501 modules takes 8.0 ms, from 9.5 ms.
 - Watching with `--minify`: the second round of moving functions between pieces keeps what it read of each piece from the last build, as the first does, and threads are started only for pieces that have work. A rebuild takes 2 to 4 ms less (datefns 9.0 to 7.0 ms, a project of 501 modules 13.6 to 9.6 ms).

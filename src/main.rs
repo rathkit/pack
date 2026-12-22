@@ -569,7 +569,7 @@ fn graph(args: &[String]) -> ExitCode {
             eprintln!("{file}: error: {}", d.message);
             errors += 1;
         }
-        let bound: usize = linked.imports.iter().map(|m| m.len()).sum();
+        let bound: usize = linked.links.imports.iter().map(|m| m.len()).sum();
         println!("linked {bound} import bindings, {} link errors", linked.diagnostics.len());
     }
     if shake_report {

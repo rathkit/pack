@@ -2541,7 +2541,7 @@ impl<'a> Bundler<'a> {
     fn bound_modules(&self, id: ModuleId) -> Vec<ModuleId> {
         // Only imports that are used: one the shaker found no use for does not make the module it names part of the entry.
         let shaken = &self.shaken.modules[id.index()];
-        let mut modules: Vec<ModuleId> = self.linked.imports[id.index()].iter().filter(|(symbol, _)| !shaken.demand_known || shaken.demanded.contains(symbol)).filter_map(|(_, b)| self.binding_module(b)).collect();
+        let mut modules: Vec<ModuleId> = self.linked.links.imports[id.index()].iter().filter(|(symbol, _)| !shaken.demand_known || shaken.demanded.contains(symbol)).filter_map(|(_, b)| self.binding_module(b)).collect();
         // `import * as N from "pkg"` and `N.name`: the name is declared in a module that only files of re-exports (left out of the output)
         // connect to `pkg`, so the module that declares what is used is added here.
         for (part, live) in shaken.parts.iter().zip(&shaken.live) {
