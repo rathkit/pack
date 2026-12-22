@@ -61,7 +61,16 @@ const WATCH_PIECE_BYTES: usize = 8 * 1024;
 const PIECES: usize = 32;
 
 /// As `minify`, for a bundle whose layout is known, saying where every token went when asked.
-pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
+pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
+    // What `run` finds in a text that is not made in pieces.
+    let in_one = |anchors: Option<&mut Anchors>, barriers: &[u32]| {
+        let mut found = anchors.is_some().then(Vec::new);
+        let out = run(source, options, found.as_mut(), barriers, None)?;
+        if let (Some(anchors), Some(found)) = (anchors, found) {
+            *anchors = found.into();
+        }
+        Ok(out)
+    };
     // `RATHKIT_FRAGMENTS`: `off` minifies in one pass; `whole` does too but treats the layout's
     // cuts as places declarations are not merged across, which is what the pieces do (for
     // checking one against the other); `strict` fails where it would fall back to one pass.
@@ -70,26 +79,29 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     if ranges.len() < 2 || !options.any() {
         // A bundle that is not cut is one text, whose top level nothing else reads: the second look is the whole of it, as for a piece.
         let second = options.syntax && options.identifiers && std::env::var_os("RATHKIT_SECOND_ROUND").is_none_or(|v| v != "off");
-        let mut anchors = anchors;
-        let out = run(source, options, anchors.as_deref_mut(), &[], None)?;
+        let mut first = anchors.is_some().then(Vec::new);
+        let mut out = run(source, options, first.as_mut(), &[], None)?;
         if second {
             let again = Options { identifiers: false, ..*options };
-            let mut places = anchors.is_some().then(Vec::new);
+            let mut places = first.is_some().then(Vec::new);
             if let Ok(next) = super::run_text(&out, &again, places.as_mut(), false) {
                 if next.len() < out.len() {
-                    if let (Some(list), Some(mut places)) = (anchors, places) {
+                    if let (Some(list), Some(mut places)) = (first.as_mut(), places) {
                         super::compose_anchors(list, &mut places);
                         *list = places;
                     }
-                    return Ok(next);
+                    out = next;
                 }
             }
+        }
+        if let (Some(anchors), Some(first)) = (anchors, first) {
+            *anchors = first.into();
         }
         return Ok(out);
     }
     if mode == "whole" {
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
-        return run(source, options, anchors, &barriers, None);
+        return in_one(anchors, &barriers);
     }
     // Functions that only another piece calls are moved there (`relocate`).
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
@@ -105,14 +117,11 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
         }
     });
     if let Some(moved) = moved {
-        let mut found = anchors.is_some().then(Vec::new);
-        match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut()) {
+        let mut found = anchors.is_some().then(Anchors::default);
+        match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut(), Some(&moved)) {
             Ok(out) => {
-                if let (Some(list), Some(mut found)) = (anchors, found) {
-                    for a in &mut found {
-                        a.inp = moved.old_offset(a.inp as usize) as u32;
-                    }
-                    *list = found;
+                if let (Some(anchors), Some(found)) = (anchors, found) {
+                    *anchors = found;
                 }
                 return Ok(out);
             }
@@ -120,8 +129,8 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
             Err(_) => {}
         }
     }
-    let mut local = anchors.is_some().then(Vec::new);
-    match in_pieces(source, layout, &ranges, options, local.as_mut()) {
+    let mut local = anchors.is_some().then(Anchors::default);
+    match in_pieces(source, layout, &ranges, options, local.as_mut(), None) {
         Ok(out) => {
             if let (Some(list), Some(found)) = (anchors, local) {
                 *list = found;
@@ -129,7 +138,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
             Ok(out)
         }
         Err(e) if mode == "strict" => Err(e),
-        Err(_) => run(source, options, anchors, &[], None),
+        Err(_) => in_one(anchors, &[]),
     }
 }
 
@@ -444,7 +453,8 @@ fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>) 
     }
 }
 
-fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
+/// `moved`: how `source` was made from the text the anchors are to lead to, when that is another.
+fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Anchors>, moved: Option<&super::relocate::Moved>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -517,6 +527,11 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         let mut found = anchors.is_some().then(Vec::new);
         let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i]);
         let out = second_look(out, &options, found.as_mut());
+        // Where a token stood in the whole text; where it goes there is known when the pieces before have been written.
+        for a in found.iter_mut().flatten() {
+            let at = ranges[i].start + a.inp as usize;
+            a.inp = moved.map_or(at, |m| m.old_offset(at)) as u32;
+        }
         (out, found.unwrap_or_default())
     });
     lap("name and write (pieces)");
@@ -590,10 +605,6 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         *open_var = compact && text.starts_with('}') && text.ends_with(");");
         out.push_str(&text);
     };
-    // The anchors of a big bundle are tens of megabytes: make room once, so growing the list never holds two copies of it.
-    if let Some(list) = anchors.as_deref_mut() {
-        list.reserve_exact(written.iter().map(|(_, found)| found.len()).sum());
-    }
     for (i, (text, found)) in written.into_iter().enumerate() {
         let (mut text, mut found) = (text, found);
         let range = &ranges[i];
@@ -616,10 +627,10 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
             }
         }
         if let Some(list) = anchors.as_deref_mut() {
-            let (shift_out, shift_in) = (out.len() as u32, range.start as u32);
             // The `var ` that went is no token of the output.
-            found.retain(|a| a.out >= dropped);
-            list.extend(found.into_iter().map(|a| Anchor { out: a.out + shift_out - dropped, inp: a.inp + shift_in, ..a }));
+            let gone = found.partition_point(|a| a.out < dropped);
+            found.drain(..gone);
+            list.lists.push(((out.len() as u32).wrapping_sub(dropped), found));
         }
         out.push_str(&text);
         open_var = compact && text.ends_with(';') && summaries[i].last_var;
@@ -1065,8 +1076,9 @@ export { counter as total, bump };
         assert!(ranges.len() > 2);
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
         let whole = run(source, &options, None, &barriers, None).unwrap();
-        let mut found = Vec::new();
-        let pieces = in_pieces(source, &layout, &ranges, &options, Some(&mut found)).unwrap();
+        let mut found = Anchors::default();
+        let pieces = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None).unwrap();
+        let found: Vec<Anchor> = found.iter().collect();
         // A last `;` is kept between pieces and dropped at the very end of one pass.
         assert_eq!(pieces.trim_end_matches(';'), whole.trim_end_matches(';'));
         assert!(found.windows(2).all(|w| w[0].out <= w[1].out && w[0].inp <= w[1].inp), "anchors in order");
@@ -1113,7 +1125,7 @@ export { counter as total, bump };
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..source.len()];
-        let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
         let parsed = parser::parse(&out, ParseOptions::new(true)).unwrap();
         let free: Vec<&str> = parsed.semantic.unresolved().iter().filter_map(|&n| match parsed.ast[n].kind { NodeKind::Ident(a) => Some(parsed.ast.atom(a)), _ => None }).collect();
         assert!(free.iter().all(|n| *n == "console"), "a name is read that nothing declares: {free:?}\n{out}");
@@ -1127,7 +1139,7 @@ export { counter as total, bump };
         let pieces = |source: &str| {
             let c = cuts(source);
             let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
-            in_pieces(source, &layout, &[0..c[1], c[1]..source.len()], &options, None).unwrap()
+            in_pieces(source, &layout, &[0..c[1], c[1]..source.len()], &options, None, None).unwrap()
         };
         // Declared and read in one piece, like one pass does: the declaration goes.
         let alone = pieces("const limit = 42;\nfunction check(n) { return n > limit; }\nconsole.log(check(3));\n");
@@ -1147,7 +1159,7 @@ export { counter as total, bump };
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..source.len()];
-        let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
         assert_eq!(out, "function r(e){return e+1}var i=r(2);console.log(i,r(3))");
     }
 
@@ -1158,7 +1170,7 @@ export { counter as total, bump };
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..c[2], c[2]..source.len()];
-        let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
         assert_eq!(out, run(source, &options, None, &[], None).unwrap());
         assert!(out.contains("loose=function") && out.contains("other=()=>loose()"), "{out}");
     }
@@ -1169,7 +1181,7 @@ export { counter as total, bump };
         let source = "var undefined = 5;\nconsole.log(undefined);\n";
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
-        assert!(in_pieces(source, &layout, &[0..c[0], c[0]..source.len()], &options, None).is_err());
+        assert!(in_pieces(source, &layout, &[0..c[0], c[0]..source.len()], &options, None, None).is_err());
     }
 
     #[test]
@@ -1180,7 +1192,7 @@ export { counter as total, bump };
         let tail = source.find("})();").unwrap();
         let layout = Layout { head, tail, cuts: vec![head + 14, head + 27], reserved: vec!["Lib".to_string()], ..Layout::default() };
         let ranges = vec![head..head + 14, head + 14..head + 27, head + 27..tail];
-        let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
         // The two `var` statements are cut apart and written as one declaration, as one pass would.
         assert_eq!(out, "var Lib=(()=>{\"use strict\";var r=1,i=r+1;return{two:i}})()");
     }
@@ -1190,7 +1202,7 @@ export { counter as total, bump };
         let options = Options { whitespace: true, identifiers: true, ..Options::default() };
         let source = "function f() {\n  return 1;\n}\n";
         let layout = Layout { head: 0, tail: source.len(), cuts: vec![15], reserved: Vec::new(), ..Layout::default() };
-        assert!(in_pieces(source, &layout, &[0..15, 15..source.len()], &options, None).is_err());
+        assert!(in_pieces(source, &layout, &[0..15, 15..source.len()], &options, None, None).is_err());
     }
 
     /// The text of a CommonJS wrapper, laid out as the bundler does: the opening and closing are kept, the statements between are
@@ -1242,7 +1254,7 @@ export { counter as total, bump };
         }
         // A range that is inside kept text is no piece.
         ranges.retain(|r| !layout.fixed.iter().any(|f| f.start <= r.start && r.end <= f.end));
-        in_pieces(source, layout, &ranges, options, None).unwrap()
+        in_pieces(source, layout, &ranges, options, None, None).unwrap()
     }
 
     #[test]
@@ -1261,7 +1273,7 @@ export { counter as total, bump };
         let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
         let source = "var go = 1;\nvar mod = __cjs(function (exports, module) {\nvar a = 1;\nfunction f(x) { return x + a + go; }\nexports.f = f;\n});\nvar after = mod;\nvar more = after + go;\nconsole.log(more, after);\n";
         let layout = wrapped(source);
-        let mut found = Vec::new();
+        let mut found = Anchors::default();
         let mut ranges = Vec::new();
         let mut start = 0;
         for &cut in layout.cuts.iter().chain(std::iter::once(&source.len())) {
@@ -1271,7 +1283,8 @@ export { counter as total, bump };
             start = start.max(cut);
         }
         ranges.retain(|r| !layout.fixed.iter().any(|f| f.start <= r.start && r.end <= f.end));
-        let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found)).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None).unwrap();
+        let found: Vec<Anchor> = found.iter().collect();
         // One declaration from `go` to `more`, though the wrapper and several cuts are in it.
         assert_eq!(out, "var r=1,o=__cjs(function(m,g){var d=1;function v(e){return e+d+r}m.f=v}),i=o,s=i+r;console.log(s,i)");
         assert_eq!(out.matches("var ").count(), 2, "{out}");
@@ -1307,7 +1320,7 @@ export { counter as total, bump };
             ..Layout::default()
         };
         let ranges = vec![body_at..body_at + "var a = 1;\n".len(), body_at + "var a = 1;\n".len()..close_at];
-        let out = in_pieces(source, &layout, &ranges, &options, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
         assert_eq!(out, "var r=__cjs(function(d,v){var a=1;d.a=a},{a:1});");
     }
 

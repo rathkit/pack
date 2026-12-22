@@ -85,6 +85,60 @@ pub struct Anchor {
     pub in_len: u32,
 }
 
+/// The anchors of a text that was made in pieces: a list for each piece, with how much its `out` places move by (a place can move back, so this
+/// wraps). A big bundle has megabytes of them, which are not copied into one list.
+#[derive(Default)]
+pub struct Anchors {
+    pub lists: Vec<(u32, Vec<Anchor>)>,
+}
+
+impl From<Vec<Anchor>> for Anchors {
+    fn from(list: Vec<Anchor>) -> Anchors {
+        Anchors { lists: vec![(0, list)] }
+    }
+}
+
+impl Anchors {
+    pub fn len(&self) -> usize {
+        self.lists.iter().map(|(_, list)| list.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every anchor, with its place in the whole text.
+    pub fn iter(&self) -> impl Iterator<Item = Anchor> + '_ {
+        self.lists.iter().flat_map(|(by, list)| list.iter().map(|a| a.moved(*by)))
+    }
+
+    /// The lists cut into ranges of `size` anchors (the last may have fewer), in order.
+    pub fn ranges(&self, size: usize) -> Vec<Vec<(u32, &[Anchor])>> {
+        let mut out: Vec<Vec<(u32, &[Anchor])>> = Vec::new();
+        let mut room = 0;
+        for (by, list) in &self.lists {
+            let mut rest = list.as_slice();
+            while !rest.is_empty() {
+                if room == 0 {
+                    out.push(Vec::new());
+                    room = size.max(1);
+                }
+                let (now, later) = rest.split_at(room.min(rest.len()));
+                out.last_mut().expect("a range").push((*by, now));
+                room -= now.len();
+                rest = later;
+            }
+        }
+        out
+    }
+}
+
+impl Anchor {
+    pub fn moved(self, by: u32) -> Anchor {
+        Anchor { out: self.out.wrapping_add(by), ..self }
+    }
+}
+
 /// As `minify`, also saying where every token went (for source maps). With no option set the
 /// text comes back unchanged.
 pub fn minify_with_anchors(source: &str, options: &Options) -> Result<(String, Vec<Anchor>), String> {
@@ -2757,6 +2811,23 @@ mod tests {
         // A label named like a variable is still a label.
         let out = min("function f(a) { a: for (;;) { if (a) break a; } }");
         assert!(!out.contains("break a"), "{out}");
+    }
+
+    #[test]
+    fn ranges_of_anchors_hold_each_once_in_order() {
+        let anchor = |out: u32| Anchor { out, out_len: 1, inp: out, in_len: 1 };
+        // A list that moves back, an empty one and lists longer and shorter than a range.
+        let anchors = Anchors { lists: vec![(4u32.wrapping_neg(), (4..11).map(anchor).collect()), (7, Vec::new()), (7, vec![anchor(0)]), (8, (0..9).map(anchor).collect())] };
+        let all: Vec<u32> = anchors.iter().map(|a| a.out).collect();
+        assert_eq!(all, (0..17).collect::<Vec<_>>());
+        for size in 1..20 {
+            let ranges = anchors.ranges(size);
+            let lens: Vec<usize> = ranges.iter().map(|r| r.iter().map(|(_, list)| list.len()).sum()).collect();
+            assert!(lens[..lens.len() - 1].iter().all(|&n| n == size) && lens.iter().sum::<usize>() == anchors.len(), "{size}: {lens:?}");
+            let found: Vec<u32> = ranges.iter().flatten().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by).out)).collect();
+            assert_eq!(found, all, "{size}");
+        }
+        assert!(Anchors::default().ranges(3).is_empty() && Anchors::default().is_empty());
     }
 
     #[test]

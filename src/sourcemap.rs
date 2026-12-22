@@ -616,8 +616,9 @@ impl Lines {
     pub fn new(text: &str) -> Lines {
         let bytes = text.as_bytes();
         let mut line_starts = vec![0u32];
-        let workers = crate::par::workers();
-        if bytes.len() < (4 << 20) || workers < 2 {
+        // A part takes a tenth of a millisecond, many times what waking a thread for it does.
+        let workers = crate::par::workers().min(bytes.len() >> 17);
+        if workers < 2 {
             line_starts.extend(breaks(bytes, 0, bytes.len()));
         } else {
             // Parts of the text are scanned side by side. A cut never falls inside a character or

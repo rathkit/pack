@@ -10,7 +10,7 @@
 //! on Windows). It is on unless turned off: `RATHKIT_CACHE=off` (or `0`, `false`, `no`) leaves the folder alone.
 //! The folder is kept under a size limit, oldest entries first.
 
-use crate::minify::{Anchor, Layout, Options};
+use crate::minify::{Anchor, Anchors, Layout, Options};
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"RKPCACH1";
@@ -112,7 +112,7 @@ fn decode(file: &[u8], context: &str, source: &str, with_anchors: bool) -> Optio
     Some((out, anchors))
 }
 
-fn encode(context: &str, source: &str, out: &str, anchors: &[Anchor]) -> Vec<u8> {
+fn encode(context: &str, source: &str, out: &str, anchors: &Anchors) -> Vec<u8> {
     let mut b = Vec::with_capacity(source.len() + out.len() + context.len() + anchors.len() * 16 + 64);
     b.extend_from_slice(MAGIC);
     for part in [context.as_bytes(), source.as_bytes(), out.as_bytes()] {
@@ -120,7 +120,7 @@ fn encode(context: &str, source: &str, out: &str, anchors: &[Anchor]) -> Vec<u8>
         b.extend_from_slice(part);
     }
     b.extend_from_slice(&(anchors.len() as u64).to_le_bytes());
-    for a in anchors {
+    for a in anchors.iter() {
         for v in [a.out, a.out_len, a.inp, a.in_len] {
             b.extend_from_slice(&v.to_le_bytes());
         }
@@ -176,7 +176,7 @@ fn trim(dir: &std::path::Path, limit: u64) {
 }
 
 /// `minify::minify_chunk`, with the answer kept between runs. The text is the same as without the cache.
-pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
+pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
     let dir = if enabled() && options.any() && source.len() >= MIN_SOURCE { dir() } else { None };
     let Some(dir) = dir else {
         return crate::minify::minify_chunk(source, layout, options, anchors);
@@ -184,12 +184,12 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     minify_chunk_in(&dir, source, layout, options, anchors)
 }
 
-fn minify_chunk_in(dir: &std::path::Path, source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Vec<Anchor>>) -> Result<String, String> {
+fn minify_chunk_in(dir: &std::path::Path, source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
     let context = context(layout, options, anchors.is_some());
     let path = entry_path(dir, &context, source);
     if let Some((out, found)) = std::fs::read(&path).ok().and_then(|file| decode(&file, &context, source, anchors.is_some())) {
         if let Some(list) = anchors {
-            *list = found;
+            *list = found.into();
         }
         return Ok(out);
     }
@@ -201,7 +201,7 @@ fn minify_chunk_in(dir: &std::path::Path, source: &str, layout: &Layout, options
         }
         None => {
             let out = crate::minify::minify_chunk(source, layout, options, None)?;
-            store(dir, &path, &encode(&context, source, &out, &[]));
+            store(dir, &path, &encode(&context, source, &out, &Anchors::default()));
             Ok(out)
         }
     }
@@ -240,11 +240,11 @@ mod tests {
         let second = minify_chunk_in(&dir, &text, &layout, &ALL, None).unwrap();
         assert_eq!(second, cold);
         // With anchors, the same answers come back, from an entry of their own.
-        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (mut a, mut b) = (Anchors::default(), Anchors::default());
         let miss = minify_chunk_in(&dir, &text, &layout, &ALL, Some(&mut a)).unwrap();
         let hit = minify_chunk_in(&dir, &text, &layout, &ALL, Some(&mut b)).unwrap();
         assert_eq!((miss, hit.clone()), (cold.clone(), cold));
-        assert!(!a.is_empty() && a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x.out, x.out_len, x.inp, x.in_len) == (y.out, y.out_len, y.inp, y.in_len)));
+        assert!(!a.is_empty() && a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| (x.out, x.out_len, x.inp, x.in_len) == (y.out, y.out_len, y.inp, y.in_len)));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -261,8 +261,8 @@ mod tests {
         let mut flipped = good.clone();
         let mid = flipped.len() / 2;
         flipped[mid] ^= 0x55;
-        let wrong_text = encode(&context(&layout, &ALL, false), "other text", "x", &[]);
-        let other_program = encode("0.0.0 another program", &text, "x", &[]);
+        let wrong_text = encode(&context(&layout, &ALL, false), "other text", "x", &Anchors::default());
+        let other_program = encode("0.0.0 another program", &text, "x", &Anchors::default());
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("empty", Vec::new()),
             ("garbage", b"not a cache entry".to_vec()),

@@ -743,7 +743,7 @@ struct Ahead {
 struct DeferredMap {
     file: String,
     code: String,
-    anchors: Vec<crate::minify::Anchor>,
+    anchors: crate::minify::Anchors,
     spans: Vec<Span>,
     prep: SourcePrep,
     options: Options,
@@ -1739,7 +1739,7 @@ impl<'a> Bundler<'a> {
 
     /// The minifier on a chunk's text. A build that is not kept for the next one (no watch, no dev server) keeps its answer in the
     /// persistent cache instead (`cache.rs`); one that is kept reuses the pieces it still holds.
-    fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut Vec<crate::minify::Anchor>>) -> Result<String, String> {
+    fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut crate::minify::Anchors>) -> Result<String, String> {
         if self.keep_scans {
             crate::minify::minify_chunk(text, layout, settings, anchors)
         } else {
@@ -1777,7 +1777,7 @@ impl<'a> Bundler<'a> {
             _ => options,
         };
         let tagging = std::time::Instant::now();
-        let (text, spans) = self.split_tags(&raw, &mut layout);
+        let (text, spans) = self.split_tags(raw, &mut layout);
         if timing {
             eprintln!("  split tags: {:.1} ms", tagging.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1802,11 +1802,11 @@ impl<'a> Bundler<'a> {
                 (index, written)
             });
             let (code, anchors) = if settings.any() {
-                let mut anchors = Vec::new();
+                let mut anchors = crate::minify::Anchors::default();
                 let code = self.minify_text(&text, &layout, settings, Some(&mut anchors)).map_err(fail)?;
                 (code, anchors)
             } else {
-                let anchors = synthetic_anchors(&text, spans);
+                let anchors = synthetic_anchors(&text, spans).into();
                 (text, anchors)
             };
             let escaped = escaping.map(|h| h.join().expect("escape")).unwrap_or_default();
@@ -1843,7 +1843,7 @@ impl<'a> Bundler<'a> {
 
     /// The map of a chunk: where its tokens went, with the lines moved down by a banner.
     #[allow(clippy::too_many_arguments)]
-    fn map_of(&self, file: &str, code: &str, anchors: &[crate::minify::Anchor], spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn map_of(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let mapping = std::time::Instant::now();
         let mut map = self.build_map(file, code, anchors, spans, marks, options, prep);
@@ -1865,8 +1865,9 @@ impl<'a> Bundler<'a> {
 
     /// Removes the tags from a chunk's text. What comes back are the pieces of the clean text
     /// that came from source files, in order and not overlapping.
-    fn split_tags(&self, raw: &str, layout: &mut crate::minify::Layout) -> (String, Vec<Span>) {
-        let bytes = raw.as_bytes();
+    /// The text is closed up where it stands: a copy of a big bundle costs more than all the rest here.
+    fn split_tags(&self, raw: String, layout: &mut crate::minify::Layout) -> (String, Vec<Span>) {
+        let mut bytes = raw.into_bytes();
         // The offsets the layout holds move with the text they stand in.
         let mut points: Vec<usize> = Vec::with_capacity(layout.cuts.len() + 2 + 2 * layout.names.len());
         points.push(layout.head);
@@ -1887,7 +1888,8 @@ impl<'a> Bundler<'a> {
         let original_points = std::mem::replace(&mut points, sorted_points);
         let mut moved = vec![0usize; points.len()];
         let mut next_point = 0;
-        let mut out = String::with_capacity(raw.len());
+        // How much of `bytes` is the text without the tags.
+        let mut kept = 0;
         let mut spans: Vec<Span> = Vec::new();
         // Open tags: the mark, whether it replaces text, and where its current piece began.
         let mut open: Vec<(usize, bool, usize)> = Vec::new();
@@ -1913,45 +1915,50 @@ impl<'a> Bundler<'a> {
                 continue;
             }
             while next_point < points.len() && points[next_point] <= i {
-                moved[next_point] = out.len() + points[next_point].saturating_sub(run);
+                moved[next_point] = kept + points[next_point].saturating_sub(run);
                 next_point += 1;
             }
-            out.push_str(&raw[run..i]);
+            bytes.copy_within(run..i, kept);
+            kept += i - run;
             let tag = bytes[i + 2];
             i += 3;
             run = i;
             if tag == 0x82 {
                 // close
                 if let Some((mark, replacement, from)) = open.pop() {
-                    if out.len() > from || replacement {
-                        spans.push(Span { start: from as u32, end: out.len() as u32, mark, replacement });
+                    if kept > from || replacement {
+                        spans.push(Span { start: from as u32, end: kept as u32, mark, replacement });
                     }
                     if let Some(parent) = open.last_mut() {
-                        parent.2 = out.len();
+                        parent.2 = kept;
                     }
                 }
             } else if tag != 0x83 {
                 let mut j = i;
+                let mut mark = 0;
                 while bytes[j] != 0xEE {
+                    mark = mark * 10 + (bytes[j] - b'0') as usize;
                     j += 1;
                 }
-                let mark: usize = raw[i..j].parse().unwrap_or(0);
                 i = j + 3;
                 run = i;
                 if let Some(parent) = open.last() {
                     // The enclosing piece ends where the nested one starts.
-                    if out.len() > parent.2 || parent.1 {
-                        spans.push(Span { start: parent.2 as u32, end: out.len() as u32, mark: parent.0, replacement: parent.1 });
+                    if kept > parent.2 || parent.1 {
+                        spans.push(Span { start: parent.2 as u32, end: kept as u32, mark: parent.0, replacement: parent.1 });
                     }
                 }
-                open.push((mark, tag == 0x81, out.len()));
+                open.push((mark, tag == 0x81, kept));
             }
         }
         while next_point < points.len() {
-            moved[next_point] = out.len() + points[next_point].saturating_sub(run);
+            moved[next_point] = kept + points[next_point].saturating_sub(run);
             next_point += 1;
         }
-        out.push_str(&raw[run..]);
+        bytes.copy_within(run.., kept);
+        kept += bytes.len() - run;
+        bytes.truncate(kept);
+        let out = String::from_utf8(bytes).expect("text without whole characters");
         // `moved` follows the sorted points; put it back in the order they were listed in.
         let mut listed = vec![0usize; moved.len()];
         for (sorted, &original) in order.iter().enumerate() {
@@ -1976,7 +1983,7 @@ impl<'a> Bundler<'a> {
     /// The map for one output file, from where its tokens went and which pieces of its text
     /// came from which source. Ranges of anchors are traced side by side; numbering sources and
     /// names and writing the segments (which depend on what came before) is one pass after.
-    fn build_map(&self, file: &str, code: &str, anchors: &[crate::minify::Anchor], spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn build_map(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let tracing = std::time::Instant::now();
         let generated = crate::sourcemap::Positions::new(code);
@@ -1985,7 +1992,7 @@ impl<'a> Bundler<'a> {
         let least: usize = std::env::var("RATHKIT_MAP_ANCHORS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000).max(1);
         let parts = if anchors.len() < 4 * least { 1 } else { workers.min(anchors.len() / least).max(1) };
         let size = anchors.len().div_ceil(parts).max(1);
-        let ranges: Vec<&[crate::minify::Anchor]> = anchors.chunks(size).collect();
+        let ranges = anchors.ranges(size);
         let lines = (&prep.lines, &prep.inputs);
         let room = anchors.len() * 12 + (64 << 10);
         let guess = prep.written.take();
@@ -2007,8 +2014,8 @@ impl<'a> Bundler<'a> {
             done.builder.names_part(&mut text);
             text
         };
-        // Each range is traced on a thread of its own. What its segments are written relative to (the numbers of the sources and names, and
-        // where the range before leaves off) is handed from each thread to the next, and then they write theirs at the same time.
+        // The ranges are traced side by side. What the segments of each are written relative to (the numbers of the sources and names, and where the
+        // range before leaves off) takes them in order, but little time; then all of them are written side by side.
         let (mut json, written): (String, Vec<String>) = if ranges.len() <= 1 {
             let mut numbering = numbering;
             let written = ranges.iter().map(|r| {
@@ -2019,31 +2026,20 @@ impl<'a> Bundler<'a> {
             let written = written.collect();
             (head(numbering), written)
         } else {
-            // They are taken in order, so the range that one waits for has always been begun. The last item is what comes before the segments.
-            let (first, mut turn) = std::sync::mpsc::channel::<Numbering>();
-            let mut turns = Vec::with_capacity(ranges.len() + 1);
-            for _ in &ranges {
-                let (next, after) = std::sync::mpsc::channel();
-                turns.push(std::sync::Mutex::new(Some((std::mem::replace(&mut turn, after), Some(next)))));
-            }
-            turns.push(std::sync::Mutex::new(Some((turn, None))));
-            let _ = first.send(numbering);
-            let head = std::sync::Mutex::new(Some(head));
-            let mut written = crate::par::map(turns.len(), |i| {
-                let (mine, next) = turns[i].lock().expect("a turn").take().expect("each turn is taken once");
-                let before = "the range before";
-                let Some(next) = next else {
-                    let head = head.lock().expect("the head").take().expect("there is one last item");
-                    return head(mine.recv().expect(before));
-                };
-                let mut part = self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines);
-                let mut numbering = mine.recv().expect(before);
-                let start = self.number(&mut part, &mut numbering);
-                // Nobody is there to take it only when another thread has failed, which `map` reports.
-                let _ = next.send(numbering);
+            let mut numbering = numbering;
+            let traced = crate::par::map(ranges.len(), |i| self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines));
+            let starts: Vec<_> = traced
+                .into_iter()
+                .map(|mut part| {
+                    let start = self.number(&mut part, &mut numbering);
+                    std::sync::Mutex::new(Some((part, start)))
+                })
+                .collect();
+            let write = |i: usize| {
+                let (part, start) = starts[i].lock().expect("a range").take().expect("each range is written once");
                 part.write(start)
-            });
-            let head = written.pop().expect("the last item");
+            };
+            let (head, written) = crate::par::join(move || head(numbering), || crate::par::map(starts.len(), write));
             (head, written)
         };
         for text in written {
@@ -2222,7 +2218,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// Where each anchor of one range came from, without numbering anything yet.
-    fn trace(&self, anchors: &[crate::minify::Anchor], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced {
+    fn trace(&self, anchors: &[(u32, &[crate::minify::Anchor])], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced {
         let (lines, inputs) = prep;
         // What is known about each module once it has been met.
         struct Known<'m> {
@@ -2230,13 +2226,13 @@ impl<'a> Bundler<'a> {
             input: Option<std::sync::Arc<crate::sourcemap::Input>>,
         }
         let mut known: Vec<Option<Known>> = (0..self.graph.modules.len()).map(|_| None).collect();
-        let mut out = Traced { entries: Vec::with_capacity(anchors.len()), last_replacement: NONE, ..Traced::default() };
-        let Some(first) = anchors.first() else {
+        let mut out = Traced { entries: Vec::with_capacity(anchors.iter().map(|(_, list)| list.len()).sum()), last_replacement: NONE, ..Traced::default() };
+        let Some(first) = anchors.first().and_then(|(_, list)| list.first()) else {
             return out;
         };
         let mut at = spans.partition_point(|s| s.end <= first.inp);
         let mut last_replacement: Option<usize> = None;
-        for anchor in anchors {
+        for anchor in anchors.iter().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by))) {
             // Code that is written elsewhere than it stood (a value at the read of its name) goes back in the text.
             if at > 0 && spans[at - 1].end > anchor.inp {
                 at = spans.partition_point(|s| s.end <= anchor.inp);
