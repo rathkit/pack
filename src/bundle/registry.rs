@@ -333,9 +333,15 @@ impl Bundler<'_> {
             self.release_scans();
         }
         let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), ..options.minify };
-        let file = self.finish_chunk(0, raw, crate::minify::Layout::default(), options, &settings, &marks)?;
+        let (file, deferred) = self.finish_chunk_with(0, raw, crate::minify::Layout::default(), options, &settings, &marks, options.on_files.is_some())?;
         let mut files = vec![file];
         files.extend(self.style_and_asset_files(&settings, options)?);
+        if let (Some(pending), Some(told)) = (deferred, &options.on_files) {
+            // The files are all there but the map: the server can answer the page now, and the map follows.
+            let entries: Vec<(std::path::PathBuf, String)> = self.graph.entries.iter().map(|&e| (self.graph.module(e).path.clone(), files[0].name.clone())).collect();
+            told(&files, &entries);
+            files[0].map = Some(self.complete_map(pending, &marks));
+        }
         let code = files.first().map(|f| f.code.clone()).unwrap_or_default();
         // Every entry is in the one script.
         let chunks = self

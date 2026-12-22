@@ -215,6 +215,8 @@ pub struct Options {
     /// With `hmr`: called with every module as soon as they are written, before the files of the build are finished (the source
     /// map is the longest part), so a page can be told of the change at once.
     pub on_modules: Option<std::sync::Arc<dyn Fn(&[HmrModule]) + Send + Sync>>,
+    /// With `--hmr`: told of the files of the build as soon as they are written, before the source map is made (see `Bundler::run_registry`).
+    pub on_files: Option<std::sync::Arc<dyn Fn(&[OutputFile], &[(std::path::PathBuf, String)]) + Send + Sync>>,
     /// Write a source map for each output file.
     pub sourcemap: SourceMapMode,
     /// Put the original files' text into the map, so it works without them.
@@ -326,7 +328,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, sources_content: true, map_base: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, on_files: None, sourcemap: SourceMapMode::None, sources_content: true, map_base: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -629,6 +631,16 @@ struct SourcePrep {
     lines: crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>,
     /// The maps that came with the modules (`//# sourceMappingURL=`), for those that have one.
     inputs: crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>,
+}
+
+/// What a chunk's map is made from, kept when the map is made after the chunk is written.
+struct DeferredMap {
+    file: String,
+    code: String,
+    anchors: Vec<crate::minify::Anchor>,
+    spans: Vec<Span>,
+    prep: SourcePrep,
+    options: Options,
 }
 
 /// The segments of one range of anchors with the sources and names they used.
@@ -1525,7 +1537,14 @@ impl<'a> Bundler<'a> {
     }
 
     /// Minifies one chunk's text and builds its map, as asked for.
-    fn finish_chunk(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark]) -> Result<OutputFile, Vec<Diagnostic>> {
+    fn finish_chunk(&self, c: usize, raw: String, layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark]) -> Result<OutputFile, Vec<Diagnostic>> {
+        self.finish_chunk_with(c, raw, layout, options, settings, marks, false).map(|(file, _)| file)
+    }
+
+    /// `finish_chunk`; with `defer`, a linked source map is not built yet: the file comes back without it, and what the map needs comes
+    /// with it, to be made by `complete_map` (the development server answers the first page while it is made).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_chunk_with(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark], defer: bool) -> Result<(OutputFile, Option<DeferredMap>), Vec<Diagnostic>> {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
@@ -1533,7 +1552,7 @@ impl<'a> Bundler<'a> {
             let code = if settings.any() { self.minify_text(&raw, &layout, settings, None).map_err(fail)? } else { raw };
             let code = self.with_legal_comments(code, c, &file, options, settings);
             let code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
-            return Ok(OutputFile { name: file, code, map: None, data: None, original: None });
+            return Ok((OutputFile { name: file, code, map: None, data: None, original: None }, None));
         }
         // A map names the sources from the file it is next to: one in a folder of the output is deeper than the output folder.
         let deeper;
@@ -1574,15 +1593,12 @@ impl<'a> Bundler<'a> {
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
         }
-        let mapping = std::time::Instant::now();
-        let mut map = self.build_map(&file, &code, &anchors, &spans, marks, options, &mut prep);
-        if timing {
-            eprintln!("  build map: {:.1} ms", mapping.elapsed().as_secs_f64() * 1000.0);
-        }
-        // A banner comes before everything the map knows of: its lines move every mapping down.
-        if let Some(banner) = options.banner_js.as_deref() {
-            map = shift_map_lines(&map, banner.matches('\n').count() + 1);
-        }
+        let deferred = defer && matches!(options.sourcemap, SourceMapMode::Linked);
+        let (map, pending) = if deferred {
+            (String::new(), Some(DeferredMap { file: file.clone(), code: code.clone(), anchors, spans, prep, options: options.clone() }))
+        } else {
+            (self.map_of(&file, &code, &anchors, &spans, marks, options, &mut prep), None)
+        };
         code = self.with_legal_comments(code, c, &file, options, settings);
         code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
         let map_name = format!("{}.map", file.rsplit_once('/').map_or(file.as_str(), |(_, name)| name));
@@ -1599,7 +1615,29 @@ impl<'a> Bundler<'a> {
             }
             _ => map_file = Some(map),
         }
-        Ok(OutputFile { name: file, code, map: map_file, data: None, original: None })
+        Ok((OutputFile { name: file, code, map: map_file, data: None, original: None }, pending))
+    }
+
+    /// The map of a chunk: where its tokens went, with the lines moved down by a banner.
+    #[allow(clippy::too_many_arguments)]
+    fn map_of(&self, file: &str, code: &str, anchors: &[crate::minify::Anchor], spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+        let timing = std::env::var_os("RATHKIT_TIMING").is_some();
+        let mapping = std::time::Instant::now();
+        let mut map = self.build_map(file, code, anchors, spans, marks, options, prep);
+        if timing {
+            eprintln!("  build map: {:.1} ms", mapping.elapsed().as_secs_f64() * 1000.0);
+        }
+        // A banner comes before everything the map knows of: its lines move every mapping down.
+        if let Some(banner) = options.banner_js.as_deref() {
+            map = shift_map_lines(&map, banner.matches('\n').count() + 1);
+        }
+        map
+    }
+
+    /// The map that `finish_chunk_with` left for later.
+    fn complete_map(&self, pending: DeferredMap, marks: &[Mark]) -> String {
+        let DeferredMap { file, code, anchors, spans, mut prep, options } = pending;
+        self.map_of(&file, &code, &anchors, &spans, marks, &options, &mut prep)
     }
 
     /// Removes the tags from a chunk's text. What comes back are the pieces of the clean text
