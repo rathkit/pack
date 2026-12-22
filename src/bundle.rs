@@ -2089,7 +2089,11 @@ impl<'a> Bundler<'a> {
         let (mut from, mut to) = (start, len);
         if (ast[biggest].span.end - ast[biggest].span.start) as usize * 10 >= module.source.len() * 6 {
             // `(function () { ... })()` or `(() => { ... })()`: the statements of its block.
-            let NodeKind::ExprStmt(call) = ast[biggest].kind else { return None };
+            let NodeKind::ExprStmt(mut call) = ast[biggest].kind else { return None };
+            // `"production" !== process.env.NODE_ENV && (function () { ... })()`: what decides whether it runs is kept as text.
+            while let NodeKind::Binary { right, .. } = ast[call].kind {
+                call = right;
+            }
             let NodeKind::Call { callee, .. } = ast[call].kind else { return None };
             let NodeKind::Function { body, .. } = ast[callee].kind else { return None };
             if ast[callee].has(flags::EXPR_BODY) {

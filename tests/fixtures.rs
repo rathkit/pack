@@ -943,3 +943,28 @@ fn the_body_of_a_commonjs_module_can_be_minified_in_pieces() {
         assert_ne!(plain, nested, "{flags:?}: the bodies were not cut");
     }
 }
+
+/// React's development files are one statement: a condition, then a function called at once. Its body is cut too, and still runs only when the
+/// condition says so.
+#[test]
+fn the_body_of_a_function_called_behind_a_condition_is_cut() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch("nested-guarded");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    let body = |name: &str| format!("(function () {{\nvar secret = 41;\nfunction get() {{ return secret + 1; }}\nfunction set(v) {{ secret = v; }}\nvar Klass = class {{ constructor() {{ this.v = get(); }} }};\nexports.{name} = {{ get, set, make: () => new Klass() }};\n}})();\n");
+    write("on.cjs", &format!("'use strict';\n'production' !== process.env.PACK_TEST_MODE && {}", body("on")));
+    write("off.cjs", &format!("'use strict';\n'production' === process.env.PACK_TEST_MODE && {}", body("off")));
+    write("other.cjs", &format!("'use strict';\nprocess.env.PACK_TEST_MODE || typeof exports === 'undefined' || {}", body("other")));
+    write("main.js", "import a from './on.cjs';\nimport b from './off.cjs';\nimport c from './other.cjs';\nconsole.log(a.on.get(), (a.on.set(5), a.on.get()), a.on.make().v, b.off, c.other.get());\n");
+    for flags in [&["--minify"][..], &["--minify", "--keep-names"][..], &["--minify", "--sourcemap"][..]] {
+        let off = build_and_run(&dir, flags, &[("RATHKIT_NEST", "off"), ("RATHKIT_FRAGMENT_BYTES", "1")]);
+        let plain = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+        let cut = build_and_run(&dir, flags, &[("RATHKIT_NEST_BYTES", "1"), ("RATHKIT_FRAGMENT_BYTES", "1"), ("RATHKIT_FRAGMENTS", "strict")]);
+        let nested = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+        assert_eq!(off, "42 6 6 undefined 42", "{flags:?}: cutting off: {plain}");
+        assert_eq!(cut, off, "{flags:?}: cut in pieces: {nested}");
+        assert_ne!(plain, nested, "{flags:?}: the bodies were not cut");
+    }
+}
