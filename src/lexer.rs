@@ -202,6 +202,58 @@ pub struct Lexer<'a> {
     pub record_comments: bool,
 }
 
+/// The bytes of `word` that are 0, each as a bit of its own (the lowest of them is exact, those above it need not be).
+fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
+}
+
+/// The first index at or after `from` of `wanted`, or the end. Eight bytes are looked at in one step.
+fn find(bytes: &[u8], mut from: usize, wanted: u8) -> usize {
+    let all = u64::from_ne_bytes([wanted; 8]);
+    while let Some(word) = bytes.get(from..from + 8) {
+        let found = zero_bytes(u64::from_le_bytes(word.try_into().expect("eight bytes")) ^ all);
+        if found != 0 {
+            return from + (found.trailing_zeros() / 8) as usize;
+        }
+        from += 8;
+    }
+    bytes.get(from..).and_then(|rest| rest.iter().position(|&b| b == wanted)).map_or(bytes.len(), |i| from + i)
+}
+
+/// The first index at or after `from` where a line ends (a line feed, a carriage return, U+2028 or U+2029), or the end.
+fn line_end(bytes: &[u8], mut from: usize) -> usize {
+    let all = |b: u8| u64::from_ne_bytes([b; 8]);
+    loop {
+        while let Some(word) = bytes.get(from..from + 8) {
+            let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            let found = zero_bytes(word ^ all(b'\n')) | zero_bytes(word ^ all(b'\r')) | zero_bytes(word ^ all(0xE2));
+            if found != 0 {
+                from += (found.trailing_zeros() / 8) as usize;
+                break;
+            }
+            from += 8;
+        }
+        match bytes.get(from) {
+            None => return bytes.len(),
+            Some(b'\n' | b'\r') => return from,
+            Some(0xE2) if bytes.get(from + 1) == Some(&0x80) && matches!(bytes.get(from + 2), Some(0xA8 | 0xA9)) => return from,
+            Some(_) => from += 1,
+        }
+    }
+}
+
+/// Whether `text` has `wanted`, looked for by its byte at `rare`, the one that comes up least in comments.
+fn has(text: &[u8], wanted: &[u8], rare: usize) -> bool {
+    let mut at = find(text, rare, wanted[rare]);
+    while at < text.len() {
+        if text[at - rare..].starts_with(wanted) {
+            return true;
+        }
+        at = find(text, at + 1, wanted[rare]);
+    }
+    false
+}
+
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Result<Self> {
         if src.len() > u32::MAX as usize {
@@ -417,44 +469,33 @@ impl<'a> Lexer<'a> {
     fn note_if_legal(&mut self, start: usize) {
         let text = &self.bytes[start..self.pos];
         let bang = text.get(2) == Some(&b'!');
-        if bang || text.windows(8).any(|w| w == b"@license") || text.windows(9).any(|w| w == b"@preserve") {
+        if bang || has(text, b"@license", 0) || has(text, b"@preserve", 0) {
             self.legal.push((start as u32, self.pos as u32));
-        } else if self.record_comments && !text.windows(2).any(|w| w == b"@_" || w == b"#_") && !text.windows(7).any(|w| w == b"webpack") && !text.windows(11).any(|w| w == b"vite-ignore") {
+        } else if self.record_comments && !has(text, b"@_", 0) && !has(text, b"#_", 0) && !has(text, b"webpack", 6) && !has(text, b"vite-ignore", 4) {
             self.droppable.push((start as u32, self.pos as u32));
         }
     }
 
     fn skip_line_comment_body(&mut self) {
-        while let Some(b) = self.peek() {
-            if b == b'\n' || b == b'\r' || (b == 0xE2 && self.at_line_separator()) {
-                break;
-            }
-            self.pos += 1;
-        }
+        self.pos = line_end(self.bytes, self.pos);
     }
 
     fn skip_block_comment(&mut self) -> Result<bool> {
         let start = self.pos;
-        self.pos += 2;
-        let mut newline = false;
+        let mut star = start + 2;
         loop {
-            match self.peek() {
-                None => return Err(self.err_at("unterminated comment", start)),
-                Some(b'*') if self.at(1) == b'/' => {
-                    self.pos += 2;
-                    return Ok(newline);
+            star = find(self.bytes, star, b'*');
+            match self.bytes.get(star + 1) {
+                Some(b'/') => break,
+                Some(_) => star += 1,
+                None => {
+                    self.pos = self.bytes.len();
+                    return Err(self.err_at("unterminated comment", start));
                 }
-                Some(b'\n') | Some(b'\r') => {
-                    newline = true;
-                    self.pos += 1;
-                }
-                Some(0xE2) if self.at_line_separator() => {
-                    newline = true;
-                    self.pos += 3;
-                }
-                Some(_) => self.pos += 1,
             }
         }
+        self.pos = star + 2;
+        Ok(line_end(&self.bytes[..star], start + 2) < star)
     }
 
     // ---- tokens ---------------------------------------------------------------------
@@ -1332,5 +1373,35 @@ mod tests {
                 p(Punct::Semi),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{find, has, line_end};
+
+    #[test]
+    fn searches_agree_with_the_slow_way() {
+        let pieces = ["*", "/", "@", "@license", "@preserve", "@_", "#_", "#", "webpack", "webpac", "k", "vite-ignore", "-", "\n", "\r", "\u{2028}", "\u{2029}", "\u{2027}", "\u{20ac}", "é", " ", "abc", "\u{1}", "+", "\u{b}"];
+        let words: [(&[u8], usize); 6] = [(b"@license", 0), (b"@preserve", 0), (b"@_", 0), (b"#_", 0), (b"webpack", 6), (b"vite-ignore", 4)];
+        let mut state = 0x9e37_79b9_u32;
+        for round in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..(round % 19) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.push_str(pieces[(state >> 16) as usize % pieces.len()]);
+            }
+            let bytes = text.as_bytes();
+            for from in [0, 1, bytes.len() / 2, bytes.len()].into_iter().filter(|&f| f <= bytes.len()) {
+                assert_eq!(find(bytes, from, b'*'), bytes[from..].iter().position(|&b| b == b'*').map_or(bytes.len(), |i| from + i), "{text:?} from {from}");
+                if text.is_char_boundary(from) {
+                    let slow = text[from..].find(['\n', '\r', '\u{2028}', '\u{2029}']).map_or(bytes.len(), |i| from + i);
+                    assert_eq!(line_end(bytes, from), slow, "{text:?} from {from}");
+                }
+            }
+            for (word, rare) in words {
+                assert_eq!(has(bytes, word, rare), bytes.windows(word.len()).any(|w| w == word), "{text:?} {:?}", std::str::from_utf8(word));
+            }
+        }
     }
 }
