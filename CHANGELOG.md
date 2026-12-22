@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Watching with the output beside the sources (`rkp bundle main.js --outfile bundle.js --watch`): the output that a build writes over itself is no longer taken for a new file, after which every import was looked up again. A rebuild of a project of 501 modules takes 4.1 ms this way, from 9.5 ms.
 - Watching: where imports lead is taken from the last build when no file that changed imports or exports anything else. A plain rebuild of the monorepo benchmark takes 2.4 ms, from 3.2 ms.
 - Watching: the names given to what modules declare are taken from the last build when everything they are made from is the same, which it is after most edits.
 - Linking, tree shaking and the bundler look things up with the fast hasher everywhere, and the search for CommonJS exports nothing reads is left out when a program has no CommonJS module. A minified rebuild of a project of 501 modules takes 8.0 ms, from 9.5 ms.
