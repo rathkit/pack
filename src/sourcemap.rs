@@ -311,21 +311,7 @@ fn escape_all(texts: &[Option<&str>]) -> Vec<Option<String>> {
     if workers < 2 || texts.len() < 2 {
         return texts.iter().map(|t| t.map(json_string)).collect();
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(vec![None; texts.len()]);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.min(texts.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(text) = texts.get(i) else { break };
-                if let Some(text) = text {
-                    let escaped = json_string(text);
-                    done.lock().expect("escaped")[i] = Some(escaped);
-                }
-            });
-        }
-    });
-    done.into_inner().expect("escaped")
+    crate::par::map_on(workers, texts.len(), |i| texts[i].map(json_string))
 }
 
 /// The first index at or after `from` of a byte that `json_string` may have to change: a quote, a backslash, a control character or
@@ -647,10 +633,7 @@ impl Lines {
                 }
             }
             cuts.push(bytes.len());
-            let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = cuts.windows(2).map(|w| scope.spawn(move || breaks(bytes, w[0], w[1]))).collect();
-                handles.into_iter().map(|h| h.join().expect("scan")).collect()
-            });
+            let parts: Vec<Vec<u32>> = crate::par::map(cuts.len() - 1, |k| breaks(bytes, cuts[k], cuts[k + 1]));
             for part in parts {
                 line_starts.extend(part);
             }

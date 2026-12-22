@@ -538,9 +538,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
-    std::thread::scope(|scope| {
-        scope.spawn(|| context.work(scope));
-    });
+    crate::par::help(0, &|team| context.work(team));
     let shared = state.0.into_inner().unwrap();
     let mut graph = finish(shared, &entry_slots);
     graph.jsx = options.jsx.clone();
@@ -732,7 +730,7 @@ pub enum Target {
 }
 
 impl<'a> Context<'a> {
-    fn work<'scope>(&'scope self, scope: &'scope std::thread::Scope<'scope, 'a>) {
+    fn work(&self, team: &crate::par::Team) {
         let (lock, wake) = self.state;
         loop {
             let (slot, path) = {
@@ -759,7 +757,7 @@ impl<'a> Context<'a> {
                     }
                 }
                 // This worker takes none of them for a while.
-                self.hand_out(shared, scope, 1);
+                self.hand_out(shared, team, 1);
             };
             let ahead: Option<&dyn Fn(&[Target])> = if self.limit > 1 && self.options.plugins.is_none() { Some(&ahead) } else { None };
             let processed = self.process(slot, &path, ahead);
@@ -809,12 +807,12 @@ impl<'a> Context<'a> {
                 Err(diagnostic) => shared.diagnostics.push(diagnostic),
             }
             shared.pending -= 1;
-            self.hand_out(shared, scope, 0);
+            self.hand_out(shared, team, 0);
         }
     }
 
     /// Wakes or starts workers for the files that no one is about to take. `away`: how many of the busy workers will not be back soon.
-    fn hand_out<'scope>(&'scope self, mut shared: std::sync::MutexGuard<'_, Shared>, scope: &'scope std::thread::Scope<'scope, 'a>, away: usize) {
+    fn hand_out(&self, mut shared: std::sync::MutexGuard<'_, Shared>, team: &crate::par::Team, away: usize) {
         // Files that wait for a helper: those beyond one for each worker that is busy (this one among them), because each of
         // those takes a file from the queue when it is done, which is soon. (Waking a sleeper costs the waker a system call
         // and the sleeper takes the lock for nothing when the file is gone by then: on a chain of imports, where only
@@ -837,9 +835,7 @@ impl<'a> Context<'a> {
                 wake.notify_one();
             }
         }
-        for _ in 0..more {
-            scope.spawn(move || self.work(scope));
-        }
+        team.ask(more);
     }
 
     /// `ahead` is given the targets of a file with many imports in groups, as they are found.

@@ -1,9 +1,13 @@
 //! Running independent work on several threads, with the results in the order of the work.
 //!
-//! The threads are started for the call and finish with it. Starting a set of them costs about a fifth of a millisecond, so a
-//! caller with little to do should not use this: see `worth_it`.
+//! The threads are started when they are first wanted and stay for the next call: a build has a dozen steps that are shared out, and
+//! starting a set of threads for each cost about a fifth of a millisecond every time. Waking one still costs a few microseconds, so a caller
+//! with little to do should not use this: see `worth_it`.
 
-use std::sync::Mutex;
+use std::any::Any;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Threads to use: one per core the process may run on. Asking the system takes tens of microseconds (it reads the cgroup limits), and
@@ -20,22 +24,18 @@ pub fn worth_it(items: usize, bytes: usize) -> bool {
 
 /// `f(0)`, `f(1)`, ... `f(n - 1)`, each taken by the first free thread (the caller's thread is one of them), results in order.
 pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    map_with_stack(n, 0, f)
+    map_on(workers(), n, f)
 }
 
-/// The stack of the threads that walk a whole syntax tree, in bytes: as much as the one thread the program runs on has, so that a
-/// module with a very deep expression is as safe on a helper thread as on the main one. The memory is only reserved, not used.
-pub const DEEP_STACK: usize = 1 << 30;
-
-/// `map` with `stack` bytes of stack for each thread it starts (0: the default).
-pub fn map_with_stack<T: Send>(n: usize, stack: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = workers().min(n);
+/// `map` on no more than `threads` threads.
+pub fn map_on<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = threads.min(n);
     if threads < 2 {
         return (0..n).map(f).collect();
     }
     let next = AtomicUsize::new(0);
     let done: Mutex<Vec<Option<T>>> = Mutex::new((0..n).map(|_| None).collect());
-    let work = || {
+    help(threads - 1, &|_| {
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= n {
@@ -44,19 +44,157 @@ pub fn map_with_stack<T: Send>(n: usize, stack: usize, f: impl Fn(usize) -> T + 
             let result = f(i);
             done.lock().expect("results")[i] = Some(result);
         }
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            if stack == 0 {
-                scope.spawn(work);
-            } else if std::thread::Builder::new().stack_size(stack).spawn_scoped(scope, work).is_err() {
-                // No room for another stack: the threads there are, the caller's among them, do all of it.
-                break;
-            }
-        }
-        work();
     });
     done.into_inner().expect("results").into_iter().map(|r| r.expect("every item ran")).collect()
+}
+
+/// What `a` and `b` return. They run side by side when a thread is free, else one after the other.
+pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if workers() < 2 {
+        return (a(), b());
+    }
+    let (first, second) = (Mutex::new((Some(a), None)), Mutex::new((Some(b), None)));
+    help(1, &|_| {
+        // Each is taken by who comes first, and run with the lock given back.
+        let mine = first.lock().expect("first").0.take();
+        if let Some(a) = mine {
+            let result = a();
+            first.lock().expect("first").1 = Some(result);
+        }
+        let mine = second.lock().expect("second").0.take();
+        if let Some(b) = mine {
+            let result = b();
+            second.lock().expect("second").1 = Some(result);
+        }
+    });
+    let done = "both ran";
+    (first.into_inner().expect("first").1.expect(done), second.into_inner().expect("second").1.expect(done))
+}
+
+/// The stack of the threads that walk a whole syntax tree, in bytes: as much as the one thread the program runs on has, so that a
+/// module with a very deep expression is as safe on a helper thread as on the main one. The memory is only reserved, not used.
+pub const DEEP_STACK: usize = 1 << 30;
+
+/// Work that several threads do together: each that comes to help calls it once, and it returns when there is nothing left to take. It can ask for
+/// more help as it goes.
+type Work<'a> = dyn Fn(&Team) + Sync + 'a;
+
+/// Those who do one piece of `Work`, and a call for one more to join them.
+#[derive(Clone)]
+pub struct Team {
+    /// The caller's, for as long as `Progress::helping` is not 0 or the call is in the queue (see `help`).
+    work: *const Work<'static>,
+    progress: Arc<Progress>,
+}
+
+// SAFETY: what `work` points to is `Sync`, and `help` keeps it alive while another thread can reach it.
+unsafe impl Send for Team {}
+// SAFETY: as above; a `Team` is only read through a reference.
+unsafe impl Sync for Team {}
+
+/// How a piece of work is going. It is shared, and not the caller's, so that the last helper can still touch it when the caller has gone on.
+#[derive(Default)]
+struct Progress {
+    state: Mutex<State>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// The threads that have taken the call and not finished.
+    helping: usize,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+#[derive(Default)]
+struct Pool {
+    calls: VecDeque<Team>,
+    /// The threads that wait for a call.
+    idle: usize,
+    threads: usize,
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool { calls: VecDeque::new(), idle: 0, threads: 0 });
+static CALLED: Condvar = Condvar::new();
+
+/// A thread of the pool: takes calls for as long as the program runs.
+fn helper() {
+    let mut pool = POOL.lock().expect("pool");
+    loop {
+        let Some(call) = pool.calls.pop_front() else {
+            pool.idle += 1;
+            pool = CALLED.wait(pool).expect("pool");
+            pool.idle -= 1;
+            continue;
+        };
+        // Counted before the lock is given back: from here `help` waits for this thread.
+        call.progress.state.lock().expect("progress").helping += 1;
+        drop(pool);
+        // SAFETY: the call was in the queue, so `help` had not returned, and it does not before `helping` is 0 again.
+        let result = catch_unwind(AssertUnwindSafe(|| unsafe { (*call.work)(&call) }));
+        let mut state = call.progress.state.lock().expect("progress");
+        state.helping -= 1;
+        if let Err(panic) = result {
+            state.panic.get_or_insert(panic);
+        }
+        if state.helping == 0 {
+            call.progress.done.notify_one();
+        }
+        drop(state);
+        pool = POOL.lock().expect("pool");
+    }
+}
+
+impl Team {
+    /// Asks for `helpers` more threads. They come when they are free, or not at all.
+    pub fn ask(&self, helpers: usize) {
+        if helpers == 0 {
+            return;
+        }
+        let (wake, start) = {
+            let mut pool = POOL.lock().expect("pool");
+            pool.calls.extend(std::iter::repeat_n(self.clone(), helpers));
+            let waiting = pool.calls.len();
+            let start = waiting.saturating_sub(pool.idle).min(workers().saturating_sub(1).saturating_sub(pool.threads));
+            pool.threads += start;
+            (helpers.min(pool.idle), start)
+        };
+        for _ in 0..wake {
+            CALLED.notify_one();
+        }
+        for _ in 0..start {
+            // Any work may come to any of them, so each has the stack the deepest needs.
+            if std::thread::Builder::new().name("rkp helper".to_string()).stack_size(DEEP_STACK).spawn(helper).is_err() {
+                // No room for another stack: the threads there are, this one among them, do all of it.
+                POOL.lock().expect("pool").threads -= 1;
+            }
+        }
+    }
+}
+
+/// Runs `work` on this thread and on up to `helpers` others, and returns when all of them are done with it. This thread never waits for one that
+/// has not begun, so work may ask for help with work of its own. A panic on any of the threads is raised here.
+pub fn help(helpers: usize, work: &Work<'_>) {
+    let progress = Arc::new(Progress::default());
+    // SAFETY: only the lifetime changes. Every copy of the pointer is in the queue, from where it is removed below, or with a thread that is
+    // counted in `helping`, which is waited for below; nothing between the two returns or unwinds.
+    let team = Team { work: unsafe { std::mem::transmute::<*const Work<'_>, *const Work<'static>>(work) }, progress: progress.clone() };
+    team.ask(helpers);
+    let own = catch_unwind(AssertUnwindSafe(|| work(&team)));
+    // What no one has taken is not needed any more.
+    POOL.lock().expect("pool").calls.retain(|c| !Arc::ptr_eq(&c.progress, &progress));
+    let mut state = progress.state.lock().expect("progress");
+    while state.helping > 0 {
+        state = progress.done.wait(state).expect("progress");
+    }
+    let panic = state.panic.take();
+    drop(state);
+    if let Err(panic) = own {
+        resume_unwind(panic);
+    }
+    if let Some(panic) = panic {
+        resume_unwind(panic);
+    }
 }
 
 /// For `RATHKIT_TIMING`: the resident size now and at its peak (Linux; empty elsewhere).
@@ -88,6 +226,50 @@ mod tests {
         });
         assert_eq!(count.load(Ordering::Relaxed), 257);
         assert_eq!(out.len(), 257);
+    }
+
+    #[test]
+    fn work_can_share_out_work_of_its_own() {
+        for _ in 0..50 {
+            let out = map(20, |i| map(30, |j| map(5, |k| i * j + k).iter().sum::<usize>()).iter().sum::<usize>());
+            assert_eq!(out, (0..20).map(|i| (0..30).map(|j| 5 * i * j + 10).sum()).collect::<Vec<usize>>());
+        }
+    }
+
+    #[test]
+    fn many_callers_share_the_threads() {
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                scope.spawn(move || {
+                    for round in 0..300 {
+                        // What the work borrows is gone right after the call.
+                        let text = vec![t * round; 40];
+                        assert_eq!(map(text.len(), |i| text[i] + i), (0..40).map(|i| t * round + i).collect::<Vec<_>>());
+                    }
+                });
+            }
+        });
+        assert!(POOL.lock().unwrap().threads < workers().max(2));
+    }
+
+    #[test]
+    fn a_panic_reaches_the_caller_and_the_threads_go_on() {
+        for round in 0..100 {
+            let borrowed = vec![round; 64];
+            let result = catch_unwind(AssertUnwindSafe(|| map(64, |i| if i == round % 64 { panic!("item {i}") } else { borrowed[i] })));
+            assert_eq!(result.unwrap_err().downcast_ref::<String>().unwrap(), &format!("item {}", round % 64));
+            assert_eq!(map(64, |i| i).len(), 64);
+        }
+    }
+
+    #[test]
+    fn joined_work_returns_both_results() {
+        for i in 0..500 {
+            let text = format!("{i}");
+            let (a, (b, c)) = join(|| text.len(), || join(|| map(9, |k| k + i), || text.clone()));
+            assert_eq!((a, b, c), (text.len(), (0..9).map(|k| k + i).collect(), text.clone()));
+        }
+        assert!(catch_unwind(|| join(|| 1, || -> usize { panic!("second") })).is_err());
     }
 
     #[test]

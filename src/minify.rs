@@ -158,8 +158,8 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // are made side by side.
     let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
     let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
-    let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed))));
+    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed)));
+    let mut names = || {
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -174,8 +174,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &collapsed_calls, &mut renames);
             lap("plan renames");
         }
-        syntax.map(|handle| handle.join().expect("the syntax plan"))
-    });
+    };
+    // The names wait for what the syntax plan hands over, so it is the one to go first when no thread is free.
+    let (plan, ()) = if options.syntax { crate::par::join(syntax, names) } else { (None, names()) };
     if let (Some(out), Some(plan)) = (unused_out, plan.as_ref()) {
         *out = plan.unused.clone();
         out.statements.extend(plan.dropped.iter().copied());

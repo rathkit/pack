@@ -463,13 +463,8 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
         // Each reads the whole program and none what another found.
         let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
         let (params, tops, cjs) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
-            std::thread::scope(|scope| {
-                let tops = tops.then(|| scope.spawn(top_consts));
-                let cjs = cjs.then(|| scope.spawn(cjs_cuts));
-                let params = param_consts();
-                let done = "an analysis of the program";
-                (params, tops.map(|h| h.join().expect(done)), cjs.map(|h| h.join().expect(done)))
-            })
+            let (params, (tops, cjs)) = crate::par::join(param_consts, || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            (params, tops, cjs)
         } else {
             (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts))
         };
@@ -1066,8 +1061,7 @@ impl<'a> Bundler<'a> {
         let scan_bytes: usize = included.iter().map(|&id| self.graph.module(id).source.len()).sum();
         // Scanning copies no text, so what `copy` will leave out is worked out beside it, when there is enough of it to pay for a thread.
         let beside = written_as_read && crate::par::worth_it(graph.modules.len(), uncut_bytes(graph, layout));
-        self.cuts = std::thread::scope(|scope| {
-            let cuts = beside.then(|| scope.spawn(move || written_cuts(graph, layout)));
+        let scan = || {
             if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
                 self.scan_in_parallel(&included);
             } else {
@@ -1075,9 +1069,9 @@ impl<'a> Bundler<'a> {
                     self.scan(id);
                 }
             }
-            cuts.map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-        })
-        .unwrap_or_else(|| if written_as_read { written_cuts(graph, layout) } else { Vec::new() });
+        };
+        let cuts = || if written_as_read { written_cuts(graph, layout) } else { Vec::new() };
+        self.cuts = if beside { crate::par::join(scan, cuts).1 } else { (scan(), cuts()).1 };
         if std::env::var_os("RATHKIT_TIMING").is_some() {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
         }
@@ -1225,22 +1219,8 @@ impl<'a> Bundler<'a> {
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
             raws.into_iter().enumerate().map(|(c, raw)| finish(c, raw)).collect()
         } else {
-            let total = raws.len();
-            let queue = std::sync::Mutex::new(raws.into_iter().enumerate().collect::<Vec<_>>());
-            let done: std::sync::Mutex<Vec<Option<Result<OutputFile, Vec<Diagnostic>>>>> = std::sync::Mutex::new((0..total).map(|_| None).collect());
-            let workers = crate::par::workers().min(total);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let Some((c, raw)) = queue.lock().expect("queue").pop() else { break };
-                            let result = finish(c, raw);
-                            done.lock().expect("results")[c] = Some(result);
-                        }
-                    });
-                }
-            });
-            done.into_inner().expect("results").into_iter().map(|r| r.expect("every chunk finished")).collect()
+            let raws: Vec<_> = raws.into_iter().map(|raw| std::sync::Mutex::new(Some(raw))).collect();
+            crate::par::map(raws.len(), |c| finish(c, raws[c].lock().expect("a chunk").take().expect("each chunk is finished once")))
         };
         let mut files = Vec::new();
         for result in results {
@@ -2039,27 +2019,32 @@ impl<'a> Bundler<'a> {
             let written = written.collect();
             (head(numbering), written)
         } else {
-            std::thread::scope(|scope| {
-                let (first, mut turn) = std::sync::mpsc::channel::<Numbering>();
-                let mut handles = Vec::with_capacity(ranges.len());
-                for r in &ranges {
-                    let (next, after) = std::sync::mpsc::channel();
-                    let mine = std::mem::replace(&mut turn, after);
-                    let generated = generated.clone();
-                    handles.push(scope.spawn(move || {
-                        let mut part = self.trace(r, code, spans, marks, options, generated, lines);
-                        let mut numbering = mine.recv().expect("the range before");
-                        let start = self.number(&mut part, &mut numbering);
-                        // Nobody is there to take it only when another thread has failed, which joining them reports.
-                        let _ = next.send(numbering);
-                        part.write(start)
-                    }));
-                }
-                let _ = first.send(numbering);
-                let head = turn.recv().map(head);
-                let written = handles.into_iter().map(|h| h.join().expect("trace")).collect();
-                (head.expect("the last range"), written)
-            })
+            // They are taken in order, so the range that one waits for has always been begun. The last item is what comes before the segments.
+            let (first, mut turn) = std::sync::mpsc::channel::<Numbering>();
+            let mut turns = Vec::with_capacity(ranges.len() + 1);
+            for _ in &ranges {
+                let (next, after) = std::sync::mpsc::channel();
+                turns.push(std::sync::Mutex::new(Some((std::mem::replace(&mut turn, after), Some(next)))));
+            }
+            turns.push(std::sync::Mutex::new(Some((turn, None))));
+            let _ = first.send(numbering);
+            let head = std::sync::Mutex::new(Some(head));
+            let mut written = crate::par::map(turns.len(), |i| {
+                let (mine, next) = turns[i].lock().expect("a turn").take().expect("each turn is taken once");
+                let before = "the range before";
+                let Some(next) = next else {
+                    let head = head.lock().expect("the head").take().expect("there is one last item");
+                    return head(mine.recv().expect(before));
+                };
+                let mut part = self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines);
+                let mut numbering = mine.recv().expect(before);
+                let start = self.number(&mut part, &mut numbering);
+                // Nobody is there to take it only when another thread has failed, which `map` reports.
+                let _ = next.send(numbering);
+                part.write(start)
+            });
+            let head = written.pop().expect("the last item");
+            (head, written)
         };
         for text in written {
             json.push_str(&text);
@@ -3146,7 +3131,7 @@ impl<'a> Bundler<'a> {
     /// other. A scan that made an error is made again here, so the errors keep their order.
     fn scan_in_parallel(&mut self, included: &[ModuleId]) {
         let this = &*self;
-        let scanned = crate::par::map_with_stack(included.len(), crate::par::DEEP_STACK, |i| {
+        let scanned = crate::par::map(included.len(), |i| {
             let mut fork = this.scan_fork();
             fork.journal = Some(Vec::new());
             fork.scan(included[i]);

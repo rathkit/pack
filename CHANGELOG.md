@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- The threads of a build are started once and used for every step, where each step started its own: seven of the eight benchmark libraries build 3 to 10% faster (react 21.2 to 19.1 ms), with no more memory.
 - A file with many imports, such as the index of a package, hands them to the other threads as it finds them, not after the last one, and the threads wait less for each other: the 641 files of lodash-es are read in 5.5 ms where they took 6.6.
 - A minified build looks for constant parameters, top-level constants and unused CommonJS exports at the same time, and for the last one it builds only the tables a module needs: 1 to 3 ms less on three.js, zod and react, 13 ms on TypeScript.
 - A big CommonJS module that is one function called behind a condition (`"production" !== process.env.NODE_ENV && (function () { ... })()`, the development files of React) is minified in pieces side by side, as one without the condition was. A development build of react takes 38 ms where it took 57, and is 0.9% smaller with gzip.
