@@ -121,8 +121,8 @@ pub struct Builder<'a> {
     pub contents: Vec<Option<std::borrow::Cow<'a, str>>>,
     /// Texts of sources that were already escaped for JSON (with their quotes), in place of `contents`.
     ready: Vec<Option<String>>,
-    pub names: Vec<String>,
-    name_index: crate::fxhash::FastMap<String, u32>,
+    pub names: Vec<std::borrow::Cow<'a, str>>,
+    name_index: crate::fxhash::FastMap<std::borrow::Cow<'a, str>, u32>,
     mappings: String,
     encoder: Encoder,
 }
@@ -143,7 +143,8 @@ impl<'a> Builder<'a> {
         (self.sources.len() - 1) as u32
     }
 
-    pub fn add_name(&mut self, name: String) -> u32 {
+    pub fn add_name(&mut self, name: impl Into<std::borrow::Cow<'a, str>>) -> u32 {
+        let name = name.into();
         if let Some(&i) = self.name_index.get(&name) {
             return i;
         }
@@ -314,6 +315,29 @@ fn escape_all(texts: &[Option<&str>]) -> Vec<Option<String>> {
     crate::par::map_on(workers, texts.len(), |i| texts[i].map(json_string))
 }
 
+/// Where the last `sourceMappingURL=` of a text begins. Every module is looked through for it and few have it, so most bytes are stepped over: a
+/// place where the comment could begin is only looked at when the byte there is one of its letters (Horspool's search, from the end).
+fn last_url(text: &[u8]) -> Option<usize> {
+    const WANTED: &[u8; 17] = b"sourceMappingURL=";
+    /// By the byte at a place: how far before it the next place is.
+    const BACK: [u8; 256] = {
+        let mut back = [WANTED.len() as u8; 256];
+        let mut i = WANTED.len() - 1;
+        while i > 0 {
+            back[WANTED[i] as usize] = i as u8;
+            i -= 1;
+        }
+        back
+    };
+    let mut at = text.len().checked_sub(WANTED.len())?;
+    loop {
+        if text[at] == WANTED[0] && text[at..].starts_with(WANTED) {
+            return Some(at);
+        }
+        at = at.checked_sub(BACK[text[at] as usize] as usize)?;
+    }
+}
+
 /// The first index at or after `from` of a byte that `json_string` may have to change: a quote, a backslash, a control character or
 /// 0xE2 (the first byte of U+2028 and U+2029). Eight bytes are looked at in one step; most source text has none of them for a long way.
 fn next_special(bytes: &[u8], mut from: usize) -> usize {
@@ -411,7 +435,7 @@ impl Input {
     /// The map `text` (the source of the file at `path`) points to with a trailing
     /// `//# sourceMappingURL=` comment, if there is one and it can be read.
     pub fn find(path: &std::path::Path, text: &str) -> Option<Input> {
-        let at = text.rfind("sourceMappingURL=")?;
+        let at = last_url(text.as_bytes())?;
         let before = text[..at].trim_end_matches([' ', '\t']);
         if !(before.ends_with("//#") || before.ends_with("//@")) {
             return None;
@@ -703,6 +727,23 @@ mod tests {
         }
         out.push('"');
         out
+    }
+
+    #[test]
+    fn the_last_url_is_found_wherever_it_stands() {
+        let wanted = "sourceMappingURL=";
+        // Letters of the comment, parts of it and nearly it, so that every step back is taken.
+        let pieces = ["s", "so", "ource", "Map", "pp", "URL", "=", "L=", "sourceMappingURL", "ourceMappingURL=", "sourceMappingURL:", "x", "\n", "é", " ", wanted];
+        let mut state = 0x9e37_79b9_u32;
+        for round in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..(round % 23) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Most texts have none.
+                text.push_str(pieces[(state >> 16) as usize % (pieces.len() - usize::from(round % 3 != 0))]);
+            }
+            assert_eq!(super::last_url(text.as_bytes()), text.rfind(wanted), "{text:?}");
+        }
     }
 
     #[test]
