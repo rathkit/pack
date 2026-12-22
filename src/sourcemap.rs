@@ -181,7 +181,14 @@ impl<'a> Builder<'a> {
     /// The map as JSON up to its mappings, which the caller appends (`mappings` is about how long they are) with a closing `"}`: it takes
     /// what the sources and names are, and can be written while the mappings are.
     pub fn head(&self, file: &str, mappings: usize) -> String {
-        let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + mappings + 4096;
+        let mut out = self.sources_part(file, mappings);
+        self.names_part(&mut out);
+        out
+    }
+
+    /// The first part of `head`: the sources and their texts, which is most of a map. `room` is about how much is to follow.
+    pub fn sources_part(&self, file: &str, room: usize) -> String {
+        let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + room + 4096;
         let mut out = String::with_capacity(size);
         out.push_str("{\"version\":3,\"file\":");
         out.push_str(&json_string(file));
@@ -223,6 +230,11 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        out
+    }
+
+    /// The rest of `head`, after `sources_part` of the same sources.
+    pub fn names_part(&self, out: &mut String) {
         out.push_str("],\"names\":[");
         for (i, n) in self.names.iter().enumerate() {
             if i > 0 {
@@ -240,7 +252,6 @@ impl<'a> Builder<'a> {
         }
         // Base64 digits, `,` and `;`: nothing to escape.
         out.push_str("\"mappings\":\"");
-        out
     }
 }
 

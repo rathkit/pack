@@ -699,6 +699,54 @@ struct DeferredMap {
     options: Options,
 }
 
+/// The first index at or after `from` of the byte that the tag characters (U+E000..U+E003, in UTF-8 EE 80 80..83) begin with, or the end.
+/// Most text has none of them for a long way, so eight bytes are looked at in one step.
+fn next_tag_byte(bytes: &[u8], mut from: usize) -> usize {
+    while let Some(word) = bytes.get(from..from + 8) {
+        let word = u64::from_le_bytes(word.try_into().expect("eight bytes")) ^ 0xEEEE_EEEE_EEEE_EEEE;
+        let zero = word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080;
+        if zero != 0 {
+            return from + (zero.trailing_zeros() / 8) as usize;
+        }
+        from += 8;
+    }
+    bytes[from..].iter().position(|&b| b == 0xEE).map_or(bytes.len(), |i| from + i)
+}
+
+/// Whether a text has one of the characters that mark what came from where: such a module is written without marks.
+fn has_tag(bytes: &[u8]) -> bool {
+    let mut i = next_tag_byte(bytes, 0);
+    while i < bytes.len() {
+        if matches!(bytes.get(i + 1..i + 3), Some([0x80, 0x80..=0x83])) {
+            return true;
+        }
+        i = next_tag_byte(bytes, i + 1);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tag_tests {
+    #[test]
+    fn tag_characters_are_found_wherever_they_stand() {
+        for gap in 0..20 {
+            for (c, tag) in [('\u{E000}', true), ('\u{E003}', true), ('\u{E004}', false), ('\u{D7FF}', false), ('\u{EE80}', false), ('î', false), ('\u{F000}', false)] {
+                let text = format!("{}{c}{}", "x".repeat(gap), "é".repeat(gap % 5));
+                assert_eq!(super::has_tag(text.as_bytes()), tag, "{text:?}");
+                assert_eq!(super::has_tag(format!("{}{text}", '\u{E010}').as_bytes()), tag, "after a near miss: {text:?}");
+            }
+        }
+    }
+}
+
+/// The path a map shows for a module: from the folder the map is in, when that is known.
+fn shown_path(module: &Module, options: &Options) -> String {
+    match &options.map_base {
+        Some(base) => crate::sourcemap::relative(base, &module.path),
+        None => module.path.display().to_string(),
+    }
+}
+
 /// The segments of one range of anchors with the sources and names they used.
 #[derive(Default)]
 struct Traced {
@@ -912,7 +960,7 @@ impl<'a> Bundler<'a> {
         let layout = !options.hmr && !options.hot;
         let written_as_read = !options.minify.any();
         if self.mapping {
-            self.markable = graph.modules.iter().map(|m| !m.source.contains(|c| ('\u{E000}'..='\u{E003}').contains(&c))).collect();
+            self.markable = graph.modules.iter().map(|m| !has_tag(m.source.as_bytes())).collect();
         }
         self.tla_possible = !self.target.supports(crate::target::Feature::TopLevelAwait) && self.target.supports(crate::target::Feature::Generator) && !self.splitting && !options.hmr && (self.format == Format::Esm || (self.format == Format::Iife && self.global_name.is_none()));
         // Scan every module that will be emitted, collecting edits and the names they need.
@@ -1863,11 +1911,19 @@ impl<'a> Bundler<'a> {
         let size = anchors.len().div_ceil(parts).max(1);
         let ranges: Vec<&[crate::minify::Anchor]> = anchors.chunks(size).collect();
         let lines = (&prep.lines, &prep.inputs);
+        let room = anchors.len() * 12 + (64 << 10);
+        // The texts of the sources are most of a map, and the order they come in is nearly always that of the modules in the chunk: this thread
+        // writes them in that order while the others trace. When the tracing finds another order it is thrown away.
+        let mut guess: Option<(Vec<(u32, u32)>, String)> = None;
         let mut traced: Vec<Traced> = if ranges.len() <= 1 {
             ranges.iter().map(|r| self.trace(r, code, spans, marks, options, generated.clone(), lines)).collect()
         } else {
+            let guessable = options.sources_content && prep.escaped.is_empty() && prep.inputs.values().all(Option::is_none);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = ranges.iter().map(|r| scope.spawn(|| self.trace(r, code, spans, marks, options, generated.clone(), lines))).collect();
+                if guessable {
+                    guess = Some(self.sources_in_order(file, spans, marks, options, room));
+                }
                 handles.into_iter().map(|h| h.join().expect("trace")).collect()
             })
         };
@@ -1928,13 +1984,31 @@ impl<'a> Bundler<'a> {
             }
             text
         };
-        let room = traced.iter().map(|t| t.entries.len()).sum::<usize>() * 12;
+        let head = || {
+            let mut found: Vec<((u32, u32), u32)> = source_index.iter().map(|(&key, &at)| (key, at)).collect();
+            found.sort_unstable_by_key(|&(_, at)| at);
+            match guess {
+                Some((keys, mut text)) if keys.iter().eq(found.iter().map(|(key, _)| key)) => {
+                    if timing {
+                        eprintln!("  source texts: written while tracing");
+                    }
+                    builder.names_part(&mut text);
+                    text
+                }
+                _ => {
+                    if timing {
+                        eprintln!("  source texts: written after tracing");
+                    }
+                    builder.head(file, room)
+                }
+            }
+        };
         let (mut json, written): (String, Vec<String>) = if traced.len() <= 1 {
-            (builder.head(file, room), (0..traced.len()).map(write).collect())
+            (head(), (0..traced.len()).map(write).collect())
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..traced.len()).map(|i| scope.spawn(move || write(i))).collect();
-                let head = builder.head(file, room);
+                let head = head();
                 (head, handles.into_iter().map(|h| h.join().expect("write")).collect())
             })
         };
@@ -2053,6 +2127,21 @@ impl<'a> Bundler<'a> {
         ids.into_iter().zip(crate::sourcemap::escape_texts(&texts)).collect()
     }
 
+    /// The first part of a map whose sources are the modules of `spans` in the order they come, and which those are (as `Traced::sources` says it).
+    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize) -> (Vec<(u32, u32)>, String) {
+        let mut builder = crate::sourcemap::Builder::default();
+        let (mut keys, mut met) = (Vec::new(), vec![false; self.graph.modules.len()]);
+        for span in spans {
+            let id = marks[span.mark].module;
+            if !std::mem::replace(&mut met[id.index()], true) {
+                let module = self.graph.module(id);
+                builder.add_source(shown_path(module, options), Some(std::borrow::Cow::Borrowed(module.source.as_str())));
+                keys.push((id.index() as u32, u32::MAX));
+            }
+        }
+        (keys, builder.sources_part(file, room))
+    }
+
     /// Where each anchor of one range came from, without numbering anything yet.
     fn trace(&self, anchors: &[crate::minify::Anchor], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced {
         let (lines, inputs) = prep;
@@ -2138,10 +2227,7 @@ impl<'a> Bundler<'a> {
                 None => {
                     let key = (mark.module.index() as u32, u32::MAX);
                     let slot = *out.keys.entry(key).or_insert_with(|| {
-                        let shown = match &options.map_base {
-                            Some(base) => crate::sourcemap::relative(base, &module.path),
-                            None => module.path.display().to_string(),
-                        };
+                        let shown = shown_path(module, options);
                         out.sources.push((key, shown, if options.sources_content { SourceText::Module(mark.module) } else { SourceText::None }));
                         out.sources.len() as u32 - 1
                     });
@@ -4306,7 +4392,7 @@ fn ends_with_semicolon(text: &str) -> bool {
 
 /// `text` without the tags of a source map.
 fn strip_tags(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains(|c: char| ('\u{E000}'..='\u{E003}').contains(&c)) {
+    if !has_tag(text.as_bytes()) {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
