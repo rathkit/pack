@@ -93,13 +93,16 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     }
     // Functions that only another piece calls are moved there (`relocate`).
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
-    let scan_keys: Vec<PieceKey> = if keep_scans { par_map(ranges.len(), |i| piece_key(&source[ranges[i].clone()], options)) } else { Vec::new() };
+    let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(source, &ranges, options) } else { Vec::new() };
     let first = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, usize::MAX);
     // A small function that was moved may be the only reader of another: one more round, on the text as it is now, moves that too. Only small
     // ones: a big function taken away from the code it resembles costs more in the compressed size than the call it saves.
-    let moved = first.map(|moved| match super::relocate::relocate(&moved.text, &moved.ranges, &moved.layout, &[], false, 0, 300) {
-        Some(next) => moved.then(next),
-        None => moved,
+    let moved = first.map(|moved| {
+        let keys: Vec<PieceKey> = if keep_scans { piece_keys(&moved.text, &moved.ranges, options) } else { Vec::new() };
+        match super::relocate::relocate(&moved.text, &moved.ranges, &moved.layout, &keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, 300) {
+            Some(next) => moved.then(next),
+            None => moved,
+        }
     });
     if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Vec::new);
@@ -128,10 +131,6 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
         Err(e) if mode == "strict" => Err(e),
         Err(_) => run(source, options, anchors, &[], None),
     }
-}
-
-fn workers() -> usize {
-    crate::par::workers()
 }
 
 /// The byte ranges of the pieces: the text between `head` and `tail` that is not fixed, cut at the layout's cuts
@@ -188,25 +187,18 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// Runs `f` for `0..n` on several threads, results in order.
-pub(super) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<Option<T>>> = Mutex::new((0..n).map(|_| None).collect());
-    std::thread::scope(|scope| {
-        for _ in 0..workers().min(n) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let result = f(i);
-                    done.lock().expect("results")[i] = Some(result);
-                }
-            });
-        }
-    });
-    done.into_inner().expect("results").into_iter().map(|r| r.expect("every piece ran")).collect()
+/// Runs `f` for `0..n`, results in order: on several threads where `work` says there is something to do, and on this one for the rest. In a
+/// rebuild most pieces are kept, and starting threads for them takes longer than what is left to do.
+pub(super) fn par_map<T: Send>(n: usize, work: impl Fn(usize) -> bool, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let busy: Vec<usize> = (0..n).filter(|&i| work(i)).collect();
+    let mut made = crate::par::map(busy.len(), |k| f(busy[k])).into_iter();
+    let mut next = busy.iter().peekable();
+    (0..n).map(|i| if next.next_if_eq(&&i).is_some() { made.next().expect("one for each piece with work") } else { f(i) }).collect()
+}
+
+/// The keys of the pieces of `source`; hashing is quick, so only the text of a large bundle is shared out.
+fn piece_keys(source: &str, ranges: &[std::ops::Range<usize>], options: &Options) -> Vec<PieceKey> {
+    par_map(ranges.len(), |_| source.len() >= 1 << 20, |i| piece_key(&source[ranges[i].clone()], options))
 }
 
 /// One piece, parsed and analyzed.
@@ -467,7 +459,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
 
     // 0. Pieces kept from the last build: the same text under the same options.
     let keep = KEEP_PIECES.load(Ordering::Relaxed) && anchors.is_none();
-    let keys: Vec<PieceKey> = if keep { par_map(ranges.len(), |i| piece_key(&source[ranges[i].clone()], &options)) } else { Vec::new() };
+    let keys: Vec<PieceKey> = if keep { piece_keys(source, ranges, &options) } else { Vec::new() };
     let before: Vec<Option<std::sync::Arc<Kept>>> = if keep {
         let kept = KEPT.lock().expect("kept pieces");
         keys.iter().map(|k| kept.as_ref().and_then(|m| m.get(k).map(|(_, e)| e.clone()))).collect()
@@ -476,7 +468,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     };
 
     // 1. Parse and analyze every piece that was not kept.
-    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options).map(Some) });
+    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options).map(Some) });
     let units: Vec<Option<Unit>> = analyzed.into_iter().collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.bodies.iter().position(|b| b.start <= ranges[i].start && ranges[i].end <= b.end).map_or(0, |k| k + 1)).collect();
@@ -505,9 +497,9 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
-    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options).map(Some) } else { Ok(None) });
+    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options).map(Some) } else { Ok(None) });
     let again: Vec<Option<Unit>> = again.into_iter().collect::<Result<_, _>>()?;
-    let written: Vec<(String, Vec<Anchor>)> = par_map(ranges.len(), |i| {
+    let written: Vec<(String, Vec<Anchor>)> = par_map(ranges.len(), |i| !reused[i], |i| {
         if reused[i] {
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }

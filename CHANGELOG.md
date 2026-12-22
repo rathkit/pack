@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Watching with `--minify`: the second round of moving functions between pieces keeps what it read of each piece from the last build, as the first does, and threads are started only for pieces that have work. A rebuild takes 2 to 4 ms less (datefns 9.0 to 7.0 ms, a project of 501 modules 13.6 to 9.6 ms).
 - Watching: the text of a module is kept with its scan and written again only when a name in it changed, and names are given out faster. After an edit in a project of 501 modules (no source map) the time to write the bundle is 0.2 ms, from 1.7 ms.
 - Watching: a module that imports others keeps its scan when something it reaches changes in a way it cannot read (the body of an ES module, not its imports and exports), where it was scanned again for any change in anything it reached. On a 501-module project the rebuild after an edit scans one module instead of about 250 (3.1 ms to 0.4 ms of a 9 ms rebuild).
 - Minified style sheets: `@layer a;@layer b;` is written `@layer a,b;`, a later block of a layer goes into the first block of that layer (or takes the place of the statement that only named it), a layer whose rules are all empty is written as a statement, and `flex-direction` with `flex-wrap` is written `flex-flow`. On 156 self-contained real style sheets the bytes that lightningcss writes fewer fell from 1,636 to 754.
