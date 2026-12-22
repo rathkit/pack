@@ -305,6 +305,14 @@ fn names_read(tree: &Tree, sem: &Semantic, refs: &Refs, symbol: SymbolId, defs: 
     Some(names)
 }
 
+/// Whether one of the first uses of `require` is anything but `require("x")`. `false` when that is not known: the caller then looks at all of them.
+fn require_escapes(ast: &Ast, sem: &Semantic) -> bool {
+    sem.unresolved().iter().filter(|&&n| is_global(ast, sem, n, "require")).take(16).any(|&n| match parents_of(ast, n) {
+        Some((p, _)) => !(matches!(ast[p].kind, NodeKind::Call { callee, .. } if callee == n) && require_call(ast, sem, p).is_some()),
+        None => false,
+    })
+}
+
 /// What one module reads of the CommonJS modules it requests or imports, by request.
 fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     let mut out: HashMap<usize, Read> = HashMap::default();
@@ -353,6 +361,22 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
             match &entry.name {
                 ImportName::Named(name) => merge(&mut out, entry.request, Read::Names(vec![name.clone()])),
                 _ => all(&mut out, entry.request),
+            }
+        }
+        return out;
+    }
+    // A `require` that is not a plain call may read any of them, and then only the default imports are left to look at: in a very long module the
+    // table of parents takes far longer than finding that one.
+    if !record.imports.iter().any(|e| matches!(e.name, ImportName::Default)) && require_escapes(ast, sem) {
+        for entry in &record.imports {
+            match &entry.name {
+                ImportName::Named(name) => merge(&mut out, entry.request, Read::Names(vec![name.clone()])),
+                _ => all(&mut out, entry.request),
+            }
+        }
+        for (i, request) in record.requests.iter().enumerate() {
+            if request.kind == RequestKind::Require {
+                all(&mut out, i);
             }
         }
         return out;
@@ -587,6 +611,16 @@ mod tests {
             }
         }
         assert!(found >= 6, "{found} found");
+    }
+
+    #[test]
+    fn a_require_that_is_not_a_plain_call_is_found() {
+        for (text, expected) in [("require('a').b; f(require('c'))", false), ("require('a'); f(require)", true), ("require(name)", true), ("typeof require", true), ("function g(require) { require(name); }", false), ("x = { require }", true)] {
+            let parsed = parse(text, ParseOptions::new(false)).expect("parses");
+            // A shorthand property may not be decided here; what is said to escape has to.
+            let found = require_escapes(&parsed.ast, &parsed.semantic);
+            assert!(found == expected || (text.contains('{') && !found), "{text}");
+        }
     }
 
     #[test]
