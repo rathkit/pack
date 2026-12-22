@@ -687,6 +687,9 @@ struct SourcePrep {
     lines: crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>,
     /// The maps that came with the modules (`//# sourceMappingURL=`), for those that have one.
     inputs: crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>,
+    /// The first part of the map with the texts of the sources, which are most of a map, and the sources in it. They are in the order of the
+    /// modules in the chunk, which is nearly always the order the map needs; when the tracing finds another one this is thrown away.
+    written: Option<(Vec<(u32, u32)>, String)>,
 }
 
 /// What a chunk's map is made from, kept when the map is made after the chunk is written.
@@ -762,7 +765,35 @@ struct Traced {
     last_replacement: u32,
 }
 
+/// What is handed from each range of a map to the next.
+struct Numbering<'m, 'p> {
+    escaped: &'p mut crate::fxhash::FastMap<u32, String>,
+    builder: crate::sourcemap::Builder<'m>,
+    /// Where each source sits in the map.
+    source_index: crate::fxhash::FastMap<(u32, u32), u32>,
+    last_replacement: u32,
+    /// Where the segments so far leave off.
+    encoder: crate::sourcemap::Encoder,
+}
+
+/// What the segments of one range are written with: where the range before leaves off, and where its own sources and names sit in the map.
+struct Start {
+    encoder: crate::sourcemap::Encoder,
+    sources: Vec<u32>,
+    names: Vec<u32>,
+}
+
 impl Traced {
+    /// The segments as they stand in the map.
+    fn write(&self, start: Start) -> String {
+        let Start { mut encoder, sources, names } = start;
+        let mut text = String::with_capacity(self.entries.len() * 6);
+        for entry in self.entries.iter().filter(|e| e.line != NONE) {
+            encoder.add::<true>(&mut text, entry.line, entry.column, entry.origin(&sources, &names));
+        }
+        text
+    }
+
     /// Lists the sources and names again in the order the entries that are left use them, after one was left out.
     fn list_what_is_used(&mut self) {
         let take = |i: &mut u32, to: &mut Vec<u32>, order: &mut Vec<usize>| {
@@ -1722,9 +1753,12 @@ impl<'a> Bundler<'a> {
         // The texts of the sources go into the map escaped. Which modules the chunk holds is known now, so a spare
         // core escapes them while the minifier works: the biggest one (ts5 is one 9 MB module) is not worth waiting for.
         let preparing = std::time::Instant::now();
+        // About how long the segments of a map are: they are made later.
+        let room = text.len();
         let (mut code, anchors, mut prep) = std::thread::scope(|scope| {
             let escaping = (options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES).then(|| scope.spawn(|| { let t = std::time::Instant::now(); let r = self.escape_sources(marks); if timing { eprintln!("  escape sources: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0); } r }));
             let indexing = scope.spawn(|| { let t = std::time::Instant::now(); let r = self.index_sources(marks); if timing { eprintln!("  index sources: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0); } r });
+            let writing = (options.sources_content && escaping.is_none()).then(|| scope.spawn(|| self.sources_in_order(&file, &spans, marks, options, room)));
             let (code, anchors) = if settings.any() {
                 let mut anchors = Vec::new();
                 let code = self.minify_text(&text, &layout, settings, Some(&mut anchors)).map_err(fail)?;
@@ -1735,7 +1769,8 @@ impl<'a> Bundler<'a> {
             };
             let escaped = escaping.map(|h| h.join().expect("escape")).unwrap_or_default();
             let (lines, inputs) = indexing.join().expect("index");
-            Ok::<_, Vec<Diagnostic>>((code, anchors, SourcePrep { escaped, lines, inputs }))
+            let written = writing.map(|h| h.join().expect("write"));
+            Ok::<_, Vec<Diagnostic>>((code, anchors, SourcePrep { escaped, lines, inputs, written }))
         })?;
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
@@ -1912,104 +1947,55 @@ impl<'a> Bundler<'a> {
         let ranges: Vec<&[crate::minify::Anchor]> = anchors.chunks(size).collect();
         let lines = (&prep.lines, &prep.inputs);
         let room = anchors.len() * 12 + (64 << 10);
-        // The texts of the sources are most of a map, and the order they come in is nearly always that of the modules in the chunk: this thread
-        // writes them in that order while the others trace. When the tracing finds another order it is thrown away.
-        let mut guess: Option<(Vec<(u32, u32)>, String)> = None;
-        let mut traced: Vec<Traced> = if ranges.len() <= 1 {
-            ranges.iter().map(|r| self.trace(r, code, spans, marks, options, generated.clone(), lines)).collect()
-        } else {
-            let guessable = options.sources_content && prep.escaped.is_empty() && prep.inputs.values().all(Option::is_none);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = ranges.iter().map(|r| scope.spawn(|| self.trace(r, code, spans, marks, options, generated.clone(), lines))).collect();
-                if guessable {
-                    guess = Some(self.sources_in_order(file, spans, marks, options, room));
-                }
-                handles.into_iter().map(|h| h.join().expect("trace")).collect()
-            })
-        };
-        if timing {
-            eprintln!("  trace anchors: {:.1} ms", tracing.elapsed().as_secs_f64() * 1000.0);
-        }
-        let writing = std::time::Instant::now();
-        let mut builder = crate::sourcemap::Builder::default();
-        let mut source_index: crate::fxhash::FastMap<(u32, u32), u32> = Default::default();
-        let mut last_replacement = NONE;
-        // Pass one, in order: number sources and names, and leave out the repeats of a replacement. A range lists its sources and names in
-        // the order it first uses them, so the lists are numbered and the segments are not looked at one by one.
-        // The encoder state at the start of each range is what lets the ranges be written side by side.
-        let mut walker = crate::sourcemap::Encoder::default();
-        let mut starts = Vec::with_capacity(traced.len());
-        for part in &mut traced {
-            // Everything a replacement wrote answers to where the replaced text began; once is enough. A range has left out its own repeats.
-            if let Some(first) = part.first_replacement.filter(|&i| part.entries[i].replacement == last_replacement) {
-                part.entries[first].line = NONE;
-                part.list_what_is_used();
-            }
-            if part.last_replacement != NONE {
-                last_replacement = part.last_replacement;
-            }
-            // Where this range's sources and names sit in the map.
-            let source_at: Vec<u32> = part.sources.iter().map(|(key, shown, content)| {
-                // A source another range met first keeps its place.
-                *source_index.entry(*key).or_insert_with(|| {
-                    let content = match content {
-                        SourceText::None => None,
-                        SourceText::Module(id) => match prep.escaped.remove(&(id.index() as u32)) {
-                            Some(ready) => return builder.add_source_escaped(shown.clone(), ready),
-                            None => Some(std::borrow::Cow::Borrowed(self.graph.module(*id).source.as_str())),
-                        },
-                        SourceText::Given(text) => text.clone().map(std::borrow::Cow::Owned),
-                    };
-                    builder.add_source(shown.clone(), content)
-                })
-            }).collect();
-            let name_at: Vec<u32> = part.names.iter().map(|n| builder.add_name(n)).collect();
-            let end = walker.after(part.entries.len(), |i| {
-                let entry = &part.entries[i];
-                (entry.line != NONE).then(|| (entry.line, entry.column, entry.origin(&source_at, &name_at)))
-            });
-            starts.push((std::mem::replace(&mut walker, end), source_at, name_at));
-        }
-        // Pass two: each range writes its segments from the state the one before it left. The rest of the map (most of it the texts of the
-        // sources) is written beside them.
-        let traced = &traced;
-        let starts = &starts;
-        let write = |i: usize| {
-            let (mut encoder, source_at, name_at) = (starts[i].0, &starts[i].1, &starts[i].2);
-            let mut text = String::with_capacity(traced[i].entries.len() * 6);
-            for entry in &traced[i].entries {
-                if entry.line != NONE {
-                    encoder.add::<true>(&mut text, entry.line, entry.column, entry.origin(source_at, name_at));
-                }
-            }
-            text
-        };
-        let head = || {
-            let mut found: Vec<((u32, u32), u32)> = source_index.iter().map(|(&key, &at)| (key, at)).collect();
+        let guess = prep.written.take();
+        let numbering = Numbering { escaped: &mut prep.escaped, builder: Default::default(), source_index: Default::default(), last_replacement: NONE, encoder: Default::default() };
+        let head = |mut done: Numbering| {
+            let mut found: Vec<((u32, u32), u32)> = done.source_index.drain().collect();
             found.sort_unstable_by_key(|&(_, at)| at);
-            match guess {
-                Some((keys, mut text)) if keys.iter().eq(found.iter().map(|(key, _)| key)) => {
-                    if timing {
-                        eprintln!("  source texts: written while tracing");
-                    }
-                    builder.names_part(&mut text);
+            let ahead = guess.filter(|(keys, _)| keys.iter().eq(found.iter().map(|(key, _)| key)));
+            if timing {
+                eprintln!("  source texts: written {}", if ahead.is_some() { "ahead" } else { "after tracing" });
+            }
+            match ahead {
+                Some((_, mut text)) => {
+                    done.builder.names_part(&mut text);
                     text
                 }
-                _ => {
-                    if timing {
-                        eprintln!("  source texts: written after tracing");
-                    }
-                    builder.head(file, room)
-                }
+                None => done.builder.head(file, room),
             }
         };
-        let (mut json, written): (String, Vec<String>) = if traced.len() <= 1 {
-            (head(), (0..traced.len()).map(write).collect())
+        // Each range is traced on a thread of its own. What its segments are written relative to (the numbers of the sources and names, and
+        // where the range before leaves off) is handed from each thread to the next, and then they write theirs at the same time.
+        let (mut json, written): (String, Vec<String>) = if ranges.len() <= 1 {
+            let mut numbering = numbering;
+            let written = ranges.iter().map(|r| {
+                let mut part = self.trace(r, code, spans, marks, options, generated.clone(), lines);
+                let start = self.number(&mut part, &mut numbering);
+                part.write(start)
+            });
+            let written = written.collect();
+            (head(numbering), written)
         } else {
             std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..traced.len()).map(|i| scope.spawn(move || write(i))).collect();
-                let head = head();
-                (head, handles.into_iter().map(|h| h.join().expect("write")).collect())
+                let (first, mut turn) = std::sync::mpsc::channel::<Numbering>();
+                let mut handles = Vec::with_capacity(ranges.len());
+                for r in &ranges {
+                    let (next, after) = std::sync::mpsc::channel();
+                    let mine = std::mem::replace(&mut turn, after);
+                    let generated = generated.clone();
+                    handles.push(scope.spawn(move || {
+                        let mut part = self.trace(r, code, spans, marks, options, generated, lines);
+                        let mut numbering = mine.recv().expect("the range before");
+                        let start = self.number(&mut part, &mut numbering);
+                        // Nobody is there to take it only when another thread has failed, which joining them reports.
+                        let _ = next.send(numbering);
+                        part.write(start)
+                    }));
+                }
+                let _ = first.send(numbering);
+                let head = turn.recv().map(head);
+                let written = handles.into_iter().map(|h| h.join().expect("trace")).collect();
+                (head.expect("the last range"), written)
             })
         };
         for text in written {
@@ -2017,9 +2003,45 @@ impl<'a> Bundler<'a> {
         }
         json.push_str("\"}");
         if timing {
-            eprintln!("  write segments and json: {:.1} ms", writing.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("  trace and write segments: {:.1} ms", tracing.elapsed().as_secs_f64() * 1000.0);
         }
         json
+    }
+
+    /// Gives the sources and names of a range their places in the map, and leaves out the repeat of a replacement that the range before wrote.
+    /// A range lists them in the order it first uses them, so the lists are numbered and the segments are not looked at one by one.
+    /// Returns what the segments of the range are written with.
+    fn number<'m>(&'m self, part: &mut Traced, all: &mut Numbering<'m, '_>) -> Start {
+        // Everything a replacement wrote answers to where the replaced text began; once is enough. A range has left out its own repeats.
+        if let Some(first) = part.first_replacement.filter(|&i| part.entries[i].replacement == all.last_replacement) {
+            part.entries[first].line = NONE;
+            part.list_what_is_used();
+        }
+        if part.last_replacement != NONE {
+            all.last_replacement = part.last_replacement;
+        }
+        let Numbering { escaped, builder, source_index, encoder, .. } = all;
+        let sources = std::mem::take(&mut part.sources).into_iter().map(|(key, shown, content)| {
+            // A source another range met first keeps its place.
+            *source_index.entry(key).or_insert_with(|| {
+                let content = match content {
+                    SourceText::None => None,
+                    SourceText::Module(id) => match escaped.remove(&(id.index() as u32)) {
+                        Some(ready) => return builder.add_source_escaped(shown, ready),
+                        None => Some(std::borrow::Cow::Borrowed(self.graph.module(id).source.as_str())),
+                    },
+                    SourceText::Given(text) => text.map(std::borrow::Cow::Owned),
+                };
+                builder.add_source(shown, content)
+            })
+        });
+        let sources: Vec<u32> = sources.collect();
+        let names: Vec<u32> = part.names.iter().map(|n| builder.add_name(n)).collect();
+        let end = encoder.after(part.entries.len(), |i| {
+            let entry = &part.entries[i];
+            (entry.line != NONE).then(|| (entry.line, entry.column, entry.origin(&sources, &names)))
+        });
+        Start { encoder: std::mem::replace(encoder, end), sources, names }
     }
 
     /// How the body of a big CommonJS module can be cut for the minifier: the statements it holds are boundaries it can take
