@@ -453,7 +453,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
     let context = Context { cwd, resolver: &resolver, options, state: &state, limit: 1 };
-    let Processed { mut module, targets, diagnostics } = context.process(0, path).ok()?;
+    let Processed { mut module, targets, diagnostics } = context.process(0, path, None).ok()?;
     if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
         return None;
     }
@@ -605,7 +605,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
     let mut fresh = Vec::with_capacity(slots.len());
     for &at in &slots {
         let old = &graph.modules[at];
-        let Ok(Processed { mut module, targets, diagnostics }) = context.process(at, &old.path) else { return None };
+        let Ok(Processed { mut module, targets, diagnostics }) = context.process(at, &old.path, None) else { return None };
         if !diagnostics.is_empty() || module.stamp.is_none() || module.asset.is_some() || module.css.is_some() || targets.len() != old.edges.len() || module.record.requests.len() != targets.len() {
             return None;
         }
@@ -665,12 +665,16 @@ fn links_alike(a: &Module, b: &Module) -> bool {
         && x.exports.iter().zip(&y.exports).all(|(p, q)| p.exported == q.exported && p.source == q.source)
 }
 
+/// How many imports of a file are handed to the other workers at a time.
+const AHEAD: usize = 16;
+
 #[derive(Default)]
 struct Shared {
     /// Slots in discovery order; a slot is filled once its file is processed.
-    modules: Vec<Option<Module>>,
+    /// (Boxed, so that a longer list does not move the modules while the others wait for the lock.)
+    modules: Vec<Option<Box<Module>>>,
     paths: Vec<PathBuf>,
-    by_path: HashMap<PathBuf, usize>,
+    by_path: crate::fxhash::FastMap<PathBuf, usize>,
     queue: Vec<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
@@ -745,7 +749,20 @@ impl<'a> Context<'a> {
                     shared.sleeping -= 1;
                 }
             };
-            let processed = self.process(slot, &path);
+            // A file with many imports (the index of a package) hands them out as it finds them: the others would have nothing to do until it had
+            // looked up the last. The files found keep their order whatever is read first (see `finish`). Plugins are told of a module first.
+            let ahead = |targets: &[Target]| {
+                let mut shared = lock.lock().unwrap();
+                for target in targets {
+                    if let Target::Path(p) = target {
+                        shared.register(p.clone());
+                    }
+                }
+                // This worker takes none of them for a while.
+                self.hand_out(shared, scope, 1);
+            };
+            let ahead: Option<&dyn Fn(&[Target])> = if self.limit > 1 && self.options.plugins.is_none() { Some(&ahead) } else { None };
+            let processed = self.process(slot, &path, ahead);
             // Plugins hear of a module as soon as it is read, with what it imports.
             if let (Ok(done), Some(host)) = (&processed, &self.options.plugins) {
                 if host.has("moduleParsed") {
@@ -768,9 +785,10 @@ impl<'a> Context<'a> {
                     host.module_parsed(&done.module.path.to_string_lossy(), &imported, &dynamic, done.module.kind == ModuleKind::Esm, done.module.side_effects, &exports, entry);
                 }
             }
+            let processed = processed.map(|p| (Box::new(p.module), p.targets, p.diagnostics));
             let mut shared = lock.lock().unwrap();
             match processed {
-                Ok(Processed { mut module, targets, diagnostics }) => {
+                Ok((mut module, targets, diagnostics)) => {
                     // A module the next build may take from the cache keeps where its imports went, unless looking them up said something.
                     module.targets = (self.options.cache.is_some() && module.stamp.is_some() && diagnostics.is_empty()).then(|| targets.clone());
                     module.edges = targets
@@ -791,34 +809,41 @@ impl<'a> Context<'a> {
                 Err(diagnostic) => shared.diagnostics.push(diagnostic),
             }
             shared.pending -= 1;
-            // Files that wait for a helper: those beyond one for each worker that is busy (this one among them), because each of
-            // those takes a file from the queue when it is done, which is soon. (Waking a sleeper costs the waker a system call
-            // and the sleeper takes the lock for nothing when the file is gone by then: on a chain of imports, where only
-            // three files are ever in flight, that made every thread past the third a loss.)
-            let busy = shared.spawned - shared.sleeping;
-            let spare = shared.queue.len().saturating_sub(busy);
-            // A sleeper for each of them; everyone when the last job is done.
-            let added = spare.min(shared.sleeping);
-            let done = shared.pending == 0;
-            // The files that no sleeper will take get workers of their own, up to the limit.
-            let backlog = spare.saturating_sub(shared.sleeping);
-            let more = if done { 0 } else { backlog.min(self.limit - shared.spawned) };
-            shared.spawned += more;
-            drop(shared);
-            if done {
-                wake.notify_all();
-            } else {
-                for _ in 0..added {
-                    wake.notify_one();
-                }
-            }
-            for _ in 0..more {
-                scope.spawn(move || self.work(scope));
-            }
+            self.hand_out(shared, scope, 0);
         }
     }
 
-    fn process(&self, slot: usize, module_path: &Path) -> Result<Processed, Diagnostic> {
+    /// Wakes or starts workers for the files that no one is about to take. `away`: how many of the busy workers will not be back soon.
+    fn hand_out<'scope>(&'scope self, mut shared: std::sync::MutexGuard<'_, Shared>, scope: &'scope std::thread::Scope<'scope, 'a>, away: usize) {
+        // Files that wait for a helper: those beyond one for each worker that is busy (this one among them), because each of
+        // those takes a file from the queue when it is done, which is soon. (Waking a sleeper costs the waker a system call
+        // and the sleeper takes the lock for nothing when the file is gone by then: on a chain of imports, where only
+        // three files are ever in flight, that made every thread past the third a loss.)
+        let busy = shared.spawned - shared.sleeping - away;
+        let spare = shared.queue.len().saturating_sub(busy);
+        // A sleeper for each of them; everyone when the last job is done.
+        let added = spare.min(shared.sleeping);
+        let done = shared.pending == 0;
+        // The files that no sleeper will take get workers of their own, up to the limit.
+        let backlog = spare.saturating_sub(shared.sleeping);
+        let more = if done { 0 } else { backlog.min(self.limit - shared.spawned) };
+        shared.spawned += more;
+        drop(shared);
+        let wake = &self.state.1;
+        if done {
+            wake.notify_all();
+        } else {
+            for _ in 0..added {
+                wake.notify_one();
+            }
+        }
+        for _ in 0..more {
+            scope.spawn(move || self.work(scope));
+        }
+    }
+
+    /// `ahead` is given the targets of a file with many imports in groups, as they are found.
+    fn process(&self, slot: usize, module_path: &Path, ahead: Option<&dyn Fn(&[Target])>) -> Result<Processed, Diagnostic> {
         // `./logo.svg?raw`: the file is the part before the `?`; the whole name is what plugins and the output know the module by.
         let (file_path, query) = split_query(module_path);
         let path: &Path = &file_path;
@@ -1181,6 +1206,11 @@ impl<'a> Context<'a> {
         let mut targets = Vec::with_capacity(record.requests.len());
         for request in &record.requests {
             targets.push(self.resolve_request(dir, path, request, css.is_some() || false, &mut diagnostics));
+            if targets.len() % AHEAD == 0 {
+                if let Some(ahead) = ahead.filter(|_| record.requests.len() >= 2 * AHEAD) {
+                    ahead(&targets[targets.len() - AHEAD..]);
+                }
+            }
         }
         let side_effects = plugin_side_effects.unwrap_or_else(|| match loader {
             // A value file has no effect of its own: it goes when nothing imports its value. Style sheets always apply.
@@ -1434,7 +1464,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
             }
         }
     }
-    let mut result: Vec<Module> = order.iter().map(|&slot| modules[slot].take().unwrap()).collect();
+    let mut result: Vec<Module> = order.iter().map(|&slot| *modules[slot].take().unwrap()).collect();
     for (index, module) in result.iter_mut().enumerate() {
         module.id = ModuleId(index as u32);
         for edge in &mut module.edges {
@@ -1617,6 +1647,41 @@ mod thread_tests {
         assert_eq!(one.len(), 401);
         for threads in [2, 3, 4, 16] {
             assert_eq!(shape(threads), one, "threads: {threads}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Imports are handed to the other workers before the file that has them is done: some of them are not there, some come twice, and the
+    /// files import the big one back.
+    #[test]
+    fn every_thread_count_says_the_same_of_a_file_with_missing_imports() {
+        let dir = std::env::temp_dir().join(format!("rk-graph-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut main = String::new();
+        for k in 0..90 {
+            main += &format!("import './leaf{k}.js';\n");
+            match k % 30 {
+                7 => main += &format!("import './missing{k}.js';\n"),
+                11 => main += "import './leaf3.js';\nimport './leaf80.js';\n",
+                _ => {}
+            }
+            std::fs::write(dir.join(format!("leaf{k}.js")), format!("import './main.js';\nimport './leaf{}.js';\nexport const l{k} = {k};\n", (k * 7) % 90)).unwrap();
+        }
+        std::fs::write(dir.join("main.js"), main).unwrap();
+        let found = |threads: usize| {
+            let graph = build(&dir, &["main.js".to_string()], &GraphOptions { threads, ..GraphOptions::default() });
+            let edges = |m: &Module| m.edges.iter().map(|e| if let Edge::Module(t) = e { Some(t.index()) } else { None }).collect::<Vec<_>>();
+            let modules: Vec<_> = graph.modules.iter().map(|m| (m.path.clone(), edges(m))).collect();
+            let said: Vec<_> = graph.diagnostics.iter().map(|d| (d.message.clone(), d.pos)).collect();
+            (modules, said)
+        };
+        let one = found(1);
+        assert_eq!((one.0.len(), one.1.len()), (91, 3), "{:?}", one.1);
+        for threads in [2, 3, 4, 8, 16] {
+            for _ in 0..5 {
+                assert!(found(threads) == one, "threads: {threads}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

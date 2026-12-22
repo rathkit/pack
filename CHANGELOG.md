@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A file with many imports, such as the index of a package, hands them to the other threads as it finds them, not after the last one, and the threads wait less for each other: the 641 files of lodash-es are read in 5.5 ms where they took 6.6.
 - A minified build looks for constant parameters, top-level constants and unused CommonJS exports at the same time, and for the last one it builds only the tables a module needs: 1 to 3 ms less on three.js, zod and react, 13 ms on TypeScript.
 - A big CommonJS module that is one function called behind a condition (`"production" !== process.env.NODE_ENV && (function () { ... })()`, the development files of React) is minified in pieces side by side, as one without the condition was. A development build of react takes 38 ms where it took 57, and is 0.9% smaller with gzip.
 - A source map costs a minified build less: 5 to 15% more time on the libraries measured (three.js, zod, lodash, d3, react, date-fns, rxjs and TypeScript), where it was up to 22%. The source texts are written beside the minifier, and the threads that trace the positions write the segments too, each taking over the numbers from the one before. The maps are the same byte for byte.
