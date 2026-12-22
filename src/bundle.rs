@@ -657,8 +657,10 @@ struct Entry {
 const NONE: u32 = u32::MAX;
 
 impl Entry {
-    fn origin(&self) -> Option<crate::sourcemap::Origin> {
-        (self.source != NONE).then(|| crate::sourcemap::Origin { source: self.source, line: self.origin_line, column: self.origin_column, name: (self.name != NONE).then_some(self.name) })
+    /// Where the entry leads, given where the sources and names of its range sit in the map.
+    fn origin(&self, source_at: &[u32], name_at: &[u32]) -> Option<crate::sourcemap::Origin> {
+        let name = (self.name != NONE).then(|| name_at[self.name as usize]);
+        (self.source != NONE).then(|| crate::sourcemap::Origin { source: source_at[self.source as usize], line: self.origin_line, column: self.origin_column, name })
     }
 }
 
@@ -706,6 +708,34 @@ struct Traced {
     sources: Vec<((u32, u32), String, SourceText)>,
     name_keys: crate::fxhash::FastMap<String, u32>,
     names: Vec<String>,
+    /// The first entry that a replacement wrote.
+    first_replacement: Option<usize>,
+    /// The replacement that wrote the last such entry, or `NONE`.
+    last_replacement: u32,
+}
+
+impl Traced {
+    /// Lists the sources and names again in the order the entries that are left use them, after one was left out.
+    fn list_what_is_used(&mut self) {
+        let take = |i: &mut u32, to: &mut Vec<u32>, order: &mut Vec<usize>| {
+            if to[*i as usize] == NONE {
+                to[*i as usize] = order.len() as u32;
+                order.push(*i as usize);
+            }
+            *i = to[*i as usize];
+        };
+        let (mut source_to, mut name_to) = (vec![NONE; self.sources.len()], vec![NONE; self.names.len()]);
+        let (mut sources, mut names) = (Vec::new(), Vec::new());
+        for entry in self.entries.iter_mut().filter(|e| e.line != NONE && e.source != NONE) {
+            take(&mut entry.source, &mut source_to, &mut sources);
+            if entry.name != NONE {
+                take(&mut entry.name, &mut name_to, &mut names);
+            }
+        }
+        let mut old: Vec<Option<_>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
+        self.sources = sources.into_iter().map(|i| old[i].take().expect("listed once")).collect();
+        self.names = names.into_iter().map(|i| std::mem::take(&mut self.names[i])).collect();
+    }
 }
 
 /// The name each key is written as.
@@ -1848,84 +1878,72 @@ impl<'a> Bundler<'a> {
         let mut builder = crate::sourcemap::Builder::default();
         let mut source_index: crate::fxhash::FastMap<(u32, u32), u32> = Default::default();
         let mut last_replacement = NONE;
-        // Pass one, in order: number sources and names, and leave out the repeats of a replacement.
+        // Pass one, in order: number sources and names, and leave out the repeats of a replacement. A range lists its sources and names in
+        // the order it first uses them, so the lists are numbered and the segments are not looked at one by one.
         // The encoder state at the start of each range is what lets the ranges be written side by side.
         let mut walker = crate::sourcemap::Encoder::default();
         let mut starts = Vec::with_capacity(traced.len());
-        let mut scratch = String::new();
         for part in &mut traced {
-            starts.push(walker);
-            // Where this range's sources and names sit in the map; filled in as they are first used.
-            let mut source_at = vec![NONE; part.sources.len()];
-            let mut name_at = vec![NONE; part.names.len()];
-            for entry in &mut part.entries {
-                if entry.replacement != NONE {
-                    // Everything a replacement wrote answers to where the replaced text began; once is enough.
-                    if last_replacement == entry.replacement {
-                        entry.line = NONE;
-                        continue;
-                    }
-                    last_replacement = entry.replacement;
-                }
-                if entry.source != NONE {
-                    let slot = entry.source as usize;
-                    if source_at[slot] == NONE {
-                        let (key, shown, content) = &part.sources[slot];
-                        // A source another range met first keeps its place.
-                        source_at[slot] = *source_index.entry(*key).or_insert_with(|| {
-                            let content = match content {
-                                SourceText::None => None,
-                                SourceText::Module(id) => match prep.escaped.remove(&(id.index() as u32)) {
-                                    Some(ready) => return builder.add_source_escaped(shown.clone(), ready),
-                                    None => Some(std::borrow::Cow::Borrowed(self.graph.module(*id).source.as_str())),
-                                },
-                                SourceText::Given(text) => text.clone().map(std::borrow::Cow::Owned),
-                            };
-                            builder.add_source(shown.clone(), content)
-                        });
-                    }
-                    entry.source = source_at[slot];
-                    if entry.name != NONE {
-                        let n = entry.name as usize;
-                        if name_at[n] == NONE {
-                            name_at[n] = builder.add_name(&part.names[n]);
-                        }
-                        entry.name = name_at[n];
-                    }
-                }
-                walker.add::<false>(&mut scratch, entry.line, entry.column, entry.origin());
+            // Everything a replacement wrote answers to where the replaced text began; once is enough. A range has left out its own repeats.
+            if let Some(first) = part.first_replacement.filter(|&i| part.entries[i].replacement == last_replacement) {
+                part.entries[first].line = NONE;
+                part.list_what_is_used();
             }
+            if part.last_replacement != NONE {
+                last_replacement = part.last_replacement;
+            }
+            // Where this range's sources and names sit in the map.
+            let source_at: Vec<u32> = part.sources.iter().map(|(key, shown, content)| {
+                // A source another range met first keeps its place.
+                *source_index.entry(*key).or_insert_with(|| {
+                    let content = match content {
+                        SourceText::None => None,
+                        SourceText::Module(id) => match prep.escaped.remove(&(id.index() as u32)) {
+                            Some(ready) => return builder.add_source_escaped(shown.clone(), ready),
+                            None => Some(std::borrow::Cow::Borrowed(self.graph.module(*id).source.as_str())),
+                        },
+                        SourceText::Given(text) => text.clone().map(std::borrow::Cow::Owned),
+                    };
+                    builder.add_source(shown.clone(), content)
+                })
+            }).collect();
+            let name_at: Vec<u32> = part.names.iter().map(|n| builder.add_name(n)).collect();
+            let end = walker.after(part.entries.len(), |i| {
+                let entry = &part.entries[i];
+                (entry.line != NONE).then(|| (entry.line, entry.column, entry.origin(&source_at, &name_at)))
+            });
+            starts.push((std::mem::replace(&mut walker, end), source_at, name_at));
         }
-        // Pass two: each range writes its segments from the state the one before it left.
+        // Pass two: each range writes its segments from the state the one before it left. The rest of the map (most of it the texts of the
+        // sources) is written beside them.
         let traced = &traced;
+        let starts = &starts;
         let write = |i: usize| {
-            let mut encoder = starts[i];
+            let (mut encoder, source_at, name_at) = (starts[i].0, &starts[i].1, &starts[i].2);
             let mut text = String::with_capacity(traced[i].entries.len() * 6);
             for entry in &traced[i].entries {
                 if entry.line != NONE {
-                    encoder.add::<true>(&mut text, entry.line, entry.column, entry.origin());
+                    encoder.add::<true>(&mut text, entry.line, entry.column, entry.origin(source_at, name_at));
                 }
             }
-            (text, encoder)
+            text
         };
-        let written: Vec<(String, crate::sourcemap::Encoder)> = if traced.len() <= 1 {
-            (0..traced.len()).map(write).collect()
+        let room = traced.iter().map(|t| t.entries.len()).sum::<usize>() * 12;
+        let (mut json, written): (String, Vec<String>) = if traced.len() <= 1 {
+            (builder.head(file, room), (0..traced.len()).map(write).collect())
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..traced.len()).map(|i| scope.spawn(move || write(i))).collect();
-                handles.into_iter().map(|h| h.join().expect("write")).collect()
+                let head = builder.head(file, room);
+                (head, handles.into_iter().map(|h| h.join().expect("write")).collect())
             })
         };
-        for (text, end) in written {
-            builder.append(&text, end);
+        for text in written {
+            json.push_str(&text);
         }
+        json.push_str("\"}");
         if timing {
-            eprintln!("  number and write segments: {:.1} ms", writing.elapsed().as_secs_f64() * 1000.0);
-        }
-        let loop_done = std::time::Instant::now();
-        let json = builder.finish(file);
-        if timing {
-            eprintln!("  map json: {:.1} ms", loop_done.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("  write segments and json: {:.1} ms", writing.elapsed().as_secs_f64() * 1000.0);
         }
         json
     }
@@ -2044,7 +2062,7 @@ impl<'a> Bundler<'a> {
             input: Option<std::sync::Arc<crate::sourcemap::Input>>,
         }
         let mut known: Vec<Option<Known>> = (0..self.graph.modules.len()).map(|_| None).collect();
-        let mut out = Traced { entries: Vec::with_capacity(anchors.len()), ..Traced::default() };
+        let mut out = Traced { entries: Vec::with_capacity(anchors.len()), last_replacement: NONE, ..Traced::default() };
         let Some(first) = anchors.first() else {
             return out;
         };
@@ -2143,6 +2161,8 @@ impl<'a> Bundler<'a> {
             };
             out.entries.push(Entry { line, column, replacement, source, origin_line: line_in, origin_column: column_in, name });
         }
+        out.first_replacement = out.entries.iter().position(|e| e.replacement != NONE);
+        out.last_replacement = out.entries.iter().rev().map(|e| e.replacement).find(|&r| r != NONE).unwrap_or(NONE);
         out
     }
 
