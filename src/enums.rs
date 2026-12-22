@@ -4,7 +4,7 @@
 //! out of the names a statement uses, so an enum nobody reads as a whole disappears from the
 //! bundle. Both sides ask [`EnumTable::member`], which keeps them in agreement.
 
-use std::collections::HashMap;
+use crate::fxhash::FastMap as HashMap;
 
 use crate::ast::{Ast, Atom, NodeId, NodeKind};
 use crate::graph::{Graph, ModuleId, ModuleKind};
@@ -175,7 +175,7 @@ impl EnumTable {
 
 fn module_enums(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, HashMap<String, EnumValue>> {
     let module = graph.module(id);
-    let mut found = HashMap::new();
+    let mut found = HashMap::default();
     let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return found };
     let (ast, semantic) = (&parsed.ast, &parsed.semantic);
     let NodeKind::Program(body) = ast[ast.root].kind else { return found };
@@ -185,7 +185,7 @@ fn module_enums(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, HashMap<String
     };
     // An enum that shares its name with another enum or a namespace is merged with it: the
     // members seen here are not all there are.
-    let mut declared: HashMap<SymbolId, usize> = HashMap::new();
+    let mut declared: HashMap<SymbolId, usize> = HashMap::default();
     for &stmt in ast.list(body) {
         if let NodeKind::TsEnum { name, .. } | NodeKind::TsNamespace { name, .. } = ast[declaration(stmt)].kind {
             if let Some(symbol) = semantic.symbol_of(name) {
@@ -207,9 +207,9 @@ fn module_enums(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, HashMap<String
 
 /// Every member whose value is a constant, by name.
 fn enum_values(ast: &Ast, semantic: &Semantic, node: NodeId) -> HashMap<String, EnumValue> {
-    let NodeKind::TsEnum { members, .. } = ast[node].kind else { return HashMap::new() };
-    let mut values: HashMap<Atom, EnumValue> = HashMap::new();
-    let mut by_name = HashMap::new();
+    let NodeKind::TsEnum { members, .. } = ast[node].kind else { return HashMap::default() };
+    let mut values: HashMap<Atom, EnumValue> = HashMap::default();
+    let mut by_name = HashMap::default();
     let mut auto: Option<f64> = Some(0.0);
     for &member in ast.list(members) {
         let NodeKind::TsEnumMember { name, init } = ast[member].kind else { continue };

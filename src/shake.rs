@@ -16,7 +16,7 @@
 //! Granularity is the statement: `const a = 1, b = f();` is one part. Splitting declarators
 //! is a later refinement.
 
-use std::collections::HashMap;
+use crate::fxhash::FastMap as HashMap;
 
 use crate::ast::NodeId;
 use crate::enums::EnumTable;
@@ -74,14 +74,14 @@ pub struct ModuleShake {
     pub live: Vec<bool>,
     /// Module-level symbols that something that stays asks for. A declaration kept for what its
     /// initializer does, whose name is not here, does not need the name.
-    pub demanded: std::collections::HashSet<SymbolId>,
+    pub demanded: crate::fxhash::FastSet<SymbolId>,
     /// `demanded` is complete (tree shaking ran); without it every name must be assumed to be used.
     pub demand_known: bool,
     /// The writes of properties inside functions that stay only with the object they write (see `Conditional`), and which of them do.
     pub conditionals: std::sync::Arc<Vec<Conditional>>,
     pub conditional_live: Vec<bool>,
     /// The statements of `conditionals` that do not stay: the writer leaves them out.
-    pub removed: std::collections::HashSet<NodeId>,
+    pub removed: crate::fxhash::FastSet<NodeId>,
 }
 
 #[derive(Debug)]
@@ -552,16 +552,16 @@ struct CondCtx<'a> {
 #[derive(Default)]
 struct Fresh {
     /// A write to `X.p` can be left out.
-    values: std::collections::HashSet<SymbolId>,
+    values: crate::fxhash::FastSet<SymbolId>,
     /// A write to `X.prototype.p` can be left out too: `X` is a function or class whose prototype is the one it was made with.
-    prototypes: std::collections::HashSet<SymbolId>,
+    prototypes: crate::fxhash::FastSet<SymbolId>,
 }
 
 /// The names that `reshaped` code gives another prototype, or a property that a later write would run: `(for every write, for the prototype)`.
 /// `X.prototype = ..`, `X.__proto__ = ..`, `Object.defineProperty(X.prototype, ..)`, `Object.setPrototypeOf(X, ..)` and their like.
-fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (std::collections::HashSet<SymbolId>, std::collections::HashSet<SymbolId>) {
+fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (crate::fxhash::FastSet<SymbolId>, crate::fxhash::FastSet<SymbolId>) {
     use crate::ast::NodeKind;
-    let (mut all, mut prototype) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let (mut all, mut prototype) = (crate::fxhash::FastSet::default(), crate::fxhash::FastSet::default());
     let name_of = |n: NodeId| matches!(ast[n].kind, NodeKind::Ident(_)).then(|| semantic.symbol_of(n)).flatten();
     let named = |n: NodeId| match ast[n].kind {
         NodeKind::PropName(a) | NodeKind::Str(a) => Some(ast.atom(a)),
@@ -603,7 +603,7 @@ fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, bod
     use crate::ast::{flags, MethodKind, NodeKind, PropKind};
     let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic, body);
     // `prototypes`: the classes declared so far, which a plain class may extend.
-    let plain_class = |class: NodeId, prototypes: &std::collections::HashSet<SymbolId>| -> bool {
+    let plain_class = |class: NodeId, prototypes: &crate::fxhash::FastSet<SymbolId>| -> bool {
         let NodeKind::Class { superclass, members, .. } = ast[class].kind else { return false };
         superclass.is_none_or(|s| matches!(ast[s].kind, NodeKind::Ident(_)) && semantic.symbol_of(s).is_some_and(|s| prototypes.contains(&s)))
             && ast.decorators_of(class).is_empty()
@@ -728,7 +728,7 @@ fn collect_uses(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, roo
     use crate::ast::NodeKind;
 let mut uses = Vec::new();
     stack.push(root_node);
-    let mut written = std::collections::HashSet::new();
+    let mut written = crate::fxhash::FastSet::default();
     while let Some(node) = stack.pop() {
         match ast[node].kind {
             NodeKind::Assign { target, .. } => {
@@ -821,7 +821,7 @@ let mut uses = Vec::new();
 /// The `const` declarations of an ES module's top level that name one plain name, by symbol: the initializer.
 fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
-    let mut consts = HashMap::new();
+    let mut consts = HashMap::default();
     let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return consts };
     use crate::ast::NodeKind;
     let (ast, semantic) = (&parsed.ast, &parsed.semantic);
@@ -852,7 +852,7 @@ fn has_direct_eval(semantic: &crate::semantic::Semantic) -> bool {
 /// The function declarations of an ES module's top level, by the symbol they declare.
 fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
-    let mut functions = HashMap::new();
+    let mut functions = HashMap::default();
     let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return functions };
     use crate::ast::NodeKind;
     let (ast, semantic) = (&parsed.ast, &parsed.semantic);
@@ -893,7 +893,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
         }
     };
     let own_consts;
-    let mut collected = HashMap::new();
+    let mut collected = HashMap::default();
     let consts = match world {
         Some(w) => &w.declared[id.index()].consts,
         None => {

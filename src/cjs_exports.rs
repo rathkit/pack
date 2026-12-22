@@ -14,7 +14,8 @@ use crate::ast::{Ast, AssignOp, NodeId, NodeKind, PropKind, UnaryOp, flags};
 use crate::graph::{Edge, Graph, Module, ModuleId, ModuleKind};
 use crate::module::{ExportSource, ImportName, RequestKind};
 use crate::semantic::{Semantic, SymbolId, scope_flags};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
+use std::collections::BTreeSet;
 
 /// The spans of the statements to cut, by module.
 pub type Cuts = HashMap<ModuleId, Vec<(u32, u32)>>;
@@ -139,7 +140,7 @@ fn facts(module: &Module) -> Facts {
         _ => return facts,
     };
     // The statements `exports.name = value;` of the top level, and the uses of `exports` they account for.
-    let mut accounted: HashSet<NodeId> = HashSet::new();
+    let mut accounted: HashSet<NodeId> = HashSet::default();
     for &stmt in &body {
         let NodeKind::ExprStmt(e) = ast[stmt].kind else { continue };
         if let NodeKind::Assign { op: AssignOp::Assign, target, value } = ast[e].kind {
@@ -250,7 +251,7 @@ fn names_read(tree: &Tree, sem: &Semantic, refs: &HashMap<SymbolId, Vec<NodeId>>
 
 /// What one module reads of the CommonJS modules it requests or imports, by request.
 fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
-    let mut out: HashMap<usize, Read> = HashMap::new();
+    let mut out: HashMap<usize, Read> = HashMap::default();
     let Some(parsed) = &module.parsed else { return out };
     let (ast, sem) = (&parsed.ast, &parsed.semantic);
     let record = &module.record;
@@ -292,7 +293,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     }
     let tree = Tree::new(ast);
     // The references to the names the module binds, found once.
-    let mut refs: HashMap<SymbolId, Vec<NodeId>> = HashMap::new();
+    let mut refs: HashMap<SymbolId, Vec<NodeId>> = HashMap::default();
     for i in 1..=ast.node_count() {
         let n = ast.node_id(i);
         if matches!(ast[n].kind, NodeKind::Ident(_)) {
@@ -306,7 +307,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     for entry in &record.imports {
         match &entry.name {
             ImportName::Named(name) => merge(&mut out, entry.request, Read::Names(vec![name.clone()])),
-            ImportName::Default => match names_read(&tree, sem, &refs, entry.local, &HashSet::new(), &in_cut) {
+            ImportName::Default => match names_read(&tree, sem, &refs, entry.local, &HashSet::default(), &in_cut) {
                 Some(names) => merge(&mut out, entry.request, Read::Object(names)),
                 None => all(&mut out, entry.request),
             },
@@ -314,7 +315,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
         }
     }
     // `require("x")`.
-    let mut by_request: HashMap<usize, ()> = HashMap::new();
+    let mut by_request: HashMap<usize, ()> = HashMap::default();
     let mut escapes = false;
     for i in 1..=ast.node_count() {
         let n = ast.node_id(i);
@@ -344,7 +345,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
                         None => all(&mut out, request),
                     },
                     NodeKind::ExprStmt(_) => merge(&mut out, request, Read::Names(Vec::new())),
-                    NodeKind::VarDeclarator { target, init: Some(init) } if init == n && matches!(ast[target].kind, NodeKind::BindingIdent(_)) => match sem.symbol_of(target).and_then(|s| names_read(&tree, sem, &refs, s, &HashSet::new(), &in_cut)) {
+                    NodeKind::VarDeclarator { target, init: Some(init) } if init == n && matches!(ast[target].kind, NodeKind::BindingIdent(_)) => match sem.symbol_of(target).and_then(|s| names_read(&tree, sem, &refs, s, &HashSet::default(), &in_cut)) {
                         Some(names) => merge(&mut out, request, Read::Object(names)),
                         None => all(&mut out, request),
                     },
@@ -393,6 +394,12 @@ pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
             facts_of[m.id.index()] = Some(facts(m));
         }
     }
+    // Only CommonJS modules are cut: most programs of ES modules end here.
+    if facts_of.iter().all(Option::is_none) {
+        return Cuts::default();
+    }
+    // What a module reads is of interest only where it imports one of them.
+    let imports_commonjs = |m: &Module| m.edges.iter().any(|e| matches!(e, Edge::Module(t) if graph.module(*t).kind == ModuleKind::CommonJs && included(*t)));
     // Does `exports.__esModule` possibly make the default import of the module something other than its exports?
     fn esm_marker(graph: &Graph, facts_of: &[Option<Facts>], id: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
         if seen.contains(&id) {
@@ -409,7 +416,7 @@ pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
             _ => true,
         })
     }
-    let mut cuts: Cuts = HashMap::new();
+    let mut cuts: Cuts = HashMap::default();
     // Each round finds what is read, leaving out the reads in the statements the last round cut, and what to cut from that.
     for _ in 0..8 {
         let mut used: Vec<Used> = (0..n).map(|_| Used::Names(BTreeSet::new())).collect();
@@ -418,7 +425,7 @@ pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
         }
         let mut aliases: Vec<(ModuleId, ModuleId)> = Vec::new();
         for m in &graph.modules {
-            if !included(m.id) {
+            if !included(m.id) || !imports_commonjs(m) {
                 continue;
             }
             let own = cuts.get(&m.id);
@@ -460,7 +467,7 @@ pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
                 break;
             }
         }
-        let mut next: Cuts = HashMap::new();
+        let mut next: Cuts = HashMap::default();
         for m in &graph.modules {
             let (Some(f), Used::Names(names)) = (&facts_of[m.id.index()], &used[m.id.index()]) else { continue };
             if !f.understood || !f.aliases.is_empty() {

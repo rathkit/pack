@@ -184,7 +184,7 @@ impl Scanner<'_, '_> {
         let ast = self.ast;
         let NodeKind::Class { members, .. } = ast[class].kind else { return None };
         let mut out: Vec<Member> = Vec::new();
-        let mut used: HashSet<String> = HashSet::new();
+        let mut used: HashSet<String> = HashSet::default();
         let mut temps = 0;
         for &m in ast.list(members) {
             let (key, kind) = match ast[m].kind {

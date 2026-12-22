@@ -51,7 +51,7 @@ impl Scanner<'_, '_> {
         let mut seen: Vec<Seen> = Vec::new();
         self.visit_blocks(ast.root, 0, &mut Vec::new(), false, &mut blocks, &mut seen);
         let semantic = self.semantic;
-        let mut by_name: HashMap<crate::ast::Atom, Vec<usize>> = HashMap::new();
+        let mut by_name: HashMap<crate::ast::Atom, Vec<usize>> = HashMap::default();
         let index: HashMap<NodeId, usize> = seen.iter().enumerate().map(|(i, s)| (s.node, i)).collect();
         for (i, s) in seen.iter().enumerate() {
             let atom = match ast[s.node].kind {

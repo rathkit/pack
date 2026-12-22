@@ -23,7 +23,7 @@ use crate::link::{Binding, Linked};
 use crate::module::RequestKind;
 use crate::semantic::{ScopeId, Semantic, SymbolId, SymbolKind, scope_flags, symbol_flags};
 use crate::define::Const;
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
 
 /// The text to write for a read, by module and the symbol that is read (the constant itself, or what an import of it binds).
 #[derive(Debug, Default)]
@@ -263,7 +263,7 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
     let dead = crate::paramconst::dead_statements(shake);
     // Writes in statements that tree shaking removes are not in the bundle: `export let on = false` with a function that sets it, which
     // nothing calls, is a constant.
-    let mut removed_writes: HashMap<SymbolId, u32> = HashMap::new();
+    let mut removed_writes: HashMap<SymbolId, u32> = HashMap::default();
     let mut inside: Vec<NodeId> = dead.iter().copied().collect();
     while let Some(n) = inside.pop() {
         if matches!(ast[n].kind, NodeKind::Ident(_)) && ast[n].has(flags::ASSIGNED) {
@@ -275,7 +275,7 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
     }
     // The constants.
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut by_symbol: HashMap<SymbolId, usize> = HashMap::new();
+    let mut by_symbol: HashMap<SymbolId, usize> = HashMap::default();
     for &stmt in ast.list(body) {
         if dead.contains(&stmt) {
             continue;
@@ -384,7 +384,7 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
         }
     }
     // What a name that is reached brings with it: what the code that runs when it is used refers to.
-    let mut dormant_of: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+    let mut dormant_of: HashMap<SymbolId, Vec<SymbolId>> = HashMap::default();
     for unit in &units {
         for &d in &unit.declares {
             dormant_of.entry(d).or_default().extend(unit.dormant.iter().copied());
@@ -394,7 +394,7 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
     for &(c, n, at) in &hits {
         reads[c].push((n, at));
     }
-    let mut reach: HashSet<SymbolId> = HashSet::new();
+    let mut reach: HashSet<SymbolId> = HashSet::default();
     let mut reach_all = false;
     let mut ok = vec![false; candidates.len()];
     // Where each declaration ends: a read in text before that is a read before the value is there.
@@ -512,7 +512,7 @@ fn worth(reads: u32, length: usize) -> bool {
 pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) -> TopConsts {
     // What leaves the bundle by name: those constants stay as they are.
     let exposed = crate::paramconst::exposed_modules(graph);
-    let mut leaves: HashSet<(ModuleId, SymbolId)> = HashSet::new();
+    let mut leaves: HashSet<(ModuleId, SymbolId)> = HashSet::default();
     for module in &graph.modules {
         if exposed[module.id.index()] {
             for name in crate::link::export_names(graph, module.id) {
@@ -523,7 +523,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     // `export default K;` is written by a path that does not take the name's place.
-    let mut blocked: HashSet<(ModuleId, SymbolId)> = HashSet::new();
+    let mut blocked: HashSet<(ModuleId, SymbolId)> = HashSet::default();
     for module in &graph.modules {
         let Some(parsed) = module.parsed.as_ref() else { continue };
         for export in &module.record.exports {
@@ -535,7 +535,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     let (comp, size) = components(graph);
-    let mut found: HashMap<(ModuleId, SymbolId), Candidate> = HashMap::new();
+    let mut found: HashMap<(ModuleId, SymbolId), Candidate> = HashMap::default();
     for module in &graph.modules {
         let shake = &shaken.modules[module.id.index()];
         if module.kind != ModuleKind::Esm || module.parsed.is_none() || !shake.included {
@@ -548,7 +548,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // `export default false`, `true` or `null`: the importers' reads take the value, so that what it decides can be left out. The
     // declaration has no declarator to drop here and may stay (a namespace object reads it), so a longer value is not written: it
     // would be in the output twice.
-    let mut defaults: HashMap<(ModuleId, NodeId), (String, Vec<(ModuleId, SymbolId, u32)>)> = HashMap::new();
+    let mut defaults: HashMap<(ModuleId, NodeId), (String, Vec<(ModuleId, SymbolId, u32)>)> = HashMap::default();
     for module in &graph.modules {
         let Some(parsed) = module.parsed.as_ref() else { continue };
         if module.kind != ModuleKind::Esm || !shaken.modules[module.id.index()].included {
@@ -567,8 +567,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         return table;
     }
     // The names other modules read it by: what an import of it binds.
-    let mut readers: HashMap<(ModuleId, SymbolId), Vec<(ModuleId, SymbolId, u32)>> = HashMap::new();
-    let mut rejected: HashSet<(ModuleId, SymbolId)> = HashSet::new();
+    let mut readers: HashMap<(ModuleId, SymbolId), Vec<(ModuleId, SymbolId, u32)>> = HashMap::default();
+    let mut rejected: HashSet<(ModuleId, SymbolId)> = HashSet::default();
     for (m, imports) in linked.imports.iter().enumerate() {
         let importer = &graph.modules[m];
         if imports.is_empty() || !shaken.modules[m].included {

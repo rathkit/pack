@@ -11,7 +11,8 @@
 //! external modules cannot be checked ahead of time; they link to a property lookup at run
 //! time instead.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::fxhash::FastMap as HashMap;
+use std::collections::BTreeSet;
 
 use crate::ast::NodeId;
 use crate::graph::{Diagnostic, Edge, Graph, ModuleId, ModuleKind, Severity};
@@ -92,7 +93,7 @@ pub fn link(graph: &Graph) -> Linked {
     let linker = Linker { graph };
     let mut linked = Linked { imports: Vec::with_capacity(graph.modules.len()), diagnostics: Vec::new(), frozen: Default::default() };
     for module in &graph.modules {
-        let mut bindings = HashMap::new();
+        let mut bindings = HashMap::default();
         let record = &module.record;
         for entry in &record.imports {
             let origin = ImportSite { module: module.id, request: entry.request, name: &entry.name };
