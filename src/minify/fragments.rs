@@ -106,19 +106,21 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     // Functions that only another piece calls are moved there (`relocate`).
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
     let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(source, &ranges, options) } else { Vec::new() };
-    let first = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, usize::MAX);
+    let mut known: Vec<super::relocate::Known> = ranges.iter().map(|_| Default::default()).collect();
+    let first = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, usize::MAX, &mut known);
     // A small function that was moved may be the only reader of another: one more round, on the text as it is now, moves that too. Only small
     // ones: a big function taken away from the code it resembles costs more in the compressed size than the call it saves.
     let moved = first.map(|moved| {
         let keys: Vec<PieceKey> = if keep_scans { piece_keys(&moved.text, &moved.ranges, options) } else { Vec::new() };
-        match super::relocate::relocate(&moved.text, &moved.ranges, &moved.layout, &keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, 300) {
+        match super::relocate::relocate(&moved.text, &moved.ranges, &moved.layout, &keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, 300, &mut known) {
             Some(next) => moved.then(next),
             None => moved,
         }
     });
+    let mut trees: Vec<Mutex<Option<parser::Parsed>>> = known.into_iter().map(|k| Mutex::new(k.tree)).collect();
     if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Anchors::default);
-        match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut(), Some(&moved)) {
+        match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut(), Some(&moved), &trees) {
             Ok(out) => {
                 if let (Some(anchors), Some(found)) = (anchors, found) {
                     *anchors = found;
@@ -126,11 +128,12 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
                 return Ok(out);
             }
             Err(e) if mode == "strict" => return Err(e),
-            Err(_) => {}
+            // They are of the text with the moves.
+            Err(_) => trees = Vec::new(),
         }
     }
     let mut local = anchors.is_some().then(Anchors::default);
-    match in_pieces(source, layout, &ranges, options, local.as_mut(), None) {
+    match in_pieces(source, layout, &ranges, options, local.as_mut(), None, &trees) {
         Ok(out) => {
             if let (Some(list), Some(found)) = (anchors, local) {
                 *list = found;
@@ -399,9 +402,12 @@ fn private_names<'a>(summaries: &[&'a Summary<'a>], layout: &Layout, source: &st
         .collect()
 }
 
-fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options) -> Result<Unit<'s>, String> {
+fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options, tree: Option<parser::Parsed>) -> Result<Unit<'s>, String> {
     let text = &source[range.clone()];
-    let mut parsed = parser::parse(text, ParseOptions::new(true).with_recorded_tokens().as_fragment()).map_err(|e| format!("cannot minify: {e}"))?;
+    let mut parsed = match tree {
+        Some(parsed) => parsed,
+        None => parser::parse(text, super::relocate::PIECE).map_err(|e| format!("cannot minify: {e}"))?,
+    };
     let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
     let mut asi = vec![false; tokens.len() + 1];
@@ -546,8 +552,9 @@ fn second_look_in_stretches(out: String, cuts: &[usize], options: &Options, foun
     whole
 }
 
-/// `moved`: how `source` was made from the text the anchors are to lead to, when that is another.
-fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Anchors>, moved: Option<&super::relocate::Moved>) -> Result<String, String> {
+/// `moved`: how `source` was made from the text the anchors are to lead to, when that is another. `trees`: the pieces that were parsed already.
+#[allow(clippy::too_many_arguments)]
+fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Anchors>, moved: Option<&super::relocate::Moved>, trees: &[Mutex<Option<parser::Parsed>>]) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -571,7 +578,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     };
 
     // 1. Parse and analyze every piece that was not kept.
-    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options).map(Some) });
+    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
     let units: Vec<Option<Unit>> = analyzed.into_iter().collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.bodies.iter().position(|b| b.start <= ranges[i].start && ranges[i].end <= b.end).map_or(0, |k| k + 1)).collect();
@@ -600,7 +607,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
-    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options).map(Some) } else { Ok(None) });
+    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
     let again: Vec<Option<Unit>> = again.into_iter().collect::<Result<_, _>>()?;
     let written: Vec<(String, Vec<Anchor>)> = par_map(ranges.len(), |i| !reused[i], |i| {
         if reused[i] {
@@ -1174,7 +1181,7 @@ export { counter as total, bump };
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
         let whole = run(source, &options, None, &barriers, None, false).unwrap();
         let mut found = Anchors::default();
-        let pieces = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None).unwrap();
+        let pieces = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None, &[]).unwrap();
         let found: Vec<Anchor> = found.iter().collect();
         // A last `;` is kept between pieces and dropped at the very end of one pass.
         assert_eq!(pieces.trim_end_matches(';'), whole.trim_end_matches(';'));
@@ -1222,7 +1229,7 @@ export { counter as total, bump };
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..source.len()];
-        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
         let parsed = parser::parse(&out, ParseOptions::new(true)).unwrap();
         let free: Vec<&str> = parsed.semantic.unresolved().iter().filter_map(|&n| match parsed.ast[n].kind { NodeKind::Ident(a) => Some(parsed.ast.atom(a)), _ => None }).collect();
         assert!(free.iter().all(|n| *n == "console"), "a name is read that nothing declares: {free:?}\n{out}");
@@ -1236,7 +1243,7 @@ export { counter as total, bump };
         let pieces = |source: &str| {
             let c = cuts(source);
             let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
-            in_pieces(source, &layout, &[0..c[1], c[1]..source.len()], &options, None, None).unwrap()
+            in_pieces(source, &layout, &[0..c[1], c[1]..source.len()], &options, None, None, &[]).unwrap()
         };
         // Declared and read in one piece, like one pass does: the declaration goes.
         let alone = pieces("const limit = 42;\nfunction check(n) { return n > limit; }\nconsole.log(check(3));\n");
@@ -1256,7 +1263,7 @@ export { counter as total, bump };
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..source.len()];
-        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
         assert_eq!(out, "function r(e){return e+1}var i=r(2);console.log(i,r(3))");
     }
 
@@ -1267,7 +1274,7 @@ export { counter as total, bump };
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..c[2], c[2]..source.len()];
-        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
         assert_eq!(out, run(source, &options, None, &[], None, false).unwrap());
         assert!(out.contains("loose=function") && out.contains("other=()=>loose()"), "{out}");
     }
@@ -1278,7 +1285,7 @@ export { counter as total, bump };
         let source = "var undefined = 5;\nconsole.log(undefined);\n";
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
-        assert!(in_pieces(source, &layout, &[0..c[0], c[0]..source.len()], &options, None, None).is_err());
+        assert!(in_pieces(source, &layout, &[0..c[0], c[0]..source.len()], &options, None, None, &[]).is_err());
     }
 
     #[test]
@@ -1289,7 +1296,7 @@ export { counter as total, bump };
         let tail = source.find("})();").unwrap();
         let layout = Layout { head, tail, cuts: vec![head + 14, head + 27], reserved: vec!["Lib".to_string()], ..Layout::default() };
         let ranges = vec![head..head + 14, head + 14..head + 27, head + 27..tail];
-        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
         // The two `var` statements are cut apart and written as one declaration, as one pass would.
         assert_eq!(out, "var Lib=(()=>{\"use strict\";var r=1,i=r+1;return{two:i}})()");
     }
@@ -1299,7 +1306,7 @@ export { counter as total, bump };
         let options = Options { whitespace: true, identifiers: true, ..Options::default() };
         let source = "function f() {\n  return 1;\n}\n";
         let layout = Layout { head: 0, tail: source.len(), cuts: vec![15], reserved: Vec::new(), ..Layout::default() };
-        assert!(in_pieces(source, &layout, &[0..15, 15..source.len()], &options, None, None).is_err());
+        assert!(in_pieces(source, &layout, &[0..15, 15..source.len()], &options, None, None, &[]).is_err());
     }
 
     /// The text of a CommonJS wrapper, laid out as the bundler does: the opening and closing are kept, the statements between are
@@ -1351,7 +1358,7 @@ export { counter as total, bump };
         }
         // A range that is inside kept text is no piece.
         ranges.retain(|r| !layout.fixed.iter().any(|f| f.start <= r.start && r.end <= f.end));
-        in_pieces(source, layout, &ranges, options, None, None).unwrap()
+        in_pieces(source, layout, &ranges, options, None, None, &[]).unwrap()
     }
 
     #[test]
@@ -1380,7 +1387,7 @@ export { counter as total, bump };
             start = start.max(cut);
         }
         ranges.retain(|r| !layout.fixed.iter().any(|f| f.start <= r.start && r.end <= f.end));
-        let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None, &[]).unwrap();
         let found: Vec<Anchor> = found.iter().collect();
         // One declaration from `go` to `more`, though the wrapper and several cuts are in it.
         assert_eq!(out, "var r=1,o=__cjs(function(m,g){var d=1;function v(e){return e+d+r}m.f=v}),i=o,s=i+r;console.log(s,i)");
@@ -1417,7 +1424,7 @@ export { counter as total, bump };
             ..Layout::default()
         };
         let ranges = vec![body_at..body_at + "var a = 1;\n".len(), body_at + "var a = 1;\n".len()..close_at];
-        let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
+        let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
         assert_eq!(out, "var r=__cjs(function(d,v){var a=1;d.a=a},{a:1});");
     }
 
