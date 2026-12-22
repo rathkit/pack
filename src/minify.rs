@@ -103,8 +103,21 @@ pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec
 /// The places of a text made from the one `first` describes: `second` says where its tokens came from in that text, and `first` where
 /// the tokens of that text came from. A token with no place of its own stands where the one before it does.
 pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {
+    // How many of `first` are at or before the last place asked for. The places mostly come in order, so the next answer is a few steps on.
+    let mut at = 0;
     second.retain_mut(|a| {
-        let i = first.partition_point(|f| f.out <= a.inp);
+        if at > 0 && first[at - 1].out > a.inp {
+            at = first.partition_point(|f| f.out <= a.inp);
+        }
+        let mut steps = 0;
+        while first.get(at).is_some_and(|f| f.out <= a.inp) {
+            at += 1;
+            steps += 1;
+            if steps == 32 {
+                at += first[at..].partition_point(|f| f.out <= a.inp);
+            }
+        }
+        let i = at;
         match i.checked_sub(1).map(|i| first[i]) {
             Some(f) => {
                 a.inp = f.inp;
@@ -2699,6 +2712,39 @@ mod tests {
     fn min(source: &str) -> String {
         verify(source, &ALL).unwrap_or_else(|e| panic!("{e}\n{source}"));
         minify(source, &ALL).unwrap()
+    }
+
+    #[test]
+    fn composed_places_are_the_ones_a_search_for_each_finds() {
+        let mut seed = 11u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for round in 0..3_000 {
+            // Tokens of a first text (some at the same place, some far apart), and places in it that mostly go up, with jumps both ways.
+            let (mut out, mut place) = (next(4), 0);
+            let first: Vec<super::Anchor> = (0..next(200))
+                .map(|i| {
+                    out += next(3) * (1 + next(5));
+                    super::Anchor { out, out_len: 1, inp: i * 7, in_len: 1 + i }
+                })
+                .collect();
+            let second: Vec<super::Anchor> = (0..next(60))
+                .map(|i| {
+                    place = if next(8) == 0 { next(out + 10) } else { place + next(6) };
+                    super::Anchor { out: i, out_len: 2, inp: place, in_len: 0 }
+                })
+                .collect();
+            let told = |list: &[super::Anchor]| list.iter().map(|a| (a.out, a.out_len, a.inp, a.in_len)).collect::<Vec<_>>();
+            let searched: Vec<super::Anchor> =
+                second.iter().filter_map(|a| first.iter().rev().find(|f| f.out <= a.inp).map(|f| super::Anchor { inp: f.inp, in_len: f.in_len, ..*a })).collect();
+            let mut composed = second.clone();
+            super::compose_anchors(&first, &mut composed);
+            assert_eq!(told(&composed), told(&searched), "round {round}");
+        }
     }
 
     #[test]
