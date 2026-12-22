@@ -2669,6 +2669,8 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         let _ = std::fs::remove_file(job.cwd.join(file));
     }
     if let Some(state) = &job.serve {
+        // Before the server listens: a page asked for from its first moment on is answered with the build, not with the sources.
+        state.hold_files();
         match &job.https {
             None => match rathkit_pack::serve::start(state.clone(), &job.bind.0, job.bind.1) {
                 Ok(port) => {
@@ -2704,10 +2706,6 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         }
     }
     let mut began = std::time::SystemTime::now();
-    // The server listens already. A page asked for during the first build is answered with the build, not with the sources.
-    if let Some(state) = &job.serve {
-        state.hold_files();
-    }
     let mut outcome = run_tracked(&job);
     if let Some(state) = &job.serve {
         if let Some(message) = &outcome.error {
