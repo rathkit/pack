@@ -98,7 +98,7 @@ pub struct ModuleNames {
     /// The names of the module's free references (globals).
     pub unresolved: Vec<String>,
     /// The names an inner scope of the module declares (all of its names, for a module that is wrapped).
-    pub nested: std::collections::HashSet<String>,
+    pub nested: crate::fxhash::FastSet<String>,
 }
 
 /// A file's modification time and size.

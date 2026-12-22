@@ -87,6 +87,16 @@ fn sweep(minified: bool) {
     check("an import added to a deep module", &|d, t| write(d, "deep.js", "import { c } from './c.js';\nexport const m = 4 + c;\nexport const n = 5;\n", t));
     check("a function the importer calls changed", &|d, t| write(d, "c.js", "const z = 0;\nglobalThis.q = z;\nexport const c = 2;\nexport function f(x, y = 3) { return x + y; }\n", t));
     check("the entry imports something else", &|d, t| write(d, "main.js", &MAIN.replace("E.A, E.B", "E.A"), t));
+    // The text of a module is kept with its scan: it is written anew when a name in it is given otherwise, though nothing it reaches changed.
+    let texts = bundle::REUSED_TEXTS.load(Ordering::Relaxed);
+    check("the entry declares a name two other modules use", &|d, t| write(d, "main.js", &format!("{MAIN}const c = 100, b = 200;\nconsole.log(c, b);\n"), t));
+    check("a body changed under the new names", &|d, t| write(d, "e.ts", "export enum E { A = 6, B = 2 }\n", t));
+    check("the entry reads a global of such a name", &|d, t| write(d, "main.js", &format!("{MAIN}console.log(typeof a2, typeof c);\n"), t));
+    check("an inner scope of an importer has the name", &|d, t| write(d, "b.js", "import { c } from './c.js';\nexport const b = c + 1;\nglobalThis.g = (c2) => c2 + c;\n", t));
+    check("the entry declares the name of an enum", &|d, t| write(d, "main.js", &format!("{}console.log(e.A);\nconst E = 1;\nconsole.log(E);\n", MAIN.replace("import { E }", "import { E as e }").replace("E.A, E.B", "e.B, Object.keys(e)")), t));
+    check("the entry gives the names back", &|d, t| write(d, "main.js", MAIN, t));
+    check("nothing changed at the end", &|_, _| {});
+    assert!(bundle::REUSED_TEXTS.load(Ordering::Relaxed) > texts, "no text of a module was reused");
     std::fs::remove_dir_all(&dir).ok();
 }
 
