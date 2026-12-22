@@ -251,27 +251,35 @@ pub(crate) fn exposed_modules(graph: &Graph) -> Vec<bool> {
 pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) -> ParamConsts {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::default();
-    for module in &graph.modules {
-        // A function tree shaking left out is not written, so nothing it would be told matters.
-        let shake = &shaken.modules[module.id.index()];
-        if module.kind != ModuleKind::Esm || module.parsed.is_none() || !shake.included {
-            continue;
+    // In a rebuild almost every module has what the last one found, and reading that costs less than starting threads. A build that keeps nothing
+    // needs no digests either.
+    let keeps = graph.keeps_modules;
+    let rebuild = keeps && graph.modules.iter().any(|m| m.memo.param_facts.lock().unwrap().decls.is_some());
+    let side_by_side = |bytes: usize, count: usize| !rebuild && crate::par::worth_it(count, bytes);
+    // A function tree shaking left out is not written, so nothing it would be told matters.
+    let modules: Vec<&crate::graph::Module> = graph.modules.iter().filter(|m| m.kind == ModuleKind::Esm && m.parsed.is_some() && shaken.modules[m.id.index()].included).collect();
+    let declared = |k: usize| {
+        let (module, shake) = (modules[k], &shaken.modules[modules[k].id.index()]);
+        if !keeps {
+            return std::sync::Arc::new(declarations(module, shake));
         }
         let digest = module_digest(module, shake);
-        let decls = {
-            let mut kept = module.memo.param_facts.lock().unwrap();
-            match &kept.decls {
-                Some((d, decls)) if *d == digest => {
-                    REUSED_FACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    decls.clone()
-                }
-                _ => {
-                    let decls = std::sync::Arc::new(declarations(module, shake));
-                    kept.decls = Some((digest, decls.clone()));
-                    decls
-                }
+        let mut kept = module.memo.param_facts.lock().unwrap();
+        match &kept.decls {
+            Some((d, decls)) if *d == digest => {
+                REUSED_FACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                decls.clone()
             }
-        };
+            _ => {
+                let decls = std::sync::Arc::new(declarations(module, shake));
+                kept.decls = Some((digest, decls.clone()));
+                decls
+            }
+        }
+    };
+    let split = side_by_side(modules.iter().map(|m| m.source.len()).sum(), modules.len());
+    let decls: Vec<_> = if split { crate::par::map(modules.len(), declared) } else { (0..modules.len()).map(declared).collect() };
+    for (module, decls) in modules.iter().zip(decls) {
         for decl in decls.iter() {
             by_symbol.insert((module.id, decl.symbol), candidates.len());
             candidates.push(Candidate { module: module.id, symbol: decl.symbol, state: vec![Lat::Bottom; decl.params.len()], used_whole: vec![false; decl.params.len()], params: decl.params.clone(), rest: decl.rest, bad: decl.bad });
@@ -392,19 +400,14 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     // Every reference to a candidate must be a call.
-    let mut walks: Vec<(ModuleId, std::sync::Arc<Walk>)> = Vec::new();
-    for module in &graph.modules {
-        let names = &local[module.id.index()];
-        if names.is_empty() {
-            continue;
-        }
-        if module.parsed.is_none() {
-            continue;
-        }
-        // Only code that stays in the output counts: a call in a statement that tree shaking left out does not happen.
-        let shake = &shaken.modules[module.id.index()];
-        if !shake.included {
-            continue;
+    // Only code that stays in the output counts: a call in a statement that tree shaking left out does not happen.
+    let naming: Vec<&crate::graph::Module> = graph.modules.iter().filter(|m| !local[m.id.index()].is_empty() && m.parsed.is_some() && shaken.modules[m.id.index()].included).collect();
+    let walked = |k: usize| {
+        let module = naming[k];
+        let (names, shake) = (&local[module.id.index()], &shaken.modules[module.id.index()]);
+        let walk = || std::sync::Arc::new(walk_module(module, shake, names, &candidates, &param_at));
+        if !keeps {
+            return walk();
         }
         // What the walk finds depends on the module, on which statements stay, and on which names lead to which functions.
         let mut leading: Vec<(usize, usize, usize)> = names.iter().map(|(s, &c)| (s.index(), candidates[c].module.index(), candidates[c].symbol.index())).collect();
@@ -416,20 +419,21 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             h.finish()
         };
         let mut kept = module.memo.param_facts.lock().unwrap();
-        let walk = match &kept.walk {
+        match &kept.walk {
             Some((d, walk)) if *d == digest => {
                 REUSED_FACTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 walk.clone()
             }
             _ => {
-                let walk = std::sync::Arc::new(walk_module(module, shake, names, &candidates, &param_at));
+                let walk = walk();
                 kept.walk = Some((digest, walk.clone()));
                 walk
             }
-        };
-        drop(kept);
-        walks.push((module.id, walk));
-    }
+        }
+    };
+    let split = side_by_side(naming.iter().map(|m| m.source.len()).sum(), naming.len());
+    let found: Vec<_> = if split { crate::par::map(naming.len(), walked) } else { (0..naming.len()).map(walked).collect() };
+    let walks: Vec<(ModuleId, std::sync::Arc<Walk>)> = naming.iter().map(|m| m.id).zip(found).collect();
     let mut sites: Vec<Site> = Vec::new();
     for (module, walk) in &walks {
         for (target, call, args) in &walk.sites {
