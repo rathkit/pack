@@ -1,4 +1,4 @@
-//! The names of the last build, and its links, are taken again while everything they were made from is the same, and not when it is not: each kind of
+//! The names of the last build, its links and what tree shaking kept are taken again while everything they were made from is the same, and not when it is not: each kind of
 //! edit that decides a name is followed by a rebuild of the patched graph that must equal a build from nothing. Its own test file, so
 //! that the counts of what was reused are this test's alone.
 
@@ -114,6 +114,52 @@ fn sweep_links(minified: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What each edit makes of `a.js`, and whether what stays of the program is what stayed in the build before. `c.js` has four functions that
+/// only `a.js` uses.
+const SHAKE_EDITS: &[(&str, &str, bool)] = &[
+    ("a value changed", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return p(x) + 1; }\nexport function unread() { return q(); }\n", true),
+    ("a longer body", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { if (x) { x += 2; } return p(x) + 1 + x; }\nexport function unread() { return q(); }\n", true),
+    ("a body that calls another import", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return r(x) + 1; }\nexport function unread() { return q(); }\n", false),
+    ("the one that nothing reads changed", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return r(x) + 1; }\nexport function unread() { return s(); }\n", false),
+    ("a function of its own called", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return r(x) + own(); }\nexport function unread() { return s(); }\n", false),
+    ("a call that has an effect", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return r(x) + own(); }\nexport function unread() { return s(); }\nglobalThis.z = other();\n", false),
+    ("the effect gone, the statement there", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return r(x) + own(); }\nexport function unread() { return s(); }\n(() => other());\n", false),
+    ("a direct eval", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { return r(x) + own() + eval('1'); }\nexport function unread() { return s(); }\n(() => other());\n", false),
+    ("a write inside a function", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { other.k = r; return own(); }\nexport function unread() { return other.k; }\n", false),
+    ("another value written there", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { x++; other.k = r; return own() + x; }\nexport function unread() { return other.k; }\n", true),
+    ("another function written there", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nexport function a(x) { x++; other.k = p; return own() + x; }\nexport function unread() { return other.k; }\n", false),
+    ("a second declaration of a variable that nothing reads", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nvar u = 1;\nvar v = 2;\nvar v = 3;\nexport function a(x) { return own() + u; }\nexport function unread() { return q(); }\n", false),
+    ("of the one that is read instead", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nvar u = 1;\nvar v = 2;\nvar u = 3;\nexport function a(x) { return own() + u; }\nexport function unread() { return q(); }\n", false),
+    ("a property of a function that stays", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nvar u = 1;\nvar v = 2;\nexport function a(x) { return own() + u; }\nexport function unread() { return q(); }\nown.k = 1;\n", false),
+    ("of one that goes instead", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nvar u = 1;\nvar v = 2;\nexport function a(x) { return own() + u; }\nexport function unread() { return q(); }\nother.k = 1;\n", false),
+    ("eval named in a statement with an effect", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nvar u = 1;\nvar v = 2;\nexport function a(x) { return own() + u; }\nexport function unread() { return q(); }\nglobalThis.y = [typeof eval];\n", false),
+    ("called there", "import { p, q, r, s } from './c.js';\nfunction own() { return 1; }\nfunction other() { return 2; }\nvar u = 1;\nvar v = 2;\nexport function a(x) { return own() + u; }\nexport function unread() { return q(); }\nglobalThis.y = [eval('1')];\n", false),
+];
+
+fn sweep_shake(minified: bool) {
+    let dir = std::env::temp_dir().join(format!("rkp-rebuild-shake-{}-{minified}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), "import { a } from './a.js';\nconsole.log(a(globalThis.n));\n").unwrap();
+    std::fs::write(dir.join("c.js"), "export function p(x) { return [x, 'p']; }\nexport function q(x) { return [x, 'q']; }\nexport function r(x) { return [x, 'r']; }\nexport function s(x) { return [x, 's']; }\n").unwrap();
+    std::fs::write(dir.join("a.js"), SHAKE_EDITS[0].1.replace("p(x) + 1", "p(x) + 0")).unwrap();
+    let cache = Arc::new(ModuleCache::default());
+    cache.reuse_resolutions(true);
+    assert_eq!(build(&dir, Some(cache.clone()), minified), build(&dir, None, minified), "the first build");
+    for (step, text, holds) in SHAKE_EDITS {
+        std::fs::write(dir.join("a.js"), text).unwrap();
+        cache.changes_are_known(Some([dir.join("a.js")].into_iter().collect()));
+        let (answers, graphs) = (shake::REUSED_ANSWERS.load(Ordering::Relaxed), rathkit_pack::graph::PATCHED_BUILDS.load(Ordering::Relaxed));
+        let warm = build(&dir, Some(cache.clone()), minified);
+        let reused = shake::REUSED_ANSWERS.load(Ordering::Relaxed) > answers;
+        assert!(rathkit_pack::graph::PATCHED_BUILDS.load(Ordering::Relaxed) > graphs, "{step}: the graph was walked again");
+        assert_eq!(warm, build(&dir, None, minified), "{step} (minified: {minified}): a rebuild differs from a build from nothing");
+        assert_eq!(reused, *holds, "{step} (minified: {minified}): whether what stays was taken from the last build");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn names_kept_from_the_last_build_stand_only_while_nothing_they_come_from_changed() {
     sweep(false);
@@ -121,4 +167,6 @@ fn names_kept_from_the_last_build_stand_only_while_nothing_they_come_from_change
     // In the same test, as the counts are the program's.
     sweep_links(false);
     sweep_links(true);
+    sweep_shake(false);
+    sweep_shake(true);
 }

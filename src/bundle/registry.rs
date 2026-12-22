@@ -43,7 +43,7 @@ pub fn hot_module(cwd: &std::path::Path, path: &std::path::Path, graph_options: 
     let linked = crate::link::link(&graph);
     let mut shaken = crate::shake::keep_everything(&graph);
     // The modules it imports are only names here.
-    shaken.modules.iter_mut().skip(1).for_each(|m| m.included = false);
+    shaken.modules.iter_mut().skip(1).for_each(|m| std::sync::Arc::make_mut(m).included = false);
     let options = Options { sourcemap: crate::bundle::SourceMapMode::None, minify: Default::default(), on_modules: None, ..options.clone() };
     let mut output = crate::bundle::bundle(&graph, &linked, &shaken, &options).ok()?;
     output.hmr.take()?.pop()

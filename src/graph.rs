@@ -254,6 +254,8 @@ pub struct Graph {
     pub kept_names: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// Where the imports of the modules lead, when the graph has been linked without an error and nothing that decides it has changed since.
     pub kept_links: Mutex<Option<Arc<crate::link::Links>>>,
+    /// What tree shaking came to in the last build of this graph.
+    pub kept_shake: Mutex<Option<crate::shake::Answer>>,
     /// The working folder and entry points the graph was built for (when built with a cache), so a later build for the same ones may patch it.
     pub built_for: Option<(PathBuf, Vec<String>)>,
 }
@@ -472,7 +474,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), built_for: None })
+    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -631,9 +633,24 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         if !links_alike(&graph.modules[at], &module) {
             *graph.kept_links.lock().unwrap() = None;
         }
+        if !needs_alike(&graph.modules[at], &module, options.jsx.automatic) {
+            *graph.kept_shake.lock().unwrap() = None;
+        }
         graph.modules[at] = module;
     }
     Some(())
+}
+
+/// Whether two readings of a module bring the same into the bundle besides what their statements use: the modules they ask for and how, a
+/// direct `eval` (which may name any import), and what JSX calls.
+fn needs_alike(a: &Module, b: &Module, automatic: bool) -> bool {
+    let facts = |m: &Module| m.parsed.as_ref().map(|p| (crate::shake::has_direct_eval(&p.semantic), p.ast.uses_jsx));
+    a.side_effects == b.side_effects
+        && a.record.jsx_runtime == b.record.jsx_runtime
+        && a.record.requests.iter().map(|r| r.kind).eq(b.record.requests.iter().map(|r| r.kind))
+        && facts(a) == facts(b)
+        // The classic transform's factory is looked up in the module's own names.
+        && (automatic || facts(b).is_none_or(|(_, jsx)| !jsx))
 }
 
 /// Whether linking finds the same in two readings of a module whose requests lead to the same places: it looks at the kind of the module
@@ -1433,7 +1450,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), built_for: None }
+    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None }
 }
 
 const NODE_BUILTINS: &[&str] = &[
