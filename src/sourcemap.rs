@@ -181,13 +181,15 @@ impl<'a> Builder<'a> {
     /// The map as JSON up to its mappings, which the caller appends (`mappings` is about how long they are) with a closing `"}`: it takes
     /// what the sources and names are, and can be written while the mappings are.
     pub fn head(&self, file: &str, mappings: usize) -> String {
-        let mut out = self.sources_part(file, mappings);
+        let mut out = self.sources_part(file, mappings, |_| None).0;
         self.names_part(&mut out);
         out
     }
 
-    /// The first part of `head`: the sources and their texts, which is most of a map. `room` is about how much is to follow.
-    pub fn sources_part(&self, file: &str, room: usize) -> String {
+    /// The first part of `head`: the sources and their texts, which is most of a map, and where in it each text stands (with its quotes).
+    /// `room` is about how much is to follow. `made` gives the texts that were escaped before.
+    pub fn sources_part<'t>(&self, file: &str, room: usize, made: impl Fn(usize) -> Option<&'t str>) -> (String, Vec<std::ops::Range<usize>>) {
+        let mut places = Vec::with_capacity(self.sources.len());
         let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + room + 4096;
         let mut out = String::with_capacity(size);
         out.push_str("{\"version\":3,\"file\":");
@@ -211,11 +213,13 @@ impl<'a> Builder<'a> {
                     if i > 0 {
                         out.push(',');
                     }
-                    match (&self.ready[i], text) {
+                    let start = out.len();
+                    match (made(i).or(self.ready[i].as_deref()), text) {
                         (Some(ready), _) => out.push_str(ready),
                         (None, Some(text)) => escape_into(&mut out, text),
                         (None, None) => out.push_str("null"),
                     }
+                    places.push(start..out.len());
                 }
             } else {
                 let escaped = escape_all(&texts);
@@ -230,7 +234,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        out
+        (out, places)
     }
 
     /// The rest of `head`, after `sources_part` of the same sources.
@@ -548,6 +552,19 @@ fn percent_decode_str(text: &str) -> String {
 
 /// `path` as seen from the directory `base`, with `/` separators: `../src/a.ts`.
 pub fn relative(base: &std::path::Path, path: &std::path::Path) -> String {
+    // Most files are below the folder, and then the rest of the path is the answer.
+    #[cfg(not(windows))]
+    if let (Some(base), Some(path)) = (base.to_str(), path.to_str()) {
+        if let Some(rest) = path.strip_prefix(base).and_then(|rest| rest.strip_prefix('/')) {
+            if !base.is_empty() && !rest.is_empty() && !rest.ends_with('/') && !rest.starts_with(['/', '.']) && !rest.contains("//") && !rest.contains("/.") {
+                return rest.to_string();
+            }
+        }
+    }
+    relative_by_parts(base, path)
+}
+
+fn relative_by_parts(base: &std::path::Path, path: &std::path::Path) -> String {
     let base: Vec<_> = base.components().collect();
     let path_parts: Vec<_> = path.components().collect();
     let common = base.iter().zip(&path_parts).take_while(|(a, b)| a == b).count();
@@ -771,6 +788,18 @@ mod tests {
                 }
                 assert_eq!(start.after(segments.len(), |i| segments[i]), walked, "round {round}: {segments:?} from {start:?}");
                 start = walked;
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_below_the_folder_is_the_one_its_parts_make() {
+        let bases = ["/a/b", "/a/b/", "/a", "/", "", "a", "/a/./b", "/a//b", "/a/b/.."];
+        let paths = ["/a/b/c.js", "/a/b", "/a/b/", "/a/bc/d.js", "/a/b/c/d.js", "/a/b//c.js", "/a/b/./c.js", "/a/b/../c.js", "/a/b/.c/d.js", "/a/b/c/", "/a/b/c/.", "/a/b/é/ü.js", "/x/y.js", "a/b.js", "b.js", ""];
+        for base in bases {
+            for path in paths {
+                let (base, path) = (std::path::Path::new(base), std::path::Path::new(path));
+                assert_eq!(relative(base, path), relative_by_parts(base, path), "{path:?} from {base:?}");
             }
         }
     }

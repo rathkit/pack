@@ -688,8 +688,19 @@ struct SourcePrep {
     /// The maps that came with the modules (`//# sourceMappingURL=`), for those that have one.
     inputs: crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>,
     /// The first part of the map with the texts of the sources, which are most of a map, and the sources in it. They are in the order of the
-    /// modules in the chunk, which is nearly always the order the map needs; when the tracing finds another one this is thrown away.
-    written: Option<(Vec<(u32, u32)>, String)>,
+    /// modules in the chunk, which is nearly always the order the map needs; when the tracing finds another one the texts are copied from here.
+    written: Option<Ahead>,
+    /// The path the map shows for each module.
+    shown: crate::fxhash::FastMap<u32, String>,
+}
+
+/// The first part of a map, written before its positions are traced.
+struct Ahead {
+    /// The sources in it, as `Traced::sources` says it.
+    keys: Vec<(u32, u32)>,
+    json: String,
+    /// Where in `json` the text of each source stands.
+    places: Vec<std::ops::Range<usize>>,
 }
 
 /// What a chunk's map is made from, kept when the map is made after the chunk is written.
@@ -754,7 +765,7 @@ fn shown_path(module: &Module, options: &Options) -> String {
 #[derive(Default)]
 struct Traced {
     entries: Vec<Entry>,
-    /// (module, slot in that module's own input map or `u32::MAX` for the module itself)
+    /// (module, slot in that module's own input map or `u32::MAX` for the module itself, whose path is known without tracing)
     keys: crate::fxhash::FastMap<(u32, u32), u32>,
     sources: Vec<((u32, u32), String, SourceText)>,
     name_keys: crate::fxhash::FastMap<String, u32>,
@@ -768,6 +779,7 @@ struct Traced {
 /// What is handed from each range of a map to the next.
 struct Numbering<'m, 'p> {
     escaped: &'p mut crate::fxhash::FastMap<u32, String>,
+    shown: &'p crate::fxhash::FastMap<u32, String>,
     builder: crate::sourcemap::Builder<'m>,
     /// Where each source sits in the map.
     source_index: crate::fxhash::FastMap<(u32, u32), u32>,
@@ -1757,20 +1769,28 @@ impl<'a> Bundler<'a> {
         let room = text.len();
         let (mut code, anchors, mut prep) = std::thread::scope(|scope| {
             let escaping = (options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES).then(|| scope.spawn(|| { let t = std::time::Instant::now(); let r = self.escape_sources(marks); if timing { eprintln!("  escape sources: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0); } r }));
-            let indexing = scope.spawn(|| { let t = std::time::Instant::now(); let r = self.index_sources(marks); if timing { eprintln!("  index sources: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0); } r });
-            let writing = (options.sources_content && escaping.is_none()).then(|| scope.spawn(|| self.sources_in_order(&file, &spans, marks, options, room)));
+            let write_ahead = options.sources_content && escaping.is_none();
+            let (file, spans) = (&file, &spans);
+            let indexing = scope.spawn(move || {
+                let started = std::time::Instant::now();
+                let index = self.index_sources(marks, options, !settings.any());
+                let written = write_ahead.then(|| self.sources_in_order(file, spans, marks, options, room));
+                if timing {
+                    eprintln!("  index and write sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+                }
+                (index, written)
+            });
             let (code, anchors) = if settings.any() {
                 let mut anchors = Vec::new();
                 let code = self.minify_text(&text, &layout, settings, Some(&mut anchors)).map_err(fail)?;
                 (code, anchors)
             } else {
-                let anchors = synthetic_anchors(&text, &spans);
+                let anchors = synthetic_anchors(&text, spans);
                 (text, anchors)
             };
             let escaped = escaping.map(|h| h.join().expect("escape")).unwrap_or_default();
-            let (lines, inputs) = indexing.join().expect("index");
-            let written = writing.map(|h| h.join().expect("write"));
-            Ok::<_, Vec<Diagnostic>>((code, anchors, SourcePrep { escaped, lines, inputs, written }))
+            let ((lines, inputs, shown), written) = indexing.join().expect("index");
+            Ok::<_, Vec<Diagnostic>>((code, anchors, SourcePrep { escaped, lines, inputs, written, shown }))
         })?;
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
@@ -1948,21 +1968,23 @@ impl<'a> Bundler<'a> {
         let lines = (&prep.lines, &prep.inputs);
         let room = anchors.len() * 12 + (64 << 10);
         let guess = prep.written.take();
-        let numbering = Numbering { escaped: &mut prep.escaped, builder: Default::default(), source_index: Default::default(), last_replacement: NONE, encoder: Default::default() };
+        let numbering = Numbering { escaped: &mut prep.escaped, shown: &prep.shown, builder: Default::default(), source_index: Default::default(), last_replacement: NONE, encoder: Default::default() };
         let head = |mut done: Numbering| {
             let mut found: Vec<((u32, u32), u32)> = done.source_index.drain().collect();
             found.sort_unstable_by_key(|&(_, at)| at);
-            let ahead = guess.filter(|(keys, _)| keys.iter().eq(found.iter().map(|(key, _)| key)));
+            let Some(ahead) = guess else { return done.builder.head(file, room) };
+            let same = ahead.keys.iter().eq(found.iter().map(|(key, _)| key));
             if timing {
-                eprintln!("  source texts: written {}", if ahead.is_some() { "ahead" } else { "after tracing" });
+                eprintln!("  source texts: {}", if same { "in the order written" } else { "copied in another order" });
             }
-            match ahead {
-                Some((_, mut text)) => {
-                    done.builder.names_part(&mut text);
-                    text
-                }
-                None => done.builder.head(file, room),
-            }
+            let mut text = if same {
+                ahead.json
+            } else {
+                let place: crate::fxhash::FastMap<(u32, u32), usize> = ahead.keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
+                done.builder.sources_part(file, room, |i| place.get(&found[i].0).map(|&at| &ahead.json[ahead.places[at].clone()])).0
+            };
+            done.builder.names_part(&mut text);
+            text
         };
         // Each range is traced on a thread of its own. What its segments are written relative to (the numbers of the sources and names, and
         // where the range before leaves off) is handed from each thread to the next, and then they write theirs at the same time.
@@ -2020,10 +2042,11 @@ impl<'a> Bundler<'a> {
         if part.last_replacement != NONE {
             all.last_replacement = part.last_replacement;
         }
-        let Numbering { escaped, builder, source_index, encoder, .. } = all;
+        let Numbering { escaped, shown: paths, builder, source_index, encoder, .. } = all;
         let sources = std::mem::take(&mut part.sources).into_iter().map(|(key, shown, content)| {
             // A source another range met first keeps its place.
             *source_index.entry(key).or_insert_with(|| {
+                let shown = if key.1 == u32::MAX { paths.get(&key.0).cloned().unwrap_or_default() } else { shown };
                 let content = match content {
                     SourceText::None => None,
                     SourceText::Module(id) => match escaped.remove(&(id.index() as u32)) {
@@ -2120,24 +2143,27 @@ impl<'a> Bundler<'a> {
     }
 
     /// What is worked out once about each module a chunk holds, by module number, beside the minifier and not by every range of the trace:
-    /// where its lines begin, and the map that came with it if it has one.
-    fn index_sources(&self, marks: &[Mark]) -> (crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>) {
+    /// where its lines begin, the map that came with it if it has one, and the path the map shows. With the minifier running this is the work of
+    /// one thread: it is done long before the minifier, which more threads would only slow down.
+    fn index_sources(&self, marks: &[Mark], options: &Options, alone: bool) -> (crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>, crate::fxhash::FastMap<u32, String>) {
         let mut ids: Vec<u32> = marks.iter().map(|m| m.module.index() as u32).collect();
         ids.sort_unstable();
         ids.dedup();
         let one = |k: usize| {
             let module = &self.graph.modules[ids[k] as usize];
-            (std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source)), crate::sourcemap::Input::find(&module.path, &module.source).map(std::sync::Arc::new))
+            (std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source)), crate::sourcemap::Input::find(&module.path, &module.source).map(std::sync::Arc::new), shown_path(module, options))
         };
         let bytes: usize = ids.iter().map(|&i| self.graph.modules[i as usize].source.len()).sum();
-        let made: Vec<_> = if crate::par::worth_it(ids.len(), bytes) { crate::par::map(ids.len(), one) } else { (0..ids.len()).map(one).collect() };
+        let made: Vec<_> = if alone && crate::par::worth_it(ids.len(), bytes) { crate::par::map(ids.len(), one) } else { (0..ids.len()).map(one).collect() };
         let mut lines = crate::fxhash::FastMap::default();
         let mut inputs = crate::fxhash::FastMap::default();
-        for (&i, (l, input)) in ids.iter().zip(made) {
+        let mut shown = crate::fxhash::FastMap::default();
+        for (&i, (l, input, path)) in ids.iter().zip(made) {
             lines.insert(i, l);
             inputs.insert(i, input);
+            shown.insert(i, path);
         }
-        (lines, inputs)
+        (lines, inputs, shown)
     }
 
     /// The texts of the modules a chunk holds, escaped for a map's `sourcesContent`, by module number.
@@ -2150,7 +2176,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// The first part of a map whose sources are the modules of `spans` in the order they come, and which those are (as `Traced::sources` says it).
-    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize) -> (Vec<(u32, u32)>, String) {
+    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize) -> Ahead {
         let mut builder = crate::sourcemap::Builder::default();
         let (mut keys, mut met) = (Vec::new(), vec![false; self.graph.modules.len()]);
         for span in spans {
@@ -2161,7 +2187,8 @@ impl<'a> Bundler<'a> {
                 keys.push((id.index() as u32, u32::MAX));
             }
         }
-        (keys, builder.sources_part(file, room))
+        let (json, places) = builder.sources_part(file, room, |_| None);
+        Ahead { keys, json, places }
     }
 
     /// Where each anchor of one range came from, without numbering anything yet.
@@ -2249,8 +2276,7 @@ impl<'a> Bundler<'a> {
                 None => {
                     let key = (mark.module.index() as u32, u32::MAX);
                     let slot = *out.keys.entry(key).or_insert_with(|| {
-                        let shown = shown_path(module, options);
-                        out.sources.push((key, shown, if options.sources_content { SourceText::Module(mark.module) } else { SourceText::None }));
+                        out.sources.push((key, String::new(), if options.sources_content { SourceText::Module(mark.module) } else { SourceText::None }));
                         out.sources.len() as u32 - 1
                     });
                     (slot, origin_line, origin_column)

@@ -71,7 +71,7 @@ fn a_map_written_in_ranges_is_the_one_written_in_one_go() {
     write_modules(&dir);
     let said = same_in_every_range(&dir);
     // The module with a map of its own is shown as the file it was made from, which is not what was written ahead.
-    assert!(said.contains("source texts: written after tracing"), "{said}");
+    assert!(said.contains("source texts: copied in another order"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -82,6 +82,6 @@ fn source_texts_written_ahead_are_the_ones_the_map_needs() {
     let main = std::fs::read_to_string(dir.join("main.js")).expect("main").replace("import { made } from './made.js';", "const made = (value) => value * 3;");
     std::fs::write(dir.join("main.js"), main).expect("main");
     let said = same_in_every_range(&dir);
-    assert!(said.contains("source texts: written ahead"), "{said}");
+    assert!(said.contains("source texts: in the order written"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }

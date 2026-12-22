@@ -20,7 +20,7 @@ about stability.
 
 ### Changed
 
-- A source map costs a minified build less: 5 to 14% more time on the bundles measured (three.js, zod, lodash, d3, react, date-fns, rxjs and TypeScript), where it was up to 22%. The source texts are written beside the minifier, and the threads that trace the positions write the segments too, each taking over the numbers from the one before. The maps are the same byte for byte.
+- A source map costs a minified build less: 5 to 15% more time on the libraries measured (three.js, zod, lodash, d3, react, date-fns, rxjs and TypeScript), where it was up to 22%. The source texts are written beside the minifier, and the threads that trace the positions write the segments too, each taking over the numbers from the one before. The maps are the same byte for byte.
 - Watching: what tree shaking kept is taken from the last build when the statements of the files that changed declare and use the same names. A plain rebuild of a project of 501 modules takes 3.7 ms, from 4.3 ms.
 - Watching with the output beside the sources (`rkp bundle main.js --outfile bundle.js --watch`): the output that a build writes over itself is no longer taken for a new file, after which every import was looked up again. A rebuild of a project of 501 modules takes 4.1 ms this way, from 9.5 ms.
 - Watching: where imports lead is taken from the last build when no file that changed imports or exports anything else. A plain rebuild of the monorepo benchmark takes 2.4 ms, from 3.2 ms.
