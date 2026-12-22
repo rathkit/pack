@@ -78,7 +78,7 @@ pub struct Memo {
     /// The scan of the module: its edits and what registering them did; opaque here.
     pub scan: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// The names the module uses, which the bundler avoids when it names what it moves to the top level.
-    pub names: std::sync::OnceLock<ModuleNames>,
+    pub names: std::sync::OnceLock<Arc<ModuleNames>>,
     /// The parts tree shaking cuts the module into when nothing from outside it is known (`shake::keep_everything`), with the
     /// definitions of the build they were made under.
     pub parts: std::sync::OnceLock<(String, crate::shake::ModuleShake)>,
@@ -249,6 +249,9 @@ pub struct Graph {
     pub watch_dirs: Vec<PathBuf>,
     /// The graph was built with a cache: its modules may be kept for another build, with what is worked out about them.
     pub keeps_modules: bool,
+    /// The final names of the last build of this graph, with all they were made from; opaque here (see `Bundler::allocate_names`). A graph that is
+    /// patched keeps them, with its module ids; one that is walked again starts without.
+    pub kept_names: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// The working folder and entry points the graph was built for (when built with a cache), so a later build for the same ones may patch it.
     pub built_for: Option<(PathBuf, Vec<String>)>,
 }
@@ -467,7 +470,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, built_for: None })
+    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), built_for: None })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -1413,7 +1416,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, built_for: None }
+    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), built_for: None }
 }
 
 const NODE_BUILTINS: &[&str] = &[

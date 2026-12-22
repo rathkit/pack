@@ -517,6 +517,9 @@ impl Helpers {
 /// How many scans were taken from the module they were kept with instead of being made again, over the life of the process (for tests).
 pub static REUSED_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How many builds took the names of the last one (see `Bundler::allocate_names`); for tests.
+pub static REUSED_NAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The same for the text of modules (`EsmCode::written`).
 pub static REUSED_TEXTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -707,6 +710,20 @@ struct Traced {
 
 /// The name each key is written as.
 type Names = crate::fxhash::FastMap<Key, String>;
+
+/// The names of a build and everything `allocate_names` made them from, kept with the graph for the next build.
+struct KeptNames {
+    /// What each module of the bundle uses. The same `Arc` is the same module, not read again since.
+    used: Vec<(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)>,
+    /// The modules with a direct `eval`.
+    evals: Vec<ModuleId>,
+    entries: Vec<ModuleId>,
+    keys: Vec<Key>,
+    refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
+    /// The name each of `keys` would have if nothing else had it.
+    bases: Vec<String>,
+    names: std::sync::Arc<Names>,
+}
 
 /// A piece of output text that came from a module: a copy of source text from `start`, or a
 /// replacement for the text between `start` and `end`.
@@ -4131,33 +4148,37 @@ impl Bundler<'_> {
     }
 
     /// Final names for everything that needs one.
-    fn allocate_names(&self) -> Names {
+    fn allocate_names(&self) -> std::sync::Arc<Names> {
         let graph = self.graph;
         let mut globals: crate::fxhash::FastSet<&str> = RESERVED.iter().copied().collect();
         let mut nested: crate::fxhash::FastMap<ModuleId, &crate::fxhash::FastSet<String>> = Default::default();
         // What a module uses is worked out once for as long as the module is kept. A build that keeps nothing holds it here only, so it
         // is gone when the names are made instead of sitting in every module until the process ends.
-        let mut worked_out: Vec<(ModuleId, crate::graph::ModuleNames)> = Vec::new();
+        let mut worked_out: Vec<(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)> = Vec::new();
         let used_by = |module: &Module, parsed: &crate::parser::Parsed| {
             let root = parsed.semantic.root_scope();
             let wrapped = module.kind != ModuleKind::Esm;
-            crate::graph::ModuleNames {
+            std::sync::Arc::new(crate::graph::ModuleNames {
                 unresolved: parsed.semantic.unresolved().iter().filter_map(|&node| if let NodeKind::Ident(name) = parsed.ast[node].kind { Some(parsed.ast.atom(name)) } else { None }).collect::<HashSet<&str>>().into_iter().map(str::to_string).collect(),
                 // What an inner scope declares can capture a reference to a bundle-level name.
                 nested: parsed.semantic.symbols().filter(|(_, s)| wrapped || s.scope != root).map(|(_, s)| parsed.ast.atom(s.name).to_string()).collect(),
-            }
+            })
         };
         for module in &graph.modules {
             if !self.included(module.id) {
                 continue;
             }
             let Some(parsed) = module.parsed.as_ref() else { continue };
-            if graph.keeps_modules {
-                let used = module.memo.names.get_or_init(|| used_by(module, parsed));
-                globals.extend(used.unresolved.iter().map(String::as_str));
-                nested.insert(module.id, &used.nested);
-            } else {
-                worked_out.push((module.id, used_by(module, parsed)));
+            let used = if graph.keeps_modules { module.memo.names.get_or_init(|| used_by(module, parsed)).clone() } else { used_by(module, parsed) };
+            worked_out.push((module.id, used));
+        }
+        let has_eval = |m: ModuleId| graph.module(m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0);
+        if graph.keeps_modules {
+            if let Some(kept) = graph.kept_names.lock().unwrap().as_ref().and_then(|k| k.downcast_ref::<KeptNames>()) {
+                if self.same_names(kept, &worked_out, &has_eval) {
+                    REUSED_NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return kept.names.clone();
+                }
             }
         }
         for (id, used) in &worked_out {
@@ -4168,14 +4189,14 @@ impl Bundler<'_> {
         let mut taken: crate::fxhash::FastSet<String> = crate::fxhash::FastSet::with_capacity_and_hasher(self.keys.len(), Default::default());
         // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
         let rank = |k: &Key| match k {
-            Key::Symbol(m, _) if graph.module(*m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0) => 0,
+            Key::Symbol(m, _) if has_eval(*m) => 0,
             Key::Symbol(m, _) if graph.entries.contains(m) => 1,
             _ => 2,
         };
-        let mut order: Vec<&Key> = self.keys.iter().collect();
-        order.sort_by_cached_key(|k| rank(k));
-        for key in order {
-            let base = self.base_name(key);
+        let bases: Vec<String> = self.keys.iter().map(|k| self.base_name(k)).collect();
+        let mut order: Vec<(&Key, &String)> = self.keys.iter().zip(&bases).collect();
+        order.sort_by_cached_key(|(k, _)| rank(k));
+        for (key, base) in order {
             let refs = &self.key_refs[key];
             let mut n = 1;
             let name = loop {
@@ -4185,7 +4206,7 @@ impl Bundler<'_> {
                     continue;
                 }
                 let captured = refs.iter().flatten().any(|r| {
-                    let own = matches!(key, Key::Symbol(m, _) if m == r) && candidate == base;
+                    let own = matches!(key, Key::Symbol(m, _) if m == r) && candidate == *base;
                     !own && nested.get(r).is_some_and(|set| set.contains(&candidate))
                 });
                 if !captured {
@@ -4195,7 +4216,38 @@ impl Bundler<'_> {
             taken.insert(name.clone());
             names.insert(key.clone(), name);
         }
+        let names = std::sync::Arc::new(names);
+        if graph.keeps_modules {
+            let evals = worked_out.iter().map(|(id, _)| *id).filter(|id| has_eval(*id)).collect();
+            let kept = KeptNames { evals, entries: graph.entries.clone(), keys: self.keys.clone(), refs: self.key_refs.clone(), bases, names: names.clone(), used: worked_out };
+            *graph.kept_names.lock().unwrap() = Some(Box::new(kept));
+        }
         names
+    }
+
+    /// Whether naming would come to what it came to in the last build of the graph: everything it looks at is the same. Compared, not
+    /// hashed: a wrong answer would be a wrong program.
+    fn same_names(&self, kept: &KeptNames, used: &[(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)], has_eval: &dyn Fn(ModuleId) -> bool) -> bool {
+        if used.len() != kept.used.len() || self.graph.entries != kept.entries || self.keys != kept.keys {
+            return false;
+        }
+        let mut read_again: Vec<ModuleId> = Vec::new();
+        for ((id, now), (kept_id, before)) in used.iter().zip(&kept.used) {
+            if id != kept_id {
+                return false;
+            }
+            if std::sync::Arc::ptr_eq(now, before) {
+                continue;
+            }
+            let set = |names: &[String]| names.iter().cloned().collect::<crate::fxhash::FastSet<String>>();
+            if now.nested != before.nested || (now.unresolved != before.unresolved && set(&now.unresolved) != set(&before.unresolved)) || has_eval(*id) != kept.evals.contains(id) {
+                return false;
+            }
+            read_again.push(*id);
+        }
+        // A symbol of a module that was read again is a number that may now stand for another name.
+        let renamed = |(key, base): (&Key, &String)| matches!(key, Key::Symbol(m, _) if read_again.contains(m)) && self.base_name(key) != *base;
+        !self.keys.iter().zip(&kept.bases).any(renamed) && self.key_refs == kept.refs
     }
 }
 
