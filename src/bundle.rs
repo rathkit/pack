@@ -827,6 +827,7 @@ impl<'a> Bundler<'a> {
             self.reach = self.graph.reach_hashes(|id, h| {
                 use std::hash::Hash;
                 shaken.modules[id.index()].included.hash(h);
+                shaken.enums.module_digest(id.index()).hash(h);
             });
             crate::minify::next_build();
         }
@@ -2972,6 +2973,11 @@ impl<'a> Bundler<'a> {
         // What is written for this module as constants (parameters, trailing arguments, top-level constants): one number made for all modules.
         self.written_digest[module.id.index()].hash(&mut h);
         self.reach[module.id.index()].hash(&mut h);
+        // Its own text (the number above holds what other modules can read of it, not the text).
+        match module.stamp {
+            Some(stamp) => stamp.hash(&mut h),
+            None => module.source.hash(&mut h),
+        }
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
             if let Some(table) = self.linked.frozen(self.graph).of(module.id) {

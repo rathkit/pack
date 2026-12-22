@@ -50,12 +50,14 @@ fn small_importers_keep_their_scans_until_something_they_reach_changes() {
     };
     check("first build", 0, 0);
     check("nothing changed", 6, 6);
-    // c is reached by c, b, a and main: the side branch keeps its scans.
+    // c is reached by c, b, a and main, but a change inside it that no importer can read (its text, not its imports and exports) is
+    // scanned again in c alone.
     write(&dir, "c.js", "export const c = 2;\n", 2);
-    check("the module at the end of a chain changed", 2, 2);
+    check("the module at the end of a chain changed", 5, 5);
     write(&dir, "t.js", "export const t = 6;\n", 3);
-    check("the end of the other chain changed", 3, 3);
+    check("the end of the other chain changed", 5, 5);
     write(&dir, "b.js", "import { c } from './c.js';\nexport const b = c + 2;\nexport const extra = 9;\n", 4);
+    // b has another export now, which a can read: b, a and main (through a) are scanned again.
     check("a module in the middle changed", 3, 3);
     std::fs::remove_dir_all(&dir).ok();
 }
