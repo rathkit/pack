@@ -90,13 +90,15 @@ pub struct Memo {
     pub enums: std::sync::OnceLock<std::sync::Arc<crate::enums::Found>>,
     /// What the constant-parameter analysis found in the module (see `paramconst`).
     pub param_facts: Mutex<crate::paramconst::ModuleFacts>,
+    /// A number for what other modules can read of the module (see `Graph::reach_hashes`).
+    pub interface: std::sync::OnceLock<u64>,
 }
 
 pub struct ModuleNames {
     /// The names of the module's free references (globals).
     pub unresolved: Vec<String>,
     /// The names an inner scope of the module declares (all of its names, for a module that is wrapped).
-    pub nested: std::collections::HashSet<String>,
+    pub nested: crate::fxhash::FastSet<String>,
 }
 
 /// A file's modification time and size.
@@ -267,7 +269,11 @@ impl Graph {
                 // What another module can read of an ES module is its imports and exports (and the numbers `also` adds); the text of its
                 // body does not reach them. The text of anything else (CommonJS, JSON, an asset, a style sheet) is read in more ways.
                 if module.kind == ModuleKind::Esm && module.parsed.is_some() && module.asset.is_none() && module.css.is_none() {
-                    (format!("{:?}", module.record), module.side_effects).hash(&mut h);
+                    module.memo.interface.get_or_init(|| {
+                        let mut r = std::collections::hash_map::DefaultHasher::new();
+                        (format!("{:?}", module.record), module.side_effects).hash(&mut r);
+                        r.finish()
+                    }).hash(&mut h);
                 } else {
                     match module.stamp {
                         Some(stamp) => stamp.hash(&mut h),

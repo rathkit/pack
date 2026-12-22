@@ -152,6 +152,54 @@ struct EsmCode {
     has_tla: bool,
     /// Every top-level declaration comes from a statement that can become an assignment.
     hoistable: bool,
+    /// The statements as they were last written; kept, with the scan, by a build that watches.
+    written: std::sync::Mutex<Option<WrittenModule>>,
+}
+
+/// The text of a module's statements as `emit_chunk` writes them, and what it stands on besides the scan it is kept with.
+struct WrittenModule {
+    text: String,
+    /// Where each statement ends in the text.
+    ends: Vec<u32>,
+    /// Every name in the text that the bundle gives, as it was given.
+    names: Vec<(Key, String)>,
+    /// `Bundler::cuts` was made for text that is minified afterwards.
+    minified: bool,
+}
+
+/// The names the text of `stmts` takes from the bundle; `None` when it holds something else that the bundle decides (a lazy module's
+/// init call, the file of a chunk).
+fn names_written(id: ModuleId, stmts: &[Stmt]) -> Option<HashSet<Key>> {
+    fn pieces(list: &[Piece], found: &mut HashSet<Key>) -> bool {
+        list.iter().all(|piece| match piece {
+            Piece::Name(key) => {
+                found.insert(key.clone());
+                true
+            }
+            // The edits inside a range are the statement's own.
+            Piece::Text(_) | Piece::Range(..) => true,
+            Piece::Init(_) | Piece::DynamicChunk(_) => false,
+        })
+    }
+    let mut found = HashSet::new();
+    for stmt in stmts {
+        match &stmt.form {
+            Form::Plain => {}
+            Form::DefaultValue(key) | Form::DefaultFunction(key) | Form::Class { key, .. } => {
+                found.insert(key.clone());
+            }
+        }
+        match &stmt.shape {
+            Shape::Declared { symbol, needs_var: true, .. } => {
+                found.insert(Key::Symbol(id, *symbol));
+            }
+            Shape::Declared { .. } | Shape::Function | Shape::Vars(_) | Shape::Other => {}
+        }
+        if !pieces(&stmt.trailer, &mut found) || !stmt.edits.iter().all(|e| pieces(&e.pieces, &mut found)) {
+            return None;
+        }
+    }
+    Some(found)
 }
 
 /// What one module contributes.
@@ -468,6 +516,9 @@ impl Helpers {
 
 /// How many scans were taken from the module they were kept with instead of being made again, over the life of the process (for tests).
 pub static REUSED_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The same for the text of modules (`EsmCode::written`).
+pub static REUSED_TEXTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What the scan of a module that was kept with it (`Memo::scan`) holds: the scan's result, what must be true for it to stand, and what
 /// the scan did to the bundler besides (the keys it registered, in order, and the helpers it asked for).
@@ -2530,6 +2581,10 @@ impl<'a> Bundler<'a> {
         let n = self.plan.chunks.len();
         let mut used: HashMap<Key, std::collections::BTreeSet<usize>> = HashMap::new();
         for (key, referencers) in &self.key_refs {
+            // Between the modules of one file nothing is linked: only what comes from outside it matters.
+            if n == 1 && !matches!(key, Key::External(..)) {
+                continue;
+            }
             for r in referencers.iter().flatten() {
                 if let Some(c) = self.plan.of_module[r.index()] {
                     used.entry(key.clone()).or_default().insert(c);
@@ -3315,7 +3370,7 @@ impl<'a> Scanner<'_, 'a> {
             let drop_binding = self.unused_binding(id, decl, &form, &shape);
             stmts.push(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding });
         }
-        Code::Esm(EsmCode { stmts, has_tla: self.has_tla, hoistable })
+        Code::Esm(EsmCode { stmts, has_tla: self.has_tla, hoistable, written: Default::default() })
     }
 
     /// A top-level `const x = init;` whose statement stays for what `init` does and whose name nothing uses:
@@ -4078,8 +4133,8 @@ impl Bundler<'_> {
     /// Final names for everything that needs one.
     fn allocate_names(&self) -> Names {
         let graph = self.graph;
-        let mut globals: HashSet<&str> = RESERVED.iter().copied().collect();
-        let mut nested: HashMap<ModuleId, &HashSet<String>> = HashMap::new();
+        let mut globals: crate::fxhash::FastSet<&str> = RESERVED.iter().copied().collect();
+        let mut nested: crate::fxhash::FastMap<ModuleId, &crate::fxhash::FastSet<String>> = Default::default();
         // What a module uses is worked out once for as long as the module is kept. A build that keeps nothing holds it here only, so it
         // is gone when the names are made instead of sitting in every module until the process ends.
         let mut worked_out: Vec<(ModuleId, crate::graph::ModuleNames)> = Vec::new();
@@ -4087,7 +4142,7 @@ impl Bundler<'_> {
             let root = parsed.semantic.root_scope();
             let wrapped = module.kind != ModuleKind::Esm;
             crate::graph::ModuleNames {
-                unresolved: parsed.semantic.unresolved().iter().filter_map(|&node| if let NodeKind::Ident(name) = parsed.ast[node].kind { Some(parsed.ast.atom(name).to_string()) } else { None }).collect(),
+                unresolved: parsed.semantic.unresolved().iter().filter_map(|&node| if let NodeKind::Ident(name) = parsed.ast[node].kind { Some(parsed.ast.atom(name)) } else { None }).collect::<HashSet<&str>>().into_iter().map(str::to_string).collect(),
                 // What an inner scope declares can capture a reference to a bundle-level name.
                 nested: parsed.semantic.symbols().filter(|(_, s)| wrapped || s.scope != root).map(|(_, s)| parsed.ast.atom(s.name).to_string()).collect(),
             }
@@ -4110,7 +4165,7 @@ impl Bundler<'_> {
             nested.insert(*id, &used.nested);
         }
         let mut names: Names = Names::default();
-        let mut taken: HashSet<String> = HashSet::new();
+        let mut taken: crate::fxhash::FastSet<String> = Default::default();
         // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
         let rank = |k: &Key| match k {
             Key::Symbol(m, _) if graph.module(*m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0) => 0,
@@ -5208,10 +5263,32 @@ impl Bundler<'_> {
                 }
                 Item::Run(id) => {
                     let Some(Code::Esm(code)) = self.code.get(id) else { continue };
+                    // Without a source map (whose marks are numbered through the bundle) the text of a module is the same from build to
+                    // build while its scan stands and the names in it are given again.
+                    let keep = self.keep_scans && !self.mapping && !self.hot && graph.module(*id).source.len() <= KEPT_MODULE_BYTES;
+                    let base = out.len();
+                    if keep {
+                        let kept = code.written.lock().expect("written module");
+                        if let Some(kept) = kept.as_ref().filter(|w| w.minified == self.nesting && w.names.iter().all(|(key, name)| names.get(key) == Some(name))) {
+                            out.push_str(&kept.text);
+                            cuts.extend(kept.ends.iter().map(|&end| base + end as usize));
+                            REUSED_TEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    let first = cuts.len();
                     for stmt in &code.stmts {
                         out.push_str(&self.render_stmt(*id, stmt, names));
                         out.push('\n');
                         cuts.push(out.len());
+                    }
+                    if keep {
+                        *code.written.lock().expect("written module") = names_written(*id, &code.stmts).map(|used| WrittenModule {
+                            text: out[base..].to_string(),
+                            ends: cuts[first..].iter().map(|&end| (end - base) as u32).collect(),
+                            names: used.into_iter().map(|key| { let name = names[&key].clone(); (key, name) }).collect(),
+                            minified: self.nesting,
+                        });
                     }
                 }
             }
@@ -6107,6 +6184,8 @@ type Cuts = Vec<(u32, u32, &'static str)>;
 /// From this length on a watching build keeps the text `copy` made (see there).
 const KEPT_TEXT_BYTES: u32 = 256 * 1024;
 const KEPT_TEXTS: usize = 8;
+/// The largest module (its source) whose written statements a watching build keeps; the long stretches of larger ones are kept by `copy`.
+const KEPT_MODULE_BYTES: usize = 64 * 1024;
 
 /// What each module's text leaves out or changes when it is written as it was read: its comments and, with `layout`, its indentation. The
 /// lists are worked out on all cores and kept with the parsed module, so a rebuild makes them only for what changed.
