@@ -24,6 +24,8 @@ overrides:
   "css-what@<8.1.0": ">=8.1.0"
   "terser@<5.51.3": ">=5.51.3"
   "ws@<8.23.0": ">=8.23.0"
+  # Advisory (GitHub Dependabot, 2026-12-22), same rule.
+  "parse5@>=7 <8.1.1": ">=8.1.1"
 
 # Our own packages skip the release-age wait, so we can move to a release of ours the day it is made. Everything else still waits.
 minimumReleaseAgeExclude:
