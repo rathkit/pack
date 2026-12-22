@@ -232,25 +232,36 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             }
         }
     }
-    // Every reference must be a read of a property, or a call of one that cannot reach the object.
+    // Every reference must be a read of a property, or a call of one that cannot reach the object. The statements are looked at one by one, so
+    // those of all modules are shared out.
+    let mut work: Vec<(&crate::graph::Module, &[NodeId])> = Vec::new();
     for module in &graph.modules {
-        let names = &local[module.id.index()];
-        if names.is_empty() {
-            continue;
-        }
-        let Some(parsed) = module.parsed.as_ref() else { continue };
+        let Some(parsed) = module.parsed.as_ref().filter(|_| !local[module.id.index()].is_empty()) else { continue };
+        let NodeKind::Program(body) = parsed.ast[parsed.ast.root].kind else { continue };
+        work.extend(crate::shake::statement_ranges(&parsed.ast, parsed.ast.list(body), 64 << 10).into_iter().map(|range| (module, range)));
+    }
+    let misused = |i: usize| -> Vec<usize> {
+        let (module, statements) = work[i];
+        let (names, parsed) = (&local[module.id.index()], module.parsed.as_ref().expect("it has statements"));
         let (ast, sem) = (&parsed.ast, &parsed.semantic);
-        let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> = vec![(ast.root, None, None)];
+        let mut bad = Vec::new();
+        let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> = statements.iter().map(|&s| (s, Some(ast.root), None)).collect();
         while let Some((n, parent, grand)) = stack.pop() {
             if matches!(ast[n].kind, NodeKind::Ident(_)) {
                 if let Some(&c) = sem.symbol_of(n).and_then(|s| names.get(&s)) {
                     if !is_plain_read(ast, n, parent, grand, &candidates[c].callable) {
-                        candidates[c].bad = true;
+                        bad.push(c);
                     }
                 }
             }
             ast.for_each_child(n, |child| stack.push((child, Some(n), parent)));
         }
+        bad
+    };
+    let bytes = graph.modules.iter().filter(|m| !local[m.id.index()].is_empty()).map(|m| m.source.len()).sum();
+    let bad: Vec<Vec<usize>> = if crate::par::worth_it(work.len(), bytes) { crate::par::map(work.len(), misused) } else { (0..work.len()).map(misused).collect() };
+    for c in bad.into_iter().flatten() {
+        candidates[c].bad = true;
     }
     let mut tables: Vec<ModuleTable> = vec![ModuleTable::default(); graph.modules.len()];
     for (m, names) in local.iter().enumerate() {

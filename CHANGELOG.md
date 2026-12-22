@@ -20,7 +20,7 @@ about stability.
 
 ### Changed
 
-- What a big JavaScript file imports at its top is read beside it, not after it, and comments are skipped eight bytes at a time: three.js builds in 53 ms where it took 60.
+- What a big JavaScript file imports at its top is read beside it, not after it, comments are skipped eight bytes at a time, and the statements of a big module are looked at on several threads: three.js builds in 50 ms where it took 60.
 - The threads of a build are started once and used for every step, where each step started its own: seven of the eight benchmark libraries build 3 to 10% faster (react 21.2 to 19.1 ms), with no more memory.
 - A file with many imports, such as the index of a package, hands them to the other threads as it finds them, not after the last one, and the threads wait less for each other: the 641 files of lodash-es are read in 5.5 ms where they took 6.6.
 - A minified build looks for constant parameters, top-level constants and unused CommonJS exports at the same time, and for the last one it builds only the tables a module needs: 1 to 3 ms less on three.js, zod and react, 13 ms on TypeScript.

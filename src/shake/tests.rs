@@ -299,3 +299,31 @@ fn enums_found_on_several_threads_belong_to_their_modules() {
         assert!(enums.member(&linked, id, symbol, "C").is_none(), "{file}");
     }
 }
+
+#[test]
+fn a_module_shared_out_has_the_parts_it_has_in_one_go() {
+    // Every kind of statement the split tells apart, over and over, with names that lead from one range to another and into another module.
+    let mut big = String::from("import { pure, K, ns } from './other.js';\nimport * as all from './other.js';\n");
+    for i in 0..40 {
+        big += &format!(
+            "export function f{i}() {{ return g{i}() + K; }}\nfunction g{i}() {{ C{i}.late = all.K; return v{}; }}\nvar v{i} = pure({i}), w{i} = effect({i}), x{i};\nclass C{i} {{ m() {{ return ns.K; }} }}\nC{i}.on = f{i};\nconst o{i} = {{ a: {i} }};\nif (o{i}.a) effect(o{i}.a);\nexport {{ x{i} as y{i} }};\n",
+            (i + 7) % 40
+        );
+    }
+    big += "export default pure(1);\n";
+    let other = "export function pure(x) { return x + 1; }\nexport const K = 1;\nexport * as ns from './other.js';\n";
+    let r = run(&[("main.js", "import { f3, y5 } from './big.js';\nimport d from './big.js';\nuse(f3, y5, d);"), ("big.js", &big), ("other.js", other)]);
+    let linked = link(&r.graph);
+    let enums = EnumTable::build(&r.graph);
+    let declared: Vec<_> = r.graph.modules.iter().map(|m| crate::purity::Declared { consts: top_level_consts(&r.graph, m.id), functions: top_level_functions(&r.graph, m.id) }).collect();
+    let world = crate::purity::World { graph: &r.graph, linked: &linked, declared: &declared.iter().collect::<Vec<_>>() };
+    let id = r.graph.modules[r.index("big.js")].id;
+    let built = |range: u32| crate::purity::record_reads(|| build_parts_in(&r.graph, id, Some((&enums, &linked)), Some(&world), range));
+    let (whole, read) = built(u32::MAX);
+    assert!(whole.parts.len() > 300 && whole.conditionals.len() == 40 && !read.is_empty(), "{} {} {read:?}", whole.parts.len(), whole.conditionals.len());
+    for range in [1, 100, 1000, 3000] {
+        let (split, read_split) = built(range);
+        assert_eq!((format!("{:?}", split.parts), format!("{:?}", split.conditionals)), (format!("{:?}", whole.parts), format!("{:?}", whole.conditionals)), "range: {range}");
+        assert_eq!(read_split, read, "range: {range}");
+    }
+}
