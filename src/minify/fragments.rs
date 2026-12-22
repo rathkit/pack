@@ -65,7 +65,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     // What `run` finds in a text that is not made in pieces.
     let in_one = |anchors: Option<&mut Anchors>, barriers: &[u32]| {
         let mut found = anchors.is_some().then(Vec::new);
-        let out = run(source, options, found.as_mut(), barriers, None)?;
+        let out = run(source, options, found.as_mut(), barriers, None, false)?;
         if let (Some(anchors), Some(found)) = (anchors, found) {
             *anchors = found.into();
         }
@@ -80,11 +80,11 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
         // A bundle that is not cut is one text, whose top level nothing else reads: the second look is the whole of it, as for a piece.
         let second = options.syntax && options.identifiers && std::env::var_os("RATHKIT_SECOND_ROUND").is_none_or(|v| v != "off");
         let mut first = anchors.is_some().then(Vec::new);
-        let mut out = run(source, options, first.as_mut(), &[], None)?;
+        let mut out = run(source, options, first.as_mut(), &[], None, false)?;
         if second {
             let again = Options { identifiers: false, ..*options };
             let mut places = first.is_some().then(Vec::new);
-            if let Ok(next) = super::run_text(&out, &again, places.as_mut(), false) {
+            if let Ok(next) = super::run_text(&out, &again, places.as_mut(), false, false) {
                 if next.len() < out.len() {
                     if let (Some(list), Some(mut places)) = (first.as_mut(), places) {
                         super::compose_anchors(list, &mut places);
@@ -429,28 +429,121 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
     Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
 }
 
+fn second_round(options: &Options) -> bool {
+    options.syntax && options.identifiers && std::env::var_os("RATHKIT_SECOND_ROUND").is_none_or(|v| v != "off")
+}
+
 /// What one set of rewrites leaves to do (a constant now written in place, a name now unused, a sum of two numbers) shows only in the text
 /// they made. One more look at the written piece, with the names as they are and the top level left alone (other pieces read it), finds those.
-fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>) -> String {
-    if !(options.syntax && options.identifiers) || std::env::var_os("RATHKIT_SECOND_ROUND").is_some_and(|v| v == "off") {
+fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool) -> String {
+    if !second_round(options) {
         return out;
     }
     let again = Options { identifiers: false, keep_top_level: true, ..*options };
     let mut places = found.is_some().then(Vec::new);
-    match super::run_text(&out, &again, places.as_mut(), true) {
-        Ok(mut next) if next.len() < out.len() => {
+    match super::run_text(&out, &again, places.as_mut(), true, follows) {
+        Ok(next) if next.len() <= out.len() => {
             if let (Some(list), Some(mut places)) = (found, places) {
                 super::compose_anchors(list, &mut places);
                 *list = places;
-            }
-            // The piece was written to end a statement when something follows it.
-            if out.ends_with(';') && !next.ends_with(';') {
-                next.push(';');
             }
             next
         }
         _ => out,
     }
+}
+
+/// The size in bytes of a function from which its statements get their second look side by side.
+const LONG_FUNCTION: usize = 256 << 10;
+
+/// `RATHKIT_STRETCH_BYTES`: the size of the parts such a function is cut in, and of the function itself (for checking small programs).
+fn stretch_bytes() -> Option<usize> {
+    static BYTES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("RATHKIT_STRETCH_BYTES").ok().and_then(|v| v.parse().ok()))
+}
+
+/// The first tokens of the statements a piece could be cut at when most of it is one big function (the type checker of TypeScript is one of two
+/// megabytes): those beside the function, those of its body, and the `}` that ends it. A piece is written by one thread, and the others are done long before.
+fn big_function(unit: &Unit) -> Option<Vec<usize>> {
+    let (ast, tokens) = (&unit.parsed.ast, &unit.parsed.tokens);
+    let NodeKind::Program(top) = ast[ast.root].kind else { return None };
+    let size = |n: NodeId| (ast[n].span.end - ast[n].span.start) as usize;
+    let big = ast.list(top).iter().copied().max_by_key(|&s| size(s)).filter(|&s| size(s) >= stretch_bytes().unwrap_or(LONG_FUNCTION))?;
+    let NodeKind::Function { body, .. } = ast[big].kind else { return None };
+    if ast[big].has(flags::ASYNC) || ast[big].has(flags::GENERATOR) {
+        return None;
+    }
+    // Names that `eval` or `with` can see are not changed: a part read alone would take a local `Math` for the global one.
+    let sem = &unit.parsed.semantic;
+    if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 || sem.symbols().any(|(_, s)| s.flags & crate::semantic::symbol_flags::DYNAMIC != 0) {
+        return None;
+    }
+    let NodeKind::Block(inner) = ast[body].kind else { return None };
+    let mut starts: Vec<u32> = ast.list(top).iter().chain(ast.list(inner)).map(|&s| ast[s].span.start).collect();
+    starts.push(ast[body].span.end - 1);
+    starts.sort_unstable();
+    Some(starts.into_iter().filter_map(|at| tokens.binary_search_by_key(&at, |t| t.start).ok()).collect())
+}
+
+/// Where to cut `out`, from its start to its end, so that the parts between have `size` bytes or so. `places` are starts of statements before the
+/// rewrites: one that was joined to the statement before it is no place to cut. The first in a block and the `}` after the last are, however small the part is.
+fn stretches(out: &str, places: &[usize], size: usize) -> Vec<usize> {
+    let bytes = out.as_bytes();
+    let mut cuts = vec![0];
+    for &at in places {
+        let last = *cuts.last().expect("the start");
+        let edge = at > last && (bytes[at - 1] == b'{' || bytes[at] == b'}');
+        if edge || (at >= last + size.max(1) && matches!(bytes[at - 1], b';' | b'}')) {
+            cuts.push(at);
+        }
+    }
+    if *cuts.last().expect("the start") < out.len() {
+        cuts.push(out.len());
+    }
+    cuts
+}
+
+/// `second_look` at the parts of a text between `cuts`, side by side. The names declared at the top of a part may be read by the others, as those
+/// of a piece may. A part that is not a list of statements (the head of the function, its `}`, a cut that a rewrite put inside a block) cannot be
+/// read alone and stays as it is.
+fn second_look_in_stretches(out: String, cuts: &[usize], options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool) -> String {
+    if !second_round(options) {
+        return out;
+    }
+    let again = Options { identifiers: false, keep_top_level: true, ..*options };
+    let parts = crate::par::map(cuts.len() - 1, |i| {
+        let text = &out[cuts[i]..cuts[i + 1]];
+        let more_follows = out.as_bytes().get(cuts[i + 1]).map_or(follows, |&next| next != b'}');
+        let mut places = found.is_some().then(Vec::new);
+        match super::run_text(text, &again, places.as_mut(), true, more_follows) {
+            Ok(next) if next.len() <= text.len() => Some((next, places)),
+            _ => None,
+        }
+    });
+    let mut whole = String::with_capacity(out.len());
+    let mut whole_places = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        let (from, to) = (cuts[i], cuts[i + 1]);
+        let start = whole.len() as u32;
+        match part {
+            Some((text, places)) => {
+                whole.push_str(&text);
+                whole_places.extend(places.into_iter().flatten().map(|a| Anchor { out: a.out + start, inp: a.inp + from as u32, ..a }));
+            }
+            None => {
+                whole.push_str(&out[from..to]);
+                if let Some(first) = found.as_deref() {
+                    let inside = &first[first.partition_point(|a| (a.out as usize) < from)..first.partition_point(|a| (a.out as usize) < to)];
+                    whole_places.extend(inside.iter().map(|a| Anchor { out: a.out - from as u32 + start, inp: a.out, in_len: a.out_len, ..*a }));
+                }
+            }
+        }
+    }
+    if let Some(list) = found {
+        super::compose_anchors(list, &mut whole_places);
+        *list = whole_places;
+    }
+    whole
 }
 
 /// `moved`: how `source` was made from the text the anchors are to lead to, when that is another.
@@ -524,9 +617,13 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
             unit.facts.plan_renames(&unit.parsed.ast, &unit.parsed.semantic, tokens, unit.source, prep, &top.avoid, Some(&top.names[unit.group]), called, collapsed, &mut renames);
         }
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
+        let mut marks = big_function(unit).map(|tokens| Marks { tokens, places: Vec::new() });
         let mut found = anchors.is_some().then(Vec::new);
-        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i]);
-        let out = second_look(out, &options, found.as_mut());
+        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], marks.as_mut());
+        let out = match marks.map(|m| stretches(&out, &m.places, stretch_bytes().unwrap_or(64 << 10))).filter(|cuts| cuts.len() > 3) {
+            Some(cuts) => second_look_in_stretches(out, &cuts, &options, found.as_mut(), follows[i]),
+            None => second_look(out, &options, found.as_mut(), follows[i]),
+        };
         // Where a token stood in the whole text; where it goes there is known when the pieces before have been written.
         for a in found.iter_mut().flatten() {
             let at = ranges[i].start + a.inp as usize;
@@ -1075,7 +1172,7 @@ export { counter as total, bump };
         }
         assert!(ranges.len() > 2);
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
-        let whole = run(source, &options, None, &barriers, None).unwrap();
+        let whole = run(source, &options, None, &barriers, None, false).unwrap();
         let mut found = Anchors::default();
         let pieces = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None).unwrap();
         let found: Vec<Anchor> = found.iter().collect();
@@ -1171,7 +1268,7 @@ export { counter as total, bump };
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..c[2], c[2]..source.len()];
         let out = in_pieces(source, &layout, &ranges, &options, None, None).unwrap();
-        assert_eq!(out, run(source, &options, None, &[], None).unwrap());
+        assert_eq!(out, run(source, &options, None, &[], None, false).unwrap());
         assert!(out.contains("loose=function") && out.contains("other=()=>loose()"), "{out}");
     }
 

@@ -65,13 +65,13 @@ impl Options {
 /// Minifies `source`, an ES module. An error means the text could not be parsed, which would
 /// be a bug in whatever produced it.
 pub fn minify(source: &str, options: &Options) -> Result<String, String> {
-    run(source, options, None, &[], None)
+    run(source, options, None, &[], None, false)
 }
 
 /// As `minify`, also saying which names declared inside functions the syntax rewrites left out (for `verify`).
 fn minify_report(source: &str, options: &Options) -> Result<(String, crate::compress::Unused), String> {
     let mut unused = crate::compress::Unused::default();
-    let out = run(source, options, None, &[], Some(&mut unused))?;
+    let out = run(source, options, None, &[], Some(&mut unused), false)?;
     Ok((out, unused))
 }
 
@@ -143,15 +143,15 @@ impl Anchor {
 /// text comes back unchanged.
 pub fn minify_with_anchors(source: &str, options: &Options) -> Result<(String, Vec<Anchor>), String> {
     let mut anchors = Vec::new();
-    let out = run(source, options, Some(&mut anchors), &[], None)?;
+    let out = run(source, options, Some(&mut anchors), &[], None, false)?;
     Ok((out, anchors))
 }
 
 /// One run on a text, for what is written again. The top level is shared with other texts when `shared` is set: nothing declared there is dropped
 /// or written in place.
-pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: bool) -> Result<String, String> {
+pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: bool, more_follows: bool) -> Result<String, String> {
     // A barrier no token is at: the top level is then not private to this text (other pieces read it).
-    run(source, options, anchors, if shared { &[u32::MAX] } else { &[] }, None)
+    run(source, options, anchors, if shared { &[u32::MAX] } else { &[] }, None, more_follows)
 }
 
 /// The places of a text made from the one `first` describes: `second` says where its tokens came from in that text, and `first` where
@@ -184,7 +184,7 @@ pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {
 }
 
 /// `barriers`: see `compress::plan`.
-fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>) -> Result<String, String> {
+fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>, more_follows: bool) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -239,7 +239,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
-    let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, false);
+    let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, more_follows, None);
     lap("emit");
     Ok(out)
 }
@@ -1095,10 +1095,17 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'\\' || b >= 0x80
 }
 
+/// Tokens whose places in the output are wanted, in order, and where those that were written as they stand came to start.
+pub(crate) struct Marks {
+    pub tokens: Vec<usize>,
+    pub places: Vec<usize>,
+}
+
 /// `more_follows`: other text will be written right after this, so what ends a statement at
 /// the end of this text has to be written (a `;` that would be last in a file can go).
 #[allow(clippy::too_many_arguments)]
-fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool) -> String {
+fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut marks: Option<&mut Marks>) -> String {
+    let mut next_mark = 0;
     let mut out = String::with_capacity(source.len() / 2);
     // A hashbang line is not a token.
     if source.starts_with("#!") {
@@ -1278,6 +1285,12 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if let (Some(list), false) = (anchors.as_deref_mut(), matches!(tok.kind, Kind::Punct(_))) {
             let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
             list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
+        }
+        if let Some(marks) = marks.as_deref_mut().filter(|_| top == 0) {
+            next_mark += marks.tokens[next_mark..].partition_point(|&t| t < i);
+            if marks.tokens.get(next_mark) == Some(&i) {
+                marks.places.push(out.len());
+            }
         }
         out.push_str(&text);
         last_start = tok.start;

@@ -1625,14 +1625,37 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
     let _filler = handoff.map(Filler);
     let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
-    let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
-    let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
-    if let Some(h) = handoff {
-        h.put(called.clone());
-    }
-    let values = std::sync::Arc::new(local_values(ast, sem, &tree));
-    let items = unused_items(source, ast, sem, &tree);
-    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses, collapse, renames };
+    // None of these reads what another finds, or changes from one plan of the text to the next.
+    let single = || {
+        let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
+        let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
+        if let Some(h) = handoff {
+            h.put(called.clone());
+        }
+        (uses, called)
+    };
+    let values = || std::sync::Arc::new(local_values(ast, sem, &tree));
+    let items = || unused_items(source, ast, sem, &tree);
+    let constants = || {
+        let mut found: Vec<(NodeId, Vec<NodeId>)> = inlinable_constants(ast, sem, &tree, shared_top).into_iter().collect();
+        found.sort_by_key(|(d, _)| d.index());
+        found
+    };
+    let aliases = || {
+        // The reads keep their names and are tied to the source's by the renamer: without one the declaration would be missing.
+        let mut found: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = if renames { inlinable_aliases(ast, sem, &tree, shared_top, strict).into_iter().collect() } else { Vec::new() };
+        found.sort_by_key(|(d, _)| d.index());
+        found
+    };
+    let unread = || if unnamed { unread_names(ast, sem, &tree) } else { Vec::new() };
+    let calls = || collapsible_calls(ast, sem, &tree, &[]);
+    let (((uses, called), values), ((items, constants), (aliases, (unread, calls)))) = if source.len() >= SIDE_BY_SIDE {
+        use crate::par::join;
+        join(|| join(single, values), || join(|| join(items, constants), || join(aliases, || join(unread, calls))))
+    } else {
+        ((single(), values()), ((items(), constants()), (aliases(), (unread(), calls()))))
+    };
+    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses, constants: &constants, aliases: &aliases, unread: &unread, calls: &calls, collapse, renames };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
@@ -1644,6 +1667,9 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
     plan
 }
 
+/// The size in bytes from which what a plan needs to know of a text is found on several threads.
+const SIDE_BY_SIDE: usize = 64 << 10;
+
 /// What every plan of one text needs.
 struct Shared<'a> {
     tree: &'a Walk,
@@ -1651,6 +1677,13 @@ struct Shared<'a> {
     items: &'a [Item],
     /// What `single_use_values` found.
     uses: &'a [(NodeId, NodeId, NodeId)],
+    /// What `inlinable_constants` and `inlinable_aliases` found, in the order of the declarators.
+    constants: &'a [(NodeId, Vec<NodeId>)],
+    aliases: &'a [(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))],
+    /// What `unread_names` found.
+    unread: &'a [(NodeId, NodeId)],
+    /// What `collapsible_calls` found.
+    calls: &'a [Collapse],
     /// Where the names of collapsed calls go as soon as they are known.
     collapse: Option<&'a Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>,
     /// Names are chosen afterward: a parameter can take the name of its argument.
@@ -1666,8 +1699,8 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         ctx.leave_out(from, to);
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
-    let mut wanted = ctx.inline_constants(shared.tree);
-    ctx.inline_aliases(shared.tree, &mut wanted);
+    let mut wanted = ctx.inline_constants(shared.constants);
+    ctx.inline_aliases(shared.aliases, &mut wanted);
     let constants: Vec<NodeId> = wanted.iter().copied().collect();
     let mut unused = unused_from(shared.items, ast, sem, &Default::default(), shared_top);
     unused.declarators.extend(extra.declarators.iter().copied());
@@ -1682,7 +1715,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     if unnamed {
         ctx.move_classes(shared.tree, &mut moves);
         ctx.move_single_uses(shared.uses, &mut moves);
-        for (_, name) in unread_names(ctx.ast, ctx.sem, shared.tree) {
+        for &(_, name) in shared.unread {
             let at = ctx.first_tok(ctx.ast[name].span.start);
             if !ctx.locked[at] {
                 ctx.dead.push((at, at + 1));
@@ -1691,7 +1724,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     // Where a value is written in place of a name: a `!` in front of the name would only reach the start of the value.
     ctx.landings = moves.to.keys().copied().collect();
-    let collapsed = ctx.collapse_calls(shared.tree);
+    let collapsed = ctx.collapse_calls(shared.calls);
     if let Some(h) = shared.collapse {
         h.put(collapsed.clone());
     }
@@ -1851,16 +1884,10 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// `const k = 5; f(k);` is `f(5);`: see `inlinable_constants`. The use is written as the literal and the declarator goes.
-    fn inline_constants(&mut self, tree: &Walk) -> crate::fxhash::FastSet<NodeId> {
+    fn inline_constants(&mut self, found: &[(NodeId, Vec<NodeId>)]) -> crate::fxhash::FastSet<NodeId> {
         let (ast, tokens) = (self.ast, self.tokens);
-        let found = inlinable_constants(ast, self.sem, tree, self.shared_top);
-        if found.is_empty() {
-            return Default::default();
-        }
-        let mut ordered: Vec<(NodeId, Vec<NodeId>)> = found.into_iter().collect();
-        ordered.sort_by_key(|(d, _)| d.index());
         let mut wanted: crate::fxhash::FastSet<NodeId> = Default::default();
-        for (declarator, usages) in ordered {
+        for &(declarator, ref usages) in found {
             let NodeKind::VarDeclarator { init: Some(init), .. } = ast[declarator].kind else { continue };
             let lit = self.first_tok(ast[init].span.start);
             if !matches!(tokens[lit].kind, Kind::Number | Kind::String) {
@@ -1892,15 +1919,8 @@ impl Ctx<'_> {
     }
 
     /// `let n = t; f(n); g(n);` is `f(t); g(t);`: see `inlinable_aliases`. The names are tied, so the reads stay as they are.
-    fn inline_aliases(&mut self, tree: &Walk, wanted: &mut crate::fxhash::FastSet<NodeId>) {
-        // The reads keep their names and are tied to the source's by the renamer: without one the declaration would be missing.
-        if !self.renames {
-            return;
-        }
-        let found = inlinable_aliases(self.ast, self.sem, tree, self.shared_top, self.strict);
-        let mut ordered: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = found.into_iter().collect();
-        ordered.sort_by_key(|(d, _)| d.index());
-        for (declarator, (uses, src)) in ordered {
+    fn inline_aliases(&mut self, found: &[(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))], wanted: &mut crate::fxhash::FastSet<NodeId>) {
+        for &(declarator, (ref uses, src)) in found {
             let NodeKind::VarDeclarator { target, .. } = self.ast[declarator].kind else { continue };
             let Some(sym) = self.sem.symbol_of(target) else { continue };
             // The reads are written with the name of the source, so each must be one token that nothing else holds.
@@ -1984,10 +2004,10 @@ impl Ctx<'_> {
 
     /// A call of a function that is only its returned value is written as the value: see `collapsible_calls`. The parameters that stand for
     /// arguments, with those.
-    fn collapse_calls(&mut self, tree: &Walk) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
+    fn collapse_calls(&mut self, found: &[Collapse]) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
         let ast = self.ast;
         let mut out = std::mem::take(&mut self.collapsed);
-        for c in collapsible_calls(ast, self.sem, tree, &[]) {
+        for c in found {
             let (call, value) = (c.call, c.value);
             if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, value) {
                 continue;

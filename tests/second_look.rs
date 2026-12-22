@@ -91,3 +91,68 @@ fn the_map_still_points_at_the_source_after_the_second_look() {
     throws_at_the_right_line(None);
     throws_at_the_right_line(Some("200"));
 }
+
+/// Bundles `source` in pieces of `piece` bytes, the big function of each cut in parts of `bytes`, and checks it prints what the source does.
+fn in_stretches(name: &str, piece: &str, bytes: &str, source: &str) {
+    let dir = std::env::temp_dir().join(format!("rkp-stretches-{}-{name}-{piece}-{bytes}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), "{\"type\":\"module\"}").unwrap();
+    std::fs::write(dir.join("main.js"), source).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_rkp"));
+    c.current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--minify", "--outfile", "o.js"]);
+    c.env("RATHKIT_FRAGMENT_BYTES", piece).env("RATHKIT_FRAGMENTS", "strict").env("RATHKIT_CACHE", "off").env("RATHKIT_STRETCH_BYTES", bytes);
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = |f: &str| {
+        let out = Command::new("node").current_dir(&dir).arg(f).output().unwrap();
+        assert!(out.status.success(), "{f}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(run("main.js"), run("o.js"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long function among others, whose statements read and write the same names.
+fn long_function(first: &str) -> String {
+    let mut src = String::from("function before(x) { if (x > 2) { console.log('before', x); console.log(x); } }\n");
+    src.push_str(&format!("function long(p, q) {{\n{first}\n  var total = 0;\n  let last;\n"));
+    for i in 0..14 {
+        src.push_str(&format!("  function step{i}(x) {{ const A = {}; const B = 3; total += x * (A + B) + (A - 1); last = 's{i}'; return total; }}\n", i + 4));
+        src.push_str(&format!("  if (p > {i}) {{ step{i}(q); console.log(last, total); }}\n  var v{i} = step{i}({i})\n"));
+    }
+    src.push_str("  if (q) { return [total, last, v3]; }\n  return null;\n}\n");
+    src.push_str("var after = function (x) { return x + 1; };\nbefore(1); before(5);\nconsole.log(long(6, 2), long(9, 0), after(1));\n");
+    src
+}
+
+#[test]
+fn a_long_function_looked_at_in_parts_runs_as_before() {
+    let src = long_function("  'use strict';\n  console.log(this === undefined, arguments.length);");
+    for bytes in ["1", "150", "600"] {
+        in_stretches("long", "200", bytes, &src);
+    }
+}
+
+#[test]
+fn the_text_after_a_function_that_was_cut_starts_a_statement_of_its_own() {
+    // A piece of a function and what follows it, which ends in a `;`, and then another piece.
+    let mut src = String::new();
+    for i in 0..30 {
+        src.push_str(&format!("function g{i}(x) {{ if (x > 3) {{ console.log('g{i}', x); console.log(x + 1); }} if (x > 5) console.log('big'); return x + {i}; }}\nvar w{i} = [g{i}({i}), g{i}(4)];\n"));
+    }
+    src.push_str("console.log(");
+    src.push_str(&(0..30).map(|i| format!("w{i}[0], w{i}[1]")).collect::<Vec<_>>().join(", "));
+    src.push_str(");\n");
+    for piece in ["150", "300", "900"] {
+        for bytes in ["1", "60"] {
+            in_stretches("after", piece, bytes, &src);
+        }
+    }
+}
+
+#[test]
+fn a_function_with_eval_is_not_cut() {
+    let src = long_function("  var Math = { max: function (a) { console.log('own max', a); return a; } };\n  Math.max(3);\n  console.log(eval('Math.max(4)'));");
+    in_stretches("eval", "200", "1", &src);
+}
