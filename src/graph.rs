@@ -666,6 +666,9 @@ fn links_alike(a: &Module, b: &Module) -> bool {
 /// How many imports of a file are handed to the other workers at a time.
 const AHEAD: usize = 16;
 
+/// The size in bytes from which the imports at the top of a file are handed out before it is parsed, which takes a quarter of a millisecond.
+const LONG_FILE: usize = 32 << 10;
+
 #[derive(Default)]
 struct Shared {
     /// Slots in discovery order; a slot is filled once its file is processed.
@@ -1147,6 +1150,19 @@ impl<'a> Context<'a> {
                 options.decorator_metadata = self.options.decorator_metadata;
                 options.comments = self.options.drop_comments;
                 options.strict_null_checks = self.options.strict_null_checks;
+                // What a big file imports at its top is read beside it, not after it: the two halves of three.js took twice as long one after the
+                // other. TypeScript is left alone, where an import that is only of types is no import.
+                if let Some(ahead) = ahead.filter(|_| source.len() >= LONG_FILE && !options.ts && !matches!(mode, Mode::Script)) {
+                    let targets: Vec<Target> = leading_imports(&source)
+                        .into_iter()
+                        .map(|specifier| {
+                            let request = Request { specifier: specifier.to_string(), kind: RequestKind::Static, attrs: Vec::new(), span: Default::default() };
+                            // What there is to say about it is said when the file has been read.
+                            self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new())
+                        })
+                        .collect();
+                    ahead(&targets);
+                }
                 let (mut parsed, mut as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                 // `import(\`./dir/${name}.js\`)` becomes a choice among imports of the files that fit (the parser noted there is one).
                 if parsed.ast.variable_import {
@@ -1415,6 +1431,47 @@ fn syntax_for(path: &Path) -> ParseOptions {
 }
 
 /// Parses a file, returning the tree and whether it was read as an ES module.
+/// The files named by the imports a text begins with, up to the first that is anything but plain. Only a hint of what the parser finds: an
+/// import left out here is found there.
+fn leading_imports(source: &str) -> Vec<&str> {
+    use crate::lexer::{Kind, Kw, Lexer, Punct};
+    let mut out = Vec::new();
+    let Ok(mut lexer) = Lexer::new(source) else { return out };
+    let mut next = || lexer.next_token().ok().filter(|t| t.kind != Kind::Eof);
+    let mut token = next();
+    // `"use strict";`
+    while token.as_ref().is_some_and(|t| matches!(t.kind, Kind::String | Kind::Punct(Punct::Semi))) {
+        token = next();
+    }
+    while token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::Import) && !t.escaped) {
+        let mut names = false;
+        let text = loop {
+            let Some(t) = next() else { return out };
+            match t.kind {
+                Kind::Punct(Punct::LBrace) => names = true,
+                Kind::Punct(Punct::RBrace) => names = false,
+                // `{ "any name" as x }`
+                Kind::String if names => {}
+                Kind::String => break &source[t.start as usize + 1..t.end as usize - 1],
+                Kind::Ident | Kind::Keyword(_) | Kind::Punct(Punct::Comma | Punct::Star) => {}
+                // `import(...)`, `import.meta`
+                _ => return out,
+            }
+        };
+        token = next();
+        // `with { type: "json" }` has a say in what is read.
+        let attributes = token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::With) || source.get(t.start as usize..t.end as usize) == Some("assert"));
+        if attributes || text.contains('\\') {
+            return out;
+        }
+        out.push(text);
+        while token.as_ref().is_some_and(|t| t.kind == Kind::Punct(Punct::Semi)) {
+            token = next();
+        }
+    }
+    out
+}
+
 fn parse_file(source: &str, mode: Mode, syntax: ParseOptions) -> Result<(Parsed, bool), ParseError> {
     let as_script = ParseOptions { module: false, ..syntax };
     let as_module = ParseOptions { module: true, ..syntax };
@@ -1439,7 +1496,7 @@ fn parse_file(source: &str, mode: Mode, syntax: ParseOptions) -> Result<(Parsed,
 /// Turns the discovery result into the final graph: modules renumbered in depth-first order
 /// from the entries, so the numbering does not depend on thread timing.
 fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
-    let Shared { mut modules, mut diagnostics, mut watch_dirs, .. } = shared;
+    let Shared { mut modules, paths, mut diagnostics, mut watch_dirs, .. } = shared;
     let mut visited = vec![false; modules.len()];
     let mut new_id: Vec<Option<u32>> = vec![None; modules.len()];
     let mut order: Vec<usize> = Vec::new();
@@ -1460,6 +1517,9 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
             }
         }
     }
+    // A file that was read because one with an error names it is in no import: what is wrong with it is not said, whichever was read first.
+    let unasked: crate::fxhash::FastSet<&Path> = visited.iter().zip(&paths).filter(|(seen, _)| !**seen).map(|(_, path)| path.as_path()).collect();
+    diagnostics.retain(|d| d.file.as_deref().is_none_or(|file| !unasked.contains(file)));
     let mut result: Vec<Module> = order.iter().map(|&slot| *modules[slot].take().unwrap()).collect();
     for (index, module) in result.iter_mut().enumerate() {
         module.id = ModuleId(index as u32);
@@ -1677,6 +1737,59 @@ mod thread_tests {
         for threads in [2, 3, 4, 8, 16] {
             for _ in 0..5 {
                 assert!(found(threads) == one, "threads: {threads}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_imports_at_the_top_are_found_and_nothing_else() {
+        let find = |text: &str| leading_imports(text).join(" ");
+        assert_eq!(find("/* a */ import './a';\nimport b from \"b\"\nimport c, { d, default as e } from './c'; // x\nimport * as f from 'f'\nlet x; import './late';"), "./a b ./c f");
+        assert_eq!(find("#!/usr/bin/env node\n'use strict';\nimport { 'any name' as x, from } from './a'; import from from './from';"), "./a ./from");
+        assert_eq!(find("import './a'; import('./b'); import './c';"), "./a");
+        assert_eq!(find("import './a'; import.meta.url; import './c';"), "./a");
+        assert_eq!(find("import './a'; import data from './b.json' with { type: 'json' }; import './c';"), "./a");
+        assert_eq!(find("import './a'; import data from './b.json'\nassert { type: 'json' };"), "./a");
+        assert_eq!(find("import './\\u0061'; import './b';"), "");
+        assert_eq!(find("import './a'; import { b"), "./a");
+        assert_eq!(find("import './a'; import { b } from 'unclosed"), "./a");
+        assert_eq!(find("var x = 1;"), "");
+        assert_eq!(find(""), "");
+    }
+
+    /// Two big files, the second named at the top of the first, and what it takes when one of them has an error.
+    #[test]
+    fn a_long_file_and_what_it_imports_say_the_same_on_every_thread_count() {
+        let dir = std::env::temp_dir().join(format!("rk-graph-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = |head: &str, tail: &str| format!("{head}\n{}{tail}\n", "/* text */ ;[1, 2, 3].length;\n".repeat(LONG_FILE / 20));
+        std::fs::write(dir.join("small.js"), "export const small = 1;\n").unwrap();
+        std::fs::write(dir.join("broken.js"), "let 1;\n").unwrap();
+        let found = |threads: usize| {
+            let graph = build(&dir, &["main.js".to_string()], &GraphOptions { threads, ..GraphOptions::default() });
+            let modules: Vec<_> = graph.modules.iter().map(|m| (m.path.file_name().unwrap().to_owned(), m.edges.len())).collect();
+            let said: Vec<_> = graph.diagnostics.iter().map(|d| (d.file.as_ref().map(|f| f.file_name().unwrap().to_owned()), d.message.clone(), d.pos)).collect();
+            (modules, said)
+        };
+        let top = "import { small } from './small.js';\nimport './core.js';";
+        // (the first file, the second, how many modules there are and how much is said)
+        for (main, core, modules, said) in [
+            (long(top, "small;"), long("import './small.js';", ""), 3, 0),
+            // The files a broken file names are not in the program, so what is wrong with them is not said.
+            (long("import './broken.js';\nimport './missing.js';", "let 2;"), String::new(), 0, 1),
+            (long("import './broken.js';\nimport './missing.js';", ""), String::new(), 1, 2),
+            (long(top, ""), long("import './broken.js';", "let 2;"), 2, 1),
+        ] {
+            std::fs::write(dir.join("main.js"), main).unwrap();
+            std::fs::write(dir.join("core.js"), core).unwrap();
+            let one = found(1);
+            assert_eq!((one.0.len(), one.1.len()), (modules, said), "{one:?}");
+            for threads in [2, 4, 8] {
+                for _ in 0..10 {
+                    assert_eq!(found(threads), one, "threads: {threads}");
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
