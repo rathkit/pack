@@ -231,7 +231,9 @@ jobs:
       - run: cargo build --release
       - run: ./target/release/rkp --version
       # A step that runs out of time ends with its log kept (a job that runs out of time loses it), and cargo names a test that runs over 60 seconds.
-      - run: cargo test --release
+      # Not the release profile: linking each test file with it took an Intel macOS leg 18 to 28 of the 30 minutes. The steps after this one
+      # run the release build made above.
+      - run: cargo test --profile release-test
         timeout-minutes: 30
       - run: node tools/run-fixtures.mjs
       - run: node tools/run-defines.mjs

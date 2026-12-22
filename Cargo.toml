@@ -43,6 +43,13 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 
+# The release build without the slow part of linking, for `cargo test` on machines with few cores: every file in `tests/` is a program of its
+# own, and optimizing the whole library again for each takes longer than running them.
+[profile.release-test]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 # Used only for profiling: optimized, with symbols. Build with
 # RUSTFLAGS="-C force-frame-pointers=yes" so the sampling profiler can walk stacks.
 [profile.profiling]
