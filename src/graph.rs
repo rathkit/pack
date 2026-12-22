@@ -252,8 +252,8 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Hashes, for every module at once, everything it can reach through its imports: which each is, its file as it was read, and where its
-    /// own imports go; `also` adds what the caller knows of each. Modules that import each other are one unit, so this takes as long as the
+    /// Hashes, for every module at once, everything it can reach through its imports: which each is, its file as it was read (for an ES module,
+    /// what other modules can read of it: its imports and exports), and where its own imports go; `also` adds what the caller knows of each. Modules that import each other are one unit, so this takes as long as the
     /// graph is large, where a walk from each module takes as long as the square of it.
     pub(crate) fn reach_hashes(&self, mut also: impl FnMut(ModuleId, &mut std::collections::hash_map::DefaultHasher)) -> Vec<u64> {
         use std::hash::{Hash, Hasher};
@@ -264,9 +264,15 @@ impl Graph {
                 let module = self.module(id);
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 (i, &module.path, format!("{:?}", module.kind)).hash(&mut h);
-                match module.stamp {
-                    Some(stamp) => stamp.hash(&mut h),
-                    None => module.source.hash(&mut h),
+                // What another module can read of an ES module is its imports and exports (and the numbers `also` adds); the text of its
+                // body does not reach them. The text of anything else (CommonJS, JSON, an asset, a style sheet) is read in more ways.
+                if module.kind == ModuleKind::Esm && module.parsed.is_some() && module.asset.is_none() && module.css.is_none() {
+                    (format!("{:?}", module.record), module.side_effects).hash(&mut h);
+                } else {
+                    match module.stamp {
+                        Some(stamp) => stamp.hash(&mut h),
+                        None => module.source.hash(&mut h),
+                    }
                 }
                 also(id, &mut h);
                 for edge in &module.edges {

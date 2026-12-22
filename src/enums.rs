@@ -126,6 +126,11 @@ impl EnumTable {
         self.modules.iter().fold(0u64, |sum, found| sum.wrapping_add(found.1))
     }
 
+    /// The number for the members of the enums one module declares.
+    pub fn module_digest(&self, module: usize) -> u64 {
+        self.modules.get(module).map_or(0, |found| found.1)
+    }
+
     /// No enum is inlined.
     pub fn empty() -> EnumTable {
         EnumTable::default()
