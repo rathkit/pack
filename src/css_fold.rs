@@ -190,11 +190,15 @@ fn expand<'a>(p: &[&'a str]) -> Option<[&'a str; 4]> {
 pub fn fold(body: &str, support: Support) -> String {
     let sides = body.contains("-top") || body.contains("-right") || body.contains("-bottom") || body.contains("-left") || (support.inset && (body.contains("top:") || body.contains("left:") || body.contains("right:") || body.contains("bottom:")));
     let pairs = support.any() && (body.contains("-start") || body.contains("-end") || body.contains("gap") || body.contains("overflow"));
-    if !body.contains(':') || (!sides && !pairs) {
+    let flow = body.contains("flex-direction") && body.contains("flex-wrap");
+    if !body.contains(':') || (!sides && !pairs && !flow) {
         return body.to_string();
     }
     let Some(mut decls) = split(body) else { return body.to_string() };
     let mut changed = false;
+    if flow {
+        changed |= fold_flow(&mut decls);
+    }
     for fam in FAMILIES {
         if fam.short == "inset" && !support.inset {
             continue;
@@ -285,6 +289,34 @@ pub fn fold(body: &str, support: Support) -> String {
         d.write(&mut out);
     }
     out
+}
+
+/// `flex-direction` and `flex-wrap` next to each other are `flex-flow` (the value that is the initial one is left out). Both browsers that have
+/// either longhand have the shorthand.
+fn fold_flow(decls: &mut Vec<Decl>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i + 1 < decls.len() {
+        let (a, b) = (decls[i].name.to_ascii_lowercase(), decls[i + 1].name.to_ascii_lowercase());
+        let direction_first = a == "flex-direction" && b == "flex-wrap";
+        if (direction_first || (a == "flex-wrap" && b == "flex-direction")) && decls[i].important == decls[i + 1].important {
+            let (d, w) = if direction_first { (&decls[i], &decls[i + 1]) } else { (&decls[i + 1], &decls[i]) };
+            let (dv, wv) = (d.value.to_ascii_lowercase(), w.value.to_ascii_lowercase());
+            if matches!(dv.as_str(), "row" | "row-reverse" | "column" | "column-reverse") && matches!(wv.as_str(), "nowrap" | "wrap" | "wrap-reverse") {
+                let value = match (dv.as_str(), wv.as_str()) {
+                    ("row", "nowrap") => "row".to_string(),
+                    ("row", _) => wv,
+                    (_, "nowrap") => dv,
+                    _ => format!("{dv} {wv}"),
+                };
+                let important = decls[i].important;
+                decls.splice(i..i + 2, [Decl { name: "flex-flow".to_string(), value, important }]);
+                changed = true;
+            }
+        }
+        i += 1;
+    }
+    changed
 }
 
 /// A pair of values of one or two parts: `(first, second)`, the second being the first when there is one.

@@ -1042,6 +1042,24 @@ fn drop_empty_rules(css: &str) -> String {
                         out.push('}');
                     }
                 }
+                Some("layer") => {
+                    // The rules inside a named layer that have nothing in them go; a layer with nothing left is still named, which
+                    // `@layer name;` does in four bytes fewer than `@layer name{}`.
+                    let mut inner = String::new();
+                    walk(body, &mut inner);
+                    let name = prelude.trim_start_matches("@layer").trim();
+                    if !inner.is_empty() {
+                        out.push_str(prelude);
+                        out.push('{');
+                        out.push_str(&inner);
+                        out.push('}');
+                    } else if !name.is_empty() && !name.contains(',') {
+                        out.push_str(prelude);
+                        out.push(';');
+                    } else {
+                        out.push_str(&css[i..end]);
+                    }
+                }
                 _ => out.push_str(&css[i..end]),
             }
             i = end;
@@ -1119,6 +1137,72 @@ fn selector_is_plain(sel: &str) -> bool {
 }
 
 /// Rules that follow each other: the same selector is one rule with both bodies, and the same body is one rule with both selectors.
+/// `@layer a;@layer b;` is `@layer a,b;` (the order the layers are named in is the same), and a block of a layer that was written before
+/// goes into that block when it names no layer of its own: which rules win between layers is told by the order the layers were first
+/// named in, and the rules of one layer keep the order they were written in, so where a block stands does not matter for the cascade.
+fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)> {
+    let layer_names = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+    // The blocks first: a block goes into the first block of its layer, or takes the place of the statement that named the layer alone.
+    let mut out: Vec<(String, Option<String>)> = Vec::with_capacity(items.len());
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (text, body) in items {
+        if body.is_none() && text.starts_with("@layer ") && text.ends_with('}') {
+            if let Some(open) = text.find('{') {
+                let name = text["@layer ".len()..open].trim().to_string();
+                let inner = text[open + 1..text.len() - 1].to_string();
+                if layer_names(&name) {
+                    match at.get(&name).copied() {
+                        // Rules only (a layer named inside would be first named later than it is now).
+                        Some(k) if !inner.contains("@layer") => {
+                            let first = &mut out[k].0;
+                            first.pop();
+                            if !(first.ends_with('}') || first.ends_with(';') || first.ends_with('{')) {
+                                first.push(';');
+                            }
+                            first.push_str(&inner);
+                            first.push('}');
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => {
+                            let statement = format!("@layer {name};");
+                            let alone = if inner.contains("@layer") { None } else { out.iter().position(|(t, b)| b.is_none() && *t == statement) };
+                            match alone {
+                                Some(k) => {
+                                    out[k].0 = text;
+                                    at.insert(name, k);
+                                    continue;
+                                }
+                                None => {
+                                    at.insert(name, out.len());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push((text, body));
+    }
+    // Then the statements that follow each other: `@layer a;@layer b;` is `@layer a,b;` (the last one of a block has no `;`).
+    let statement = |t: &str| t.starts_with("@layer ") && !t.contains('{') && !t.contains('}');
+    let mut merged: Vec<(String, Option<String>)> = Vec::with_capacity(out.len());
+    for (text, body) in out {
+        if body.is_none() && statement(&text) {
+            if let Some((last, None)) = merged.last_mut() {
+                if statement(last) && last.ends_with(';') {
+                    last.pop();
+                    last.push(',');
+                    last.push_str(&text["@layer ".len()..]);
+                    continue;
+                }
+            }
+        }
+        merged.push((text, body));
+    }
+    merged
+}
+
 fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
     let mut items: Vec<(String, Option<String>)> = Vec::new(); // (header or whole text, body of a plain rule)
     let mut i = 0;
@@ -1189,6 +1273,7 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         }
         out.push((header, body));
     }
+    let out = merge_layers(out);
     // A rule written again, header and body alike, later in the same list: the later copy decides everything the earlier one did.
     let mut last: HashMap<(&str, &str), usize> = HashMap::new();
     for (k, (header, body)) in out.iter().enumerate() {
@@ -2132,8 +2217,50 @@ mod tests {
 
     #[test]
     fn a_rule_with_nothing_in_it_is_left_out() {
-        assert_eq!(minify_text("a{} b{color:red} @media print{c{} d{}} @media screen{e{color:red} f{}} @keyframes k{} @layer x{} @font-face{} @supports (a:b){g{}}"), "b{color:red}@media screen{e{color:red}}@keyframes k{}@layer x{}@font-face{}");
+        assert_eq!(minify_text("a{} b{color:red} @media print{c{} d{}} @media screen{e{color:red} f{}} @keyframes k{} @layer x{} @font-face{} @supports (a:b){g{}}"), "b{color:red}@media screen{e{color:red}}@keyframes k{}@layer x;@font-face{}");
         assert_eq!(minify_text("a{color:red;b{}} @import \"x.css\"; .c{content:\"{}\"}"), "a{color:red;b{}}@import \"x.css\";.c{content:\"{}\"}");
+    }
+
+    #[test]
+    fn layers_named_one_after_another_are_named_once() {
+        assert_eq!(minify_text("@layer a;@layer b;@layer c{x{y:1}}"), "@layer a,b;@layer c{x{y:1}}");
+        assert_eq!(minify_text("@layer base{@layer a;@layer b;@layer c;}"), "@layer base{@layer a,b,c}");
+        // Not when something stands between them.
+        assert_eq!(minify_text("@layer a;x{y:1}@layer b;"), "@layer a;x{y:1}@layer b;");
+    }
+
+    #[test]
+    fn a_later_block_of_a_layer_goes_into_the_first() {
+        assert_eq!(minify_text("@layer a{x{y:1}}@layer b{z{y:2}}@layer a{w{y:3}}"), "@layer a{x{y:1}w{y:3}}@layer b{z{y:2}}");
+        // A block takes the place of the statement that only named its layer.
+        assert_eq!(minify_text("@layer a;@layer b;@layer a{x{y:1}}"), "@layer a{x{y:1}}@layer b;");
+        // A block that names layers inside stays where it is (the layers would be named in another order); a later plain block may join an earlier one.
+        assert_eq!(minify_text("@layer a{x{y:1}}@layer b{z{y:2}}@layer a{@layer c;w{y:3}}"), "@layer a{x{y:1}}@layer b{z{y:2}}@layer a{@layer c;w{y:3}}");
+        assert_eq!(minify_text("@layer a{@layer c;x{y:1}}@layer b{z{y:2}}@layer a{w{y:3}}"), "@layer a{@layer c;x{y:1}w{y:3}}@layer b{z{y:2}}");
+        // Layers of other names, and a layer with a dotted name, are not the same layer.
+        assert_eq!(minify_text("@layer a{x{y:1}}@layer a.b{z{y:2}}"), "@layer a{x{y:1}}@layer a.b{z{y:2}}");
+        // Style sheets of an @media are a list of their own.
+        assert_eq!(minify_text("@layer a{x{y:1}}@media print{@layer a{z{y:2}}}"), "@layer a{x{y:1}}@media print{@layer a{z{y:2}}}");
+    }
+
+    #[test]
+    fn a_layer_with_only_empty_rules_is_named_and_nothing_more() {
+        assert_eq!(minify_text("@layer a{x{}y{}}"), "@layer a;");
+        assert_eq!(minify_text("@layer a{x{}y{z:1}}"), "@layer a{y{z:1}}");
+        // Not a block that a style sheet may have; it is left as it is.
+        assert_eq!(minify_text("@layer a,b{x{}}"), "@layer a,b{x{}}");
+    }
+
+    #[test]
+    fn direction_and_wrap_are_one_flow() {
+        assert_eq!(minify_text("a{flex-direction:row;flex-wrap:wrap}"), "a{flex-flow:wrap}");
+        assert_eq!(minify_text("a{flex-wrap:wrap-reverse;flex-direction:column}"), "a{flex-flow:column wrap-reverse}");
+        assert_eq!(minify_text("a{flex-direction:column;flex-wrap:nowrap}"), "a{flex-flow:column}");
+        assert_eq!(minify_text("a{flex-direction:row;flex-wrap:nowrap}"), "a{flex-flow:row}");
+        // Something between them, a variable, or another importance: left as written.
+        assert_eq!(minify_text("a{flex-direction:row;color:red;flex-wrap:wrap}"), "a{flex-direction:row;color:red;flex-wrap:wrap}");
+        assert_eq!(minify_text("a{flex-direction:var(--d);flex-wrap:wrap}"), "a{flex-direction:var(--d);flex-wrap:wrap}");
+        assert_eq!(minify_text("a{flex-direction:row!important;flex-wrap:wrap}"), "a{flex-direction:row!important;flex-wrap:wrap}");
     }
 
     #[test]
