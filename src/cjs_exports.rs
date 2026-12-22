@@ -82,6 +82,55 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The parent of `n` and the parent of that, found by going down from the root through the nodes `n` lies inside of: for a few nodes this takes
+/// far less than a [`Tree`]. `None` when two nodes of one place (a shorthand property) lead the search past it.
+fn parents_of(ast: &Ast, n: NodeId) -> Option<(NodeId, Option<NodeId>)> {
+    let place = ast[n].span;
+    let (mut at, mut above) = (ast.root, None);
+    loop {
+        let (mut next, mut found) = (None, false);
+        ast.for_each_child(at, |c| {
+            found |= c == n;
+            if ast[c].span.start <= place.start && place.end <= ast[c].span.end {
+                next = Some(c);
+            }
+        });
+        if found {
+            return Some((at, above));
+        }
+        above = Some(at);
+        at = next?;
+    }
+}
+
+/// The references to each symbol of a module, in the order they stand in it.
+struct Refs {
+    /// By symbol: the index of the first node, or 0.
+    first: Vec<u32>,
+    /// By node: the index of the next one that refers to the same symbol, or 0.
+    next: Vec<u32>,
+}
+
+impl Refs {
+    fn new(ast: &Ast, sem: &Semantic) -> Refs {
+        let mut refs = Refs { first: vec![0; sem.symbols().count()], next: vec![0; ast.node_count() + 1] };
+        for i in (1..=ast.node_count()).rev() {
+            let n = ast.node_id(i);
+            if matches!(ast[n].kind, NodeKind::Ident(_)) {
+                if let Some(s) = sem.symbol_of(n) {
+                    refs.next[i] = std::mem::replace(&mut refs.first[s.index()], i as u32);
+                }
+            }
+        }
+        refs
+    }
+
+    fn of<'a>(&'a self, ast: &'a Ast, symbol: SymbolId) -> impl Iterator<Item = NodeId> + 'a {
+        let step = |i: u32| (i != 0).then_some(i);
+        std::iter::successors(step(self.first[symbol.index()]), move |&i| step(self.next[i as usize])).map(|i| ast.node_id(i as usize))
+    }
+}
+
 fn is_global(ast: &Ast, sem: &Semantic, n: NodeId, name: &str) -> bool {
     matches!(ast[n].kind, NodeKind::Ident(a) if ast.atom(a) == name) && sem.symbol_of(n).is_none()
 }
@@ -134,7 +183,9 @@ fn facts(module: &Module) -> Facts {
     if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 {
         return facts;
     }
-    let tree = Tree::new(ast);
+    // Most modules are decided without it.
+    let tree = std::cell::LazyCell::new(|| Tree::new(ast));
+    let mut asked = 0;
     let body = match ast[ast.root].kind {
         NodeKind::Program(l) => ast.list(l).to_vec(),
         _ => return facts,
@@ -176,7 +227,12 @@ fn facts(module: &Module) -> Facts {
             }
             "module" => {
                 // `module.exports = require("y")` anywhere.
-                let alias = tree.up(n).and_then(|m| static_member(ast, m).filter(|(o, name)| *o == n && *name == "exports").map(|_| m)).and_then(|m| tree.up(m).map(|a| (m, a))).and_then(|(m, a)| match ast[a].kind {
+                asked += 1;
+                let (above, over) = match (asked <= 8).then(|| parents_of(ast, n)).flatten() {
+                    Some((above, over)) => (Some(above), over),
+                    None => (tree.up(n), tree.up(n).and_then(|p| tree.up(p))),
+                };
+                let alias = above.filter(|&m| static_member(ast, m).is_some_and(|(o, name)| o == n && name == "exports")).zip(over).and_then(|(m, a)| match ast[a].kind {
                     NodeKind::Assign { op: AssignOp::Assign, target, value } if target == m => require_call(ast, sem, value),
                     _ => None,
                 });
@@ -225,10 +281,10 @@ enum Read {
 
 /// The names the references of `symbol` read, when they are all `symbol.name`; `None` when it is used in any other way (`defs` are the
 /// references that assign the value this is about).
-fn names_read(tree: &Tree, sem: &Semantic, refs: &HashMap<SymbolId, Vec<NodeId>>, symbol: SymbolId, defs: &HashSet<NodeId>, cut: &dyn Fn(NodeId) -> bool) -> Option<Vec<String>> {
+fn names_read(tree: &Tree, sem: &Semantic, refs: &Refs, symbol: SymbolId, defs: &HashSet<NodeId>, cut: &dyn Fn(NodeId) -> bool) -> Option<Vec<String>> {
     let ast = tree.ast;
     let mut names = Vec::new();
-    for &r in refs.get(&symbol).map(Vec::as_slice).unwrap_or(&[]) {
+    for r in refs.of(ast, symbol) {
         if defs.contains(&r) || cut(r) {
             continue;
         }
@@ -291,17 +347,19 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     for &i in &record.star_exports {
         all(&mut out, i);
     }
-    let tree = Tree::new(ast);
-    // The references to the names the module binds, found once.
-    let mut refs: HashMap<SymbolId, Vec<NodeId>> = HashMap::default();
-    for i in 1..=ast.node_count() {
-        let n = ast.node_id(i);
-        if matches!(ast[n].kind, NodeKind::Ident(_)) {
-            if let Some(s) = sem.symbol_of(n) {
-                refs.entry(s).or_default().push(n);
+    // Without a `require` or a default import nothing below looks at the tree.
+    if !record.requests.iter().any(|r| r.kind == RequestKind::Require) && !record.imports.iter().any(|e| matches!(e.name, ImportName::Default)) {
+        for entry in &record.imports {
+            match &entry.name {
+                ImportName::Named(name) => merge(&mut out, entry.request, Read::Names(vec![name.clone()])),
+                _ => all(&mut out, entry.request),
             }
         }
+        return out;
     }
+    let tree = Tree::new(ast);
+    // The references to the names the module binds, found once.
+    let refs = Refs::new(ast, sem);
     let in_cut = |n: NodeId| cut(ast[n].span.start);
     // `import`s.
     for entry in &record.imports {
@@ -354,7 +412,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
                             merge(&mut out, request, Read::Alias);
                         } else if let (NodeKind::Ident(_), Some(s)) = (ast[target].kind, sem.symbol_of(target)) {
                             // `x = require("y")` in more than one place binds the same name: all the places are what the name is.
-                            let defs: HashSet<NodeId> = refs.get(&s).into_iter().flatten().copied().filter(|&r| tree.up(r).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { target: t, value, .. } if t == r && require_call(ast, sem, value).is_some()))).collect();
+                            let defs: HashSet<NodeId> = refs.of(ast, s).filter(|&r| tree.up(r).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { target: t, value, .. } if t == r && require_call(ast, sem, value).is_some()))).collect();
                             match names_read(&tree, sem, &refs, s, &defs, &in_cut) {
                                 Some(names) => merge(&mut out, request, Read::Object(names)),
                                 None => all(&mut out, request),
@@ -386,20 +444,39 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
 }
 
 /// The statements to cut from the CommonJS modules of the bundle. `included` says which modules are in it.
-pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
+pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts {
     let n = graph.modules.len();
-    let mut facts_of: Vec<Option<Facts>> = (0..n).map(|_| None).collect();
-    for m in &graph.modules {
-        if m.kind == ModuleKind::CommonJs && included(m.id) && !graph.entries.contains(&m.id) {
-            facts_of[m.id.index()] = Some(facts(m));
-        }
-    }
     // Only CommonJS modules are cut: most programs of ES modules end here.
-    if facts_of.iter().all(Option::is_none) {
+    let may_be_cut = |m: &Module| m.kind == ModuleKind::CommonJs && included(m.id) && !graph.entries.contains(&m.id);
+    if !graph.modules.iter().any(may_be_cut) {
         return Cuts::default();
     }
     // What a module reads is of interest only where it imports one of them.
     let imports_commonjs = |m: &Module| m.edges.iter().any(|e| matches!(e, Edge::Module(t) if graph.module(*t).kind == ModuleKind::CommonJs && included(*t)));
+    // What each module has to cut and what each reads, for the first round, are looked for side by side: one big module is most of some programs.
+    enum Found {
+        Facts(usize, Facts),
+        Reads(usize, HashMap<usize, Read>),
+    }
+    let mut work: Vec<(&Module, bool)> = Vec::new();
+    for m in &graph.modules {
+        work.extend(may_be_cut(m).then_some((m, true)));
+        work.extend((included(m.id) && imports_commonjs(m)).then_some((m, false)));
+    }
+    let one = |k: usize| match work[k] {
+        (m, true) => Found::Facts(m.id.index(), facts(m)),
+        (m, false) => Found::Reads(m.id.index(), reads(m, &|_| false)),
+    };
+    let bytes = work.iter().map(|(m, _)| m.source.len()).sum();
+    let found: Vec<Found> = if crate::par::worth_it(work.len(), bytes) { crate::par::map(work.len(), one) } else { (0..work.len()).map(one).collect() };
+    let mut facts_of: Vec<Option<Facts>> = (0..n).map(|_| None).collect();
+    let mut reads_of: Vec<Option<HashMap<usize, Read>>> = (0..n).map(|_| None).collect();
+    for f in found {
+        match f {
+            Found::Facts(i, facts) => facts_of[i] = Some(facts),
+            Found::Reads(i, reads) => reads_of[i] = Some(reads),
+        }
+    }
     // Does `exports.__esModule` possibly make the default import of the module something other than its exports?
     fn esm_marker(graph: &Graph, facts_of: &[Option<Facts>], id: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
         if seen.contains(&id) {
@@ -425,12 +502,7 @@ pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
         }
         let mut aliases: Vec<(ModuleId, ModuleId)> = Vec::new();
         for m in &graph.modules {
-            if !included(m.id) || !imports_commonjs(m) {
-                continue;
-            }
-            let own = cuts.get(&m.id);
-            let in_cut = |at: u32| own.is_some_and(|spans| spans.iter().any(|&(a, b)| a <= at && at < b));
-            let read = reads(m, &in_cut);
+            let Some(read) = &reads_of[m.id.index()] else { continue };
             for (i, edge) in m.edges.iter().enumerate() {
                 let Edge::Module(t) = edge else { continue };
                 if graph.module(*t).kind != ModuleKind::CommonJs || !included(*t) {
@@ -481,7 +553,53 @@ pub fn plan(graph: &Graph, included: &dyn Fn(ModuleId) -> bool) -> Cuts {
         if next == cuts {
             break;
         }
+        // What a module reads is another only where what is cut from it is.
+        for m in &graph.modules {
+            if reads_of[m.id.index()].is_some() && next.get(&m.id) != cuts.get(&m.id) {
+                let own = next.get(&m.id);
+                reads_of[m.id.index()] = Some(reads(m, &|at| own.is_some_and(|spans| spans.iter().any(|&(a, b)| a <= at && at < b))));
+            }
+        }
         cuts = next;
     }
     cuts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{ParseOptions, parse};
+
+    const TEXT: &str = "var a = require('a'), b; b = require('b'); exports.x = a.x; module.exports = { a, module, b: [a, b, (a)] };
+        function f(a, { b = a, c: d }) { a.b.c(d, b, ...a); for (const a of b) if (a) module.exports[a] = `${a}${b}`; return () => ({ a, b, exports }); }
+        class K extends a.Base { [b] = a; static m(module) { return module.exports; } } export_: while (a) { b++; break export_; } typeof module !== 'undefined' && (module.exports = f);";
+
+    #[test]
+    fn parents_found_from_the_root_are_the_ones_of_the_table() {
+        let parsed = parse(TEXT, ParseOptions::new(false)).expect("parses");
+        let ast = &parsed.ast;
+        let tree = Tree::new(ast);
+        let mut found = 0;
+        for &n in parsed.semantic.unresolved() {
+            if let Some((parent, above)) = parents_of(ast, n) {
+                assert_eq!((Some(parent), above), (tree.up(n), tree.up(parent)), "{:?}", ast[n].span);
+                found += 1;
+            }
+        }
+        assert!(found >= 6, "{found} found");
+    }
+
+    #[test]
+    fn references_are_listed_in_order() {
+        let parsed = parse(TEXT, ParseOptions::new(false)).expect("parses");
+        let (ast, sem) = (&parsed.ast, &parsed.semantic);
+        let refs = Refs::new(ast, sem);
+        let mut total = 0;
+        for (symbol, _) in sem.symbols() {
+            let expected: Vec<NodeId> = (1..=ast.node_count()).map(|i| ast.node_id(i)).filter(|&n| matches!(ast[n].kind, NodeKind::Ident(_)) && sem.symbol_of(n) == Some(symbol)).collect();
+            assert_eq!(refs.of(ast, symbol).collect::<Vec<_>>(), expected);
+            total += expected.len();
+        }
+        assert!(total > 15, "{total} references");
+    }
 }

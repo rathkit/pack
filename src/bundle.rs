@@ -431,13 +431,54 @@ pub struct ChunkInfo {
 pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options) -> Result<Output, Vec<Diagnostic>> {
     let mut b = Bundler::new(graph, linked, shaken);
     if options.minify.any() {
-        b.param_consts = std::sync::Arc::new(crate::paramconst::analyze(graph, linked, shaken));
+        let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "off");
+        let whole = options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none();
         // A constant written as its value leaves its declaration with nothing to read it: one chunk holds all of it.
-        if options.minify.syntax && graph.entries.len() == 1 && !options.splitting && !options.preserve_modules && !options.hmr && options.federation.is_none() && std::env::var_os("RATHKIT_TOPCONST").is_none_or(|v| v != "off") {
-            b.top_consts = std::sync::Arc::new(crate::topconst::analyze(graph, linked, shaken));
+        let tops = whole && graph.entries.len() == 1 && !options.splitting && on("RATHKIT_TOPCONST");
+        let cjs = whole && options.format == Format::Esm && on("RATHKIT_CJS_SHAKE");
+        let timing = std::env::var_os("RATHKIT_TIMING").is_some();
+        let timed = |name: &str, started: std::time::Instant| {
+            if timing {
+                eprintln!("  {name}: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+            }
+        };
+        let param_consts = || {
+            let started = std::time::Instant::now();
+            let found = crate::paramconst::analyze(graph, linked, shaken);
+            timed("constant parameters", started);
+            found
+        };
+        let top_consts = || {
+            let started = std::time::Instant::now();
+            let found = crate::topconst::analyze(graph, linked, shaken);
+            timed("top-level constants", started);
+            found
+        };
+        let cjs_cuts = || {
+            let started = std::time::Instant::now();
+            let found = crate::cjs_exports::plan(graph, &|id| shaken.modules[id.index()].included);
+            timed("unused CommonJS exports", started);
+            found
+        };
+        // Each reads the whole program and none what another found.
+        let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
+        let (params, tops, cjs) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
+            std::thread::scope(|scope| {
+                let tops = tops.then(|| scope.spawn(top_consts));
+                let cjs = cjs.then(|| scope.spawn(cjs_cuts));
+                let params = param_consts();
+                let done = "an analysis of the program";
+                (params, tops.map(|h| h.join().expect(done)), cjs.map(|h| h.join().expect(done)))
+            })
+        } else {
+            (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts))
+        };
+        b.param_consts = std::sync::Arc::new(params);
+        if let Some(found) = tops {
+            b.top_consts = std::sync::Arc::new(found);
         }
-        if options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none() && options.format == Format::Esm && std::env::var_os("RATHKIT_CJS_SHAKE").is_none_or(|v| v != "off") {
-            b.cjs_cuts = std::sync::Arc::new(crate::cjs_exports::plan(graph, &|id| shaken.modules[id.index()].included));
+        if let Some(found) = cjs {
+            b.cjs_cuts = std::sync::Arc::new(found);
         }
     }
     b.run(options)
