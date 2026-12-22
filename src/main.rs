@@ -2363,7 +2363,19 @@ fn run_build(job: &Job) -> Outcome {
     }
     if let (Some(state), true) = (&job.serve, bundle_options.hmr) {
         let state = state.clone();
-        bundle_options.on_modules = Some(std::sync::Arc::new(move |modules| state.modules_ready(modules)));
+        let ready = state.clone();
+        bundle_options.on_modules = Some(std::sync::Arc::new(move |modules| ready.modules_ready(modules)));
+        // The first build answers the page before its source map is made, when nothing changes the files after the build.
+        if plugin_host.is_none() && job.metafile.is_none() && options.federation.is_none() {
+            let state = state.clone();
+            bundle_options.on_files = Some(std::sync::Arc::new(move |files, entries| {
+                let mut named = Vec::new();
+                for f in files {
+                    named.push((f.name.clone(), f.data.clone().unwrap_or_else(|| f.code.clone().into_bytes())));
+                }
+                state.publish_early(named, entries.to_vec());
+            }));
+        }
     }
     let mut result = rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &bundle_options);
     if let Ok(output) = &mut result {
@@ -2433,6 +2445,7 @@ fn run_build(job: &Job) -> Outcome {
                 let text = diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
                 eprintln!("error: {text}");
                 outcome.error = Some(text);
+                state.finish_pending();
             }
         }
         if let Some(cache) = &job.options.cache {

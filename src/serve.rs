@@ -49,6 +49,8 @@ pub struct ServeState {
     early: Mutex<Early>,
     /// Closed while an update that is out is ahead of the files a page would load; files wait on it.
     gate: (Mutex<bool>, std::sync::Condvar),
+    /// True from `publish_early` until the build is published: a file that is not there yet (the source map, or what a worker copies) is waited for.
+    unfinished: (Mutex<bool>, std::sync::Condvar),
 }
 
 /// A module of the last build without its code.
@@ -98,7 +100,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -107,6 +109,46 @@ impl ServeState {
         *self.entries.lock().unwrap() = entries;
         *self.last_error.lock().unwrap() = None;
         self.open_gate();
+        self.finish_pending();
+    }
+
+    /// The files of the first build, except what is still being made (the source map): a page can be answered now. A file that is asked for
+    /// and is not there waits for `publish` (or `finish_pending`). Once there is a build the pages hold, a later one is published whole.
+    pub fn publish_early(&self, files: Vec<(String, Vec<u8>)>, entries: Vec<(PathBuf, String)>) {
+        {
+            let mut held = self.files.lock().unwrap();
+            if !held.is_empty() {
+                return;
+            }
+            *held = files.into_iter().collect();
+        }
+        *self.entries.lock().unwrap() = entries;
+        *self.last_error.lock().unwrap() = None;
+        *self.unfinished.0.lock().unwrap() = true;
+        self.open_gate();
+    }
+
+    /// Nothing more is coming for a build published early (it is published whole, or it failed).
+    pub fn finish_pending(&self) {
+        *self.unfinished.0.lock().unwrap() = false;
+        self.unfinished.1.notify_all();
+    }
+
+    /// Waits (ten seconds at most) for a build that was published early to be whole; false when there was none.
+    fn wait_for_pending(&self) -> bool {
+        let mut open = self.unfinished.0.lock().unwrap();
+        if !*open {
+            return false;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while *open {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            open = self.unfinished.1.wait_timeout(open, left).unwrap().0;
+        }
+        true
     }
 
     /// A rebuild is about to start for these files. With `--hmr`, the update for pages is sent when the modules are written and not
@@ -659,7 +701,13 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
     let name = path.trim_start_matches('/');
     // An output file.
     state.wait_for_files();
-    if let Some(bytes) = state.files.lock().unwrap().get(name).cloned() {
+    let found = state.files.lock().unwrap().get(name).cloned();
+    // A build published early: what is not there yet is on its way.
+    let found = match found {
+        None if !(name.is_empty() || name.ends_with('/') || name.ends_with(".html")) && state.wait_for_pending() => state.files.lock().unwrap().get(name).cloned(),
+        other => other,
+    };
+    if let Some(bytes) = found {
         return respond(&mut stream, 200, &with_cors(vec![("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())]), &bytes);
     }
     // A page: the project's own, or one made for the entries.

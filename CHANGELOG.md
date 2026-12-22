@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- `rkp serve --hmr` answers the first page and script before the source map is made (a map asked for sooner waits for it): the first page is ready 3 to 5 ms sooner on a build of a hundred modules or more.
 - Minifying: a function written where it is called whose body is empty (`(a => {})(g());`) is only its arguments, `g();`, with the arguments still run in order. A spread, a default value or a method of the function (`.call`) keeps the call.
 - `--watch` with `--minify` cuts a bundle of 16 KB or more into pieces (a run that is not watched cuts from 96 KB), so a change minifies only the piece it is in: a minified rebuild of a small project is 15 to 25 percent faster (preact 7.3 to 5.3 ms, svelte 9.3 to 7.2, a monorepo 10.1 to 7.7). The text of a watched build can be up to one percent larger than a single run writes.
 - Package `exports` and `imports` now match the `production` condition in a build and `development` in `rkp serve`, or whichever `--mode` says, as webpack and Vite do. A package with a `development` file for the dev server is now loaded from it, and one with a `production` file (`esm-env`) leaves its development warnings out of a build. `--condition production` or `--condition development` overrides this.
