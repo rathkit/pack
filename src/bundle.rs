@@ -1721,7 +1721,7 @@ impl<'a> Bundler<'a> {
         let generated = crate::sourcemap::Positions::new(code);
         let workers = crate::par::workers();
         // Small maps are traced in one go; RATHKIT_MAP_ANCHORS sets the least a range holds (tests use few).
-        let least: usize = std::env::var("RATHKIT_MAP_ANCHORS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000).max(1);
+        let least: usize = std::env::var("RATHKIT_MAP_ANCHORS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000).max(1);
         let parts = if anchors.len() < 4 * least { 1 } else { workers.min(anchors.len() / least).max(1) };
         let size = anchors.len().div_ceil(parts).max(1);
         let ranges: Vec<&[crate::minify::Anchor]> = anchors.chunks(size).collect();
