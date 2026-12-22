@@ -122,7 +122,7 @@ pub struct Builder<'a> {
     /// Texts of sources that were already escaped for JSON (with their quotes), in place of `contents`.
     ready: Vec<Option<String>>,
     pub names: Vec<String>,
-    name_index: std::collections::HashMap<String, u32>,
+    name_index: crate::fxhash::FastMap<String, u32>,
     mappings: String,
     encoder: Encoder,
 }
@@ -143,13 +143,13 @@ impl<'a> Builder<'a> {
         (self.sources.len() - 1) as u32
     }
 
-    pub fn add_name(&mut self, name: &str) -> u32 {
-        if let Some(&i) = self.name_index.get(name) {
+    pub fn add_name(&mut self, name: String) -> u32 {
+        if let Some(&i) = self.name_index.get(&name) {
             return i;
         }
-        self.names.push(name.to_string());
-        let i = (self.names.len() - 1) as u32;
-        self.name_index.insert(name.to_string(), i);
+        let i = self.names.len() as u32;
+        self.names.push(name.clone());
+        self.name_index.insert(name, i);
         i
     }
 

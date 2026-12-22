@@ -2059,7 +2059,7 @@ impl<'a> Bundler<'a> {
             })
         });
         let sources: Vec<u32> = sources.collect();
-        let names: Vec<u32> = part.names.iter().map(|n| builder.add_name(n)).collect();
+        let names: Vec<u32> = std::mem::take(&mut part.names).into_iter().map(|n| builder.add_name(n)).collect();
         let end = encoder.after(part.entries.len(), |i| {
             let entry = &part.entries[i];
             (entry.line != NONE).then(|| (entry.line, entry.column, entry.origin(&sources, &names)))
