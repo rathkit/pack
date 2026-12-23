@@ -717,6 +717,16 @@ struct Nest {
     prefix: (u32, u32),
     cuts: Vec<u32>,
     suffix: (u32, u32),
+    /// The big functions among its statements that are cut too, in order. Each starts and ends at one of `cuts`.
+    inner: Vec<InnerNest>,
+}
+
+/// A function whose body is cut: like `Nest`, with the number of its parameters.
+struct InnerNest {
+    prefix: (u32, u32),
+    cuts: Vec<u32>,
+    suffix: (u32, u32),
+    params: usize,
 }
 
 /// What is made about the sources of a chunk while its text is minified: their JSON-escaped texts for the
@@ -2175,17 +2185,56 @@ impl<'a> Bundler<'a> {
             !straddles && !on_edge
         };
         // Boundaries after statements, about 32 KB apart (the minifier groups them further).
+        let apart = if forced.is_some() { 1 } else { 32 * 1024 };
+        // A function that is most of what one thread would have to do alone is cut as well (the type checker of TypeScript is two megabytes).
+        // Its parameters must be plain names, and it must not be a generator or an async function: `yield` and `await` mean nothing in a piece.
+        let cut_function = |n: NodeId| -> Option<InnerNest> {
+            let NodeKind::Function { name: Some(_), params, body } = ast[n].kind else { return None };
+            let span = ast[n].span;
+            if ((span.end - span.start) as usize) < forced.unwrap_or(256 * 1024) || ast[n].has(flags::ASYNC) || ast[n].has(flags::GENERATOR) || ast[n].has(flags::EXPR_BODY) {
+                return None;
+            }
+            let NodeKind::Block(block) = ast[body].kind else { return None };
+            let list = ast.list(block);
+            let params = ast.list(params);
+            let directive = list.first().is_some_and(|&s| matches!(ast[s].kind, NodeKind::ExprStmt(_)) && ast[s].has(flags::DIRECTIVE));
+            if list.len() < if forced.is_some() { 2 } else { 4 } || directive || params.iter().any(|&p| !matches!(ast[p].kind, NodeKind::BindingIdent(_))) {
+                return None;
+            }
+            let (open, close) = (ast[body].span.start + 1, ast[body].span.end - 1);
+            let plain = |a: u32, b: u32| crate::minify::plain_text(&module.source[a as usize..b as usize]);
+            if touches(span.start, open) || touches(close, span.end) || !safe(span.start) || !safe(open) || !safe(close) || !safe(span.end) || !plain(span.start, open) || !plain(close, span.end) {
+                return None;
+            }
+            let mut cuts = vec![open];
+            for &s in list {
+                let (end, last) = (ast[s].span.end, cuts[cuts.len() - 1]);
+                if end >= last + apart && end < close && safe(end) {
+                    cuts.push(end);
+                }
+            }
+            cuts.push(close);
+            Some(InnerNest { prefix: (span.start, open), cuts, suffix: (close, span.end), params: params.len() })
+        };
         let mut cuts = vec![from];
-        let mut last = from;
+        let mut functions = Vec::new();
         for &n in &inner {
-            let end = ast[n].span.end;
-            if end > last && end - last >= if forced.is_some() { 1 } else { 32 * 1024 } && end < to && safe(end) {
+            let (start, end) = (ast[n].span.start, ast[n].span.end);
+            let last = cuts[cuts.len() - 1];
+            if let Some(function) = cut_function(n) {
+                if start > last {
+                    cuts.push(start);
+                }
+                if end < to {
+                    cuts.push(end);
+                }
+                functions.push(function);
+            } else if end >= last + apart && end < to && safe(end) {
                 cuts.push(end);
-                last = end;
             }
         }
         cuts.push(to);
-        Some(Nest { prefix: (start, from), cuts, suffix: (to, len) })
+        Some(Nest { prefix: (start, from), cuts, suffix: (to, len), inner: functions })
     }
 
     /// What is worked out once about each module a chunk holds, by module number, beside the minifier and not by every range of the trace:
@@ -5517,12 +5566,36 @@ impl Bundler<'_> {
                 out.push_str(&self.render(module.id, nest.prefix.0, nest.prefix.1, edits, names));
                 fixed.push(at..out.len());
                 cuts.push(out.len());
-                let body_from = out.len();
+                let body = bodies.len();
+                bodies.push(out.len()..out.len());
+                let mut inner = nest.inner.iter().peekable();
                 for pair in nest.cuts.windows(2) {
-                    out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
+                    let Some(function) = inner.next_if(|f| f.prefix.0 == pair[0]) else {
+                        out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
+                        cuts.push(out.len());
+                        continue;
+                    };
+                    // The words of the opening are `function`, the function's name and its parameters. (With a source map the text starts and ends
+                    // with tags, which count as words or as part of the first one.)
+                    let at = out.len();
+                    let open = self.render(module.id, function.prefix.0, function.prefix.1, edits, names);
+                    let own = crate::minify::word_spans(&open).into_iter().skip(1).take(1 + function.params);
+                    shared_names.extend(own.enumerate().map(|(k, w)| (at + w.start..at + w.end, if k == 0 { scope } else { bodies.len() + 1 }, true)));
+                    out.push_str(&open);
+                    fixed.push(at..out.len());
+                    cuts.push(out.len());
+                    let from = out.len();
+                    for pair in function.cuts.windows(2) {
+                        out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
+                        cuts.push(out.len());
+                    }
+                    bodies.push(from..out.len());
+                    let at = out.len();
+                    out.push_str(&self.render(module.id, function.suffix.0, function.suffix.1, edits, names));
+                    fixed.push(at..out.len());
                     cuts.push(out.len());
                 }
-                bodies.push(body_from..out.len());
+                bodies[body].end = out.len();
                 let at = out.len();
                 out.push_str(&self.render(module.id, nest.suffix.0, nest.suffix.1, edits, names));
                 let close_at = out.len();

@@ -45,7 +45,7 @@ pub struct Layout {
     /// In order of position, each inside one of the fixed ranges; the words of fixed text that are not here stay as written.
     pub names: Vec<(std::ops::Range<usize>, usize, bool)>,
     /// Ranges of pieces that are the body of one function: what such a body declares is not visible outside it, nor to another body.
-    /// Both ends are in `cuts`, and no range holds another.
+    /// Both ends are in `cuts`. A range can lie in another one (a big function of a module that is cut itself), which comes first in the list.
     pub bodies: Vec<std::ops::Range<usize>>,
     /// What the maker of the text knows of its statements, so that the text need not be read to find out.
     pub told: Option<std::sync::Arc<Told>>,
@@ -152,6 +152,19 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
         }
         Err(e) if mode == "strict" => Err(e),
         Err(_) => in_one(anchors, &[]),
+    }
+}
+
+impl Layout {
+    /// The scope of the text in `range`: `k + 1` for the innermost body `k` around it, 0 for the bundle's own top level.
+    fn scope_at(&self, range: &std::ops::Range<usize>) -> usize {
+        self.bodies.iter().rposition(|b| b.start <= range.start && range.end <= b.end).map_or(0, |k| k + 1)
+    }
+
+    /// For each scope, the one around it (the top level is its own).
+    fn parents(&self) -> Vec<usize> {
+        let around = |k: usize| self.bodies[..k].iter().rposition(|b| b.start <= self.bodies[k].start && self.bodies[k].end <= b.end).map_or(0, |j| j + 1);
+        std::iter::once(0).chain((0..self.bodies.len()).map(around)).collect()
     }
 }
 
@@ -359,7 +372,17 @@ fn settled_names<'a>(summaries: &[&'a Summary<'a>], groups: &[usize], layout: &L
             *e = None;
         }
     }
-    let settled = |i: usize, name: &str| matches!(steady.get(name), Some(&Some((at, from_start))) if (groups[at] == 0 || groups[at] == groups[i]) && (from_start || at < i));
+    let parents = layout.parents();
+    // A function can be called before what stands above it in the body around it has run: there only what has its value from the start counts.
+    let inside = |mut scope: usize, outer: usize| {
+        while scope != 0 && scope != outer {
+            scope = parents[scope];
+        }
+        scope == outer
+    };
+    let settled = |i: usize, name: &str| {
+        matches!(steady.get(name), Some(&Some((at, from_start))) if inside(groups[i], groups[at]) && (from_start || at < i && (groups[at] == groups[i] || groups[at] == 0 && parents[groups[i]] == 0)))
+    };
     summaries.iter().enumerate().map(|(i, s)| s.unresolved.iter().map(|(name, _)| name.as_ref()).filter(|name| settled(i, name)).collect()).collect()
 }
 
@@ -506,7 +529,7 @@ fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout,
         }
     }
     let unresolved = counts.into_iter().collect();
-    let group = layout.bodies.iter().position(|b| b.start <= range.start && range.end <= b.end).map_or(0, |k| k + 1);
+    let group = layout.scope_at(range);
     Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
 }
 
@@ -659,7 +682,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
     let units: Vec<Option<Unit>> = analyzed.into_iter().collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
-    let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.bodies.iter().position(|b| b.start <= ranges[i].start && ranges[i].end <= b.end).map_or(0, |k| k + 1)).collect();
+    let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.scope_at(&ranges[i])).collect();
     let fresh: Vec<Option<Summary>> = units.iter().map(|u| u.as_ref().map(Summary::of)).collect();
     let summaries: Vec<&Summary> = (0..ranges.len()).map(|i| fresh[i].as_ref().unwrap_or_else(|| &before[i].as_ref().expect("a piece is fresh or kept").summary)).collect();
 
@@ -902,8 +925,17 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
     let scopes = layout.bodies.len() + 1;
     let mut groups: Vec<Group> = Vec::new();
     let mut index: HashMap<(usize, &str), usize> = HashMap::default();
-    // The group a name means from a piece in `scope`: the body's own, else the bundle's.
-    let lookup = |index: &HashMap<(usize, &str), usize>, scope: usize, name: &str| -> Option<usize> { index.get(&(scope, name)).or_else(|| if scope != 0 { index.get(&(0, name)) } else { None }).copied() };
+    let parents = layout.parents();
+    // The group a name means from a piece in `scope`: the body's own, else that of a body around it, else the bundle's.
+    let lookup = |index: &HashMap<(usize, &str), usize>, mut scope: usize, name: &str| -> Option<usize> {
+        loop {
+            match index.get(&(scope, name)) {
+                Some(&g) => return Some(g),
+                None if scope == 0 => return None,
+                None => scope = parents[scope],
+            }
+        }
+    };
     let mut eval = false;
     for (summary, &group) in summaries.iter().zip(piece_groups) {
         eval |= summary.eval;
@@ -996,23 +1028,27 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             todo[g.scope].push(i);
         }
     }
-    // The bundle's own top level first, then each body: a body may reuse a name of the bundle unless one of its pieces reads that one.
-    for scope in 0..scopes {
-        let mut list = std::mem::take(&mut todo[scope]);
-        list.sort_by_key(|&i| std::cmp::Reverse(groups[i].uses));
-        let mut avoid: HashSet<String> = HashSet::default();
-        if scope > 0 {
-            for (summary, _) in summaries.iter().zip(piece_groups).filter(|(_, g)| **g == scope) {
-                for (name, _) in &summary.unresolved {
-                    let name: &str = name.as_ref();
-                    if !index.contains_key(&(scope, name)) {
-                        if let Some(outer) = names[0].get(name) {
-                            avoid.insert(outer.clone());
-                        }
-                    }
+    // For each scope, the names from around it that are read in it or in a body inside it, and the scope each is declared in.
+    let mut read_from: Vec<HashSet<(usize, &str)>> = vec![HashSet::default(); scopes];
+    if scopes > 1 {
+        for (summary, &group) in summaries.iter().zip(piece_groups) {
+            for (name, _) in &summary.unresolved {
+                let name: &str = name.as_ref();
+                let Some(owner) = lookup(&index, group, name).map(|g| groups[g].scope) else { continue };
+                let mut scope = group;
+                while scope != owner {
+                    read_from[scope].insert((owner, name));
+                    scope = parents[scope];
                 }
             }
         }
+    }
+    // The bundle's own top level first, then each body (one that lies in another after it): a body may reuse a name from around it unless
+    // one of its pieces reads that one.
+    for scope in 0..scopes {
+        let mut list = std::mem::take(&mut todo[scope]);
+        list.sort_by_key(|&i| std::cmp::Reverse(groups[i].uses));
+        let avoid: HashSet<String> = read_from[scope].iter().filter_map(|(owner, name)| names[*owner].get(name).cloned()).collect();
         // The top level leaves the shortest names to the locals of the functions (see `TOP_LEVEL_SKIP`).
         let mut next = if scope == 0 { super::TOP_LEVEL_SKIP } else { super::BODY_SKIP };
         // The names there are, shortest first; the most used declarations take the shortest.
@@ -1032,13 +1068,11 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             names[scope].insert(groups[i].name, name);
         }
     }
-    // A piece in a body sees the bundle's names too, except those the body declares itself.
-    if scopes > 1 {
-        let outer = names[0].clone();
-        for body in names.iter_mut().skip(1) {
-            for (k, v) in &outer {
-                body.entry(k).or_insert_with(|| v.clone());
-            }
+    // A piece in a body sees the names around it too, except those the body declares itself.
+    for scope in 1..scopes {
+        let outer = names[parents[scope]].clone();
+        for (k, v) in outer {
+            names[scope].entry(k).or_insert(v);
         }
     }
     Ok(TopLevel { names, avoid: Avoid { kept, globals } })
