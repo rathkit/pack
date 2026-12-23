@@ -24,7 +24,7 @@ about stability.
 - Tables that several threads need are made before those threads start, where the first to ask made one and the others waited: which objects nothing writes, and what a module that is taken whole exports. Two or three big modules are split up side by side, where that began at four: three.js builds 7% faster.
 - A package that is linked into several folders, as pnpm does, has its `package.json` read and parsed once, where it was once for each link: 100 reads for the 30 packages of d3.
 - The files of a program are read in the order they were found while few are waiting, so that a big one is not begun last: zod builds 4% faster.
-- Memory is not handed back to the system after each big file is parsed: it was asked for again right after. The peak is the same.
+- Memory is handed back to the system once, after the files are read, and only in a build that is not minified. It was handed back after each big file, and a minified build asked for it again right after. TypeScript builds 2% faster.
 - In a bundle that is minified in pieces, a function that is used once goes to the piece of the function that uses it wherever that one goes, however long the chain is, and one that is used as a value or with `new` goes too: the output of 200 packages is 0.01 to 0.02% smaller with gzip, with pieces of a third of the size.
 - Which functions can move between pieces is known from the scans of the modules, where every piece was parsed for it; the second look at what was written reads only the statements the first pass left something in.
 - The threads of a build look for the next step for up to 0.2 ms before they sleep, and programs from 48 KB use them where only larger ones did. A build uses 15 to 25% more processor time for it, and ends sooner.

@@ -23,6 +23,7 @@ pub fn interrupt() {
 /// for a 7 MB output was most of the time of a rebuild. The peak stays what it was; what is held between builds is up to that.
 /// Only glibc is told: other C libraries keep or return memory in ways of their own.
 pub fn keep_freed_memory() {
+    KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const TRIM_THRESHOLD: i32 = -1;
@@ -36,6 +37,23 @@ pub fn keep_freed_memory() {
             mallopt(MMAP_THRESHOLD, 32 << 20);
             mallopt(TRIM_THRESHOLD, 128 << 20);
             mallopt(TOP_PAD, 32 << 20);
+        }
+    }
+}
+
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the C library to give back what was freed, unless `keep_freed_memory` was asked for. Memory that one thread allocates and another frees
+/// is otherwise held for the first, which may never want as much again. Takes some tenths of a millisecond. Only glibc is told.
+pub fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: it takes no pointers, touches only memory that is free, and may be called at any time and from any thread.
+        unsafe {
+            malloc_trim(0);
         }
     }
 }

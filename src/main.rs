@@ -2295,6 +2295,11 @@ fn run_build(job: &Job) -> Outcome {
         entry_names.push(None);
     }
     bundle_options.entry_names = entry_names;
+    // A big file is parsed in segments, in the memory of several threads, and put together in that of one. What the others hold is not used again
+    // when the modules are only written out. A minified build needs as much again for its own trees.
+    if !bundle_options.minify.any() && graph.modules.iter().any(|m| m.source.len() >= rathkit_pack::parser::IN_SEGMENTS) {
+        rathkit_pack::watch::return_freed_memory();
+    }
     if timing {
         let patched = if rathkit_pack::graph::PATCHED_BUILDS.load(std::sync::atomic::Ordering::Relaxed) > patched_before { ", patched" } else { "" };
         eprintln!("  graph: {:.1} ms ({} modules{patched}){}", started.elapsed().as_secs_f64() * 1000.0, graph.modules.len(), rathkit_pack::par::memory_note());

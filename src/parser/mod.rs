@@ -8,6 +8,7 @@
 //! error from the specification is checked yet (see the list in `docs`/the README).
 
 mod ahead;
+pub use ahead::BIG as IN_SEGMENTS;
 mod expr;
 mod jsx;
 mod pattern;
