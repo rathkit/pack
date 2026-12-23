@@ -687,7 +687,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let units: Vec<Mutex<Option<Unit>>> = analyzed.into_iter().map(|unit| unit.map(Mutex::new)).collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.scope_at(&ranges[i])).collect();
-    let names: Vec<Option<Names>> = units.iter().map(|u| u.lock().expect("unit").as_ref().map(|u| u.parsed.ast.names())).collect();
+    let names: Vec<Option<Names>> = par_map(ranges, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().map(|u| u.parsed.ast.names()));
     let fresh: Vec<Option<Summary>> = par_map(ranges, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().zip(names[i].as_ref()).map(|(unit, names)| Summary::of(unit, names)));
     let summaries: Vec<&Summary> = (0..ranges.len()).map(|i| fresh[i].as_ref().unwrap_or_else(|| &before[i].as_ref().expect("a piece is fresh or kept").summary)).collect();
 
@@ -929,8 +929,9 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
         fixed: bool,
     }
     let scopes = layout.bodies.len() + 1;
-    let mut groups: Vec<Group> = Vec::new();
-    let mut index: HashMap<(usize, &str), usize> = HashMap::default();
+    let count = summaries.iter().map(|s| s.roots.len()).sum();
+    let mut groups: Vec<Group> = Vec::with_capacity(count);
+    let mut index: HashMap<(usize, &str), usize> = HashMap::with_capacity_and_hasher(count, Default::default());
     let parents = layout.parents();
     // The group a name means from a piece in `scope`: the body's own, else that of a body around it, else the bundle's.
     let lookup = |index: &HashMap<(usize, &str), usize>, mut scope: usize, name: &str| -> Option<usize> {
@@ -1049,6 +1050,10 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             }
         }
     }
+    // The names no declaration gets, in one set. A new name is short, so only the short ones are in it.
+    const SHORT: usize = 4;
+    let short: HashSet<&str> = kept.iter().chain(&globals).chain(&taken).copied().filter(|n| n.len() <= SHORT).collect();
+    let is_out = |name: &str| if name.len() <= SHORT { short.contains(name) } else { kept.contains(name) || globals.contains(name) || taken.contains(name) };
     // The bundle's own top level first, then each body (one that lies in another after it): a body may reuse a name from around it unless
     // one of its pieces reads that one.
     for scope in 0..scopes {
@@ -1063,13 +1068,14 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             .map(|_| loop {
                 let candidate = name_at(next);
                 next += 1;
-                if is_reserved(&candidate) || kept.contains(candidate.as_str()) || globals.contains(candidate.as_str()) || taken.contains(candidate.as_str()) || avoid.contains(&candidate) {
+                if is_reserved(&candidate) || is_out(&candidate) || avoid.contains(&candidate) {
                     continue;
                 }
                 break candidate;
             })
             .collect();
         in_declaration_order_by_length(&mut list, &chosen);
+        names[scope].reserve(list.len());
         for (i, name) in list.into_iter().zip(chosen) {
             names[scope].insert(groups[i].name, name);
         }
