@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- One big JavaScript file is parsed on several threads, with the same tree as before: a build of the TypeScript compiler (9 MB in one file) takes 325 ms instead of 372, three.js 39 instead of 45 and React 18 instead of 19.
 - A bundle from 48 KB is minified in pieces side by side, where only one from 96 KB was: small projects build up to 20% faster. A piece now knows which names of the other pieces never change, so it writes a value where it is read as often as one pass over the whole text does, which also makes the output of big bundles a little smaller.
 - What a big JavaScript file imports at its top is read beside it, not after it, comments are skipped eight bytes at a time, and the statements of a big module are looked at on several threads: three.js builds in 50 ms where it took 60.
 - The threads of a build are started once and used for every step, where each step started its own: seven of the eight benchmark libraries build 3 to 10% faster (react 21.2 to 19.1 ms), with no more memory.

@@ -605,6 +605,78 @@ impl ScopeBuilder {
         }
     }
 
+    // ---- a part made apart -------------------------------------------------------------
+
+    /// Whether `splice` can take this builder: nothing in it is about exports, and what was begun is done.
+    pub fn is_plain(&self) -> bool {
+        self.current == ScopeId(0) && self.export_decls.is_empty() && self.export_lists.is_empty() && self.scopes[0].hoisted.is_empty() && !self.merge_functions
+    }
+
+    /// What the declaration `symbol` of the outermost scope of another builder is in the current scope: `Ok(None)` a new symbol, `Ok(Some)` one
+    /// that is there; an error when it may not be declared (see `declare_var` and `declare_lexical`).
+    fn meets(&self, kind: SymbolKind, name: Atom) -> Result<Option<SymbolId>, ()> {
+        let scope = &self.scopes[self.current.index()];
+        let existing = self.find(self.current, name).map(|s| (s, self.symbols[s.index()].kind));
+        if kind.is_lexical() {
+            let parameter = scope.kind == ScopeKind::Body && scope.parent.and_then(|p| self.find(p, name)).is_some_and(|p| self.symbols[p.index()].kind == SymbolKind::Param);
+            return if parameter || existing.is_some_and(|(_, k)| k != SymbolKind::FunctionName) { Err(()) } else { Ok(None) };
+        }
+        match (kind, existing) {
+            (SymbolKind::Var | SymbolKind::Function, None | Some((_, SymbolKind::FunctionName))) => Ok(None),
+            (SymbolKind::Var | SymbolKind::Function, Some((s, SymbolKind::Var | SymbolKind::Function | SymbolKind::Param))) => Ok(Some(s)),
+            _ => Err(()),
+        }
+    }
+
+    /// Whether everything `other` declares in its outermost scope may be declared in the current one. `atoms`: the names of `other` as they are
+    /// called here.
+    pub fn accepts(&self, other: &ScopeBuilder, atoms: &[Atom]) -> bool {
+        self.scopes[self.current.index()].hoisted.is_empty() && other.scopes[0].declared.iter().all(|&s| self.meets(other.symbols[s.index()].kind, atoms[other.symbols[s.index()].name.index()]).is_ok())
+    }
+
+    /// Takes over what `other` recorded, its outermost scope standing for the current one, as if it had been recorded here.
+    pub fn splice(&mut self, other: ScopeBuilder, atoms: &[Atom], nodes: crate::ast::Shift) {
+        let (current, first) = (self.current, self.scopes.len() as u32);
+        let scope_of = |s: ScopeId| if s.0 == 0 { current } else { ScopeId(s.0 - 1 + first) };
+        let name_of = |a: Atom| atoms[a.index()];
+        let ScopeBuilder { scopes, symbols, bindings, initial_writes, refs, pending_hoists, .. } = other;
+        let mut scopes = scopes.into_iter();
+        if scopes.next().expect("the outermost").flags & scope_flags::HAS_EVAL != 0 {
+            self.mark_direct_eval();
+        }
+        let mut ids: Vec<SymbolId> = Vec::with_capacity(symbols.len());
+        for s in symbols {
+            let name = name_of(s.name);
+            if s.scope.0 == 0 {
+                let id = match self.meets(s.kind, name) {
+                    Ok(Some(there)) => there,
+                    _ => {
+                        let id = self.add_symbol(current, name, s.kind, None);
+                        self.symbols[id.index()].decl = s.decl.map(|n| nodes.of(n));
+                        id
+                    }
+                };
+                ids.push(id);
+            } else {
+                ids.push(SymbolId(NonZeroU32::new(self.symbols.len() as u32 + 1).expect("symbol table overflow")));
+                self.symbols.push(Symbol { name, scope: scope_of(s.scope), decl: s.decl.map(|n| nodes.of(n)), ..s });
+            }
+        }
+        let id_of = |s: SymbolId| ids[s.index()];
+        self.scopes.extend(scopes.map(|mut s| {
+            s.parent = s.parent.map(scope_of);
+            s.node = s.node.map(|n| nodes.of(n));
+            s.declared.iter_mut().for_each(|d| *d = id_of(*d));
+            s.hoisted.iter_mut().for_each(|h| *h = name_of(*h));
+            s.index = s.index.map(|index| Box::new(index.iter().map(|(&name, &d)| (name_of(name), id_of(d))).collect()));
+            s
+        }));
+        self.bindings.extend(bindings.into_iter().map(|(n, s)| (nodes.of(n), id_of(s))));
+        self.initial_writes.extend(initial_writes.into_iter().map(|n| nodes.of(n)));
+        self.refs.extend(refs.into_iter().map(|(n, s)| (nodes.of(n), scope_of(s))));
+        self.pending_hoists.extend(pending_hoists.into_iter().map(|(block, s, n)| (scope_of(block), id_of(s), nodes.of(n))));
+    }
+
     // ---- resolution -------------------------------------------------------------------
 
     /// Resolves every recorded reference and checks the export lists. Consumes the builder.
