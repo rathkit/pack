@@ -247,6 +247,14 @@ fn snapshot() -> (usize, usize, usize, usize) {
     (ALLOCS.load(Relaxed), REALLOCS.load(Relaxed), BYTES.load(Relaxed), PEAK.load(Relaxed))
 }
 
+/// The options of a production build. Without them a library that has a development build is profiled as that: a program two or three times the size.
+fn production() -> rathkit_pack::graph::GraphOptions {
+    let mut options = rathkit_pack::graph::GraphOptions { node_builtins: true, ..Default::default() };
+    options.defines.add(rathkit_pack::define::Define::parse("process.env.NODE_ENV", "\"production\"").expect("a define"));
+    options.resolve.conditions.push("production".to_string());
+    options
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
@@ -304,7 +312,7 @@ fn main() {
                 // The whole pipeline from an entry file: graph, link, shake and bundle (minified when PROF_MINIFY is set), with an empty cache.
                 let cwd = std::env::current_dir().unwrap();
                 for entry in &entries {
-                    let graph = rathkit_pack::graph::build(&cwd, std::slice::from_ref(entry), &rathkit_pack::graph::GraphOptions::default());
+                    let graph = rathkit_pack::graph::build(&cwd, std::slice::from_ref(entry), &production());
                     let linked = rathkit_pack::link::link(&graph);
                     let shaken = rathkit_pack::shake::shake(&graph, &linked);
                     let mut options = rathkit_pack::bundle::Options::default();
@@ -329,7 +337,7 @@ fn main() {
                 if pass > 0 {
                     cache.changes_are_known(Some([file.clone()].into_iter().collect()));
                 }
-                let graph = rathkit_pack::graph::build(&cwd, &entries, &rathkit_pack::graph::GraphOptions { cache: Some(cache.clone()), ..Default::default() });
+                let graph = rathkit_pack::graph::build(&cwd, &entries, &rathkit_pack::graph::GraphOptions { cache: Some(cache.clone()), ..production() });
                 let linked = rathkit_pack::link::link(&graph);
                 let shaken = rathkit_pack::shake::shake(&graph, &linked);
                 let mut options = rathkit_pack::bundle::Options { keep_scans: true, ..Default::default() };
