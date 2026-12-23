@@ -1068,11 +1068,12 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             names[scope].insert(groups[i].name, name);
         }
     }
-    // A piece in a body sees the names around it too, except those the body declares itself.
+    // A piece in a body sees the names around it too, except those the body declares itself. Only what is read there is looked up.
     for scope in 1..scopes {
-        let outer = names[parents[scope]].clone();
-        for (k, v) in outer {
-            names[scope].entry(k).or_insert(v);
+        for &(owner, name) in &read_from[scope] {
+            if let Some(new) = names[owner].get(name).cloned() {
+                names[scope].entry(name).or_insert(new);
+            }
         }
     }
     Ok(TopLevel { names, avoid: Avoid { kept, globals } })

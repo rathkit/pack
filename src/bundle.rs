@@ -468,7 +468,8 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
             let started = std::time::Instant::now();
             let forced = std::env::var_os("RATHKIT_NEST_BYTES").is_some();
             let big = |m: &&Module| m.kind != ModuleKind::Esm && (forced || m.source.len() >= NEST_BYTES) && shaken.modules[m.id.index()].included;
-            let found: HashMap<ModuleId, Vec<UsedOnce>> = graph.modules.iter().filter(big).map(|m| (m.id, used_once(m))).collect();
+            // A build that stays up to rebuild reads the pieces themselves, and keeps what it read (see `tell`).
+            let found: HashMap<ModuleId, Vec<UsedOnce>> = graph.modules.iter().filter(|_| !graph.keeps_modules).filter(big).map(|m| (m.id, used_once(m))).collect();
             timed("functions used once", started);
             found
         };
