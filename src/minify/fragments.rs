@@ -107,16 +107,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
     let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(source, &ranges, options) } else { Vec::new() };
     let mut known: Vec<super::relocate::Known> = ranges.iter().map(|_| Default::default()).collect();
-    let first = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, usize::MAX, &mut known);
-    // A small function that was moved may be the only reader of another: one more round, on the text as it is now, moves that too. Only small
-    // ones: a big function taken away from the code it resembles costs more in the compressed size than the call it saves.
-    let moved = first.map(|moved| {
-        let keys: Vec<PieceKey> = if keep_scans { piece_keys(&moved.text, &moved.ranges, options) } else { Vec::new() };
-        match super::relocate::relocate(&moved.text, &moved.ranges, &moved.layout, &keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, 300, &mut known) {
-            Some(next) => moved.then(next),
-            None => moved,
-        }
-    });
+    let moved = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, &mut known);
     let mut trees: Vec<Mutex<Option<parser::Parsed>>> = known.into_iter().map(|k| Mutex::new(k.tree)).collect();
     if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Anchors::default);
