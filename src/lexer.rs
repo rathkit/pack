@@ -67,9 +67,12 @@ macro_rules! keywords {
 /// Recognizes a reserved word. A `match` over all of them compiles to a comparison against
 /// each in turn (a library call per same-length candidate), and this runs for every
 /// identifier, so dispatch on the first letter first.
-fn keyword(word: &str) -> Option<Kw> {
+#[inline]
+fn keyword(word: &[u8]) -> Option<Kw> {
     use Kw::*;
-    let candidates: &[(&str, Kw)] = match *word.as_bytes().first()? {
+    // Most names are none: one letter, or a second letter that no keyword with this first one has.
+    let &[first, second, ..] = word else { return None };
+    let candidates: &[(&str, Kw)] = match first {
         b'b' => &[("break", Break)],
         b'c' => &[("case", Case), ("catch", Catch), ("class", Class), ("const", Const), ("continue", Continue)],
         b'd' => &[("debugger", Debugger), ("default", Default), ("delete", Delete), ("do", Do)],
@@ -84,7 +87,7 @@ fn keyword(word: &str) -> Option<Kw> {
         b'w' => &[("while", While), ("with", With)],
         _ => return None,
     };
-    candidates.iter().find(|(text, _)| *text == word).map(|&(_, kw)| kw)
+    candidates.iter().find(|(text, _)| text.len() == word.len() && text.as_bytes()[1] == second && text.as_bytes() == word).map(|&(_, kw)| kw)
 }
 
 /// Bytes that can continue a plain ASCII identifier.
@@ -284,12 +287,29 @@ impl<'a> Lexer<'a> {
         self.pos as u32
     }
 
+    /// The byte after the last token is one that ends an expression and is a token by itself.
+    #[inline]
+    pub fn at_expression_end(&self) -> bool {
+        matches!(self.bytes.get(self.pos), Some(b',' | b')' | b';' | b']' | b'}'))
+    }
+
     pub fn reset(&mut self, pos: u32) {
         self.pos = pos as usize;
     }
 
     pub fn next_token(&mut self) -> Result<Token> {
-        let newline_before = self.skip_trivia()?;
+        self.token()
+    }
+
+    /// [`Lexer::next_token`] for the one place that asks for nearly all of them. Made part of it, the token is written where it stays: read back
+    /// as a whole right after it was written in parts, it made the processor wait each time.
+    #[inline(always)]
+    pub(crate) fn token(&mut self) -> Result<Token> {
+        // In written code most tokens follow a space or the last token, in minified code nearly all the last token.
+        let newline_before = match self.peek() {
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'(' | b')' | b',' | b'.' | b';' | b'=' | b'{' | b'}' | b'[' | b']' | b':' | b'"') => false,
+            _ => self.skip_trivia()?,
+        };
         let start = self.pos;
         let mut escaped = false;
         let kind = match self.peek() {
@@ -544,7 +564,7 @@ impl<'a> Lexer<'a> {
         }
         if !matches!(self.bytes.get(end), Some(b'\\') | Some(0x80..)) {
             self.pos = end;
-            return Ok(keyword(&self.src[start..end]).map_or(Kind::Ident, Kind::Keyword));
+            return Ok(keyword(&self.bytes[start..end]).map_or(Kind::Ident, Kind::Keyword));
         }
         // Only built when an escape forces us to decode the name.
         let mut cooked: Option<String> = None;
@@ -582,7 +602,7 @@ impl<'a> Lexer<'a> {
         }
         *escaped = cooked.is_some();
         let name = cooked.as_deref().unwrap_or(&self.src[start..self.pos]);
-        Ok(keyword(name).map_or(Kind::Ident, Kind::Keyword))
+        Ok(keyword(name.as_bytes()).map_or(Kind::Ident, Kind::Keyword))
     }
 
     /// Cursor is on a `\`. Consumes `\uXXXX` or `\u{X...}` and returns the code point
@@ -992,13 +1012,13 @@ mod tests {
     #[test]
     fn keyword_lookup_is_exact() {
         for &kw in Kw::ALL {
-            assert_eq!(keyword(kw.as_str()), Some(kw), "{}", kw.as_str());
+            assert_eq!(keyword(kw.as_str().as_bytes()), Some(kw), "{}", kw.as_str());
             // One byte more or less is never a keyword.
-            assert_eq!(keyword(&format!("{}x", kw.as_str())), None);
-            assert_eq!(keyword(&kw.as_str()[..kw.as_str().len() - 1]).filter(|&k| k == kw), None);
+            assert_eq!(keyword(format!("{}x", kw.as_str()).as_bytes()), None);
+            assert_eq!(keyword(&kw.as_str().as_bytes()[..kw.as_str().len() - 1]).filter(|&k| k == kw), None);
         }
         for word in ["", "a", "b", "Break", "BREAK", "of", "let", "async", "await", "yield", "static", "get", "set", "from", "x1"] {
-            assert_eq!(keyword(word), None, "{word}");
+            assert_eq!(keyword(word.as_bytes()), None, "{word}");
         }
         assert_eq!(Kw::ALL.len(), 36);
     }

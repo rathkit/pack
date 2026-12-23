@@ -119,6 +119,9 @@ impl<'a> Parser<'a> {
         if self.cx.is_generator && self.at_word("yield") {
             return self.parse_yield();
         }
+        if self.at_whole_operand() {
+            return self.parse_primary();
+        }
         let start = self.tok.start;
         let outer = self.cover_init.take();
         let left = self.parse_conditional()?;
@@ -339,7 +342,24 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// The token is a name or a plain value, and the byte after it ends the expression: `a` in `f(a, b)`. The levels of operators, members and
+    /// calls between an assignment and a primary expression would each look at both and do nothing; much of real code is such operands.
+    #[inline]
+    fn at_whole_operand(&self) -> bool {
+        self.lexer.at_expression_end()
+            && match self.tok.kind {
+                // `await` and nothing after it is for `parse_unary` to refuse.
+                Kind::Ident => self.tok.end - self.tok.start != 5 || !self.at_word("await"),
+                Kind::Number | Kind::String => true,
+                Kind::Keyword(Kw::This | Kw::Null | Kw::True | Kw::False) => !self.tok.escaped,
+                _ => false,
+            }
+    }
+
     fn parse_unary(&mut self) -> PResult<NodeId> {
+        if self.at_whole_operand() {
+            return self.parse_primary();
+        }
         let start = self.tok.start;
         let op = match self.tok.kind {
             Kind::Punct(Punct::Bang) => Some(UnaryOp::Not),
