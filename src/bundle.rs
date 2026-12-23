@@ -945,8 +945,11 @@ fn scan_split_bytes() -> Option<usize> {
     *BYTES.get_or_init(|| std::env::var("RATHKIT_SCAN_BYTES").ok().and_then(|v| v.parse().ok()))
 }
 
+/// A statement of an ES module that stays, what it declares, and of a declaration of several the declarators that stay.
+type Live = (NodeId, Vec<SymbolId>, Option<Vec<NodeId>>);
+
 /// The size in bytes from which the statements of one list are scanned side by side (`Scanner::walk_in_stretches`).
-const BIG_LIST: usize = 512 * 1024;
+const BIG_LIST: usize = 128 * 1024;
 
 impl<'a> Bundler<'a> {
     fn new(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken) -> Bundler<'a> {
@@ -3429,7 +3432,7 @@ impl<'a> Scanner<'_, 'a> {
         let ast = self.ast;
         let shake = &self.bundler.shaken.modules[id.index()];
         // One entry per statement that stays; for a declaration of several declarators, the ones that stay (a part each).
-        let mut live: Vec<(NodeId, Vec<SymbolId>, Option<Vec<NodeId>>)> = Vec::new();
+        let mut live: Vec<Live> = Vec::new();
         for (p, _) in shake.parts.iter().zip(&shake.live).filter(|(_, l)| **l) {
             // A constant written as its value where it is read is not written itself.
             if !self.bundler.top_consts.dropped.is_empty() {
@@ -3458,138 +3461,154 @@ impl<'a> Scanner<'_, 'a> {
         let declared: HashSet<SymbolId> = shake.parts.iter().flat_map(|p| p.declares.iter().copied()).collect();
         let root = self.semantic.root_scope();
         let hoistable = self.semantic.symbols().all(|(sid, sym)| sym.scope != root || sym.kind == SymbolKind::Import || declared.contains(&sid));
-        let mut stmts = Vec::new();
-        for (stmt, declares, kept) in live {
-            let (decl, form_default) = match ast[stmt].kind {
-                NodeKind::ExportNamed(export) => (ast.export(export).decl.unwrap_or(stmt), false),
-                NodeKind::ExportDefault(value) => (value, true),
-                _ => (stmt, false),
-            };
-            let named_class = match ast[decl].kind {
-                NodeKind::Class { name: Some(n), .. } if !form_default || ast[decl].has(flags::DECL) => Some(n),
+        let stmts = match self.statements_in_stretches(id, &live) {
+            Some(stmts) => stmts,
+            None => live.into_iter().filter_map(|live| self.esm_statement(id, live)).collect(),
+        };
+        Code::Esm(EsmCode { stmts, has_tla: self.has_tla, hoistable, written: Default::default() })
+    }
+
+    /// The statements of a large module, scanned side by side. `None`: nothing was done (see `walk_in_stretches`).
+    fn statements_in_stretches(&mut self, id: ModuleId, live: &[Live]) -> Option<Vec<Stmt>> {
+        let ast = self.ast;
+        let size = |i: usize| (ast[live[i].0].span.end - ast[live[i].0].span.start) as usize;
+        if (0..live.len()).map(size).sum::<usize>() < scan_split_bytes().unwrap_or(BIG_LIST) {
+            return None;
+        }
+        self.in_stretches(live.len(), size, |scanner, range| live[range].iter().filter_map(|live| scanner.esm_statement(id, live.clone())).collect::<Vec<Stmt>>()).map(|parts| parts.into_iter().flatten().collect())
+    }
+
+    /// One statement of an ES module that stays; `None` when there is nothing to write for it.
+    fn esm_statement(&mut self, id: ModuleId, (stmt, declares, kept): Live) -> Option<Stmt> {
+        let ast = self.ast;
+        let (decl, form_default) = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => (ast.export(export).decl.unwrap_or(stmt), false),
+            NodeKind::ExportDefault(value) => (value, true),
+            _ => (stmt, false),
+        };
+        let named_class = match ast[decl].kind {
+            NodeKind::Class { name: Some(n), .. } if !form_default || ast[decl].has(flags::DECL) => Some(n),
+            _ => None,
+        };
+        let mut terminate = !matches!(ast[decl].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Block(_) | NodeKind::Try { .. } | NodeKind::Switch { .. } | NodeKind::TsEnum { .. } | NodeKind::TsNamespace { .. });
+        let form = if let Some(name_node) = named_class {
+            self.skip.insert(name_node);
+            match self.semantic.symbol_of(name_node) {
+                Some(sym) => {
+                    let key = Key::Symbol(id, sym);
+                    self.bundler.register(key.clone(), None);
+                    let NodeKind::BindingIdent(atom) = ast[name_node].kind else { unreachable!() };
+                    Form::Class { key, original: ast.atom(atom).to_string(), decorated: false }
+                }
+                None => Form::Plain,
+            }
+        } else if form_default {
+            match ast[decl].kind {
+                // `export default name;` of a binding that stands for itself: nothing to write.
+                NodeKind::Ident(_) if matches!(self.bundler.graph.module(id).record.export("default").map(|e| &e.source), Some(crate::module::ExportSource::Local(_))) => return None,
+                NodeKind::Function { name: Some(_), .. } => Form::Plain,
+                NodeKind::Function { name: None, .. } if ast[decl].has(flags::DECL) => {
+                    let key = Key::Default(id);
+                    self.bundler.register(key.clone(), None);
+                    Form::DefaultFunction(key)
+                }
+                _ => {
+                    let key = Key::Default(id);
+                    self.bundler.register(key.clone(), None);
+                    terminate = true;
+                    Form::DefaultValue(key)
+                }
+            }
+        } else {
+            if let NodeKind::ExprStmt(_) = ast[decl].kind {
+                if ast[decl].has(flags::DIRECTIVE) {
+                    return None;
+                }
+            }
+            if matches!(ast[decl].kind, NodeKind::Empty) {
+                return None;
+            }
+            Form::Plain
+        };
+        self.top_decl = Some(decl);
+        let mut form = form;
+        let mut trailer = Vec::new();
+        let standard = !self.bundler.graph.experimental_decorators && matches!(ast[decl].kind, NodeKind::Class { .. }) && self.needs_standard_lowering(decl);
+        if standard {
+            let key = match &mut form {
+                Form::Class { key, decorated, .. } => {
+                    *decorated = true;
+                    Some(key.clone())
+                }
+                Form::DefaultValue(key) => Some(key.clone()),
                 _ => None,
             };
-            let mut terminate = !matches!(ast[decl].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Block(_) | NodeKind::Try { .. } | NodeKind::Switch { .. } | NodeKind::TsEnum { .. } | NodeKind::TsNamespace { .. });
-            let form = if let Some(name_node) = named_class {
-                self.skip.insert(name_node);
-                match self.semantic.symbol_of(name_node) {
-                    Some(sym) => {
-                        let key = Key::Symbol(id, sym);
-                        self.bundler.register(key.clone(), None);
-                        let NodeKind::BindingIdent(atom) = ast[name_node].kind else { unreachable!() };
-                        Form::Class { key, original: ast.atom(atom).to_string(), decorated: false }
+            if let Some(key) = key {
+                self.standard_lowering(decl, &std_decorators::Binding::Key(key), None);
+            }
+        } else if let Form::Class { key, decorated, .. } = &mut form {
+            if self.class_is_decorated(decl) {
+                *decorated = true;
+                let key = key.clone();
+                trailer = self.decorator_trailer(decl, &key);
+            }
+        }
+        let shape = match ast[decl].kind {
+            NodeKind::TsEnum { name, .. } | NodeKind::TsNamespace { name, .. } => match self.semantic.symbol_of(name) {
+                Some(symbol) => {
+                    let instantiated = !matches!(ast[decl].kind, NodeKind::TsNamespace { .. }) || self.namespace_has_values(decl);
+                    // An enum with the name to itself is written `var E = ((E) => {...})({})`, which names it once.
+                    let alone = matches!(ast[decl].kind, NodeKind::TsEnum { .. }) && self.enum_stands_alone(decl);
+                    let needs_var = instantiated && !alone && self.semantic.symbol(symbol).kind == SymbolKind::Var;
+                    if needs_var {
+                        self.bundler.register(Key::Symbol(id, symbol), Some(id));
                     }
-                    None => Form::Plain,
+                    Shape::Declared { symbol, needs_var, alone }
                 }
-            } else if form_default {
-                match ast[decl].kind {
-                    // `export default name;` of a binding that stands for itself: nothing to write.
-                    NodeKind::Ident(_) if matches!(self.bundler.graph.module(id).record.export("default").map(|e| &e.source), Some(crate::module::ExportSource::Local(_))) => continue,
-                    NodeKind::Function { name: Some(_), .. } => Form::Plain,
-                    NodeKind::Function { name: None, .. } if ast[decl].has(flags::DECL) => {
-                        let key = Key::Default(id);
-                        self.bundler.register(key.clone(), None);
-                        Form::DefaultFunction(key)
-                    }
-                    _ => {
-                        let key = Key::Default(id);
-                        self.bundler.register(key.clone(), None);
-                        terminate = true;
-                        Form::DefaultValue(key)
-                    }
+                None => Shape::Other,
+            },
+            NodeKind::Function { .. } => Shape::Function,
+            NodeKind::VarDecl { decls, .. } => Shape::Vars(
+                ast.list(decls)
+                    .iter()
+                    .filter(|d| kept.as_ref().is_none_or(|k| k.contains(d)))
+                    .filter_map(|&d| {
+                        let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return None };
+                        Some(Declarator { target: self.span(target), init: init.map(|i| self.span(i)), object_pattern: matches!(ast[target].kind, NodeKind::ObjectPattern(_)) })
+                    })
+                    .collect(),
+            ),
+            _ => Shape::Other,
+        };
+        match (&kept, ast[decl].kind) {
+            // Declarators nothing uses are cut out, and only the ones that stay are looked at.
+            (Some(kept), NodeKind::VarDecl { decls, .. }) => {
+                let all = ast.list(decls);
+                for &d in all.iter().filter(|d| kept.contains(d)) {
+                    self.walk(d, false);
                 }
-            } else {
-                if let NodeKind::ExprStmt(_) = ast[decl].kind {
-                    if ast[decl].has(flags::DIRECTIVE) {
+                let last_kept = all.iter().rposition(|d| kept.contains(d));
+                for (i, &d) in all.iter().enumerate() {
+                    if kept.contains(&d) {
                         continue;
                     }
-                }
-                if matches!(ast[decl].kind, NodeKind::Empty) {
-                    continue;
-                }
-                Form::Plain
-            };
-            self.top_decl = Some(decl);
-            let mut form = form;
-            let mut trailer = Vec::new();
-            let standard = !self.bundler.graph.experimental_decorators && matches!(ast[decl].kind, NodeKind::Class { .. }) && self.needs_standard_lowering(decl);
-            if standard {
-                let key = match &mut form {
-                    Form::Class { key, decorated, .. } => {
-                        *decorated = true;
-                        Some(key.clone())
-                    }
-                    Form::DefaultValue(key) => Some(key.clone()),
-                    _ => None,
-                };
-                if let Some(key) = key {
-                    self.standard_lowering(decl, &std_decorators::Binding::Key(key), None);
-                }
-            } else if let Form::Class { key, decorated, .. } = &mut form {
-                if self.class_is_decorated(decl) {
-                    *decorated = true;
-                    let key = key.clone();
-                    trailer = self.decorator_trailer(decl, &key);
+                    // Before the last one that stays: up to the start of the next declarator. After it: from the end of the one that stays, once.
+                    let (from, to) = match last_kept {
+                        Some(k) if i < k => (ast[d].span.start, ast[all[i + 1]].span.start),
+                        Some(k) if i == k + 1 => (ast[all[k]].span.end, ast[*all.last().unwrap_or(&d)].span.end),
+                        Some(_) => continue,
+                        None => continue,
+                    };
+                    self.edits.push(Edit { start: from, end: to, pieces: Vec::new(), shorthand: None, transparent: false });
                 }
             }
-            let shape = match ast[decl].kind {
-                NodeKind::TsEnum { name, .. } | NodeKind::TsNamespace { name, .. } => match self.semantic.symbol_of(name) {
-                    Some(symbol) => {
-                        let instantiated = !matches!(ast[decl].kind, NodeKind::TsNamespace { .. }) || self.namespace_has_values(decl);
-                        // An enum with the name to itself is written `var E = ((E) => {...})({})`, which names it once.
-                        let alone = matches!(ast[decl].kind, NodeKind::TsEnum { .. }) && self.enum_stands_alone(decl);
-                        let needs_var = instantiated && !alone && self.semantic.symbol(symbol).kind == SymbolKind::Var;
-                        if needs_var {
-                            self.bundler.register(Key::Symbol(id, symbol), Some(id));
-                        }
-                        Shape::Declared { symbol, needs_var, alone }
-                    }
-                    None => Shape::Other,
-                },
-                NodeKind::Function { .. } => Shape::Function,
-                NodeKind::VarDecl { decls, .. } => Shape::Vars(
-                    ast.list(decls)
-                        .iter()
-                        .filter(|d| kept.as_ref().is_none_or(|k| k.contains(d)))
-                        .filter_map(|&d| {
-                            let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return None };
-                            Some(Declarator { target: self.span(target), init: init.map(|i| self.span(i)), object_pattern: matches!(ast[target].kind, NodeKind::ObjectPattern(_)) })
-                        })
-                        .collect(),
-                ),
-                _ => Shape::Other,
-            };
-            match (&kept, ast[decl].kind) {
-                // Declarators nothing uses are cut out, and only the ones that stay are looked at.
-                (Some(kept), NodeKind::VarDecl { decls, .. }) => {
-                    let all = ast.list(decls);
-                    for &d in all.iter().filter(|d| kept.contains(d)) {
-                        self.walk(d, false);
-                    }
-                    let last_kept = all.iter().rposition(|d| kept.contains(d));
-                    for (i, &d) in all.iter().enumerate() {
-                        if kept.contains(&d) {
-                            continue;
-                        }
-                        // Before the last one that stays: up to the start of the next declarator. After it: from the end of the one that stays, once.
-                        let (from, to) = match last_kept {
-                            Some(k) if i < k => (ast[d].span.start, ast[all[i + 1]].span.start),
-                            Some(k) if i == k + 1 => (ast[all[k]].span.end, ast[*all.last().unwrap_or(&d)].span.end),
-                            Some(_) => continue,
-                            None => continue,
-                        };
-                        self.edits.push(Edit { start: from, end: to, pieces: Vec::new(), shorthand: None, transparent: false });
-                    }
-                }
-                _ => self.walk(decl, false),
-            }
-            let (start, end) = self.span(decl);
-            self.add_erasures(start, end);
-            let edits = std::mem::take(&mut self.edits);
-            let drop_binding = self.unused_binding(id, decl, &form, &shape);
-            stmts.push(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding });
+            _ => self.walk(decl, false),
         }
-        Code::Esm(EsmCode { stmts, has_tla: self.has_tla, hoistable, written: Default::default() })
+        let (start, end) = self.span(decl);
+        self.add_erasures(start, end);
+        let edits = std::mem::take(&mut self.edits);
+        let drop_binding = self.unused_binding(id, decl, &form, &shape);
+        Some(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding })
     }
 
     /// A top-level `const x = init;` whose statement stays for what `init` does and whose name nothing uses:
@@ -3870,46 +3889,59 @@ impl<'a> Scanner<'_, 'a> {
     /// walked as any other. That is so where a rewrite could need to know of what stands before (an older target, JSX, TypeScript), and when a
     /// stretch used what the bundle numbers in order.
     fn walk_in_stretches(&mut self, list: &[NodeId], wrapped: bool, this_bound: bool) -> bool {
+        let ast = self.ast;
+        let size = |i: usize| (ast[list[i]].span.end - ast[list[i]].span.start) as usize;
+        let walk = |scanner: &mut Scanner<'_, '_>, range: std::ops::Range<usize>| {
+            let statements = &list[range];
+            scanner.statement_starts.extend(statements.iter().filter(|&&n| matches!(ast[n].kind, NodeKind::ExprStmt(_))).map(|&n| ast[n].span.start));
+            for &statement in statements {
+                scanner.walk_in(statement, wrapped, this_bound);
+            }
+            std::mem::take(&mut scanner.edits)
+        };
+        let Some(edits) = self.in_stretches(list.len(), size, walk) else { return false };
+        self.edits.extend(edits.into_iter().flatten());
+        true
+    }
+
+    /// Runs `scan` on stretches of `count` statements (of `size` bytes each), each with a scanner of its own, and puts what they asked of the bundler
+    /// together in order. `None`: nothing was done.
+    fn in_stretches<T: Send>(&mut self, count: usize, size: impl Fn(usize) -> usize, scan: impl Fn(&mut Scanner<'_, '_>, std::ops::Range<usize>) -> T + Sync) -> Option<Vec<T>> {
         let plain = self.bundler.target.is_esnext() && !self.bundler.registry && !self.bundler.hot && !self.bundler.legacy && !self.ast.uses_jsx && !self.module.parsed.as_ref().is_some_and(|p| p.is_ts);
         if !plain || crate::par::workers() < 2 || !self.private_scopes.is_empty() {
-            return false;
+            return None;
         }
         let (ast, semantic, module) = (self.ast, self.semantic, self.module);
-        let size = |n: NodeId| (ast[n].span.end - ast[n].span.start) as usize;
         let most = scan_split_bytes().unwrap_or(BIG_LIST) / 4;
         let mut stretches: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
-        for (i, &statement) in list.iter().enumerate() {
+        for i in 0..count {
             match stretches.last_mut() {
-                Some((range, bytes)) if *bytes + size(statement) <= most => {
+                Some((range, bytes)) if *bytes + size(i) <= most => {
                     range.end = i + 1;
-                    *bytes += size(statement);
+                    *bytes += size(i);
                 }
-                _ => stretches.push((i..i + 1, size(statement))),
+                _ => stretches.push((i..i + 1, size(i))),
             }
         }
         if stretches.len() < 2 {
-            return false;
+            return None;
         }
-        let (bundler, defines, starts, skip) = (&*self.bundler, &self.defines, &self.statement_starts, &self.skip);
+        let (bundler, defines, skip) = (&*self.bundler, &self.defines, &self.skip);
         let (fn_depth, in_wrapper, top_decl) = (self.fn_depth, self.in_wrapper, self.top_decl);
-        let walked = crate::par::map_big_first(stretches.len(), |i| stretches[i].1, |i| {
-            let statements = &list[stretches[i].0.clone()];
+        let scanned = crate::par::map_big_first(stretches.len(), |i| stretches[i].1, |i| {
             let mut fork = bundler.scan_fork();
             fork.journal = Some(Vec::new());
             let mut scanner = Scanner::new(&mut fork, module, ast, semantic, defines.clone());
             (scanner.fn_depth, scanner.in_wrapper, scanner.top_decl) = (fn_depth, in_wrapper, top_decl);
             scanner.skip = skip.clone();
-            scanner.statement_starts.extend(statements.iter().map(|&n| ast[n].span.start).filter(|start| starts.contains(start)));
-            for &statement in statements {
-                scanner.walk_in(statement, wrapped, this_bound);
-            }
-            let (edits, has_tla, needs_require) = (std::mem::take(&mut scanner.edits), scanner.has_tla, scanner.needs_require);
+            let found = scan(&mut scanner, stretches[i].0.clone());
+            let (has_tla, needs_require) = (scanner.has_tla, scanner.needs_require);
             let clean = fork.errors.is_empty() && fork.temp_count == 0 && fork.temps.is_empty() && fork.alias_values.is_empty();
-            clean.then(|| (edits, has_tla, needs_require, fork.journal.take().unwrap_or_default(), std::mem::take(&mut fork.helpers)))
+            clean.then(|| (found, has_tla, needs_require, fork.journal.take().unwrap_or_default(), std::mem::take(&mut fork.helpers)))
         });
-        let Some(walked) = walked.into_iter().collect::<Option<Vec<_>>>() else { return false };
-        for (edits, has_tla, needs_require, journal, helpers) in walked {
-            self.edits.extend(edits);
+        let mut all = Vec::with_capacity(scanned.len());
+        for (found, has_tla, needs_require, journal, helpers) in scanned.into_iter().collect::<Option<Vec<_>>>()? {
+            all.push(found);
             self.has_tla |= has_tla;
             self.needs_require |= needs_require;
             for (key, from) in journal {
@@ -3917,7 +3949,7 @@ impl<'a> Scanner<'_, 'a> {
             }
             self.bundler.helpers.or(&helpers);
         }
-        true
+        Some(all)
     }
 
     /// `this_bound`: an enclosing function or class member gives `this` a value, so the
