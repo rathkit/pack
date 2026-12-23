@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A big file is parsed on several threads from its first statement on, and the threads that parsed its segments put them in place, which one did alone; one of 2 MB or more is read and checked on several threads too. TypeScript's compiler, react and d3 build 4 to 6% faster.
 - A minified build of 1 MB of source or more drops the syntax trees of the modules before the minifier makes its own: TypeScript's compiler needs 127 MB where it needed 171, three.js 29 MB where it needed 35 (and 1 ms more).
 - The minifier drops the syntax tree of each piece of a bundle as soon as the piece is written, on the thread that wrote it, where all were dropped at the end by one: TypeScript's compiler builds 2 to 3% faster.
 - A big file is read into memory that is asked for in one go, what it imports is looked for on several threads, and unused CommonJS exports and functions used once are found in fewer passes: a minified build of react takes 10.9 ms where it took 11.9 and three.js 24.4 where it took 25.4.
