@@ -43,9 +43,52 @@ pub fn read_to_string(path: &Path) -> std::io::Result<String> {
 }
 
 pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-    let result = std::fs::read(path);
+    let result = read_whole(path);
     note(path, result.is_ok());
     result
+}
+
+/// The size in bytes from which the pages of a buffer are asked for before it is filled.
+const BIG: usize = 64 << 10;
+
+/// `std::fs::read`, with the pages of a big file asked for at once.
+fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata().map_or(0, |m| m.len() as usize);
+    let mut bytes = Vec::new();
+    // One more, so that the end is found without growing.
+    bytes.try_reserve_exact(size + 1)?;
+    if size >= BIG {
+        ask_for_pages(&mut bytes, size);
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Asks the system for the pages of the next `count` items of `list`, which has room for them and is about to get them. A new page is a trip into
+/// the kernel when it is first touched, and while other threads start or map memory each trip waits for them: reading a file of 300 KB took
+/// 0.5 ms for 0.1 ms of work. It is one trip this way.
+pub(crate) fn ask_for_pages<T>(list: &mut Vec<T>, count: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: usize = 4096;
+        const POPULATE_WRITE: i32 = 23;
+        unsafe extern "C" {
+            fn madvise(address: *mut u8, len: usize, advice: i32) -> i32;
+        }
+        let room = list.spare_capacity_mut();
+        let bytes = count.min(room.len()) * size_of::<T>();
+        let start = room.as_mut_ptr() as usize;
+        // Only whole pages of the list itself. With bigger pages than these, or a kernel before 5.14, the call is refused and nothing is lost.
+        let (from, to) = (start.next_multiple_of(PAGE), (start + bytes) / PAGE * PAGE);
+        if from < to {
+            // SAFETY: memory of the list. The call makes its pages present and leaves what is in them.
+            unsafe { madvise(from as *mut u8, to - from, POPULATE_WRITE) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (list, count);
 }
 
 pub fn is_file(path: &Path) -> bool {
