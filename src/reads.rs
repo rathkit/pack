@@ -49,7 +49,7 @@ pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// The size in bytes from which the pages of a buffer are asked for before it is filled.
-const BIG: usize = 64 << 10;
+pub(crate) const BIG: usize = 64 << 10;
 
 /// `std::fs::read`, with the pages of a big file asked for at once.
 fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {

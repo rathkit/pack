@@ -603,6 +603,9 @@ impl Ast {
     pub(crate) fn splice(&mut self, other: Ast, atoms: &[Atom]) -> Shift {
         let by = Shift { nodes: self.nodes.len() as u32 - 1, lists: self.lists.len() as u32 };
         assert!(self.nodes.len() + other.nodes.len() < u32::MAX as usize && self.lists.len() + other.lists.len() < u32::MAX as usize, "too many syntax nodes");
+        if other.nodes.len() * size_of::<Node>() >= crate::reads::BIG {
+            crate::reads::ask_for_pages(&mut self.nodes, other.nodes.len());
+        }
         self.nodes.extend(other.nodes[1..].iter().map(|n| Node { kind: n.kind.shifted(by, atoms), span: n.span, flags: n.flags }));
         self.lists.extend(other.lists.iter().map(|&n| by.of(n)));
         self.variable_import |= other.variable_import;
