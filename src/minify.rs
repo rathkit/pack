@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 
 mod fragments;
+mod leftover;
 mod relocate;
 pub use fragments::{Layout, REUSED_PIECES, forget_pieces, keep_pieces, minify_chunk, next_build, plain_text, word_spans};
 
@@ -185,6 +186,12 @@ pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {
 
 /// `barriers`: see `compress::plan`.
 fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>, more_follows: bool, shared: Option<&crate::compress::Outside>) -> Result<String, String> {
+    run_noting(source, options, anchors, barriers, unused_out, more_follows, shared, None)
+}
+
+/// `run`, and `notes` of the tokens it writes.
+#[allow(clippy::too_many_arguments)]
+fn run_noting(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>, more_follows: bool, shared: Option<&crate::compress::Outside>, mut notes: Option<&mut leftover::Notes>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -194,9 +201,11 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
         }
     };
     // A file that is not strict as a whole (a bundle with a sloppy CommonJS module in it) is read as a script when it is not a module.
-    let mut parsed = match parser::parse(source, ParseOptions::new(true).with_recorded_tokens()) {
+    // Statements of a larger text may hold a `return` of the function they were taken from.
+    let module = ParseOptions::new(true).with_recorded_tokens().with_line_ends();
+    let mut parsed = match parser::parse(source, if shared.is_some() { module.as_fragment() } else { module }) {
         Ok(parsed) => parsed,
-        Err(module_error) if !options.strict => parser::parse(source, ParseOptions::new(false).with_recorded_tokens()).map_err(|_| format!("cannot minify: {module_error}"))?,
+        Err(module_error) if !options.strict => parser::parse(source, ParseOptions::new(false).with_recorded_tokens().with_line_ends()).map_err(|_| format!("cannot minify: {module_error}"))?,
         Err(e) => return Err(format!("cannot minify: {e}")),
     };
     lap("parse");
@@ -241,7 +250,10 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
-    let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, more_follows, None);
+    let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, more_follows, notes.as_deref_mut());
+    if let Some(notes) = notes {
+        notes.whole = leftover::seen_by_name(&parsed.semantic);
+    }
     lap("emit");
     Ok(out)
 }
@@ -1185,17 +1197,10 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'\\' || b >= 0x80
 }
 
-/// Tokens whose places in the output are wanted, in order, and where those that were written as they stand came to start.
-pub(crate) struct Marks {
-    pub tokens: Vec<usize>,
-    pub places: Vec<usize>,
-}
-
 /// `more_follows`: other text will be written right after this, so what ends a statement at
-/// the end of this text has to be written (a `;` that would be last in a file can go).
+/// the end of this text has to be written (a `;` that would be last in a file can go). `notes`: takes down the tokens that are written.
 #[allow(clippy::too_many_arguments)]
-fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut marks: Option<&mut Marks>) -> String {
-    let mut next_mark = 0;
+fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut notes: Option<&mut leftover::Notes>) -> String {
     let mut out = String::with_capacity(source.len() / 2);
     // A hashbang line is not a token.
     if source.starts_with("#!") {
@@ -1226,6 +1231,9 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
                 last_start = u32::MAX;
             }
             if close {
+                if let Some(notes) = notes.as_deref_mut() {
+                    notes.push(out.len(), leftover::K::ParenEnd);
+                }
                 out.push(')');
                 whole_number = false;
             }
@@ -1260,6 +1268,8 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             Action::Text(id) => Cow::Borrowed(plan.map_or("", |p| p.texts[id as usize].as_str())),
             Action::Semi | Action::KeptSemi => Cow::Borrowed(";"),
             Action::Joiner => Cow::Borrowed(","),
+            // A `;` that a line break stood for has the break as its text.
+            Action::Keep if compact && tok.is(Punct::Semi) => Cow::Borrowed(";"),
             _ => match renames.get(i) {
                 Some(new) => Cow::Borrowed(new),
                 None => Cow::Borrowed(&source[tok.start as usize..tok.end as usize]),
@@ -1291,13 +1301,22 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             _ => {}
         }
         // The end of a statement written in parentheses (`a&&(b=c);`): the `)` comes first, and then whatever the token is.
-        if plan.is_some_and(|p| p.closers[i]) {
-            out.push(')');
+        let closers = plan.map_or(0, |p| p.closers[i]);
+        if closers > 0 {
+            for _ in 0..closers {
+                if let Some(notes) = notes.as_deref_mut() {
+                    notes.push(out.len(), leftover::K::ParenEnd);
+                }
+                out.push(')');
+            }
             pending_asi = false;
             whole_number = false;
         }
         // `c?!1:y` is `!c&&y`: the `!` comes in front of what was the first token of `c`.
         if plan.is_some_and(|p| p.bangs[i]) {
+            if let Some(notes) = notes.as_deref_mut() {
+                notes.push(out.len(), leftover::K::Bang);
+            }
             out.push('!');
             pending_asi = false;
             whole_number = false;
@@ -1350,6 +1369,9 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
             // A `;` is not needed before the `}` that ends a block.
             if pending_asi && !matches!(last, b';' | b'{' | b':' | b'?' | b'(' | b'[' | b',' | b'=' | b'&' | b'|' | b'^' | b'*' | b'%' | b'<' | b'>' | b'!' | b'~') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
+                if let Some(notes) = notes.as_deref_mut() {
+                    notes.push(out.len(), leftover::K::Semi);
+                }
                 out.push(';');
             } else if separator_needed(last, first, &out, whole_number) {
                 out.push(' ');
@@ -1358,10 +1380,17 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         pending_asi = false;
         if let Some((from, to, parens)) = moved {
             if keyed {
+                if let Some(notes) = notes.as_deref_mut() {
+                    notes.push(out.len(), leftover::K::Name);
+                    notes.push(out.len() + (tok.end - tok.start) as usize, leftover::K::Colon);
+                }
                 out.push_str(&source[tok.start as usize..tok.end as usize]);
                 out.push(':');
             }
             if parens {
+                if let Some(notes) = notes.as_deref_mut() {
+                    notes.push(out.len(), leftover::K::Paren);
+                }
                 out.push('(');
             }
             whole_number = false;
@@ -1376,10 +1405,12 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
             let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
             list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
         }
-        if let Some(marks) = marks.as_deref_mut().filter(|_| top == 0) {
-            next_mark += marks.tokens[next_mark..].partition_point(|&t| t < i);
-            if marks.tokens.get(next_mark) == Some(&i) {
-                marks.places.push(out.len());
+        if let Some(notes) = notes.as_deref_mut() {
+            match action {
+                Action::Text(_) => notes.text(out.len(), &text),
+                Action::Semi | Action::KeptSemi => notes.push(out.len(), leftover::K::Semi),
+                Action::Joiner => notes.push(out.len(), leftover::K::Comma),
+                _ => notes.token(out.len(), tok.kind, &text),
             }
         }
         out.push_str(&text);
@@ -1389,6 +1420,9 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     if !compact {
         out.push_str(&source[prev_end as usize..]);
     } else if more_follows && (pending_asi || asi[tokens.len()]) && !out.is_empty() && !out.ends_with(';') {
+        if let Some(notes) = notes.as_deref_mut() {
+            notes.push(out.len(), leftover::K::Semi);
+        }
         out.push(';');
     }
     out
@@ -1897,6 +1931,76 @@ fn is_void_zero(ast: &Ast, n: NodeId) -> bool {
     matches!(ast[n].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Void, arg } if matches!(ast[arg].kind, NodeKind::Num(v) if v.get() == 0.0))
 }
 
+/// The statements at the start of `items` that are written as the sequence with the parts `to`, and how many of them there are: expression
+/// statements, and an `if` that became an expression.
+fn sequence_model(a: &parser::Parsed, b: &parser::Parsed, da: &crate::define::Defines, items: &[Side], to: &[NodeId]) -> Option<(Vec<(NodeId, NodeId)>, usize)> {
+    let mut from = Vec::new();
+    for (k, item) in items.iter().enumerate() {
+        if item.declarators.is_some() {
+            return None;
+        }
+        match a.ast[item.id].kind {
+            _ if removable(a, da, item.id) => continue,
+            // `if (true) { a(); b(); }`: what is in the branch that runs.
+            NodeKind::If { test, cons, alt } if constant_test(a, da, test).is_some() => {
+                let taken = if constant_test(a, da, test) == Some(true) { Some(cons) } else { alt };
+                let Some(taken) = taken else { continue };
+                let inner: Vec<Side> = match a.ast[taken].kind {
+                    NodeKind::Block(list) => a.ast.list(list).iter().map(|&s| Side::node(s)).collect(),
+                    _ => vec![Side::node(taken)],
+                };
+                for one in inner {
+                    match a.ast[one.id].kind {
+                        NodeKind::ExprStmt(e) => flatten_sequence(&a.ast, e, &mut from),
+                        NodeKind::If { .. } => from.push(one.id),
+                        _ => return None,
+                    }
+                }
+            }
+            NodeKind::ExprStmt(e) if !a.ast[item.id].has(flags::DIRECTIVE) => flatten_sequence(&a.ast, e, &mut from),
+            // `if (a) return; b();` at the end of the list is `a || b()`, the last part.
+            NodeKind::If { test, cons, alt: None } if from.len() + 1 == to.len() && items[k + 1..].iter().all(|r| r.declarators.is_none()) => {
+                let rest: Vec<NodeId> = items[k + 1..].iter().map(|r| r.id).collect();
+                if let Some(guarded) = guard_pairs(a, b, test, cons, &rest, *to.last().expect("a part")) {
+                    let pairs = from.into_iter().zip(to.iter().copied()).chain(guarded).collect();
+                    return Some((pairs, items.len()));
+                }
+                from.push(item.id);
+            }
+            NodeKind::If { .. } => from.push(item.id),
+            _ => return None,
+        }
+        if from.len() == to.len() {
+            return Some((from.into_iter().zip(to.iter().copied()).collect(), k + 1));
+        }
+        if from.len() > to.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// The body `s` written as the expression `e`: its statements are the parts of it.
+fn sequence_of(a: &parser::Parsed, b: &parser::Parsed, da: &crate::define::Defines, s: NodeId, e: NodeId) -> Option<Vec<(NodeId, NodeId)>> {
+    let items: Vec<Side> = match a.ast[s].kind {
+        NodeKind::Block(list) => a.ast.list(list).iter().map(|&s| Side::node(s)).collect(),
+        _ => vec![Side::node(s)],
+    };
+    // One statement is the whole expression, whether that is a sequence or not.
+    let only: Vec<&Side> = items.iter().filter(|i| !removable(a, da, i.id)).collect();
+    if let [one] = only[..] {
+        match a.ast[one.id].kind {
+            NodeKind::ExprStmt(x) if !a.ast[one.id].has(flags::DIRECTIVE) => return Some(vec![(x, e)]),
+            NodeKind::If { .. } => return Some(vec![(one.id, e)]),
+            _ => return None,
+        }
+    }
+    let mut to = Vec::new();
+    flatten_sequence(&b.ast, e, &mut to);
+    let (pairs, used) = sequence_model(a, b, da, &items, &to)?;
+    items[used..].iter().all(|i| removable(a, da, i.id)).then_some(pairs)
+}
+
 /// The children of `side` in source order; with `syntax`, runs of declarations of one kind in
 /// `if (a) return; b(); c();` written as the expression statement `a||(b(),c())`: the pairs of nodes that must match, if it is that.
 fn guard_pairs(a: &parser::Parsed, b: &parser::Parsed, test: NodeId, cons: NodeId, rest: &[NodeId], ey: NodeId) -> Option<Vec<(NodeId, NodeId)>> {
@@ -2197,16 +2301,6 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 continue;
             }
             // `if` written as an expression statement, `typeof x === "undefined"` as `typeof x > "u"`, `while (true)` as `for (;;)`.
-            let sole = |tree: &parser::Parsed, s: NodeId| -> Option<NodeId> {
-                match tree.ast[s].kind {
-                    NodeKind::ExprStmt(e) => Some(e),
-                    NodeKind::Block(list) if tree.ast.list(list).len() == 1 => match tree.ast[tree.ast.list(list)[0]].kind {
-                        NodeKind::ExprStmt(e) => Some(e),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            };
             // `if (a) {} else {}` is `a`: an expression statement, a part of a sequence, or the end of a conditional.
             if let NodeKind::If { test, cons, alt } = nx.kind {
                 if empty_if(&a, &da, cons, alt) && !matches!(ny.kind, NodeKind::Block(_) | NodeKind::If { .. } | NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Empty) {
@@ -2264,116 +2358,24 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             match (&nx.kind, &ny.kind) {
                 (NodeKind::If { test, cons, alt }, _) if if_target.is_some() => match (&b.ast[if_target.expect("a target")].kind, alt) {
                     (NodeKind::Binary { op: crate::ast::BinOp::LogAnd, left, right }, None) => {
-                        if let Some(ce) = sole(&a, *cons) {
+                        if let Some(body) = sequence_of(&a, &b, &da, *cons, *right) {
                             stack.push((Side::node(*test), Side::node(*left)));
-                            stack.push((Side::node(ce), Side::node(*right)));
+                            stack.extend(body.into_iter().map(|(x, y)| (Side::node(x), Side::node(y))));
                             continue;
                         }
                     }
                     (NodeKind::Binary { op: crate::ast::BinOp::LogOr, left, right }, None) => {
-                        if let (Some(ce), NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }) = (sole(&a, *cons), &a.ast[*test].kind) {
+                        if let (Some(body), NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }) = (sequence_of(&a, &b, &da, *cons, *right), &a.ast[*test].kind) {
                             stack.push((Side::node(*arg), Side::node(*left)));
-                            stack.push((Side::node(ce), Side::node(*right)));
+                            stack.extend(body.into_iter().map(|(x, y)| (Side::node(x), Side::node(y))));
                             continue;
                         }
                     }
                     (NodeKind::Conditional { test: ct, cons: cc, alt: ca_ }, Some(alt)) => {
-                        // A body of several expression statements is a sequence in parentheses.
-                        let parts = |s: NodeId, branch: NodeId| -> Option<Vec<(NodeId, NodeId)>> {
-                            if let Some(e) = sole(&a, s) {
-                                return Some(vec![(e, branch)]);
-                            }
-                            let NodeKind::Block(list) = a.ast[s].kind else { return None };
-                            let mut from = Vec::new();
-                            for &item in a.ast.list(list) {
-                                match a.ast[item].kind {
-                                    NodeKind::ExprStmt(e) if !a.ast[item].has(flags::DIRECTIVE) => flatten_sequence(&a.ast, e, &mut from),
-                                    // An `if` that is an expression of its own is one part of the sequence.
-                                    NodeKind::If { .. } => from.push(item),
-                                    _ => return None,
-                                }
-                            }
-                            let mut to = Vec::new();
-                            flatten_sequence(&b.ast, branch, &mut to);
-                            (from.len() == to.len()).then(|| from.into_iter().zip(to).collect())
-                        };
-                        // An `else if` written as the last branch of the conditional: `a?b:c?d:e`.
-                        fn chain(a: &parser::Parsed, b: &parser::Parsed, s: NodeId, e: NodeId, out: &mut Vec<(NodeId, NodeId)>) -> bool {
-                            // The end of the chain is `if (a) {} else {}`, which is `a`.
-                            if let NodeKind::If { test, cons, alt } = a.ast[s].kind {
-                                if empty_if(a, &crate::define::Defines::default(), cons, alt) {
-                                    out.push((crate::compress::strict_comparison_with_literal(&a.ast, test).map_or(test, |(left, _)| left), e));
-                                    return true;
-                                }
-                            }
-                            let single = |s: NodeId| -> Option<NodeId> {
-                                match a.ast[s].kind {
-                                    NodeKind::ExprStmt(x) => Some(x),
-                                    NodeKind::Block(list) if a.ast.list(list).len() == 1 => match a.ast[a.ast.list(list)[0]].kind {
-                                        NodeKind::ExprStmt(x) => Some(x),
-                                        _ => None,
-                                    },
-                                    _ => None,
-                                }
-                            };
-                            let body = |s: NodeId, e: NodeId, out: &mut Vec<(NodeId, NodeId)>| -> bool {
-                                if let Some(x) = single(s) {
-                                    out.push((x, e));
-                                    true
-                                } else if matches!(a.ast[s].kind, NodeKind::If { .. }) {
-                                    chain(a, b, s, e, out)
-                                } else if let NodeKind::Block(list) = a.ast[s].kind {
-                                    // Several expression statements: the parts of a sequence.
-                                    let mut from = Vec::new();
-                                    for &item in a.ast.list(list) {
-                                        match a.ast[item].kind {
-                                            NodeKind::ExprStmt(x) if !a.ast[item].has(flags::DIRECTIVE) => flatten_sequence(&a.ast, x, &mut from),
-                                            NodeKind::If { .. } => from.push(item),
-                                            _ => return false,
-                                        }
-                                    }
-                                    let mut to = Vec::new();
-                                    flatten_sequence(&b.ast, e, &mut to);
-                                    from.len() == to.len() && {
-                                        out.extend(from.into_iter().zip(to));
-                                        true
-                                    }
-                                } else {
-                                    false
-                                }
-                            };
-                            match (&a.ast[s].kind, &b.ast[e].kind) {
-                                (NodeKind::If { test, cons, alt: Some(alt) }, NodeKind::Conditional { test: ct, cons: cc, alt: ca }) => {
-                                    out.push((*test, *ct));
-                                    body(*cons, *cc, out) && body(*alt, *ca, out)
-                                }
-                                (NodeKind::If { test, cons, alt: None }, NodeKind::Binary { op: crate::ast::BinOp::LogAnd, left, right }) => {
-                                    out.push((*test, *left));
-                                    body(*cons, *right, out)
-                                }
-                                (NodeKind::If { test, cons, alt: None }, NodeKind::Binary { op: crate::ast::BinOp::LogOr, left, right }) => {
-                                    let NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } = a.ast[*test].kind else { return false };
-                                    out.push((arg, *left));
-                                    body(*cons, *right, out)
-                                }
-                                _ => false,
-                            }
-                        }
-                        let mut chained = Vec::new();
-                        if matches!(a.ast[*alt].kind, NodeKind::If { .. }) && chain(&a, &b, *alt, *ca_, &mut chained) {
-                            if let Some(c) = parts(*cons, *cc) {
-                                stack.push((Side::node(*test), Side::node(*ct)));
-                                for (x, y) in c.into_iter().chain(chained) {
-                                    stack.push((Side::node(x), Side::node(y)));
-                                }
-                                continue;
-                            }
-                        }
-                        if let (Some(c), Some(e)) = (parts(*cons, *cc), parts(*alt, *ca_)) {
+                        // A body of several expression statements is a sequence in parentheses, and an `else if` the last branch: `a?b:c?d:e`.
+                        if let (Some(c), Some(e)) = (sequence_of(&a, &b, &da, *cons, *cc), sequence_of(&a, &b, &da, *alt, *ca_)) {
                             stack.push((Side::node(*test), Side::node(*ct)));
-                            for (x, y) in c.into_iter().chain(e) {
-                                stack.push((Side::node(x), Side::node(y)));
-                            }
+                            stack.extend(c.into_iter().chain(e).map(|(x, y)| (Side::node(x), Side::node(y))));
                             continue;
                         }
                     }
@@ -2407,6 +2409,15 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     if is_undefined_text && matches!(a.ast[*left].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Typeof, .. }) && matches!((op, ob), (StrictEq | Eq, Gt) | (StrictNe | Ne, Lt)) {
                         stack.push((Side::node(*left), Side::node(*lb)));
                         continue;
+                    }
+                }
+                // `{ var a; var b; }` as `var a, b;`.
+                (NodeKind::Block(_), NodeKind::VarDecl { kind: crate::ast::VarKind::Var, .. }) => {
+                    if let [only] = &children(&a, &sx, syntax, true, options.legacy, &inlined, &unused, &da)[..] {
+                        if only.declarators.is_some() || matches!(a.ast[only.id].kind, NodeKind::VarDecl { .. }) {
+                            stack.push((only.clone(), sy));
+                            continue;
+                        }
                     }
                 }
                 // `{ a(); b(); }` as `a(), b();`, and `{ a(); return b; }` as `return a(), b;` (`throw` too): the statements are the parts of a sequence.
@@ -2672,30 +2683,16 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 let Some(other) = cb.get(j) else {
                     return Err(format!("{:?} at {} has more children than the result", nx.kind, nx.span.start));
                 };
-                // `a(); b(); c();` as `a(), b(), c();`: the expression statements that stand next to each other are the parts of one sequence.
+                // `a(); if (b) c(); d();` as `a(), b && c(), d();`: the statements that stand next to each other and are expressions, or an `if` that
+                // became one, are the parts of one sequence.
                 if in_list && item.declarators.is_none() {
-                    if let (NodeKind::ExprStmt(ex), NodeKind::ExprStmt(ey)) = (&a.ast[item.id].kind, &b.ast[other.id].kind) {
-                        if matches!(b.ast[*ey].kind, NodeKind::Sequence(_)) {
+                    if let NodeKind::ExprStmt(ey) = b.ast[other.id].kind {
+                        if matches!(b.ast[ey].kind, NodeKind::Sequence(_)) {
                             let mut to = Vec::new();
-                            flatten_sequence(&b.ast, *ey, &mut to);
-                            let mut from = Vec::new();
-                            flatten_sequence(&a.ast, *ex, &mut from);
-                            let mut k = i;
-                            while from.len() < to.len() {
-                                match ca.get(k) {
-                                    Some(n) if n.declarators.is_none() => match a.ast[n.id].kind {
-                                        NodeKind::ExprStmt(e) => {
-                                            flatten_sequence(&a.ast, e, &mut from);
-                                            k += 1;
-                                        }
-                                        _ => break,
-                                    },
-                                    _ => break,
-                                }
-                            }
-                            if from.len() == to.len() {
-                                aligned.extend(from.into_iter().zip(to).map(|(x, y)| (Side::node(x), Side::node(y))));
-                                i = k;
+                            flatten_sequence(&b.ast, ey, &mut to);
+                            if let Some((pairs, used)) = sequence_model(&a, &b, &da, &ca[i - 1..], &to) {
+                                aligned.extend(pairs.into_iter().map(|(x, y)| (Side::node(x), Side::node(y))));
+                                i += used - 1;
                                 j += 1;
                                 continue;
                             }
@@ -3050,12 +3047,14 @@ mod tests {
     fn a_constant_read_once_is_written_where_it_is_read() {
         assert_eq!(syntax("function f(x) { const k = 864e5; return x / k; } f(1);"), "function f(x){return x/864e5}f(1)");
         assert_eq!(syntax("function f(x) { const a = 'one', b = x, c = 'two'; return [a, b, c]; } f(1);"), "function f(x){let b=x;return[\"one\",b,\"two\"]}f(1)");
-        // Read twice, assigned, read before the declaration, in a shorthand property, or by a member of a number: not touched.
+        // Read twice, assigned, read before the declaration, or by a member of a number: not touched.
         assert!(syntax("function f(x) { const k = 123456; return [k, k, x]; } f(1);").contains("let"));
         // Read twice, and both reads decide a sum: the sum is worked out and the declaration is not needed.
         assert_eq!(syntax("function f(x) { const k = 5; return k + k + x; } f(1);"), "function f(x){return 10+x}f(1)");
         assert!(syntax("function f(x) { let k = 5; k = x; return k; } f(1);").contains("let"));
-        assert!(syntax("function f(x) { const k = 5; return { k }; } f(1);").contains("let"));
+        // `{ k }` gets its key back, but `{ __proto__ }` is no `{ __proto__: 5 }`.
+        assert_eq!(syntax("function f(x) { const k = 5; return { k }; } f(1);"), "function f(x){return{k:5}}f(1)");
+        assert!(syntax("function f(x) { const __proto__ = 5; return { __proto__ }; } f(1);").contains("let"));
         assert!(syntax("function f(x) { const k = 5; return k.toFixed(x); } f(1);").contains("let"));
         assert!(syntax("function f(x) { const g = () => k; const k = 5; return g(); } f(1);").contains("let"));
         // Several declarations of one statement, some of them gone.
@@ -3090,9 +3089,59 @@ mod tests {
         assert_eq!(syntax("function f(a, b) { if (a) { b(); return a(); } return 1 }"), "function f(a,b){return a?(b(),a()):1}");
         assert_eq!(syntax("function f(a, b) { if (a) { b(); throw new Error('x'); } }"), "function f(a,b){if(a)throw b(),Error(\"x\")}");
         assert_eq!(syntax("function f(a, b) { for (let i = 0; i < 3; i++) { a(i); b(i) } d(); }"), "function f(a,b){for(let i=0;i<3;i++)a(i),b(i);d()}");
-        // Not when a statement is not an expression, or a line break stands for a `;` that has no token to become a comma.
+        // A line break that ends a statement is as good as a `;`. Not when a statement is not an expression.
         assert_eq!(syntax("function f(a, b) { if (a) { b(); var c = 1; } return c; }"), "function f(a,b){if(a){b();var c=1}return c}");
-        assert_eq!(syntax("function f(a, b) { if (a) { b()\n a() } }"), "function f(a,b){if(a){b();a()}}");
+        assert_eq!(syntax("function f(a, b) { if (a) { b()\n a() } }"), "function f(a,b){if(a)b(),a()}");
+    }
+
+    #[test]
+    fn an_arrow_whose_last_statement_is_written_elsewhere_ends_well() {
+        for (source, expected) in [
+            ("x = (e) => { return y(e, h()); function h() { return e.a } }; z();", "x=e=>y(e,e.a);z()"),
+            ("x = (e) => { y(e); return h(e); function h(a) { for (;;) y(a) } }; z();", "x=e=>(y(e),(e=>{for(;;)y(e)})(e));z()"),
+            ("x = (e) => { if (e) return y; return h(e); function h(a) { for (;;) y(a) } }; z();", "x=e=>e?y:(e=>{for(;;)y(e)})(e);z()"),
+        ] {
+            verify(source, &SYNTAX).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            assert_eq!(minify(source, &SYNTAX).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn declarations_that_never_run_go_when_nothing_else_mentions_them() {
+        assert_eq!(syntax("function f(e) { return e.a; let k = e.b; const [q] = e; class Z { x = k } var v = 5; e.c(k, q, Z, v) }"), "function f(e){return e.a}");
+        assert_eq!(syntax("function f(e) { for (;;) { e(); break; const x = 1; e(x) } }"), "function f(e){for(;;){e();break}}");
+        // A function that is called before, and what that function mentions.
+        assert!(syntax("function f(e) { h(); return e.a; let k = 1; function h() { k = e.b } }").contains("let"));
+        assert!(syntax("function f(e) { v(e); return v; var v }").contains("var"));
+        assert!(syntax("function f(e) { return () => k; const k = e.b }").contains("k="));
+        // What `eval` may name, and a function in a block of sloppy code, which is a name of the function around it.
+        assert!(syntax("function f(e) { eval(e); return; let k = e.b }").contains("let"));
+        // A `case` is entered past the declaration of another.
+        assert!(syntax("function f(e) { switch (e) { case 1: return 2; let k; case 2: k = 3; e(k) } }").contains("let"));
+    }
+
+    #[test]
+    fn a_function_that_is_called_where_it_stands_is_an_arrow() {
+        assert_eq!(syntax("(function () { x.y(); for (;;) z(); }());"), "(()=>{x.y();for(;;)z()})()");
+        assert_eq!(syntax("(function (a) { for (;;) z(a); }(x)).b();"), "((a=>{for(;;)z(a)})(x)).b()");
+    }
+
+    #[test]
+    fn code_without_semicolons_gets_the_same_rewrites() {
+        let same = |with: &str| {
+            let without = with.replace(";\n", "\n");
+            assert_ne!(with, without);
+            assert_eq!(syntax(with), syntax(&without), "{without}");
+        };
+        same("function f(a, b) {\n let c = a.b;\n const d = 5;\n if (a) return b;\n b(c, d);\n return a }\nf(1);\n");
+        same("function f(a) {\n var x = 1;\n while (a()) x++;\n return x;\n }\nf(1);\n");
+        same("function f(a) {\n do { a() } while (a.b)\n a.c();\n throw a;\n }\n");
+        same("class A {\n x = 1;\n static y = 2;\n m() { return 1 }\n }\n");
+        // The break after a comment, and the one that is in it.
+        assert_eq!(syntax("function f(a) { a() // one\n a.b() /* two\n */ a.c() }"), "function f(a){a();a.b();a.c()}");
+        assert_eq!(syntax("function f(a) { return\n a() }"), syntax("function f(a) { return; a() }"));
+        assert_eq!(syntax("a\n++b"), "a;++b");
+        assert_eq!(syntax("a = b\n(c)"), "a=b(c)");
     }
 
     #[test]
@@ -3494,12 +3543,12 @@ mod tests {
     fn arrows_with_several_statements_take_a_sequence() {
         assert_eq!(syntax("f = (e) => { e.x = 1; e.y(2); return e }"), "f=e=>(e.x=1,e.y(2),e)");
         assert_eq!(syntax("f = async (a) => { await a; g(a); return a + 1 }"), "f=async a=>(await a,g(a),a+1)");
-        // Not with a default, a pattern, a directive, a lost value, or a statement without its own `;`.
+        // Not with a default, a pattern, a directive, or a lost value.
         assert_eq!(syntax("f = (a = 1) => { a(); return a }"), "f=(a=1)=>(a(),a)");
         assert_eq!(syntax("f = ([a]) => { a(); return a }"), "f=([a])=>(a(),a)");
         assert_eq!(syntax("f = (a) => { 'use strict'; a(); return a }"), "f=a=>{'use strict';a();return a}");
         assert_eq!(syntax("f = (a) => { a(); return undefined }"), "f=a=>{a()}");
-        assert_eq!(syntax("f = (a) => { a()\n return { a } }"), "f=a=>{a();return{a}}");
+        assert_eq!(syntax("f = (a) => { a()\n return { a } }"), "f=a=>(a(),{a})");
     }
 
     #[test]

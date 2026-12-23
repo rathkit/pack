@@ -50,7 +50,7 @@ pub(crate) struct Plan {
     /// The texts `Action::Text` points to.
     pub texts: Vec<String>,
     /// Tokens that a `)` is written in front of (the end of a statement that was put in parentheses).
-    pub closers: Vec<bool>,
+    pub closers: Vec<u8>,
     /// Tokens that a `!` is written in front of (`c?!1:y` is `!c&&y`).
     pub bangs: Vec<bool>,
     /// For the first token of a statement that stands where a block was (`if (a) { b }` is `if(a)b`): the token before the block, `)` or `else`.
@@ -189,6 +189,17 @@ pub(crate) struct Outside {
     pub own: crate::fxhash::FastSet<String>,
     /// Names declared outside the piece that have their value before anything in it runs, and keep it.
     pub settled: crate::fxhash::FastSet<String>,
+    /// The text is some of the statements of a function, and not of a bundle's top level.
+    pub inside: bool,
+    /// It is part of a text that is too small for its statements to be joined with commas.
+    pub small: bool,
+}
+
+/// The size of a text from which the expression statements of a block are joined with commas. Over 200 packages the smallest fifth of the
+/// outputs (under 5 KB) grew by 0.04% in gzip with it, the next fifth by 0.01%, and the rest shrank by 0.02% to 0.03%: a small file has a short
+/// table of codes, and moving a `;` to a `,` costs it more than it saves. A bundle that is cut into pieces is always large.
+pub(crate) fn join_min() -> usize {
+    std::env::var("RATHKIT_JOIN_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(28_000)
 }
 
 /// `let a = f(); g(a);` is `g(f());`: declarations of a name inside a function that is read once, first thing in the statement that follows.
@@ -1068,26 +1079,114 @@ fn never_goes_on(ast: &Ast, sem: &Semantic, defines: &crate::define::Defines, s:
 }
 
 /// The statements of a list in a function that never run and can be left out: those after one that never goes on, but for the ones that
-/// declare a name the rest of the program finds by being there (a function, a `let`, `const` or `class`, a `var` used elsewhere).
+/// declare a name that is mentioned in what stays (a function that is called before, a `var` used elsewhere).
 pub(crate) fn unreachable_statements(ast: &Ast, sem: &Semantic, defines: &crate::define::Defines, list: &[NodeId]) -> Vec<NodeId> {
     let Some(at) = list.iter().position(|&s| never_goes_on(ast, sem, defines, s)) else { return Vec::new() };
-    list[at + 1..].iter().copied().filter(|&s| !declares_outward(ast, sem, s)).collect()
+    let mut gone: Vec<NodeId> = list[at + 1..].to_vec();
+    if gone.is_empty() {
+        return gone;
+    }
+    let mut names: Vec<Option<Vec<crate::semantic::SymbolId>>> = gone.iter().map(|&s| declared_by(ast, sem, s)).collect();
+    // A statement that stays may mention names of others, which then stay as well.
+    loop {
+        let mut stays: Vec<bool> = names.iter().map(Option::is_none).collect();
+        let mut inside: crate::fxhash::FastMap<crate::semantic::SymbolId, (u32, u32)> = Default::default();
+        for (&s, _) in gone.iter().zip(&stays).filter(|(_, stay)| !**stay) {
+            count_mentions(ast, sem, s, &mut inside);
+        }
+        for (stay, names) in stays.iter_mut().zip(&names) {
+            *stay |= names.iter().flatten().any(|&name| {
+                let (symbol, &(reads, writes)) = (sem.symbol(name), inside.get(&name).unwrap_or(&(0, 0)));
+                symbol.reads > reads || symbol.writes > writes
+            });
+        }
+        if !stays.contains(&true) {
+            return gone;
+        }
+        let mut stay = stays.iter();
+        gone.retain(|_| !*stay.next().expect("one for each"));
+        let mut stay = stays.iter();
+        names.retain(|_| !*stay.next().expect("one for each"));
+    }
 }
 
-fn declares_outward(ast: &Ast, sem: &Semantic, s: NodeId) -> bool {
-    if matches!(ast[s].kind, NodeKind::VarDecl { kind, .. } if kind != VarKind::Var) || matches!(ast[s].kind, NodeKind::Class { .. }) && ast[s].has(flags::DECL) {
-        return true;
-    }
-    let mut stack = vec![s];
+/// Counts the reads and the writes of every name in `root`, the values its declarations give included, closures in it too.
+fn count_mentions(ast: &Ast, sem: &Semantic, root: NodeId, counts: &mut crate::fxhash::FastMap<crate::semantic::SymbolId, (u32, u32)>) {
+    let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         match ast[n].kind {
-            NodeKind::Function { .. } if ast[n].has(flags::DECL) => return true,
-            NodeKind::Function { .. } => continue,
+            NodeKind::Ident(_) => {
+                if let Some(name) = sem.symbol_of(n) {
+                    let count = counts.entry(name).or_default();
+                    let assigned = ast[n].has(flags::ASSIGNED);
+                    count.0 += (!assigned || ast[n].has(flags::READ_ALSO)) as u32;
+                    count.1 += assigned as u32;
+                }
+            }
+            NodeKind::VarDeclarator { target, init: Some(_) } => {
+                let mut bound = Vec::new();
+                crate::semantic::binding_idents(ast, target, &mut bound);
+                for name in bound.into_iter().filter_map(|b| sem.symbol_of(b)) {
+                    counts.entry(name).or_default().1 += 1;
+                }
+            }
             _ => {}
         }
         ast.for_each_child(n, |c| stack.push(c));
     }
-    var_escapes(ast, sem, s)
+}
+
+/// The names that a statement of a list declares for what is around it. `None` when it has to stay whoever mentions them.
+fn declared_by(ast: &Ast, sem: &Semantic, s: NodeId) -> Option<Vec<crate::semantic::SymbolId>> {
+    use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
+    let mut bound = Vec::new();
+    let mut inside = vec![s];
+    match ast[s].kind {
+        // It is there from the start, and mostly after the `return` because it is called before. Looking for that in all of what such functions hold
+        // would cost more than the rest of the step does.
+        NodeKind::Function { .. } if ast[s].has(flags::DECL) => return None,
+        NodeKind::VarDecl { kind, decls } if kind != VarKind::Var => {
+            for &d in ast.list(decls) {
+                let NodeKind::VarDeclarator { target, .. } = ast[d].kind else { return None };
+                crate::semantic::binding_idents(ast, target, &mut bound);
+            }
+        }
+        NodeKind::Class { name, .. } if ast[s].has(flags::DECL) => bound.extend(name),
+        _ => {}
+    }
+    let lexical = bound.len();
+    while let Some(n) = inside.pop() {
+        match ast[n].kind {
+            NodeKind::VarDecl { kind: VarKind::Var, decls } => {
+                for &d in ast.list(decls) {
+                    let NodeKind::VarDeclarator { target, .. } = ast[d].kind else { return None };
+                    crate::semantic::binding_idents(ast, target, &mut bound);
+                }
+            }
+            // In sloppy code a function in a block is also a `var` of the function around it.
+            NodeKind::Function { .. } if ast[n].has(flags::DECL) => return None,
+            NodeKind::Function { .. } | NodeKind::StaticBlock(_) => continue,
+            _ => {}
+        }
+        ast.for_each_child(n, |c| inside.push(c));
+    }
+    let root = sem.root_scope();
+    let mut names = Vec::with_capacity(bound.len());
+    for (k, &binding) in bound.iter().enumerate() {
+        let name = sem.symbol_of(binding)?;
+        let symbol = sem.symbol(name);
+        let fits = if k < lexical {
+            matches!(symbol.kind, SymbolKind::Let | SymbolKind::Const | SymbolKind::Class)
+        } else {
+            symbol.kind == SymbolKind::Var
+        };
+        let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
+        if !fits || global || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(names)
 }
 
 /// The items of a comma sequence that is all of a `return`, `throw` or expression statement and that do nothing: a value that is known
@@ -1189,7 +1288,8 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
         }
         let ok = parent[n.index()].is_some_and(|p| match ast[p].kind {
             NodeKind::ExportSpecifier { .. } | NodeKind::ImportSpecifier { .. } => false,
-            NodeKind::Property { .. } => !ast[p].has(flags::SHORTHAND),
+            // `{ k }` is written `{k:5}`. `{ __proto__ }` is a property, and with a value after it something else.
+            NodeKind::Property { .. } => !ast[p].has(flags::SHORTHAND) || !matches!(ast[n].kind, NodeKind::Ident(a) if ast.atom(a) == "__proto__"),
             // `5.x` is not a member of 5.
             NodeKind::Member { object, .. } => object != n || !matches!(ast[init].kind, NodeKind::Num(_)),
             _ => true,
@@ -1715,7 +1815,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(false, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1988,7 +2088,9 @@ struct Ctx<'a> {
     /// Blocks written as `return a, b;` (the braces and the `;` of each statement but the last are replaced; see `block_sequence`).
     seq_returns: crate::fxhash::FastSet<NodeId>,
     aliased: crate::fxhash::FastSet<NodeId>,
-    closers: Slots<bool>,
+    closers: Slots<u8>,
+    /// How tight the expression is that an `if` became, as `precedence` tells of others.
+    levels: crate::fxhash::FastMap<NodeId, u8>,
     bangs: Slots<bool>,
     landings: crate::fxhash::FastSet<usize>,
     bodies: Slots<u32>,
@@ -2046,6 +2148,7 @@ impl<'a> Ctx<'a> {
             done: self.done.clone(),
             visited: self.visited.clone(),
             as_expr: self.as_expr.clone(),
+            levels: self.levels.clone(),
             inlined: self.inlined.clone(),
             seq_returns: self.seq_returns.clone(),
             aliased: self.aliased.clone(),
@@ -2102,7 +2205,12 @@ impl Ctx<'_> {
                     _ => (if self.string_may_be_template(usage) { as_template(&text) } else { None }).or_else(|| requote(&text)),
                 }
                 .unwrap_or_else(|| text.clone());
-                self.force_text(at, &better);
+                if self.is_shorthand_value(usage) {
+                    let property = format!("{}:{better}", self.text(at));
+                    self.force_text(at, &property);
+                } else {
+                    self.force_text(at, &better);
+                }
             }
             wanted.insert(declarator);
         }
@@ -2711,6 +2819,7 @@ impl Ctx<'_> {
             self.done.extend(part.done);
             self.visited.extend(part.visited);
             self.as_expr.extend(part.as_expr);
+            self.levels.extend(part.levels);
             self.inlined.extend(part.inlined);
             self.seq_returns.extend(part.seq_returns);
             self.listed.extend(part.listed);
@@ -3110,13 +3219,10 @@ impl Ctx<'_> {
             return;
         }
         for &s in items {
-            let NodeKind::ExprStmt(e) = ast[s].kind else { return };
-            if !ast[s].has(flags::DIRECTIVE) {
+            if !ast[s].has(flags::DIRECTIVE) || !matches!(ast[s].kind, NodeKind::ExprStmt(_)) {
                 return;
             }
-            // Only the plain spelling: an escape in it would not be the directive.
-            let NodeKind::Str(text) = ast[e].kind else { continue };
-            if ast.atom(text) != "use strict" || ast[e].span.end - ast[e].span.start != 12 {
+            if !self.is_plain_strict_directive(s) {
                 continue;
             }
             let (from, to) = (self.first_tok(ast[s].span.start), self.last_tok(ast[s].span.end) + 1);
@@ -3127,6 +3233,12 @@ impl Ctx<'_> {
             self.removed.insert(s);
             self.dropped.push(s);
         }
+    }
+
+    /// `'use strict'` in its plain spelling: with an escape in it, it would not be the directive.
+    fn is_plain_strict_directive(&self, s: NodeId) -> bool {
+        let NodeKind::ExprStmt(e) = self.ast[s].kind else { return false };
+        matches!(self.ast[e].kind, NodeKind::Str(text) if self.ast.atom(text) == "use strict") && self.ast[e].span.end - self.ast[e].span.start == 12
     }
 
     /// A `return;` that ends the body of a function does what the end of the body does: it is not written. Not when another rewrite took it.
@@ -3188,6 +3300,10 @@ impl Ctx<'_> {
         }
         let NodeKind::If { test, cons, alt } = self.ast[n].kind else { return };
         self.unbrace(cons);
+        // The body may be an `if` without braces, whose expression the outer one takes.
+        if matches!(self.ast[cons].kind, NodeKind::If { .. }) {
+            self.visit_if(cons);
+        }
         if let Some(alt) = alt {
             self.unbrace(alt);
         }
@@ -3401,6 +3517,8 @@ impl Ctx<'_> {
     fn sole_expression(&self, s: NodeId) -> Option<NodeId> {
         match self.ast[s].kind {
             NodeKind::ExprStmt(e) if !self.ast[s].has(flags::DIRECTIVE) && !self.is_void_statement(s) => Some(e),
+            // An `if` that became one: `precedence` knows how tight it is.
+            NodeKind::If { .. } if self.levels.contains_key(&s) && !self.joined_ifs.contains(&s) && self.expression_terminator(s).is_some() => Some(s),
             NodeKind::Block(list) => {
                 let written = self.written(self.ast.list(list));
                 let [only] = &written[..] else { return None };
@@ -3463,7 +3581,7 @@ impl Ctx<'_> {
 
     /// Writes the `)` that closes what `paren_closer` found, in front of the token at `semi`.
     fn set_closer(&mut self, semi: usize) {
-        self.closers[semi] = true;
+        self.closers[semi] += 1;
         if self.is(semi, Punct::RBrace) {
             self.force(semi, Action::Semi);
         }
@@ -3563,6 +3681,7 @@ impl Ctx<'_> {
                         if let Some(semi) = closer {
                             self.set_closer(semi);
                         }
+                        self.levels.insert(n, 5);
                         return true;
                     }
                 } else if test_precedence >= 6 && !keeps_parens && ce_precedence >= 2 {
@@ -3573,6 +3692,7 @@ impl Ctx<'_> {
                     if let Some(semi) = closer {
                         self.set_closer(semi);
                     }
+                    self.levels.insert(n, 6);
                     return true;
                 }
                 false
@@ -3616,6 +3736,7 @@ impl Ctx<'_> {
                 }
                 self.force_text(cons_semi, ":");
                 self.force(else_tok, Action::Skip);
+                self.levels.insert(n, 3);
                 true
             }
         }
@@ -3746,6 +3867,7 @@ impl Ctx<'_> {
             self.force_text(semi, ")");
             self.force(end, Action::Semi);
         }
+        self.levels.insert(n, 3);
         true
     }
 
@@ -3755,12 +3877,16 @@ impl Ctx<'_> {
             NodeKind::Block(list) => {
                 let written = self.written(self.ast.list(list));
                 let [only] = &written[..] else { return None };
+                if self.levels.contains_key(only) {
+                    return self.expression_terminator(*only);
+                }
                 // Without a `;` of its own, the `}` of the block is what ends the statement.
                 self.semi_of(*only).or_else(|| {
                     let close = self.last_tok(self.ast[s].span.end);
                     if self.is(close, Punct::RBrace) { Some(close) } else { None }
                 })
             }
+            _ if self.levels.contains_key(&s) => self.expression_terminator(s),
             _ => self.semi_of(s),
         }
     }
@@ -4296,6 +4422,7 @@ impl Ctx<'_> {
             NodeKind::Assign { .. } | NodeKind::Yield(_) => 2,
             NodeKind::Function { .. } if self.ast[n].has(flags::ARROW) => 2,
             NodeKind::Conditional { .. } => 3,
+            NodeKind::If { .. } => self.levels.get(&n).copied().unwrap_or(0),
             NodeKind::Binary { op, .. } => match op {
                 Nullish => 4,
                 LogOr => 5,
@@ -4527,8 +4654,14 @@ impl Ctx<'_> {
         // What the block's own statements come to (a guard and a return joined) decides whether it is one.
         self.rewrite_statements(block, all);
         let items = self.written(&reachable);
-        let [s] = &items[..] else { return self.block_sequence(block) };
-        let s = *s;
+        // Declarations that were joined are one statement, which ends like the last of them.
+        let joined = |s: &NodeId| matches!(self.ast[*s].kind, NodeKind::VarDecl { kind: VarKind::Var, .. }) && !self.removed.contains(s) && !self.inlined.contains(s);
+        let one = items.len() > 1 && items.iter().all(joined) && items[1..].iter().all(|&s| self.actions[self.first_tok(self.ast[s].span.start)] == Action::Joiner);
+        let (s, last) = match &items[..] {
+            [s] => (*s, *s),
+            [s, .., last] if one => (*s, *last),
+            _ => return self.block_sequence(block),
+        };
         // An `if` that is written as an expression (`if (a) b()` is `a&&b()`) does not end open, so the `else` after it stays its own.
         if matches!(self.ast[s].kind, NodeKind::If { .. }) {
             self.visit_if(s);
@@ -4550,7 +4683,7 @@ impl Ctx<'_> {
         self.bodies[at] = open.wrapping_sub(1) as u32;
         // The statement's own `;` stays; one that a line break or the `}` stood for is written. The last token of the statement is not always the
         // one before the `}`: an empty `else` that was taken out lies between them.
-        let ends = if self.joined_ifs.contains(&s) { self.written_semi_before(open, close).is_some() } else { self.is(self.last_tok(self.ast[s].span.end), Punct::Semi) || !self.needs_semicolon(s) };
+        let ends = if self.joined_ifs.contains(&s) { self.written_semi_before(open, close).is_some() } else { self.is(self.last_tok(self.ast[last].span.end), Punct::Semi) || !self.needs_semicolon(last) };
         if ends {
             self.set(close, Action::Skip);
         } else {
@@ -4738,37 +4871,48 @@ impl Ctx<'_> {
     /// `a(); b();` is `a(), b();`: the `;` between two expression statements that stand next to each other is a `,`. Done last, when every
     /// rewrite has had its say about the statements around (an `if` that became a conditional, an arrow function that became its value).
     fn join_expressions(&mut self, order: &[NodeId]) {
-        // Only in text that is not small. Over 200 packages the smallest fifth of the outputs (under 5 KB) grew by 0.04% in gzip with it, the next
-        // fifth by 0.01%, and the rest shrank by 0.02% to 0.03%: a small file has a short table of codes, and moving a `;` to a `,` costs
-        // it more than it saves. A bundle that is cut into pieces is always large.
-        let min: usize = std::env::var("RATHKIT_JOIN_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(28_000);
-        if self.shared_top.is_none() && self.source.len() < min {
+        // Only in text that is not small.
+        if self.shared_top.map_or_else(|| self.source.len() < join_min(), |top| top.small) {
             return;
         }
         let ast = self.ast;
         for &owner in order {
             // The statements of a block that is written as one. The top of a program and the cases of a `switch` are left as they are: joined
             // there they make the text worse for brotli.
-            let NodeKind::Block(list) = ast[owner].kind else { continue };
-            let (open, close) = (self.first_tok(ast[owner].span.start), self.last_tok(ast[owner].span.end));
-            if self.actions[open] != Action::Keep || self.actions[close] != Action::Keep {
-                continue;
-            }
-            for pair in ast.list(list).windows(2) {
-                let (NodeKind::ExprStmt(_), NodeKind::ExprStmt(_)) = (ast[pair[0]].kind, ast[pair[1]].kind) else { continue };
-                if ast[pair[0]].has(flags::DIRECTIVE) || ast[pair[1]].has(flags::DIRECTIVE) || self.inlined.contains(&pair[0]) || self.inlined.contains(&pair[1]) || self.removed.contains(&pair[0]) || self.removed.contains(&pair[1]) || self.consumed.contains(&pair[0]) || self.consumed.contains(&pair[1]) {
+            let list = match ast[owner].kind {
+                NodeKind::Block(list) => {
+                    let (open, close) = (self.first_tok(ast[owner].span.start), self.last_tok(ast[owner].span.end));
+                    if self.actions[open] != Action::Keep || self.actions[close] != Action::Keep {
+                        continue;
+                    }
+                    list
+                }
+                NodeKind::Program(list) if self.shared_top.is_some_and(|top| top.inside) => list,
+                _ => continue,
+            };
+            // Those of which something is written, and where that starts.
+            let written = |ctx: &Self, s: NodeId| {
+                let (from, to) = (ctx.first_tok(ast[s].span.start), ctx.last_tok(ast[s].span.end));
+                (from..=to).find(|&i| ctx.actions[i] != Action::Skip)
+            };
+            let items: Vec<(NodeId, usize)> = ast.list(list).iter().filter_map(|&s| Some((s, written(self, s)?))).collect();
+            for pair in items.windows(2) {
+                let [(a, _), (b, next)] = [pair[0], pair[1]];
+                // An `if` that became an expression is one too, unless a `return` took it in.
+                let joins = |s: NodeId| self.is_expression_statement(s) && !self.inlined.contains(&s) && !self.removed.contains(&s) && !self.consumed.contains(&s) && !self.joined_ifs.contains(&s);
+                if !joins(a) || !joins(b) {
                     continue;
                 }
-                let (first, last, next) = (self.first_tok(ast[pair[0]].span.start), self.last_tok(ast[pair[0]].span.end), self.first_tok(ast[pair[1]].span.start));
-                if next != last + 1 || !self.is(last, Punct::Semi) || self.locked[last] || self.actions[last] != Action::Keep || matches!(self.actions[first], Action::Skip) || matches!(self.actions[next], Action::Skip) {
+                let Some(last) = self.expression_terminator(a) else { continue };
+                if next <= last || (self.locked[last] && matches!(ast[a].kind, NodeKind::ExprStmt(_))) || (last + 1..next).any(|i| self.actions[i] != Action::Skip) {
                     continue;
                 }
-                let (end, start) = (ast[pair[0]].span.end, ast[pair[1]].span.start);
+                let (end, start) = (ast[a].span.end, ast[b].span.start);
                 let at = self.barriers.partition_point(|&b| b < end);
                 if self.barriers.get(at).is_some_and(|&b| b <= start) {
                     continue;
                 }
-                self.set_text(last, ",");
+                self.force_text(last, ",");
             }
         }
     }
@@ -4837,7 +4981,9 @@ impl Ctx<'_> {
             return false;
         }
         let NodeKind::Block(list) = ast[body].kind else { return false };
-        if ast.list(list).first().is_some_and(|&s| ast[s].has(flags::DIRECTIVE) && matches!(ast[s].kind, NodeKind::ExprStmt(_))) {
+        // A directive that is dropped (see `drop_strict_directive`) changes nothing.
+        let mut directives = ast.list(list).iter().take_while(|&&s| ast[s].has(flags::DIRECTIVE) && matches!(ast[s].kind, NodeKind::ExprStmt(_)));
+        if !directives.all(|&s| self.strict && self.is_plain_strict_directive(s)) {
             return false;
         }
         // What an arrow takes from the outside instead of having of its own.
@@ -5002,6 +5148,16 @@ impl Ctx<'_> {
         }
         if wrap {
             self.set_text(args, ")(");
+            // `(function () {}())` had them for the function to be no declaration.
+            let statement = self.parent[call.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::ExprStmt(_)));
+            let end = self.last_tok(ast[call].span.end) + 1;
+            if statement && ast[call].has(flags::PARENTHESIZED) && self.is(before, Punct::LParen) && self.is(end, Punct::RParen) {
+                let free = |i: usize| !self.locked[i] && self.actions[i] == Action::Keep;
+                if free(before) && free(end) {
+                    self.set(before, Action::Skip);
+                    self.set(end, Action::Skip);
+                }
+            }
         } else {
             self.force(before, Action::Keep);
             self.force(after, Action::Keep);
@@ -5037,7 +5193,7 @@ impl Ctx<'_> {
         let NodeKind::Block(list) = self.ast[body].kind else { return };
         // The body's own statements first: `if (a) return b; return c;` is one `return` of a conditional, which is all there is to the body.
         self.rewrite_statements(body, self.ast.list(list));
-        let items: Vec<NodeId> = self.ast.list(list).iter().copied().filter(|s| !self.consumed.contains(s)).collect();
+        let items: Vec<NodeId> = self.ast.list(list).iter().copied().filter(|s| !self.consumed.contains(s) && !self.removed.contains(s)).collect();
         if items.len() > 1 {
             return self.arrow_sequence(f, body);
         }
@@ -5073,9 +5229,16 @@ impl Ctx<'_> {
             self.set(close, Action::Skip);
         }
         self.force(ret, Action::Skip);
-        if let Some(semi) = self.trailing_semi(ret, close) {
+        if let Some(semi) = self.trailing_semi(ret, self.end_of_written(body, close)) {
             self.set(semi, Action::Skip);
         }
+    }
+
+    /// Where what is written of the statements of `body` ends: at its `}`, or before the statements at its end that are written elsewhere.
+    fn end_of_written(&self, body: NodeId, close: usize) -> usize {
+        let NodeKind::Block(list) = self.ast[body].kind else { return close };
+        let gone = self.ast.list(list).iter().rev().take_while(|s| self.removed.contains(s)).last();
+        gone.map_or(close, |&s| self.first_tok(self.ast[s].span.start))
     }
 
     /// The `;` that is written last before the `}` at `close`, looking back over tokens that are left out, as long as it is after `from`.
@@ -5091,7 +5254,7 @@ impl Ctx<'_> {
     fn arrow_sequence(&mut self, f: NodeId, body: NodeId) {
         let ast = self.ast;
         let NodeKind::Block(list) = ast[body].kind else { return };
-        let items: Vec<NodeId> = ast.list(list).iter().copied().filter(|s| !self.consumed.contains(s)).collect();
+        let items: Vec<NodeId> = ast.list(list).iter().copied().filter(|s| !self.consumed.contains(s) && !self.removed.contains(s)).collect();
         let Some((&last, before)) = items.split_last() else { return };
         // The last statement is a `return`, or an `if` that was joined into one.
         let joined = matches!(ast[last].kind, NodeKind::If { .. }) && self.joined_ifs.contains(&last);
@@ -5135,7 +5298,7 @@ impl Ctx<'_> {
             self.force_text(semi, ",");
         }
         self.force(ret, Action::Skip);
-        if let Some(semi) = self.trailing_semi(ret, close) {
+        if let Some(semi) = self.trailing_semi(ret, self.end_of_written(body, close)) {
             self.set(semi, Action::Skip);
         }
     }

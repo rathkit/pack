@@ -57,7 +57,7 @@ pub(super) struct Known {
 }
 
 /// How a piece is read, here and to be written (`analyze`): the two share the tree.
-pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().as_fragment();
+pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().with_line_ends().as_fragment();
 
 /// Whether an expression makes the same value wherever it stands and does nothing else: it reads no name before it is used.
 fn plain(ast: &Ast, n: NodeId) -> bool {

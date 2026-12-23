@@ -572,6 +572,8 @@ impl<'a> Parser<'a> {
                 scope.referenced.push((name, pos));
                 Ok(())
             }
+            // The class is outside the fragment.
+            None if self.fragment => Ok(()),
             None => Err(self.undeclared_private(name, pos)),
         }
     }
@@ -613,6 +615,7 @@ impl<'a> Parser<'a> {
             }
             match self.private_scopes.last_mut() {
                 Some(outer) => outer.referenced.push((name, pos)),
+                None if self.fragment => {}
                 None => return Err(self.undeclared_private(name, pos)),
             }
         }

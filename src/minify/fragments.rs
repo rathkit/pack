@@ -19,6 +19,7 @@
 //! pieces both name (`names`) is chosen with them. The text written is not what one pass writes
 //! (names are chosen by group, not by frequency in one scope), so these are checked by running programs.
 
+use super::leftover::{self, Part};
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -83,22 +84,11 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     let mode = std::env::var("RATHKIT_FRAGMENTS").unwrap_or_default();
     let ranges = if mode == "off" { Vec::new() } else { pieces(source.len(), layout) };
     if ranges.len() < 2 || !options.any() {
-        // A bundle that is not cut is one text, whose top level nothing else reads: the second look is the whole of it, as for a piece.
-        let second = options.syntax && options.identifiers && std::env::var_os("RATHKIT_SECOND_ROUND").is_none_or(|v| v != "off");
         let mut first = anchors.is_some().then(Vec::new);
-        let mut out = run(source, options, first.as_mut(), &[], None, false, None)?;
-        if second {
-            let again = Options { identifiers: false, ..*options };
-            let mut places = first.is_some().then(Vec::new);
-            if let Ok(next) = super::run_text(&out, &again, places.as_mut(), None, false) {
-                if next.len() < out.len() {
-                    if let (Some(list), Some(mut places)) = (first.as_mut(), places) {
-                        super::compose_anchors(list, &mut places);
-                        *list = places;
-                    }
-                    out = next;
-                }
-            }
+        let mut notes = second_round(options).then(super::leftover::Notes::default);
+        let mut out = super::run_noting(source, options, first.as_mut(), &[], None, false, None, notes.as_mut())?;
+        if let Some(notes) = notes {
+            out = second_look_where_needed(out, &notes, options, first.as_mut(), false, None);
         }
         if let (Some(anchors), Some(first)) = (anchors, first) {
             *anchors = first.into();
@@ -503,13 +493,14 @@ fn second_round(options: &Options) -> bool {
 
 /// What one set of rewrites leaves to do (a constant now written in place, a name now unused, a sum of two numbers) shows only in the text
 /// they made. One more look at the written piece, with the names as they are and the top level left alone (other pieces read it), finds those.
-fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool, shared: &crate::compress::Outside) -> String {
+/// `shared` is `None` for a text that is all of a bundle: nothing else reads its top level.
+fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool, shared: Option<&crate::compress::Outside>) -> String {
     if !second_round(options) {
         return out;
     }
-    let again = Options { identifiers: false, keep_top_level: true, ..*options };
+    let again = Options { identifiers: false, keep_top_level: options.keep_top_level || shared.is_some(), ..*options };
     let mut places = found.is_some().then(Vec::new);
-    match super::run_text(&out, &again, places.as_mut(), Some(shared), follows) {
+    match super::run_text(&out, &again, places.as_mut(), shared, follows) {
         Ok(next) if next.len() <= out.len() => {
             if let (Some(list), Some(mut places)) = (found, places) {
                 super::compose_anchors(list, &mut places);
@@ -521,78 +512,79 @@ fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, 
     }
 }
 
-/// The size in bytes of a function from which its statements get their second look side by side.
-const LONG_FUNCTION: usize = 256 << 10;
-
 /// `RATHKIT_STRETCH_BYTES`: the size of the parts such a function is cut in, and of the function itself (for checking small programs).
 fn stretch_bytes() -> Option<usize> {
     static BYTES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| std::env::var("RATHKIT_STRETCH_BYTES").ok().and_then(|v| v.parse().ok()))
 }
 
-/// The first tokens of the statements a piece could be cut at when most of it is one big function (the type checker of TypeScript is one of two
-/// megabytes): those beside the function, those of its body, and the `}` that ends it. A piece is written by one thread, and the others are done long before.
-fn big_function(unit: &Unit) -> Option<Vec<usize>> {
-    let (ast, tokens) = (&unit.parsed.ast, &unit.parsed.tokens);
-    let NodeKind::Program(top) = ast[ast.root].kind else { return None };
-    let size = |n: NodeId| (ast[n].span.end - ast[n].span.start) as usize;
-    let big = ast.list(top).iter().copied().max_by_key(|&s| size(s)).filter(|&s| size(s) >= stretch_bytes().unwrap_or(LONG_FUNCTION))?;
-    let NodeKind::Function { body, .. } = ast[big].kind else { return None };
-    if ast[big].has(flags::ASYNC) || ast[big].has(flags::GENERATOR) {
-        return None;
-    }
-    // Names that `eval` or `with` can see are not changed: a part read alone would take a local `Math` for the global one.
-    let sem = &unit.parsed.semantic;
-    if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 || sem.symbols().any(|(_, s)| s.flags & crate::semantic::symbol_flags::DYNAMIC != 0) {
-        return None;
-    }
-    let NodeKind::Block(inner) = ast[body].kind else { return None };
-    let mut starts: Vec<u32> = ast.list(top).iter().chain(ast.list(inner)).map(|&s| ast[s].span.start).collect();
-    starts.push(ast[body].span.end - 1);
-    starts.sort_unstable();
-    Some(starts.into_iter().filter_map(|at| tokens.binary_search_by_key(&at, |t| t.start).ok()).collect())
-}
+/// The bytes of a text that one thread reads again at most, when it can be cut.
+pub(super) const STRETCH: usize = 64 << 10;
 
-/// Where to cut `out`, from its start to its end, so that the parts between have `size` bytes or so. `places` are starts of statements before the
-/// rewrites: one that was joined to the statement before it is no place to cut. The first in a block and the `}` after the last are, however small the part is.
-fn stretches(out: &str, places: &[usize], size: usize) -> Vec<usize> {
-    let bytes = out.as_bytes();
-    let mut cuts = vec![0];
-    for &at in places {
-        let last = *cuts.last().expect("the start");
-        let edge = at > last && (bytes[at - 1] == b'{' || bytes[at] == b'}');
-        if edge || (at >= last + size.max(1) && matches!(bytes[at - 1], b';' | b'}')) {
-            cuts.push(at);
-        }
-    }
-    if *cuts.last().expect("the start") < out.len() {
-        cuts.push(out.len());
-    }
-    cuts
-}
-
-/// `second_look` at the parts of a text between `cuts`, side by side. The names declared at the top of a part may be read by the others, as those
-/// of a piece may. A part that is not a list of statements (the head of the function, its `}`, a cut that a rewrite put inside a block) cannot be
-/// read alone and stays as it is.
-fn second_look_in_stretches(out: String, cuts: &[usize], options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool) -> String {
+/// `second_look` at what is worth it: only the statements in which the first pass left something, by the notes of what it wrote.
+fn second_look_where_needed(out: String, notes: &super::leftover::Notes, options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool, shared: Option<&crate::compress::Outside>) -> String {
     if !second_round(options) {
         return out;
     }
+    // `RATHKIT_SECOND_ROUND=whole` reads all of it again, to see what the notes miss.
+    if std::env::var_os("RATHKIT_SECOND_ROUND").is_some_and(|v| v == "whole") {
+        return second_look(out, options, found, follows, shared);
+    }
+    let small = shared.is_none() && out.len() < crate::compress::join_min();
+    let Some(parts) = leftover::parts(&out, notes, shared.is_none() && !options.keep_top_level, small) else { return out };
+    // Statements next to each other that are both read again, or both not, are one part.
+    let most = stretch_bytes().unwrap_or(STRETCH);
+    let mut cuts: Vec<(usize, Part)> = Vec::new();
+    for (at, part) in parts {
+        if cuts.last().is_none_or(|&(from, last)| last != part || matches!(part, Part::Edge | Part::Function(..)) || (part != Part::Fine && at - from >= most)) {
+            cuts.push((at, part));
+        }
+    }
+    if let [(_, Part::Again)] = &cuts[..] {
+        return second_look(out, options, found, follows, shared);
+    }
+    second_look_in_parts(out, &cuts, options, found, follows, small)
+}
+
+/// `second_look` at the parts of a text that start at `cuts`, each with whether it is read again, side by side. The names declared at the top of a
+/// part may be read by the others, as those of a piece may. A part that is not a list of statements (the head of a function, its `}`) cannot be
+/// read alone and stays as it is.
+fn second_look_in_parts(out: String, cuts: &[(usize, Part)], options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool, small: bool) -> String {
     let again = Options { identifiers: false, keep_top_level: true, ..*options };
-    let parts = crate::par::map(cuts.len() - 1, |i| {
-        let text = &out[cuts[i]..cuts[i + 1]];
-        let more_follows = out.as_bytes().get(cuts[i + 1]).map_or(follows, |&next| next != b'}');
+    let end = |i: usize| cuts.get(i + 1).map_or(out.len(), |c| c.0);
+    let wanted: Vec<usize> = (0..cuts.len()).filter(|&i| !matches!(cuts[i].1, Part::Fine | Part::Edge)).collect();
+    let read = crate::par::map(wanted.len(), |k| {
+        let i = wanted[k];
+        let part = &out[cuts[i].0..end(i)];
         let mut places = found.is_some().then(Vec::new);
         // A name nothing in the part declares may be one of the function's own, so nothing is said of any.
-        match super::run_text(text, &again, places.as_mut(), Some(&Default::default()), more_follows) {
-            Ok(next) if next.len() <= text.len() => Some((next, places)),
-            _ => None,
-        }
+        let outside = |inside: bool| crate::compress::Outside { inside, small, ..Default::default() };
+        let next = match cuts[i].1 {
+            Part::Function(before, after) => {
+                let next = super::run_text(&[before, part, after].concat(), &again, places.as_mut(), Some(&outside(false)), false).ok()?;
+                let next = next.strip_prefix(before)?.strip_suffix(after)?;
+                // The places are of the text with what was put around it.
+                let (lead, length) = (before.len() as u32, next.len() as u32);
+                places.iter_mut().for_each(|p| p.retain(|a| a.out >= lead && a.out < lead + length && a.inp >= lead));
+                places.iter_mut().flatten().for_each(|a| (a.out, a.inp) = (a.out - lead, a.inp - lead));
+                next.to_string()
+            }
+            kind => {
+                let more_follows = out.as_bytes().get(end(i)).map_or(follows, |&next| next != b'}');
+                super::run_text(part, &again, places.as_mut(), Some(&outside(kind == Part::Inside)), more_follows).ok()?
+            }
+        };
+        (next.len() <= part.len()).then_some((next, places))
     });
+    if read.iter().all(Option::is_none) {
+        return out;
+    }
+    let mut read = read.into_iter();
+    let parts: Vec<Option<(String, Option<Vec<Anchor>>)>> = cuts.iter().map(|&(_, part)| if !matches!(part, Part::Fine | Part::Edge) { read.next().flatten() } else { None }).collect();
     let mut whole = String::with_capacity(out.len());
     let mut whole_places = Vec::new();
     for (i, part) in parts.into_iter().enumerate() {
-        let (from, to) = (cuts[i], cuts[i + 1]);
+        let (from, to) = (cuts[i].0, end(i));
         let start = whole.len() as u32;
         match part {
             Some((text, places)) => {
@@ -679,7 +671,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }
         let unit = units[i].as_ref().or(again[i].as_ref()).expect("a piece that is not reused was parsed");
-        let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect() };
+        let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect(), inside: false, small: false };
         let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&known), &unit.gone, options.unnames_classes(), options.strict, options.identifiers));
         crate::par::between();
         let tokens = &unit.parsed.tokens;
@@ -691,18 +683,19 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         }
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
         crate::par::between();
-        let mut marks = big_function(unit).map(|tokens| Marks { tokens, places: Vec::new() });
+        let mut notes = second_round(&options).then(|| super::leftover::Notes::with_capacity(tokens.len()));
         let mut found = anchors.is_some().then(Vec::new);
-        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], marks.as_mut());
+        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], notes.as_mut());
         crate::par::between();
-        let out = match marks.map(|m| stretches(&out, &m.places, stretch_bytes().unwrap_or(64 << 10))).filter(|cuts| cuts.len() > 3) {
-            Some(cuts) => second_look_in_stretches(out, &cuts, &options, found.as_mut(), follows[i]),
-            None => {
+        let out = match notes {
+            Some(mut notes) => {
+                notes.whole = super::leftover::seen_by_name(&unit.parsed.semantic);
                 // The names of other pieces as they were written.
                 let names = shared.as_ref().map(|top| &top.names[unit.group]);
                 let settled = settled[i].iter().map(|&n| names.and_then(|names| names.get(n)).map_or_else(|| n.to_string(), |new| new.clone())).collect();
-                second_look(out, &options, found.as_mut(), follows[i], &crate::compress::Outside { own: Default::default(), settled })
+                second_look_where_needed(out, &notes, &options, found.as_mut(), follows[i], Some(&crate::compress::Outside { own: Default::default(), settled, inside: false, small: false }))
             }
+            None => out,
         };
         // Where a token stood in the whole text; where it goes there is known when the pieces before have been written.
         for a in found.iter_mut().flatten() {
@@ -1234,6 +1227,66 @@ export { counter as total, bump };
 
     fn cuts(source: &str) -> Vec<usize> {
         source.match_indices('\n').map(|(i, _)| i + 1).collect()
+    }
+
+    /// What the first pass makes of `source`, what the parts that are worth it are made into, and what reading all of it again makes.
+    fn looks(source: &str) -> [String; 3] {
+        let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+        let mut notes = crate::minify::leftover::Notes::default();
+        let mut found = Some(Vec::new());
+        let first = crate::minify::run_noting(source, &options, found.as_mut(), &[], None, false, None, Some(&mut notes)).unwrap();
+        let parts = second_look_where_needed(first.clone(), &notes, &options, found.as_mut(), false, None);
+        // Every place that is said leads to a token of the source, in the order of the output.
+        let found = found.unwrap();
+        assert!(found.windows(2).all(|w| w[0].out < w[1].out), "{source}\n{parts}");
+        assert!(found.iter().all(|a| (a.inp + a.in_len) as usize <= source.len() && (a.out + a.out_len) as usize <= parts.len()), "{source}\n{parts}");
+        let whole = second_look(first.clone(), &options, None, false, None);
+        [first, parts, whole]
+    }
+
+    /// More statements than are read again as one, none of which has anything to find.
+    fn filler(name: &str) -> String {
+        (0..400).map(|i| format!("{name}.push({name}.pop(), {name}[{i}], {name}.a{i});\n")).collect()
+    }
+
+    #[test]
+    fn a_part_that_is_read_again_gives_what_all_of_the_text_gives() {
+        let small = [
+            "x = function (a) { const k = !0; const b = [k, a.b, 1]; return b }; y()",
+            "x = (a, b) => { if (a) { const r = a.b; return { r } } throw new Error(b) }; y()",
+            "x = { m(a) { try { a() } catch (e) {} }, get g() { return this.a }, 'b c'(d) { d(); const e = d.f; return { e } } }; y()",
+            "class A { #p = 1; constructor(a) { const k = a.b; this.c = { k } } async m(e) { const r = await e(); return { r } } *g(e) { const r = yield e; return [r] } h() { this.#p++; return this.#p } } x(A)",
+            "class B extends y(z) { constructor(...a) { super(...a); const k = this.b; this.c = [k] } m() { const r = super.m(); return { r } } static s(a) { return a; b() } } x(B)",
+            "x = async (a) => { const r = await a; return { r } }; z = async a => { const r = await a.b; return [r] }; w = async function* (a) { const r = yield a; return [r] }",
+            "x(function () { (function () { 'use strict'; const a = 1 << 2, b = 1 << 3; y(function () { return a | z }, b) }()) })",
+            "switch (x) { case 1: y(); break; case 2: { const a = z; w(a) } default: y() }",
+            "for (const a of x) if (a.b) { y(a); z(a) } else { do { w(a) } while (a.c); y() }",
+            "x = `a${'b'}c${y}`; z = a => { 'use strict'; return a.b['c'] }",
+        ];
+        for source in small {
+            let [first, parts, whole] = looks(source);
+            assert_eq!(parts, whole, "{source}\n{first}");
+        }
+        // The same with so much around it that it is taken apart.
+        for source in small {
+            for long in [format!("{}{source};\n{}", filler("p"), filler("q")), format!("t(function (p, q) {{ {}{source};\n{} }});", filler("p"), filler("q"))] {
+                let [first, parts, whole] = looks(&long);
+                assert!(parts.len() <= first.len());
+                let more = parts.len() as isize - whole.len() as isize;
+                assert!(more <= 8, "{source}: {more} bytes more than all of it gives");
+                parser::parse(&parts, parser::ParseOptions::new(true)).unwrap_or_else(|e| panic!("{source}\n{e:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn what_has_nothing_to_find_is_not_read_again() {
+        for source in ["function f(a) { return a.b ? a.c : a.d() } f(x); f(y);", "x.y = /a b/; for (const a of z) a.b(); class A { m() { return this.n } } w(A, A)", "var r = /^m(i|n)$/; function f(a) { return r.test(a) } f(x); f(y);"] {
+            let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+            let mut notes = crate::minify::leftover::Notes::default();
+            let first = crate::minify::run_noting(source, &options, None, &[], None, false, None, Some(&mut notes)).unwrap();
+            assert!(leftover::parts(&first, &notes, true, true).is_none(), "{first}");
+        }
     }
 
     fn compare(options: Options) {

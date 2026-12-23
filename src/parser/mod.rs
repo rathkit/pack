@@ -45,6 +45,9 @@ pub struct ParseOptions {
     pub ambient: bool,
     /// Keep every token the parser consumed (see [`Parsed::tokens`]).
     pub record_tokens: bool,
+    /// Where a line break ends a statement, record a `;` that covers the first byte of the break, as part of the statement. Rewrites
+    /// then find the end of a statement the same way in code that is written without semicolons.
+    pub line_ends: bool,
     /// The text is a stretch of statements cut out of a larger file: names it exports need not
     /// be declared in it, and a `return` may stand at the top level.
     pub fragment: bool,
@@ -54,7 +57,13 @@ pub struct ParseOptions {
 
 impl ParseOptions {
     pub const fn new(module: bool) -> ParseOptions {
-        ParseOptions { module, ts: false, jsx: false, decorator_metadata: false, strict_null_checks: false, ambient: false, record_tokens: false, fragment: false, comments: false }
+        ParseOptions { module, ts: false, jsx: false, decorator_metadata: false, strict_null_checks: false, ambient: false, record_tokens: false, line_ends: false, fragment: false, comments: false }
+    }
+
+    /// See `line_ends`.
+    pub const fn with_line_ends(mut self) -> ParseOptions {
+        self.line_ends = true;
+        self
     }
 
     pub const fn with_recorded_tokens(mut self) -> ParseOptions {
@@ -276,6 +285,7 @@ struct Parser<'a> {
     /// Reading the middle of `a ? b : c`, where `(x): T => y` is not taken as an arrow.
     in_consequent: bool,
     record_tokens: bool,
+    line_ends: bool,
     tokens: Vec<Token>,
     /// Indexes into `tokens` of the tokens a semicolon was inserted before.
     asi: Vec<usize>,
@@ -355,6 +365,7 @@ impl<'a> Parser<'a> {
             no_conditional: false,
             in_consequent: false,
             record_tokens: options.record_tokens,
+            line_ends: options.line_ends,
             // Dense code has a token for every three bytes. Room that is not used is never touched, and so costs nothing.
             tokens: if options.record_tokens { Vec::with_capacity(size / 3 + 16) } else { Vec::new() },
             asi: Vec::new(),
@@ -499,7 +510,10 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         if self.tok.newline_before {
-            if self.record_tokens {
+            if self.line_ends && self.src.as_bytes().get(self.prev_end as usize).is_some_and(|b| matches!(b, b'\n' | b'\r' | b' ' | b'\t')) {
+                self.tokens.push(Token { start: self.prev_end, end: self.prev_end + 1, kind: Kind::Punct(Punct::Semi), newline_before: false, escaped: false });
+                self.prev_end += 1;
+            } else if self.record_tokens {
                 // The current token is the next one `next` will record.
                 self.asi.push(self.tokens.len());
             }
