@@ -939,6 +939,15 @@ const TAG_NUMBER_END: char = '\u{E003}';
 /// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
 const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
 
+/// `RATHKIT_SCAN_BYTES`: another `BIG_LIST` (for checking small programs).
+fn scan_split_bytes() -> Option<usize> {
+    static BYTES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("RATHKIT_SCAN_BYTES").ok().and_then(|v| v.parse().ok()))
+}
+
+/// The size in bytes from which the statements of one list are scanned side by side (`Scanner::walk_in_stretches`).
+const BIG_LIST: usize = 512 * 1024;
+
 impl<'a> Bundler<'a> {
     fn new(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken) -> Bundler<'a> {
         Bundler {
@@ -3193,7 +3202,7 @@ impl<'a> Bundler<'a> {
             self.journal = Some(Vec::new());
         }
         let defines = self.module_defines(module.id);
-        let mut scanner = Scanner { bundler: self, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast: &parsed.ast, semantic: &parsed.semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() };
+        let mut scanner = Scanner::new(self, module, &parsed.ast, &parsed.semantic, defines);
         let code = if module.kind == ModuleKind::Esm && scanner.bundler.registry { scanner.scan_registry(id) } else if module.kind == ModuleKind::Esm { scanner.scan_esm(id) } else { scanner.scan_wrapped(id) };
         self.code.insert(id, code);
         if let (Some(salt), Some((temp_count, temps, errors, aliases, outer))) = (key, before) {
@@ -3396,6 +3405,12 @@ struct Scanner<'b, 'a> {
     name_hint: Option<(NodeId, String)>,
     /// The state of the es5 rewrites (`lower_es5.rs`).
     es5: lower_es5::State,
+}
+
+impl<'b, 'a> Scanner<'b, 'a> {
+    fn new(bundler: &'b mut Bundler<'a>, module: &'a Module, ast: &'a Ast, semantic: &'a Semantic, defines: crate::define::Defines) -> Scanner<'b, 'a> {
+        Scanner { bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
+    }
 }
 
 impl<'a> Scanner<'_, 'a> {
@@ -3850,6 +3865,61 @@ impl<'a> Scanner<'_, 'a> {
         self.walk_in(node, wrapped, false)
     }
 
+    /// Walks the statements of a long list side by side, as `scan_in_parallel` does with modules: stretches of them are walked by scanners of their
+    /// own, and what each asked of the bundler and changed in the text is put together in order. `false`: nothing was done, and the list is to be
+    /// walked as any other. That is so where a rewrite could need to know of what stands before (an older target, JSX, TypeScript), and when a
+    /// stretch used what the bundle numbers in order.
+    fn walk_in_stretches(&mut self, list: &[NodeId], wrapped: bool, this_bound: bool) -> bool {
+        let plain = self.bundler.target.is_esnext() && !self.bundler.registry && !self.bundler.hot && !self.bundler.legacy && !self.ast.uses_jsx && !self.module.parsed.as_ref().is_some_and(|p| p.is_ts);
+        if !plain || crate::par::workers() < 2 || !self.private_scopes.is_empty() {
+            return false;
+        }
+        let (ast, semantic, module) = (self.ast, self.semantic, self.module);
+        let size = |n: NodeId| (ast[n].span.end - ast[n].span.start) as usize;
+        let most = scan_split_bytes().unwrap_or(BIG_LIST) / 4;
+        let mut stretches: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        for (i, &statement) in list.iter().enumerate() {
+            match stretches.last_mut() {
+                Some((range, bytes)) if *bytes + size(statement) <= most => {
+                    range.end = i + 1;
+                    *bytes += size(statement);
+                }
+                _ => stretches.push((i..i + 1, size(statement))),
+            }
+        }
+        if stretches.len() < 2 {
+            return false;
+        }
+        let (bundler, defines, starts, skip) = (&*self.bundler, &self.defines, &self.statement_starts, &self.skip);
+        let (fn_depth, in_wrapper, top_decl) = (self.fn_depth, self.in_wrapper, self.top_decl);
+        let walked = crate::par::map_big_first(stretches.len(), |i| stretches[i].1, |i| {
+            let statements = &list[stretches[i].0.clone()];
+            let mut fork = bundler.scan_fork();
+            fork.journal = Some(Vec::new());
+            let mut scanner = Scanner::new(&mut fork, module, ast, semantic, defines.clone());
+            (scanner.fn_depth, scanner.in_wrapper, scanner.top_decl) = (fn_depth, in_wrapper, top_decl);
+            scanner.skip = skip.clone();
+            scanner.statement_starts.extend(statements.iter().map(|&n| ast[n].span.start).filter(|start| starts.contains(start)));
+            for &statement in statements {
+                scanner.walk_in(statement, wrapped, this_bound);
+            }
+            let (edits, has_tla, needs_require) = (std::mem::take(&mut scanner.edits), scanner.has_tla, scanner.needs_require);
+            let clean = fork.errors.is_empty() && fork.temp_count == 0 && fork.temps.is_empty() && fork.alias_values.is_empty();
+            clean.then(|| (edits, has_tla, needs_require, fork.journal.take().unwrap_or_default(), std::mem::take(&mut fork.helpers)))
+        });
+        let Some(walked) = walked.into_iter().collect::<Option<Vec<_>>>() else { return false };
+        for (edits, has_tla, needs_require, journal, helpers) in walked {
+            self.edits.extend(edits);
+            self.has_tla |= has_tla;
+            self.needs_require |= needs_require;
+            for (key, from) in journal {
+                self.bundler.register(key, from);
+            }
+            self.bundler.helpers.or(&helpers);
+        }
+        true
+    }
+
     /// `this_bound`: an enclosing function or class member gives `this` a value, so the
     /// module's own `this` (undefined) is not what it means here.
     fn walk_in(&mut self, node: NodeId, wrapped: bool, this_bound: bool) {
@@ -3860,6 +3930,11 @@ impl<'a> Scanner<'_, 'a> {
                 if matches!(ast[statement].kind, NodeKind::ExprStmt(_)) {
                     self.statement_starts.insert(ast[statement].span.start);
                 }
+            }
+            let span = ast[node].span;
+            // These hold nothing but the list (a `case` has a test as well).
+            if (span.end - span.start) as usize >= scan_split_bytes().unwrap_or(BIG_LIST) && matches!(ast[node].kind, NodeKind::Program(_) | NodeKind::Block(_)) && self.walk_in_stretches(ast.list(list), wrapped, this_bound) {
+                return;
             }
         }
         if self.bundler.registry {

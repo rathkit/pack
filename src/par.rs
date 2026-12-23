@@ -38,6 +38,18 @@ pub fn map_big_first<T: Send>(n: usize, size: impl Fn(usize) -> usize, f: impl F
     made.into_iter().map(|r| r.expect("every item ran")).collect()
 }
 
+/// What `f` finds in `0..n`, given a stretch of it at a time: side by side when there is `much`, in the order of the numbers either way.
+pub fn gather<T: Send>(n: usize, much: usize, f: impl Fn(std::ops::Range<usize>) -> Vec<T> + Sync) -> Vec<T> {
+    if n < much || workers() < 2 {
+        return f(0..n);
+    }
+    let stretch = n.div_ceil(workers() * 4).max(1);
+    let parts = map(n.div_ceil(stretch), |i| f(i * stretch..((i + 1) * stretch).min(n)));
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    parts.into_iter().for_each(|part| out.extend(part));
+    out
+}
+
 /// `map` on no more than `threads` threads.
 pub fn map_on<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = threads.min(n);
@@ -238,6 +250,15 @@ mod tests {
             assert_eq!(order, [5, 0, 4, 6, 1, 3, 2]);
         }
         assert!(map_big_first(0, |_| 0, |i| i).is_empty());
+    }
+
+    #[test]
+    fn what_is_gathered_keeps_its_order() {
+        let odd = |r: std::ops::Range<usize>| r.filter(|i| i % 3 == 1).collect::<Vec<_>>();
+        for n in [0, 1, 7, 100, 1001] {
+            assert_eq!(gather(n, 0, odd), odd(0..n));
+            assert_eq!(gather(n, usize::MAX, odd), odd(0..n));
+        }
     }
 
     #[test]

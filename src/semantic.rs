@@ -256,6 +256,15 @@ pub(crate) struct Redeclared {
     pub node: NodeId,
 }
 
+/// What a name stands for where it is read.
+enum Meaning {
+    /// A symbol, and whether the name reached it through a `with`.
+    Symbol(SymbolId, bool),
+    /// The `arguments` of the function that has this scope.
+    Arguments(ScopeId, bool),
+    Nothing,
+}
+
 /// Collects scopes, symbols and references while the parser runs.
 pub(crate) struct ScopeBuilder {
     scopes: Vec<Scope>,
@@ -689,13 +698,31 @@ impl ScopeBuilder {
         }
         let mut unresolved = Vec::new();
         let refs = std::mem::take(&mut self.refs);
-        for (node, scope) in refs {
-            // An identifier later rewritten as a binding (an arrow parameter) is not a reference.
+        // An identifier later rewritten as a binding (an arrow parameter) is not a reference.
+        let builder = &self;
+        let found = crate::par::gather(refs.len(), 50_000, |stretch| {
+            refs[stretch]
+                .iter()
+                .filter_map(|&(node, scope)| match ast[node].kind {
+                    NodeKind::Ident(name) => Some((node, builder.resolve(scope, name))),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (node, meaning) in found {
             let n = &ast[node];
-            let NodeKind::Ident(name) = n.kind else { continue };
             let assigned = n.has(flags::ASSIGNED);
             let (reads, writes) = (!assigned || n.has(flags::READ_ALSO), assigned);
-            match self.resolve(scope, name) {
+            let meaning = match meaning {
+                Meaning::Symbol(sym, through_with) => Some((sym, through_with)),
+                // Made by the first that means it.
+                Meaning::Arguments(scope, through_with) => {
+                    let there = find_symbol(&self.scopes[scope.index()], &self.symbols, known::ARGUMENTS);
+                    Some((there.unwrap_or_else(|| self.add_symbol(scope, known::ARGUMENTS, SymbolKind::Arguments, None)), through_with))
+                }
+                Meaning::Nothing => None,
+            };
+            match meaning {
                 Some((sym, through_with)) => {
                     let s = &mut self.symbols[sym.index()];
                     s.reads += reads as u32;
@@ -718,25 +745,25 @@ impl ScopeBuilder {
         Ok(Semantic { scopes: self.scopes, symbols: self.symbols, ident_symbols, unresolved })
     }
 
-    /// Finds the symbol `name` denotes from `scope`, and whether a `with` scope lay between.
-    fn resolve(&mut self, scope: ScopeId, name: Atom) -> Option<(SymbolId, bool)> {
+    /// What `name` denotes from `scope`, and whether a `with` scope lay between.
+    fn resolve(&self, scope: ScopeId, name: Atom) -> Meaning {
         let mut scope_id = Some(scope);
         let mut through_with = false;
         while let Some(id) = scope_id {
             let s = &self.scopes[id.index()];
             if let Some(sym) = find_symbol(s, &self.symbols, name) {
-                return Some((sym, through_with));
+                return Meaning::Symbol(sym, through_with);
             }
             if s.kind == ScopeKind::With {
                 through_with = true;
             }
             // Every non-arrow function has an implicit `arguments`, created on first use.
             if s.kind == ScopeKind::Function && s.flags & scope_flags::ARROW == 0 && name == known::ARGUMENTS {
-                return Some((self.add_symbol(id, name, SymbolKind::Arguments, None), through_with));
+                return Meaning::Arguments(id, through_with);
             }
             scope_id = s.parent;
         }
-        None
+        Meaning::Nothing
     }
 
     fn mark_exported_declarations(&mut self, ast: &Ast, ident_symbols: &[Option<SymbolId>]) {

@@ -152,6 +152,9 @@ struct Builder<'a> {
 /// Past this many requests the builder keeps an index of them.
 const INDEX_REQUESTS_AT: usize = 24;
 
+/// From this many nodes on they are looked at on several threads.
+const MANY_NODES: usize = 50_000;
+
 impl Builder<'_> {
     fn run(&mut self) {
         let NodeKind::Program(body) = self.ast[self.ast.root].kind else { return };
@@ -393,11 +396,15 @@ impl Builder<'_> {
             }
         }
         // Code in a branch that never runs loads nothing.
-        let mut dead: Vec<(u32, u32)> = (1..=self.ast.node_count())
-            .filter(|_| !self.defines.is_empty())
-            .filter_map(|index| self.defines.dead_branch(self.ast, self.semantic, self.ast.node_id(index)))
-            .map(|d| (self.ast[d.node].span.start, self.ast[d.node].span.end))
-            .collect();
+        let (ast, semantic, defines) = (self.ast, self.semantic, self.defines);
+        let nodes = |stretch: std::ops::Range<usize>| stretch.map(|i| ast.node_id(i + 1));
+        let mut dead: Vec<(u32, u32)> = if defines.is_empty() {
+            Vec::new()
+        } else {
+            crate::par::gather(ast.node_count(), MANY_NODES, |stretch| {
+                nodes(stretch).filter_map(|id| defines.dead_branch(ast, semantic, id)).map(|d| (ast[d.node].span.start, ast[d.node].span.end)).collect()
+            })
+        };
         // Ranges inside others add nothing; what is left is apart, so one search finds the range around a node.
         dead.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
         let mut outer: Vec<(u32, u32)> = Vec::new();
@@ -413,16 +420,25 @@ impl Builder<'_> {
         };
         // The `new URL(...)` that is the first argument of `new Worker(...)` or `new SharedWorker(...)`.
         let mut worker_urls: Vec<crate::ast::NodeId> = Vec::new();
-        for index in 1..=self.ast.node_count() {
-            let id = self.ast.node_id(index);
+        // The few that can be a request, in order.
+        let calls = crate::par::gather(ast.node_count(), MANY_NODES, |stretch| {
+            let is_require = |n: NodeId| matches!(ast[n].kind, NodeKind::Ident(name) if Some(name) == require);
+            nodes(stretch)
+                .filter(|&id| match ast[id].kind {
+                    NodeKind::ImportCall { .. } | NodeKind::New { .. } => true,
+                    NodeKind::Call { callee, .. } => is_require(callee) || matches!(ast[callee].kind, NodeKind::Member { object, .. } if is_require(object)),
+                    _ => false,
+                })
+                .collect()
+        });
+        for &id in &calls {
             if let NodeKind::New { callee, args } = self.ast[id].kind {
                 if matches!(self.ast[callee].kind, NodeKind::Ident(n) if matches!(self.ast.atom(n), "Worker" | "SharedWorker")) && self.semantic.symbol_of(callee).is_none() {
                     worker_urls.extend(self.ast.list(args).first().copied());
                 }
             }
         }
-        for index in 1..=self.ast.node_count() {
-            let id = self.ast.node_id(index);
+        for id in calls {
             if !dead.is_empty() && is_dead(self.ast[id].span) {
                 continue;
             }
