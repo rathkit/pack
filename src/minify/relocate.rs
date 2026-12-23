@@ -60,7 +60,7 @@ pub(super) struct Known {
 pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().with_line_ends().as_fragment();
 
 /// Whether an expression makes the same value wherever it stands and does nothing else: it reads no name before it is used.
-fn plain(ast: &Ast, n: NodeId) -> bool {
+pub(crate) fn plain(ast: &Ast, n: NodeId) -> bool {
     match ast[n].kind {
         NodeKind::Function { .. } | NodeKind::Regex | NodeKind::Null | NodeKind::Bool(_) | NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::BigInt(_) => true,
         NodeKind::Array(items) => ast.list(items).iter().all(|&i| plain(ast, i)),
@@ -153,6 +153,81 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
     Some((found, parsed))
 }
 
+/// The scans of the pieces by what the maker of the text said of it. They differ from what `scan` finds in little: text it said nothing of counts
+/// every word that is such a name as two uses, which keeps the name where it is. A function may be moved whatever is counted, since its declaration
+/// means the same anywhere at the top level; a constant only when all its uses are in one statement, and each of them is told or in such text.
+fn scans_told(source: &str, ranges: &[Range<usize>], layout: &Layout, told: &Told) -> Option<Vec<Arc<Scan>>> {
+    let numbers: crate::fxhash::FastMap<&str, u32> = told.names.iter().enumerate().map(|(i, name)| (name.as_str(), i as u32)).collect();
+    let mut scans = Vec::with_capacity(ranges.len());
+    let mut cuts = layout.cuts.iter().zip(&told.statements).peekable();
+    for range in ranges {
+        let mut scan = Scan { names: Vec::new(), statements: Vec::new(), uses: Vec::new() };
+        // The places in `scan.names` of the names the piece has.
+        let mut local: crate::fxhash::FastMap<u32, u32> = Default::default();
+        let mut name = |scan: &mut Scan, n: u32| {
+            *local.entry(n).or_insert_with(|| {
+                scan.names.push(told.names[n as usize].clone());
+                scan.names.len() as u32 - 1
+            })
+        };
+        let mut evals = false;
+        let mut at = range.start;
+        while at < range.end {
+            let (end, statement) = match cuts.peek() {
+                Some(&(&cut, _)) if cut <= at => {
+                    cuts.next();
+                    continue;
+                }
+                Some(&(&cut, statement)) if cut <= range.end => (cut, statement.as_ref()),
+                _ => (range.end, None),
+            };
+            let text = source[at..end].trim_end();
+            let number = scan.statements.len() as u32;
+            let span = at - range.start..at - range.start + text.len();
+            at = end;
+            if text.is_empty() {
+                continue;
+            }
+            let Some(statement) = statement else {
+                for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '\u{200c}' || c == '\u{200d}')) {
+                    evals |= word == "eval";
+                    // `x.name` is a property, `...name` is not.
+                    let before = &text[..word.as_ptr() as usize - text.as_ptr() as usize];
+                    if before.ends_with('.') && !before.ends_with("...") {
+                        continue;
+                    }
+                    if let Some(&n) = numbers.get(word) {
+                        let name = name(&mut scan, n);
+                        scan.uses.push(Use { statement: number, name, call: false, count: 2 });
+                    }
+                }
+                scan.statements.push(Statement { span, declares: None, in_order: false, variables: false });
+                continue;
+            };
+            evals |= statement.evals;
+            for &(n, count, call) in &statement.uses {
+                let name = name(&mut scan, n);
+                scan.uses.push(Use { statement: number, name, call, count });
+            }
+            let what = if text.starts_with("function") || text.starts_with("async function") {
+                Some(Declares::Function)
+            } else if text.starts_with("const ") {
+                Some(Declares::Constant)
+            } else {
+                None
+            };
+            let declares = statement.declares.zip(what).map(|(n, what)| (name(&mut scan, n), what));
+            let variables = ["var ", "let ", "const "].iter().any(|word| text.starts_with(word));
+            scan.statements.push(Statement { span, declares, in_order: variables || statement.expression, variables });
+        }
+        if evals {
+            scan.statements.iter_mut().for_each(|s| s.declares = None);
+        }
+        scans.push(Arc::new(scan));
+    }
+    Some(scans)
+}
+
 type Key = (usize, u64, u64);
 type Scans = std::collections::HashMap<Key, (u64, Option<Arc<Scan>>)>;
 static SCANS: Mutex<Option<Scans>> = Mutex::new(None);
@@ -206,6 +281,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         return None;
     }
     // The scan of every piece: kept from the last build when its text is the same.
+    let told = layout.told.as_ref().filter(|told| !keep && told.statements.len() == layout.cuts.len());
     let cached: Vec<Option<Option<Arc<Scan>>>> = if keep {
         let guard = SCANS.lock().expect("scans");
         keys.iter().map(|k| guard.as_ref().and_then(|m| m.get(k)).map(|(_, s)| s.clone())).collect()
@@ -213,7 +289,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         vec![None; ranges.len()]
     };
     // One that was not touched since the last round is known.
-    let wanted = |i: usize| cached[i].is_none() && known[i].scan.is_none();
+    let wanted = |i: usize| told.is_none() && cached[i].is_none() && known[i].scan.is_none();
     let fresh = super::fragments::par_map(ranges, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
     for (known, fresh) in known.iter_mut().zip(fresh) {
         if let Some((scan, tree)) = fresh {
@@ -230,7 +306,10 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         map.retain(|_, (used, _)| *used + 1 >= build);
     }
     // A piece that did not parse alone: leave the bundle as it is.
-    let scans: Vec<Arc<Scan>> = scans.into_iter().collect::<Option<_>>()?;
+    let scans: Vec<Arc<Scan>> = match told {
+        Some(told) => scans_told(source, ranges, layout, told)?,
+        None => scans.into_iter().collect::<Option<_>>()?,
+    };
     // Text outside the pieces may read a name (an export list).
     let mut outside = String::new();
     let mut at = 0;
@@ -443,5 +522,49 @@ mod tests {
             let spans = |p: &parser::Parsed| p.tokens.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
             assert_eq!(spans(tree), spans(&fresh));
         }
+    }
+
+    /// Four pieces of a statement or two; `told` says what the last argument says of each cut, `None` that nothing is known.
+    fn moved_as_told(pieces: &[&str], names: &[&str], statements: Vec<Option<ToldStatement>>, small: bool) -> Option<String> {
+        let source = pieces.concat();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for p in pieces {
+            let start = ranges.last().map_or(0, |r| r.end);
+            ranges.push(start..start + p.len());
+        }
+        let told = Told { names: names.iter().map(|n| n.to_string()).collect(), statements };
+        let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), told: Some(Arc::new(told)), ..Layout::default() };
+        let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
+        let moved = relocate(&source, &ranges, &layout, &[], false, 0, small, &mut known);
+        assert!(known.iter().all(|k| k.tree.is_none() && k.scan.is_none()), "nothing is read");
+        moved.map(|m| m.text)
+    }
+
+    #[test]
+    fn what_is_told_of_a_text_moves_what_reading_it_would() {
+        let declares = |n: u32| Some(ToldStatement { declares: Some(n), ..Default::default() });
+        let uses = |n: u32, count: u32, call: bool| Some(ToldStatement { uses: vec![(n, count, call)], expression: true, ..Default::default() });
+        let function = ["function f(a) { return a + 1; }\n", "log('one');\n", "log(f(2));\n"];
+        let one = || Some(ToldStatement { expression: true, ..Default::default() });
+        let moved = "log('one');\nfunction f(a) { return a + 1; }\nlog(f(2));\n";
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 1, true)], false).map(|t| t.trim_start().to_string()).as_deref(), Some(moved));
+        // Used twice, or not called.
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 2, true)], false), None);
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 1, false)], false), None);
+        // Text that nothing is known of has the name: as a word only.
+        let unknown = |text: &str| moved_as_told(&[function[0], text, function[2]], &["f"], vec![declares(0), None, uses(0, 1, true)], false);
+        assert_eq!(unknown("log({ a: () => f });\n"), None);
+        assert_eq!(unknown("log(...f);\n"), None);
+        assert!(unknown("log(off, $f, f1, a.f);\n").is_some());
+        // What is not written as a function declaration does not hoist (`--target es5` writes some as variables).
+        assert_eq!(moved_as_told(&["var f = wrap(function () {});\n", function[1], function[2]], &["f"], vec![declares(0), one(), uses(0, 1, true)], false), None);
+        // A constant only goes in a small text, forward, and to what runs in order.
+        let constant = ["const k = 'a value';\n", "log('one');\n", "log(k);\n"];
+        let told = |last| vec![declares(0), one(), last];
+        assert!(moved_as_told(&constant, &["k"], told(uses(0, 1, false)), true).is_some());
+        assert_eq!(moved_as_told(&constant, &["k"], told(uses(0, 1, false)), false), None);
+        let late = Some(ToldStatement { uses: vec![(0, 1, false)], ..Default::default() });
+        assert_eq!(moved_as_told(&[constant[0], constant[1], "function g() { return k; }\n"], &["k"], told(late), true), None);
+        assert_eq!(moved_as_told(&["log(k);\n", constant[1], constant[0]], &["k"], vec![uses(0, 1, false), one(), declares(0)], true), None);
     }
 }

@@ -47,6 +47,29 @@ pub struct Layout {
     /// Ranges of pieces that are the body of one function: what such a body declares is not visible outside it, nor to another body.
     /// Both ends are in `cuts`, and no range holds another.
     pub bodies: Vec<std::ops::Range<usize>>,
+    /// What the maker of the text knows of its statements, so that the text need not be read to find out.
+    pub told: Option<std::sync::Arc<Told>>,
+}
+
+/// What is known of the text up to each cut (from the cut before it) without reading it.
+#[derive(Clone, Debug, Default)]
+pub struct Told {
+    /// The names that can be moved, each declared once in the text.
+    pub names: Vec<String>,
+    /// For each cut, the statement that ends there; `None` for text of which nothing is known.
+    pub statements: Vec<Option<ToldStatement>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToldStatement {
+    /// The function, or the constant of a plain value, that is all it declares: a place in `Told::names`.
+    pub declares: Option<u32>,
+    /// The uses of names of `Told::names`: which, how many, and whether the first is the callee of a call.
+    pub uses: Vec<(u32, u32, bool)>,
+    /// It is an expression.
+    pub expression: bool,
+    /// It has a direct `eval`, which may use any name.
+    pub evals: bool,
 }
 
 /// Bundles smaller than this are not worth cutting.

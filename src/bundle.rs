@@ -144,6 +144,10 @@ struct Stmt {
     /// `const x = f();` kept for the call, with `x` unused: only `f();` is written (the initializer's span, and
     /// whether it needs parentheses to start a statement).
     drop_binding: Option<((u32, u32), bool)>,
+    /// It is an expression.
+    expression: bool,
+    /// It is `const x = ...` of a value that is the same wherever it is made (`crate::minify::relocate::plain`).
+    constant: bool,
 }
 
 struct EsmCode {
@@ -3598,7 +3602,14 @@ impl<'a> Scanner<'_, 'a> {
         self.add_erasures(start, end);
         let edits = std::mem::take(&mut self.edits);
         let drop_binding = self.unused_binding(id, decl, &form, &shape);
-        Some(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding })
+        let expression = matches!(ast[decl].kind, NodeKind::ExprStmt(_));
+        let constant = match ast[decl].kind {
+            NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } if ast.list(decls).len() == 1 => {
+                matches!(ast[ast.list(decls)[0]].kind, NodeKind::VarDeclarator { target, init: Some(init) } if matches!(ast[target].kind, NodeKind::BindingIdent(_)) && crate::minify::relocate::plain(ast, init))
+            }
+            _ => false,
+        };
+        Some(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding, expression, constant })
     }
 
     /// A top-level `const x = init;` whose statement stays for what `init` does and whose name nothing uses:
@@ -5039,6 +5050,101 @@ impl Bundler<'_> {
         text
     }
 
+    /// What the scan knows of the statements of the modules `ran`, for the minifier, which moves functions between the pieces of the text by it
+    /// (`crate::minify::relocate`). `None` when the text is not minified, or was put together from what an earlier build kept.
+    fn tell(&self, ran: &[(ModuleId, usize)], cuts: usize, names: &Names) -> Option<crate::minify::Told> {
+        if !self.nesting || self.keep_scans || cuts == 0 || std::env::var_os("RATHKIT_TOLD").is_some_and(|v| v == "off") {
+            return None;
+        }
+        const NONE: u32 = u32::MAX;
+        let stmts = |id: &ModuleId| match self.code.get(id) {
+            Some(Code::Esm(code)) => code.stmts.as_slice(),
+            _ => &[],
+        };
+        let mut told = crate::minify::Told { names: Vec::new(), statements: vec![None; cuts] };
+        // The number in `told.names` of each name that can be moved: by module and symbol, and of each module's anonymous default function.
+        let mut symbols: Vec<Vec<u32>> = vec![Vec::new(); self.graph.modules.len()];
+        let mut defaults: Vec<u32> = vec![NONE; self.graph.modules.len()];
+        for (id, first) in ran {
+            for (k, stmt) in stmts(id).iter().enumerate().filter(|(_, s)| s.drop_binding.is_none() && s.trailer.is_empty()) {
+                let number = told.names.len() as u32;
+                let key = match (&stmt.form, &stmt.shape, stmt.declares.as_slice()) {
+                    (Form::DefaultFunction(key), ..) => {
+                        defaults[id.index()] = number;
+                        key.clone()
+                    }
+                    (Form::Plain, shape, &[symbol]) if matches!(shape, Shape::Function) || stmt.constant => {
+                        let of_module = &mut symbols[id.index()];
+                        if of_module.len() <= symbol.index() {
+                            of_module.resize(symbol.index() + 1, NONE);
+                        }
+                        of_module[symbol.index()] = number;
+                        Key::Symbol(*id, symbol)
+                    }
+                    _ => continue,
+                };
+                let Some(name) = names.get(&key) else { continue };
+                told.names.push(name.clone());
+                told.statements[first + k] = Some(crate::minify::ToldStatement { declares: Some(number), ..Default::default() });
+            }
+        }
+        let number_of = |key: &Key| match key {
+            Key::Symbol(id, symbol) => symbols[id.index()].get(symbol.index()).copied().filter(|&n| n != NONE),
+            Key::Default(id) => Some(defaults[id.index()]).filter(|&n| n != NONE),
+            _ => None,
+        };
+        // The statement that used each name last, and where it is in that statement's uses.
+        let mut last: Vec<(usize, usize)> = vec![(usize::MAX, 0); told.names.len()];
+        for (id, first) in ran {
+            let module = self.graph.module(*id);
+            let source = module.source.as_bytes();
+            let evals = module.parsed.as_ref().is_some_and(|p| crate::shake::has_direct_eval(&p.semantic));
+            // `f(`, and not `new f(`.
+            let called = |edit: &Edit| {
+                let next = source[edit.end as usize..].iter().find(|b| !b.is_ascii_whitespace());
+                let before = source[..edit.start as usize].trim_ascii_end();
+                next == Some(&b'(') && !before.ends_with(b"new")
+            };
+            for (k, stmt) in stmts(id).iter().enumerate() {
+                let at = first + k;
+                let mut statement = told.statements[at].take().unwrap_or_default();
+                statement.expression = stmt.expression;
+                statement.evals = evals && module.source[stmt.start as usize..stmt.end as usize].contains("eval");
+                let mut add = |key: &Key, call: &dyn Fn() -> bool| {
+                    let Some(n) = number_of(key) else { return };
+                    let seen = &mut last[n as usize];
+                    if seen.0 == at {
+                        statement.uses[seen.1].1 += 1;
+                    } else {
+                        *seen = (at, statement.uses.len());
+                        statement.uses.push((n, 1, call()));
+                    }
+                };
+                for edit in &stmt.edits {
+                    for piece in &edit.pieces {
+                        if let Piece::Name(key) = piece {
+                            add(key, &|| edit.pieces.len() == 1 && edit.shorthand.is_none() && called(edit));
+                        }
+                    }
+                }
+                for piece in &stmt.trailer {
+                    if let Piece::Name(key) = piece {
+                        add(key, &|| false);
+                    }
+                }
+                // The name in its own declaration, which an anonymous function has not.
+                if let Some(n) = statement.declares.filter(|_| matches!(stmt.form, Form::Plain)) {
+                    if let Some(own) = statement.uses.iter_mut().find(|u| u.0 == n) {
+                        own.1 -= 1;
+                    }
+                    statement.uses.retain(|u| u.1 > 0);
+                }
+                told.statements[at] = Some(statement);
+            }
+        }
+        Some(told)
+    }
+
     /// What follows a decorated class: its `__decorate` calls.
     fn render_trailer(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         let mut out = String::new();
@@ -5115,6 +5221,8 @@ impl Bundler<'_> {
         };
         // Where a top-level statement has ended, so the minifier can work on the parts side by side.
         let mut cuts: Vec<usize> = Vec::new();
+        // The ES modules written, each with the place in `cuts` of the end of its first statement.
+        let mut ran: Vec<(ModuleId, usize)> = Vec::new();
         // Text kept as it is around the bodies of big CommonJS modules that are cut into pieces, and those bodies.
         let mut fixed: Vec<std::ops::Range<usize>> = Vec::new();
         let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
@@ -5612,6 +5720,7 @@ impl Bundler<'_> {
                         }
                     }
                     let first = cuts.len();
+                    ran.push((*id, first));
                     for stmt in &code.stmts {
                         out.push_str(&self.render_stmt(*id, stmt, names));
                         out.push('\n');
@@ -5722,7 +5831,10 @@ impl Bundler<'_> {
                 shift(&mut head);
             }
         }
-        let layout = crate::minify::Layout { head, tail: tail.unwrap_or(out.len()), cuts, reserved: if format == Format::Iife { self.global_name.iter().cloned().collect() } else { Vec::new() }, fixed, names: shared_names, bodies };
+        // The functions of modules that start lazily stand together in the text, with no cut between them.
+        let lazy = graph.modules.iter().any(|m| m.kind == ModuleKind::Esm && self.wrapped.contains(&m.id) && self.in_chunk(m.id, chunk));
+        let told = if fixed.is_empty() && !lazy { self.tell(&ran, cuts.len(), names).map(std::sync::Arc::new) } else { None };
+        let layout = crate::minify::Layout { head, tail: tail.unwrap_or(out.len()), reserved: if format == Format::Iife { self.global_name.iter().cloned().collect() } else { Vec::new() }, told, cuts, fixed, names: shared_names, bodies };
         (out, layout)
     }
 }
