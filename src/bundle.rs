@@ -5280,6 +5280,45 @@ impl Bundler<'_> {
         Some(told)
     }
 
+    /// Writes the statements of a cut body that lie between `at`, with a cut after each. Those that no edit touches are written together, which is
+    /// one copy (and in a rebuild a text that is there already).
+    #[allow(clippy::too_many_arguments)]
+    fn render_statements(&self, module: &Module, at: &[u32], lone: &[bool], edits: &[Edit], names: &Names, out: &mut String, cuts: &mut Vec<usize>, held: &mut Vec<BodyStatement>) {
+        // The parts that an edit touches, on their edges too.
+        let mut touched = vec![self.mapping; lone.len()];
+        for e in edits {
+            let (first, last) = (at.partition_point(|&c| c < e.start).saturating_sub(1), at.partition_point(|&c| c <= e.end));
+            touched[first.min(lone.len())..last.min(lone.len()).max(first.min(lone.len()))].fill(true);
+        }
+        let mut k = 0;
+        while k < lone.len() {
+            let mut end = k + 1;
+            while !touched[k] && end < lone.len() && !touched[end] {
+                end += 1;
+            }
+            let from = out.len();
+            if touched[k] {
+                out.push_str(&self.render(module.id, at[k], at[end], edits, names));
+            } else {
+                self.copy(out, module.id, at[k], at[end]);
+            }
+            let whole = out.len() - from == (at[end] - at[k]) as usize;
+            if end - k > 1 && !whole {
+                // Something else was left out of it: one at a time.
+                out.truncate(from);
+                touched[k..end].fill(true);
+                continue;
+            }
+            for i in k..end {
+                if lone[i] {
+                    held.push(BodyStatement { cut: cuts.len(), module: module.id, from: at[i], to: at[i + 1] });
+                }
+                cuts.push(if i + 1 == end { out.len() } else { from + (at[i + 1] - at[k]) as usize });
+            }
+            k = end;
+        }
+    }
+
     /// What is known of the statements of one CommonJS module that is cut: the functions among them that are used once, and where. That is all that
     /// is moved there, so the uses of other names are not told.
     fn tell_body(&self, statements: &[BodyStatement], told: &mut crate::minify::Told) {
@@ -5689,15 +5728,16 @@ impl Bundler<'_> {
                 let body = bodies.len();
                 bodies.push(out.len()..out.len());
                 let mut inner = nest.inner.iter().peekable();
-                for (pair, &lone) in nest.cuts.windows(2).zip(&nest.lone) {
-                    let Some(function) = inner.next_if(|f| f.prefix.0 == pair[0]) else {
-                        out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
-                        if lone {
-                            held.push(BodyStatement { cut: cuts.len(), module: module.id, from: pair[0], to: pair[1] });
-                        }
-                        cuts.push(out.len());
+                let mut k = 0;
+                while k + 1 < nest.cuts.len() {
+                    let Some(function) = inner.next_if(|f| f.prefix.0 == nest.cuts[k]) else {
+                        // Up to the next function that is cut itself.
+                        let end = inner.peek().map_or(nest.cuts.len() - 1, |f| nest.cuts.partition_point(|&c| c < f.prefix.0));
+                        self.render_statements(module, &nest.cuts[k..=end], &nest.lone[k..end], edits, names, &mut out, &mut cuts, &mut held);
+                        k = end;
                         continue;
                     };
+                    k += 1;
                     // The words of the opening are `function`, the function's name and its parameters. (With a source map the text starts and ends
                     // with tags, which count as words or as part of the first one.)
                     let at = out.len();
@@ -5708,13 +5748,7 @@ impl Bundler<'_> {
                     fixed.push(at..out.len());
                     cuts.push(out.len());
                     let from = out.len();
-                    for (pair, &lone) in function.cuts.windows(2).zip(&function.lone) {
-                        out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
-                        if lone {
-                            held.push(BodyStatement { cut: cuts.len(), module: module.id, from: pair[0], to: pair[1] });
-                        }
-                        cuts.push(out.len());
-                    }
+                    self.render_statements(module, &function.cuts, &function.lone, edits, names, &mut out, &mut cuts, &mut held);
                     bodies.push(from..out.len());
                     let at = out.len();
                     out.push_str(&self.render(module.id, function.suffix.0, function.suffix.1, edits, names));
