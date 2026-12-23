@@ -154,6 +154,11 @@ impl Notes {
         Notes { list: Vec::with_capacity(tokens), whole: false }
     }
 
+    /// Adds the notes of a text that is written `by` bytes further on.
+    pub fn append(&mut self, notes: Notes, by: usize) {
+        self.list.extend(notes.list.into_iter().map(|n| Note { at: n.at + by as u32, kind: n.kind }));
+    }
+
     pub fn push(&mut self, at: usize, kind: K) {
         self.list.push(Note { at: at as u32, kind });
     }

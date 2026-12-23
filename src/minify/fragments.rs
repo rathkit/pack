@@ -536,7 +536,7 @@ fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, 
 }
 
 /// `RATHKIT_STRETCH_BYTES`: the size of the parts such a function is cut in, and of the function itself (for checking small programs).
-fn stretch_bytes() -> Option<usize> {
+pub(super) fn stretch_bytes() -> Option<usize> {
     static BYTES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| std::env::var("RATHKIT_STRETCH_BYTES").ok().and_then(|v| v.parse().ok()))
 }

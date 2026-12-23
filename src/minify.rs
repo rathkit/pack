@@ -1197,13 +1197,84 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'\\' || b >= 0x80
 }
 
+/// From this many tokens on a text is written on several threads, in stretches of at least `STRETCH_TOKENS`.
+const MANY_TOKENS: usize = 1 << 16;
+const STRETCH_TOKENS: usize = 1 << 13;
+
+/// Where the writing of a long text can start anew: behind a `;` that is written for certain, where a line break stands for nothing, and that is in no
+/// range that is written somewhere else. Nothing that `emit_stretch` carries from one token to the next is open there.
+fn stretch_starts(tokens: &[Token], asi: &[bool], facts: &Facts, plan: Option<&Plan>, size: usize) -> Vec<usize> {
+    let mut away: Vec<(usize, usize)> = Vec::new();
+    if let Some(plan) = plan {
+        away.extend(plan.moves.from.iter().map(|(&from, &to)| (from, to)));
+        away.extend(plan.swaps.iter().map(|(&from, &(_, to, _))| (from, to)));
+        away.sort_unstable();
+        // Ranges lie in each other or apart: only the outer ones count.
+        away.dedup_by(|inner, outer| inner.1 <= outer.1);
+    }
+    let kept = |i: usize| plan.is_none_or(|p| p.actions[i] == Action::Keep);
+    let fits = |i: usize| {
+        tokens[i - 1].is(Punct::Semi)
+            && kept(i - 1)
+            && kept(i)
+            && !asi[i - 1]
+            && !asi[i]
+            && !tokens[i].is(Punct::RBrace)
+            && !facts.empty_statements.contains(&tokens[i - 1].start)
+            && away[..away.partition_point(|&(from, _)| from < i)].last().is_none_or(|&(_, to)| to < i)
+            && away.binary_search_by_key(&i, |&(from, _)| from).is_err()
+    };
+    let mut starts = vec![0];
+    while let Some(next) = (starts[starts.len() - 1] + size..tokens.len().saturating_sub(size / 2)).find(|&i| fits(i)) {
+        starts.push(next);
+    }
+    starts
+}
+
+/// Writes the tokens: a long text in stretches side by side.
+#[allow(clippy::too_many_arguments)]
+fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut notes: Option<&mut leftover::Notes>) -> String {
+    let compact = options.whitespace || options.syntax;
+    // `RATHKIT_STRETCH_BYTES` is for checking small programs.
+    let (much, size) = fragments::stretch_bytes().map_or((MANY_TOKENS, STRETCH_TOKENS), |bytes| (0, (bytes / 4).max(1)));
+    if compact && tokens.len() > much.max(1) && crate::par::workers() > 1 {
+        let starts = stretch_starts(tokens, asi, facts, plan, size.max(tokens.len() / 32));
+        if starts.len() > 1 {
+            let parts = crate::par::map(starts.len(), |k| {
+                let range = starts[k]..starts.get(k + 1).copied().unwrap_or(tokens.len());
+                let mut found = anchors.is_some().then(Vec::new);
+                let mut taken = notes.is_some().then(|| leftover::Notes::with_capacity(range.len()));
+                let text = emit_stretch(source, tokens, range, renames, asi, facts, options, plan, found.as_mut(), more_follows, taken.as_mut());
+                (text, found, taken)
+            });
+            let mut out = String::with_capacity(parts.iter().map(|p| p.0.len()).sum());
+            for (k, (text, found, taken)) in parts.into_iter().enumerate() {
+                // All but the first begin with the `;` before them.
+                let own = usize::from(k > 0);
+                let by = out.len() - own;
+                out.push_str(&text[own..]);
+                if let (Some(list), Some(found)) = (anchors.as_deref_mut(), found) {
+                    list.extend(found.into_iter().map(|a| Anchor { out: a.out + by as u32, ..a }));
+                }
+                if let (Some(notes), Some(taken)) = (notes.as_deref_mut(), taken) {
+                    notes.append(taken, by);
+                }
+            }
+            return out;
+        }
+    }
+    emit_stretch(source, tokens, 0..tokens.len(), renames, asi, facts, options, plan, anchors, more_follows, notes)
+}
+
+/// Writes the tokens of `range`. What starts behind the first token starts with the `;` before it.
 /// `more_follows`: other text will be written right after this, so what ends a statement at
 /// the end of this text has to be written (a `;` that would be last in a file can go). `notes`: takes down the tokens that are written.
 #[allow(clippy::too_many_arguments)]
-fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut notes: Option<&mut leftover::Notes>) -> String {
-    let mut out = String::with_capacity(source.len() / 2);
+fn emit_stretch(source: &str, tokens: &[Token], range: std::ops::Range<usize>, renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut notes: Option<&mut leftover::Notes>) -> String {
+    let first = range.start == 0;
+    let mut out = String::with_capacity(if range.len() == tokens.len() { source.len() / 2 } else { range.len() * 4 });
     // A hashbang line is not a token.
-    if source.starts_with("#!") {
+    if first && source.starts_with("#!") {
         let end = source.find('\n').unwrap_or(source.len());
         out.push_str(&source[..end]);
         out.push('\n');
@@ -1212,15 +1283,18 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     let compact = options.whitespace || options.syntax;
     // A line break that stood for `;`, waiting for the next token that is written.
     let mut pending_asi = false;
-    let mut last_written = usize::MAX;
+    let mut last_written = range.start.wrapping_sub(1);
+    if !first {
+        out.push(';');
+    }
     // Where the last token written starts (`u32::MAX` when it is not one of the tokens).
-    let mut last_start = u32::MAX;
+    let mut last_start = if first { u32::MAX } else { tokens[range.start - 1].start };
     // The token written last is a number made of digits only, which a `.` would join.
     let mut whole_number = false;
     // The token ranges being written, each with the next token, its end and whether a `)` closes it: the text, and inside it the values
     // that are written somewhere else than where they stand.
     let moves = plan.map(|p| &p.moves);
-    let mut frames: Vec<(usize, usize, usize, bool)> = vec![(0, tokens.len(), usize::MAX, false)];
+    let mut frames: Vec<(usize, usize, usize, bool)> = vec![(range.start, range.end, usize::MAX, false)];
     // The first tokens of ranges that a swap writes second: they are not swapped again (a swap inside the range written first may nest).
     let mut skip_swap: crate::fxhash::FastSet<usize> = Default::default();
     while let Some(&(i, end, own, close)) = frames.last() {
@@ -1419,7 +1493,7 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
     }
     if !compact {
         out.push_str(&source[prev_end as usize..]);
-    } else if more_follows && (pending_asi || asi[tokens.len()]) && !out.is_empty() && !out.ends_with(';') {
+    } else if range.end == tokens.len() && more_follows && (pending_asi || asi[tokens.len()]) && !out.is_empty() && !out.ends_with(';') {
         if let Some(notes) = notes.as_deref_mut() {
             notes.push(out.len(), leftover::K::Semi);
         }
