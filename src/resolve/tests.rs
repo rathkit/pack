@@ -344,3 +344,60 @@ fn a_listed_folder_answers_as_the_file_system_does() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A real path made from the folders' real paths is the one the system gives, whatever the links are, and a missing one is missing.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_paths_are_those_of_the_system() {
+    let dir = std::env::temp_dir().join(format!("rk-real-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+    std::fs::create_dir_all(dir.join("store/pkg/dist")).unwrap();
+    for file in ["a/b/c/file.js", "store/pkg/dist/index.js", "store/pkg/package.json"] {
+        std::fs::write(dir.join(file), "{}").unwrap();
+    }
+    let link = |target: &str, at: &str| std::os::unix::fs::symlink(target, dir.join(at)).unwrap();
+    link("../../store/pkg", "a/b/pkg");
+    link("b", "a/alias");
+    link(&dir.join("a/b/c").to_string_lossy(), "whole");
+    link("alias/pkg/dist", "a/chain");
+    link("chain/../../other", "a/above");
+    link("alias/pkg/../../a", "a/through");
+    link("loop2", "loop1");
+    link("loop1", "loop2");
+    link("nowhere", "dangling");
+    link("dist/index.js", "store/pkg/main.js");
+    let fs = RealFs::new();
+    let paths = [
+        "a/b/c/file.js", "a/b/pkg/dist/index.js", "a/alias/pkg/package.json", "whole/file.js", "a/chain/index.js", "a/above", "a/through", "loop1", "loop1/x", "dangling",
+        "a/b/pkg/main.js", "a/b/none", "a/b/c/file.js/x", "a/b/pkg", ".",
+    ];
+    for round in 0..2 {
+        for path in paths {
+            let path = dir.join(path);
+            assert_eq!(fs.canonicalize(&path).ok(), std::fs::canonicalize(&path).ok(), "{} in round {round}", path.display());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two files of a folder ask for the same packages, by `import` and by `require`.
+#[test]
+#[cfg(unix)] // in-memory files at /app/...: not absolute paths on Windows
+fn a_name_is_looked_up_once_for_each_folder_and_kind() {
+    let fs = MemFs::new()
+        .with("/app/node_modules/both/package.json", r#"{ "exports": { "import": "./i.js", "require": "./r.js" } }"#)
+        .with("/app/node_modules/both/i.js", "")
+        .with("/app/node_modules/both/r.js", "")
+        .with("/app/lib/node_modules/both/index.js", "")
+        .with("/app/src/a.js", "");
+    let resolver = Resolver::with_fs(Box::new(fs), ResolveOptions::default());
+    for _ in 0..2 {
+        let find = |from: &str, kind| resolver.resolve(Path::new(from), "both", kind).unwrap().path;
+        assert_eq!(find("/app/src", ResolveKind::Import), Path::new("/app/node_modules/both/i.js"));
+        assert_eq!(find("/app/src", ResolveKind::Require), Path::new("/app/node_modules/both/r.js"));
+        assert_eq!(find("/app/lib", ResolveKind::Import), Path::new("/app/lib/node_modules/both/index.js"));
+        assert!(resolver.resolve(Path::new("/app/src"), "neither", ResolveKind::Import).is_err());
+    }
+    assert_eq!(resolver.memo.named.lock().unwrap().len(), 3);
+}
