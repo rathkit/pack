@@ -53,6 +53,8 @@ pub struct Module {
     pub kind: ModuleKind,
     /// `None` for JSON.
     pub parsed: Option<Parsed>,
+    /// Where the legal comments are, once `parsed` is gone (see `bundle::bundle_once`).
+    pub legal: Vec<(u32, u32)>,
     pub record: ModuleRecord,
     /// One per entry of `record.requests`.
     pub edges: Vec<Edge>,
@@ -467,7 +469,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, record: Default::default(), edges: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, legal: Vec::new(), record: Default::default(), edges: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
@@ -1253,7 +1255,7 @@ impl<'a> Context<'a> {
             None => package.as_ref().is_none_or(|p| p.file_has_side_effects(path)),
         });
         let stamp = if used_glob { None } else { stamp };
-        let module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, record, edges: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
+        let module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, legal: Vec::new(), record, edges: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
         Ok(Processed { module, targets, diagnostics })
     }
 

@@ -384,6 +384,33 @@ impl Default for Options {
     }
 }
 
+/// The bundler `$b` with what it borrows borrowed again, once `$between` has run: everything else is moved over.
+macro_rules! borrow_again {
+    ($b:expr, $graph:expr, $linked:expr, $shaken:expr, $between:block) => {
+        borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
+        param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, pending_ns, helpers, errors,
+        alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
+        drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
+        module_groups, plan, single_name, single_given, mapping, marks, markable, cuts, nesting, keep_scans, scan_salt, reach,
+        written_digest, journal, scans_to_keep
+        )
+    };
+    (@fields $b:expr, $graph:expr, $linked:expr, $shaken:expr, $between:block, $($field:ident),*) => {{
+        let Bundler { graph: _, linked: _, shaken: _, $($field),* } = $b;
+        $between
+        Bundler { graph: $graph, linked: $linked, shaken: $shaken, $($field),* }
+    }};
+}
+
+/// What the chunks are finished from.
+enum Emitted {
+    /// The text of each chunk with its layout for the minifier, and what the chunks are made of.
+    Text { raws: Vec<(String, crate::minify::Layout)>, chunk_infos: Vec<ChunkInfo>, settings: crate::minify::Options },
+    /// Nothing is left to do (the modules of the development server).
+    Done(Output),
+}
+
 /// A file of output.
 #[derive(Clone)]
 pub struct OutputFile {
@@ -433,6 +460,40 @@ pub struct ChunkInfo {
 
 /// Builds the bundle for `graph`, keeping what `shaken` says to keep.
 pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options) -> Result<Output, Vec<Diagnostic>> {
+    let mut b = prepare(graph, linked, shaken, options);
+    let result = b.emit(options).and_then(|emitted| b.finish(emitted, options));
+    b.give_scans_back();
+    result
+}
+
+/// The least source text, in bytes, of a program whose syntax trees `bundle_once` drops early: those of a small one are not worth a thread.
+const TREES_WORTH_DROPPING: usize = 1 << 20;
+
+/// As `bundle`, for a graph that no other build is made from: the syntax trees of a big program are dropped once the text of the chunks is made.
+/// The minifier makes its own, which came on top of them: a third of the memory of a big build.
+pub fn bundle_once(graph: &mut Graph, linked: &Linked, shaken: &Shaken, options: &Options) -> Result<Output, Vec<Diagnostic>> {
+    let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
+    if options.keep_scans || graph.keeps_modules || !options.minify.any() || bytes < TREES_WORTH_DROPPING {
+        return bundle(graph, linked, shaken, options);
+    }
+    let mut b = prepare(graph, linked, shaken, options);
+    let emitted = b.emit(options)?;
+    // Taken apart, the bundler borrows the graph no more; the compiler sees to it that nothing in it still points into a tree.
+    let mut b = borrow_again!(b, graph, linked, shaken, {
+        let mut trees = Vec::with_capacity(graph.modules.len());
+        for module in &mut graph.modules {
+            if let Some(mut parsed) = module.parsed.take() {
+                module.legal = std::mem::take(&mut parsed.legal);
+                trees.push(parsed);
+            }
+        }
+        std::thread::spawn(move || drop(trees));
+    });
+    b.finish(emitted, options)
+}
+
+/// A bundler with what the analyses of the whole program found.
+fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options: &Options) -> Bundler<'a> {
     let mut b = Bundler::new(graph, linked, shaken);
     if options.minify.any() {
         let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "off");
@@ -494,7 +555,7 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
             b.cjs_cuts = std::sync::Arc::new(found);
         }
     }
-    b.run(options)
+    b
 }
 
 /// One output file: the modules that live in it, and the roots whose exports it carries.
@@ -675,9 +736,9 @@ struct Bundler<'a> {
     scans_to_keep: Vec<(ModuleId, u64, Vec<(Key, Option<ModuleId>)>, Helpers)>,
 }
 
-impl Drop for Bundler<'_> {
-    fn drop(&mut self) {
-        // The code is only read once it is made, so what was kept (or just made) goes back to the module for the next build.
+impl Bundler<'_> {
+    /// The code is only read once it is made, so what was kept (or just made) goes back to the module for the next build.
+    fn give_scans_back(&mut self) {
         for (id, salt, journal, helpers) in self.scans_to_keep.drain(..) {
             if let Some(code) = self.code.remove(&id) {
                 *self.graph.module(id).memo.scan.lock().unwrap() = Some(Box::new(ScanMemo { salt, code, journal, helpers }));
@@ -1111,7 +1172,8 @@ impl<'a> Bundler<'a> {
         self.shaken.modules[id.index()].included
     }
 
-    fn run(&mut self, options: &Options) -> Result<Output, Vec<Diagnostic>> {
+    /// Makes the text of the chunks.
+    fn emit(&mut self, options: &Options) -> Result<Emitted, Vec<Diagnostic>> {
         self.original_paths = options.original_paths;
         self.browser = options.browser;
         self.entry_names = options.entry_names.clone();
@@ -1181,7 +1243,7 @@ impl<'a> Bundler<'a> {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
         }
         if self.registry {
-            return self.run_registry(options);
+            return self.run_registry(options).map(Emitted::Done);
         }
         // What each root (an entry, or with splitting a module loaded by `import()`) exports.
         let roots = self.roots();
@@ -1314,6 +1376,15 @@ impl<'a> Bundler<'a> {
         if timing {
             eprintln!("  emitted: {}", crate::par::memory_note());
         }
+        Ok(Emitted::Text { raws, chunk_infos, settings })
+    }
+
+    /// Minifies the chunks and writes the files. No syntax tree of a module is read any more (see `bundle_once`).
+    fn finish(&mut self, emitted: Emitted, options: &Options) -> Result<Output, Vec<Diagnostic>> {
+        let (raws, chunk_infos, settings) = match emitted {
+            Emitted::Text { raws, chunk_infos, settings } => (raws, chunk_infos, settings),
+            Emitted::Done(output) => return Ok(output),
+        };
         let marks = self.marks.take();
         // The chunks are independent from here on, so with several they are finished side by side.
         let finish = |c: usize, (raw, layout): (String, crate::minify::Layout)| self.finish_chunk(c, raw, layout, options, &settings, &marks);
@@ -1784,8 +1855,7 @@ impl<'a> Bundler<'a> {
         for &m in &self.plan.chunks[c].modules {
             let module = self.graph.module(m);
             // The parser noted where they are; a module it did not parse (a sheet, JSON) has none worth keeping.
-            let Some(parsed) = &module.parsed else { continue };
-            for &(start, end) in &parsed.legal {
+            for &(start, end) in module.parsed.as_ref().map_or(&module.legal, |parsed| &parsed.legal) {
                 let comment = module.source[start as usize..end as usize].trim_end().to_string();
                 if !all.contains(&comment) && !code.contains(&comment) {
                     all.push(comment);

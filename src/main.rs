@@ -2264,7 +2264,7 @@ fn run_build(job: &Job) -> Outcome {
         bundle_options.splitting = true;
     }
     // `--preserve-modules`: every module of the project is an entry too, so each keeps all its exports and has a file of its own.
-    let graph = if bundle_options.preserve_modules {
+    let mut graph = if bundle_options.preserve_modules {
         bundle_options.preserve_entries = entries.len();
         let known: std::collections::HashSet<&std::path::Path> = graph.entries.iter().map(|&e| graph.module(e).path.as_path()).collect();
         let more: Vec<String> = graph
@@ -2394,7 +2394,7 @@ fn run_build(job: &Job) -> Outcome {
             }));
         }
     }
-    let mut result = rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &bundle_options);
+    let mut result = rathkit_pack::bundle::bundle_once(&mut graph, &linked, &shaken, &bundle_options);
     if let Ok(output) = &mut result {
         // What the workers copy goes beside the rest.
         for (name, data) in job.workers.files.lock().unwrap().drain(..) {
