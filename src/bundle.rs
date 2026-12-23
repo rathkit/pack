@@ -936,8 +936,9 @@ const TAG_REPLACEMENT: char = '\u{E001}';
 const TAG_CLOSE: char = '\u{E002}';
 const TAG_NUMBER_END: char = '\u{E003}';
 
-/// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
-const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
+/// The least source in bytes from which the modules are scanned side by side: the threads run since the files were read (measured on the benchmark
+/// workloads).
+const SCAN_PARALLEL_BYTES: usize = 48 * 1024;
 
 /// `RATHKIT_SCAN_BYTES`: another `BIG_LIST` (for checking small programs).
 fn scan_split_bytes() -> Option<usize> {
@@ -949,7 +950,7 @@ fn scan_split_bytes() -> Option<usize> {
 type Live = (NodeId, Vec<SymbolId>, Option<Vec<NodeId>>);
 
 /// The size in bytes from which the statements of one list are scanned side by side (`Scanner::walk_in_stretches`).
-const BIG_LIST: usize = 128 * 1024;
+const BIG_LIST: usize = 32 * 1024;
 
 impl<'a> Bundler<'a> {
     fn new(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken) -> Bundler<'a> {
