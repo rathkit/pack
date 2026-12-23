@@ -153,7 +153,7 @@ struct Builder<'a> {
 const INDEX_REQUESTS_AT: usize = 24;
 
 /// From this many nodes on they are looked at on several threads.
-const MANY_NODES: usize = 50_000;
+const MANY_NODES: usize = 1 << 14;
 
 impl Builder<'_> {
     fn run(&mut self) {
