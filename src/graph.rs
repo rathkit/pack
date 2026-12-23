@@ -663,6 +663,9 @@ fn links_alike(a: &Module, b: &Module) -> bool {
         && x.exports.iter().zip(&y.exports).all(|(p, q)| p.exported == q.exported && p.source == q.source)
 }
 
+/// See `Shared::next_file`.
+const LONG_QUEUE: usize = 32;
+
 /// How many imports of a file are handed to the other workers at a time.
 const AHEAD: usize = 4;
 
@@ -676,7 +679,7 @@ struct Shared {
     modules: Vec<Option<Box<Module>>>,
     paths: Vec<PathBuf>,
     by_path: crate::fxhash::FastMap<PathBuf, usize>,
-    queue: Vec<usize>,
+    queue: std::collections::VecDeque<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
     /// Workers waiting for something to be queued.
@@ -692,6 +695,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// The file to read next: the one that was found first, or it could be a big one that is begun when all the others are done. Of a long queue
+    /// the one found last, whose folder and package were just looked at.
+    fn next_file(&mut self) -> Option<usize> {
+        if self.queue.len() > LONG_QUEUE { self.queue.pop_back() } else { self.queue.pop_front() }
+    }
+
     /// Returns the slot for `path`, queueing the file the first time it is seen.
     fn register(&mut self, path: PathBuf) -> usize {
         if let Some(&slot) = self.by_path.get(&path) {
@@ -701,7 +710,7 @@ impl Shared {
         self.modules.push(None);
         self.paths.push(path.clone());
         self.by_path.insert(path, slot);
-        self.queue.push(slot);
+        self.queue.push_back(slot);
         self.pending += 1;
         slot
     }
@@ -742,7 +751,7 @@ impl<'a> Context<'a> {
                 let mut shared = lock.lock().unwrap();
                 let mut looked = false;
                 loop {
-                    if let Some(slot) = shared.queue.pop() {
+                    if let Some(slot) = shared.next_file() {
                         self.ready.store(shared.queue.len(), std::sync::atomic::Ordering::Relaxed);
                         break (slot, shared.paths[slot].clone());
                     }
