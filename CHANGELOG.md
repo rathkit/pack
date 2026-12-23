@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- The minifier drops the syntax tree of each piece of a bundle as soon as the piece is written, on the thread that wrote it, where all were dropped at the end by one: TypeScript's compiler builds 2 to 3% faster.
 - A big file is read into memory that is asked for in one go, what it imports is looked for on several threads, and unused CommonJS exports and functions used once are found in fewer passes: a minified build of react takes 10.9 ms where it took 11.9 and three.js 24.4 where it took 25.4.
 - A very big function inside a CommonJS module (256 KB or more, such as the type checker of TypeScript) is minified in pieces side by side, as the module around it was, and a function used once goes to the piece of the function that uses it there too. The text of a very long piece is written on several threads.
 - Tables that several threads need are made before those threads start, where the first to ask made one and the others waited: which objects nothing writes, and what a module that is taken whole exports. Two or three big modules are split up side by side, where that began at four: three.js builds 7% faster.

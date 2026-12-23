@@ -1160,6 +1160,25 @@ struct Interner {
     table: Vec<u32>,
 }
 
+/// The names of a tree, for who needs them when the tree is gone.
+pub(crate) struct Names {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl Names {
+    pub(crate) fn of(&self, atom: Atom) -> &str {
+        let i = atom.index();
+        &self.text[self.ends[i - 1] as usize..self.ends[i] as usize]
+    }
+}
+
+impl Ast {
+    pub(crate) fn names(&self) -> Names {
+        Names { text: self.atoms.text.clone(), ends: self.atoms.ends.clone() }
+    }
+}
+
 /// Multiply-rotate hash over 8-byte words (the same idea as rustc's FxHash).
 fn hash_text(text: &[u8]) -> u32 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
