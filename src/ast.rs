@@ -837,6 +837,11 @@ impl Ast {
         NodeId(NonZeroU32::new(index as u32).unwrap())
     }
 
+    /// The nodes with the numbers in `range`, of `0..node_count()`.
+    pub(crate) fn numbered(range: std::ops::Range<usize>) -> impl Iterator<Item = NodeId> {
+        range.filter_map(|i| std::num::NonZeroU32::new(i as u32 + 1).map(NodeId))
+    }
+
     pub fn node_count(&self) -> usize {
         self.nodes.len() - 1
     }

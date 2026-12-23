@@ -17,9 +17,9 @@ pub fn workers() -> usize {
     *WORKERS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
-/// Whether `bytes` of work in `items` pieces is enough to pay for starting threads.
+/// Whether `bytes` of work in `items` pieces is enough to pay for starting threads. Of a few pieces, only when they are big ones.
 pub fn worth_it(items: usize, bytes: usize) -> bool {
-    items >= 4 && bytes >= 48 * 1024 && workers() > 1
+    bytes >= 48 * 1024 && (items >= 4 || items >= 2 && bytes >= 256 * 1024) && workers() > 1
 }
 
 /// `f(0)`, `f(1)`, ... `f(n - 1)`, each taken by the first free thread (the caller's thread is one of them), results in order.
@@ -137,11 +137,15 @@ struct Pool {
     calls: VecDeque<Team>,
     /// The threads that wait for a call.
     idle: usize,
+    /// Those that look for one before they do (`soon`).
+    looking: usize,
     threads: usize,
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { calls: VecDeque::new(), idle: 0, threads: 0 });
+static POOL: Mutex<Pool> = Mutex::new(Pool { calls: VecDeque::new(), idle: 0, looking: 0, threads: 0 });
 static CALLED: Condvar = Condvar::new();
+/// How many calls the queue holds, for those who look at it without the lock.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
 /// How many of the calls in the queue are from inside other work.
 static INNER: AtomicUsize = AtomicUsize::new(0);
 
@@ -180,6 +184,7 @@ pub fn between() {
             let mut pool = POOL.lock().expect("pool");
             let Some(at) = pool.calls.iter().position(|c| c.inner) else { return };
             let call = pool.calls.remove(at).expect("a call");
+            CALLS.store(pool.calls.len(), Ordering::Relaxed);
             INNER.fetch_sub(1, Ordering::Relaxed);
             call.progress.state.lock().expect("progress").helping += 1;
             call
@@ -188,17 +193,46 @@ pub fn between() {
     }
 }
 
+/// Looks whether `ready` comes true within a fifth of a millisecond. The steps of a build follow each other faster than that, and there are a dozen or
+/// more in ten milliseconds: a thread that sleeps between two of them has to be woken, which takes about as long as a small step does.
+/// It is only a hint: what is waited for is looked at under its lock after it.
+pub(crate) fn soon(ready: impl Fn() -> bool) {
+    if workers() < 2 {
+        return;
+    }
+    let from = std::time::Instant::now();
+    while !ready() && from.elapsed() < std::time::Duration::from_micros(200) {
+        for _ in 0..20 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 /// A thread of the pool: takes calls for as long as the program runs.
 fn helper() {
     let mut pool = POOL.lock().expect("pool");
+    // Whether it has looked for a call since the last one.
+    let mut looked = false;
     loop {
         let Some(call) = pool.calls.pop_front() else {
+            if !looked {
+                looked = true;
+                pool.looking += 1;
+                drop(pool);
+                soon(|| CALLS.load(Ordering::Relaxed) > 0);
+                pool = POOL.lock().expect("pool");
+                pool.looking -= 1;
+                continue;
+            }
+            looked = false;
             pool.idle += 1;
             pool = CALLED.wait(pool).expect("pool");
             pool.idle -= 1;
             continue;
         };
         // Counted before the lock is given back: from here `help` waits for this thread.
+        looked = false;
+        CALLS.store(pool.calls.len(), Ordering::Relaxed);
         call.progress.state.lock().expect("progress").helping += 1;
         if call.inner {
             INNER.fetch_sub(1, Ordering::Relaxed);
@@ -218,13 +252,14 @@ impl Team {
         let (wake, start) = {
             let mut pool = POOL.lock().expect("pool");
             pool.calls.extend(std::iter::repeat_n(self.clone(), helpers));
+            CALLS.store(pool.calls.len(), Ordering::Relaxed);
             if self.inner {
                 INNER.fetch_add(helpers, Ordering::Relaxed);
             }
             let waiting = pool.calls.len();
-            let start = waiting.saturating_sub(pool.idle).min(workers().saturating_sub(1).saturating_sub(pool.threads));
+            let start = waiting.saturating_sub(pool.idle + pool.looking).min(workers().saturating_sub(1).saturating_sub(pool.threads));
             pool.threads += start;
-            (helpers.min(pool.idle), start)
+            (helpers.saturating_sub(pool.looking).min(pool.idle), start)
         };
         for _ in 0..wake {
             CALLED.notify_one();
@@ -255,10 +290,12 @@ pub fn help(helpers: usize, work: &Work<'_>) {
         let mut pool = POOL.lock().expect("pool");
         let before = pool.calls.len();
         pool.calls.retain(|c| !Arc::ptr_eq(&c.progress, &progress));
+        CALLS.store(pool.calls.len(), Ordering::Relaxed);
         if team.inner {
             INNER.fetch_sub(before - pool.calls.len(), Ordering::Relaxed);
         }
     }
+    soon(|| progress.state.try_lock().is_ok_and(|state| state.helping == 0));
     let mut state = progress.state.lock().expect("progress");
     while state.helping > 0 {
         state = progress.done.wait(state).expect("progress");
@@ -383,7 +420,8 @@ mod tests {
 
     #[test]
     fn small_work_is_not_worth_threads() {
-        assert!(!worth_it(2, 10 << 20));
+        assert!(!worth_it(1, 10 << 20));
+        assert!(!worth_it(2, 100 << 10));
         assert!(!worth_it(100, 1024));
     }
 }

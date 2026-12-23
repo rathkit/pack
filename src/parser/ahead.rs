@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// The least size in bytes of a file that is parsed this way.
-const BIG: usize = 128 << 10;
+pub const BIG: usize = 64 << 10;
 
 /// How far the first parser gets before it asks for help: a file read as the wrong kind (a module as a script) mostly fails before.
 const ASK_AT: u32 = 2 << 10;
@@ -218,8 +218,6 @@ fn parse_in_segments(src: &str, options: ParseOptions, size: usize, finish: impl
         ahead.over.store(true, Ordering::Relaxed);
         *result.lock().expect("result") = Some(parsed);
     });
-    // The segments came from the memory of the helpers and were freed by this thread.
-    crate::watch::return_freed_memory();
     result.into_inner().expect("result").expect("the first parser ran")
 }
 

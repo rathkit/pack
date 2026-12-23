@@ -144,6 +144,10 @@ struct Stmt {
     /// `const x = f();` kept for the call, with `x` unused: only `f();` is written (the initializer's span, and
     /// whether it needs parentheses to start a statement).
     drop_binding: Option<((u32, u32), bool)>,
+    /// It is an expression.
+    expression: bool,
+    /// It is `const x = ...` of a value that is the same wherever it is made (`crate::minify::relocate::plain`).
+    constant: bool,
 }
 
 struct EsmCode {
@@ -460,15 +464,28 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
             timed("unused CommonJS exports", started);
             found
         };
+        let once = || {
+            let started = std::time::Instant::now();
+            let forced = std::env::var_os("RATHKIT_NEST_BYTES").is_some();
+            let big = |m: &&Module| m.kind != ModuleKind::Esm && (forced || m.source.len() >= NEST_BYTES) && shaken.modules[m.id.index()].included;
+            // A build that stays up to rebuild reads the pieces themselves, and keeps what it read (see `tell`).
+            let found: HashMap<ModuleId, Vec<UsedOnce>> = graph.modules.iter().filter(|_| !graph.keeps_modules).filter(big).map(|m| (m.id, used_once(m))).collect();
+            timed("functions used once", started);
+            found
+        };
         // Each reads the whole program and none what another found.
         let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
-        let (params, tops, cjs) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
-            let (params, (tops, cjs)) = crate::par::join(param_consts, || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
-            (params, tops, cjs)
+        let (params, tops, cjs, once) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
+            // Two of them ask for all that these modules export. Listed by the first to ask, the other would wait for each.
+            let exposed: Vec<ModuleId> = graph.modules.iter().zip(crate::paramconst::exposed_modules(graph)).filter(|(_, exposed)| *exposed).map(|(m, _)| m.id).collect();
+            crate::par::map(exposed.len(), |i| linked.exports(graph, exposed[i]).len());
+            let ((params, once), (tops, cjs)) = crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            (params, tops, cjs, once)
         } else {
-            (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts))
+            (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts), once())
         };
         b.param_consts = std::sync::Arc::new(params);
+        b.used_once = std::sync::Arc::new(once);
         if let Some(found) = tops {
             b.top_consts = std::sync::Arc::new(found);
         }
@@ -578,6 +595,8 @@ struct Bundler<'a> {
     top_consts: std::sync::Arc<crate::topconst::TopConsts>,
     /// Statements of CommonJS modules that write exports nothing reads (`cjs_exports`), cut from the text.
     cjs_cuts: std::sync::Arc<crate::cjs_exports::Cuts>,
+    /// Per CommonJS module that may be cut, the functions that are used once (see `tell_body`).
+    used_once: std::sync::Arc<HashMap<ModuleId, Vec<UsedOnce>>>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
     key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
@@ -713,6 +732,78 @@ struct Nest {
     prefix: (u32, u32),
     cuts: Vec<u32>,
     suffix: (u32, u32),
+    /// For each part between two cuts, whether it is one statement (and the white space and comments before it).
+    lone: Vec<bool>,
+    /// The big functions among its statements that are cut too, in order. Each starts and ends at one of `cuts`.
+    inner: Vec<InnerNest>,
+}
+
+/// A function whose body is cut: like `Nest`, with the number of its parameters.
+struct InnerNest {
+    prefix: (u32, u32),
+    cuts: Vec<u32>,
+    suffix: (u32, u32),
+    lone: Vec<bool>,
+    params: usize,
+}
+
+/// A function that one name reads: where it stands, its name, and the place of that name.
+struct UsedOnce {
+    start: u32,
+    end: u32,
+    name: String,
+    used: u32,
+}
+
+/// The least size of a CommonJS module whose body is cut.
+const NEST_BYTES: usize = 128 * 1024;
+
+/// The functions of a module that are declared once and read once.
+fn used_once(module: &Module) -> Vec<UsedOnce> {
+    use crate::semantic::symbol_flags::{DYNAMIC, EXPORTED};
+    let Some(parsed) = module.parsed.as_ref() else { return Vec::new() };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    if crate::shake::has_direct_eval(sem) {
+        return Vec::new();
+    }
+    const MANY: usize = 1 << 15;
+    let functions = crate::par::gather(ast.node_count(), MANY, |range| {
+        let named = |n: NodeId| {
+            let NodeKind::Function { name: Some(name), .. } = ast[n].kind else { return None };
+            let symbol = sem.symbol(sem.symbol_of(name)?);
+            (symbol.reads == 1 && symbol.writes == 0 && symbol.flags & (DYNAMIC | EXPORTED) == 0).then_some((sem.symbol_of(name)?, n))
+        };
+        crate::ast::Ast::numbered(range).filter_map(named).collect()
+    });
+    let mut at: HashMap<crate::semantic::SymbolId, Option<usize>> = HashMap::default();
+    for (k, (sym, _)) in functions.iter().enumerate() {
+        // Of two functions with one name the last counts: neither may move.
+        at.entry(*sym).and_modify(|e| *e = None).or_insert(Some(k));
+    }
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let uses = crate::par::gather(ast.node_count(), MANY, |range| {
+        let used = |n: NodeId| {
+            let NodeKind::Ident(_) = ast[n].kind else { return None };
+            let k = (*at.get(&sem.symbol_of(n)?)?)?;
+            Some((k, ast[n].span.start))
+        };
+        crate::ast::Ast::numbered(range).filter_map(used).collect()
+    });
+    let one = |(k, used): (usize, u32)| {
+        let (sym, n) = functions[k];
+        UsedOnce { start: ast[n].span.start, end: ast[n].span.end, name: ast.atom(sem.symbol(sym).name).to_string(), used }
+    };
+    uses.into_iter().map(one).collect()
+}
+
+/// A statement in a body that is cut: the number of the cut that ends it, its module, and the source it is written from.
+struct BodyStatement {
+    cut: usize,
+    module: ModuleId,
+    from: u32,
+    to: u32,
 }
 
 /// What is made about the sources of a chunk while its text is minified: their JSON-escaped texts for the
@@ -936,8 +1027,9 @@ const TAG_REPLACEMENT: char = '\u{E001}';
 const TAG_CLOSE: char = '\u{E002}';
 const TAG_NUMBER_END: char = '\u{E003}';
 
-/// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
-const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
+/// The least source in bytes from which the modules are scanned side by side: the threads run since the files were read (measured on the benchmark
+/// workloads).
+const SCAN_PARALLEL_BYTES: usize = 48 * 1024;
 
 /// `RATHKIT_SCAN_BYTES`: another `BIG_LIST` (for checking small programs).
 fn scan_split_bytes() -> Option<usize> {
@@ -949,7 +1041,7 @@ fn scan_split_bytes() -> Option<usize> {
 type Live = (NodeId, Vec<SymbolId>, Option<Vec<NodeId>>);
 
 /// The size in bytes from which the statements of one list are scanned side by side (`Scanner::walk_in_stretches`).
-const BIG_LIST: usize = 128 * 1024;
+const BIG_LIST: usize = 32 * 1024;
 
 impl<'a> Bundler<'a> {
     fn new(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken) -> Bundler<'a> {
@@ -960,6 +1052,7 @@ impl<'a> Bundler<'a> {
             param_consts: Default::default(),
             top_consts: Default::default(),
             cjs_cuts: Default::default(),
+            used_once: Default::default(),
             keys: Vec::new(),
             key_refs: Default::default(),
             code: HashMap::default(),
@@ -2111,7 +2204,7 @@ impl<'a> Bundler<'a> {
         // The least size worth it: a smaller module costs more in names shared out than it gains. (`RATHKIT_NEST_BYTES` sets it,
         // for checking small programs; `RATHKIT_NEST=off` turns the cutting off.)
         let forced = std::env::var("RATHKIT_NEST_BYTES").ok().and_then(|v| v.parse::<usize>().ok());
-        if !self.nesting || module.source.len() < forced.unwrap_or(128 * 1024) || std::env::var("RATHKIT_NEST").is_ok_and(|v| v == "off") {
+        if !self.nesting || module.source.len() < forced.unwrap_or(NEST_BYTES) || std::env::var("RATHKIT_NEST").is_ok_and(|v| v == "off") {
             return None;
         }
         let parsed = module.parsed.as_ref()?;
@@ -2169,18 +2262,67 @@ impl<'a> Bundler<'a> {
             let on_edge = sorted[before_at..].iter().take_while(|e| e.0 == at).any(|e| e.1 == at);
             !straddles && !on_edge
         };
-        // Boundaries after statements, about 32 KB apart (the minifier groups them further).
+        // Boundaries after the statements (the minifier groups them, and moves functions from one group to another).
+        // A function that is most of what one thread would have to do alone is cut as well (the type checker of TypeScript is two megabytes).
+        // Its parameters must be plain names, and it must not be a generator or an async function: `yield` and `await` mean nothing in a piece.
+        let cut_function = |n: NodeId| -> Option<InnerNest> {
+            let NodeKind::Function { name: Some(_), params, body } = ast[n].kind else { return None };
+            let span = ast[n].span;
+            if ((span.end - span.start) as usize) < forced.unwrap_or(256 * 1024) || ast[n].has(flags::ASYNC) || ast[n].has(flags::GENERATOR) || ast[n].has(flags::EXPR_BODY) {
+                return None;
+            }
+            let NodeKind::Block(block) = ast[body].kind else { return None };
+            let list = ast.list(block);
+            let params = ast.list(params);
+            let directive = list.first().is_some_and(|&s| matches!(ast[s].kind, NodeKind::ExprStmt(_)) && ast[s].has(flags::DIRECTIVE));
+            if list.len() < if forced.is_some() { 2 } else { 4 } || directive || params.iter().any(|&p| !matches!(ast[p].kind, NodeKind::BindingIdent(_))) {
+                return None;
+            }
+            let (open, close) = (ast[body].span.start + 1, ast[body].span.end - 1);
+            let plain = |a: u32, b: u32| crate::minify::plain_text(&module.source[a as usize..b as usize]);
+            if touches(span.start, open) || touches(close, span.end) || !safe(span.start) || !safe(open) || !safe(close) || !safe(span.end) || !plain(span.start, open) || !plain(close, span.end) {
+                return None;
+            }
+            let mut cuts = vec![open];
+            let mut lone = Vec::with_capacity(list.len() + 1);
+            let mut held = 0;
+            for &s in list {
+                held += 1;
+                let end = ast[s].span.end;
+                if end < close && safe(end) {
+                    cuts.push(end);
+                    lone.push(held == 1);
+                    held = 0;
+                }
+            }
+            cuts.push(close);
+            lone.push(held == 1);
+            Some(InnerNest { prefix: (span.start, open), cuts, suffix: (close, span.end), lone, params: params.len() })
+        };
         let mut cuts = vec![from];
-        let mut last = from;
+        let mut functions = Vec::new();
+        let mut lone = Vec::with_capacity(inner.len() + 1);
+        let mut held = 0;
         for &n in &inner {
-            let end = ast[n].span.end;
-            if end > last && end - last >= if forced.is_some() { 1 } else { 32 * 1024 } && end < to && safe(end) {
+            let (start, end) = (ast[n].span.start, ast[n].span.end);
+            if let Some(function) = cut_function(n) {
+                if start > cuts[cuts.len() - 1] {
+                    cuts.push(start);
+                    lone.push(held == 1);
+                }
+                held = 0;
+                functions.push(function);
+            }
+            held += 1;
+            if end < to && safe(end) {
                 cuts.push(end);
-                last = end;
+                lone.push(held == 1);
+                held = 0;
             }
         }
         cuts.push(to);
-        Some(Nest { prefix: (start, from), cuts, suffix: (to, len) })
+        lone.push(held == 1);
+        Some(Nest { prefix: (start, from), cuts, suffix: (to, len), lone, inner: functions })
     }
 
     /// What is worked out once about each module a chunk holds, by module number, beside the minifier and not by every range of the trace:
@@ -3597,7 +3739,15 @@ impl<'a> Scanner<'_, 'a> {
         self.add_erasures(start, end);
         let edits = std::mem::take(&mut self.edits);
         let drop_binding = self.unused_binding(id, decl, &form, &shape);
-        Some(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding })
+        let expression = matches!(ast[decl].kind, NodeKind::ExprStmt(_));
+        let constant = match ast[decl].kind {
+            NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } if ast.list(decls).len() == 1 => {
+                matches!(ast[ast.list(decls)[0]].kind, NodeKind::VarDeclarator { target, init: Some(init) } if matches!(ast[target].kind, NodeKind::BindingIdent(_)) && crate::minify::relocate::plain(ast, init))
+            }
+            NodeKind::Class { .. } => crate::minify::relocate::plain_class(ast, decl),
+            _ => false,
+        };
+        Some(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding, expression, constant })
     }
 
     /// A top-level `const x = init;` whose statement stays for what `init` does and whose name nothing uses:
@@ -4709,6 +4859,11 @@ fn mark_names(text: &str, at: usize, names: &mut Vec<(std::ops::Range<usize>, us
     }
 }
 
+/// Whether a text is only white space and comments.
+fn blank(text: &str) -> bool {
+    crate::minify::skip_blank(text) == text.len()
+}
+
 fn json_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
@@ -5038,6 +5193,162 @@ impl Bundler<'_> {
         text
     }
 
+    /// What the scan knows of the statements of the modules `ran`, for the minifier, which moves functions between the pieces of the text by it
+    /// (`crate::minify::relocate`). `None` when the text is not minified, or was put together from what an earlier build kept.
+    fn tell(&self, ran: &[(ModuleId, usize)], held: &[BodyStatement], cuts: usize, names: &Names) -> Option<crate::minify::Told> {
+        if !self.nesting || self.keep_scans || cuts == 0 || std::env::var_os("RATHKIT_TOLD").is_some_and(|v| v == "off") {
+            return None;
+        }
+        const NONE: u32 = u32::MAX;
+        let stmts = |id: &ModuleId| match self.code.get(id) {
+            Some(Code::Esm(code)) => code.stmts.as_slice(),
+            _ => &[],
+        };
+        let mut told = crate::minify::Told { names: Vec::new(), statements: vec![None; cuts] };
+        // The number in `told.names` of each name that can be moved: by module and symbol, and of each module's anonymous default function.
+        let mut symbols: Vec<Vec<u32>> = vec![Vec::new(); self.graph.modules.len()];
+        let mut defaults: Vec<u32> = vec![NONE; self.graph.modules.len()];
+        for (id, first) in ran {
+            for (k, stmt) in stmts(id).iter().enumerate().filter(|(_, s)| s.drop_binding.is_none() && s.trailer.is_empty()) {
+                let number = told.names.len() as u32;
+                let key = match (&stmt.form, &stmt.shape, stmt.declares.as_slice()) {
+                    (Form::DefaultFunction(key), ..) => {
+                        defaults[id.index()] = number;
+                        key.clone()
+                    }
+                    (Form::Plain | Form::Class { decorated: false, .. }, shape, &[symbol]) if matches!(shape, Shape::Function) || stmt.constant => {
+                        let of_module = &mut symbols[id.index()];
+                        if of_module.len() <= symbol.index() {
+                            of_module.resize(symbol.index() + 1, NONE);
+                        }
+                        of_module[symbol.index()] = number;
+                        Key::Symbol(*id, symbol)
+                    }
+                    _ => continue,
+                };
+                let Some(name) = names.get(&key) else { continue };
+                told.names.push(name.clone());
+                told.statements[first + k] = Some(crate::minify::ToldStatement { declares: Some(number), ..Default::default() });
+            }
+        }
+        let number_of = |key: &Key| match key {
+            Key::Symbol(id, symbol) => symbols[id.index()].get(symbol.index()).copied().filter(|&n| n != NONE),
+            Key::Default(id) => Some(defaults[id.index()]).filter(|&n| n != NONE),
+            _ => None,
+        };
+        // The statement that used each name last, and where it is in that statement's uses.
+        let mut last: Vec<(usize, usize)> = vec![(usize::MAX, 0); told.names.len()];
+        for (id, first) in ran {
+            let module = self.graph.module(*id);
+            let evals = module.parsed.as_ref().is_some_and(|p| crate::shake::has_direct_eval(&p.semantic));
+            for (k, stmt) in stmts(id).iter().enumerate() {
+                let at = first + k;
+                let mut statement = told.statements[at].take().unwrap_or_default();
+                statement.expression = stmt.expression;
+                statement.evals = evals && module.source[stmt.start as usize..stmt.end as usize].contains("eval");
+                let mut add = |key: &Key| {
+                    let Some(n) = number_of(key) else { return };
+                    let seen = &mut last[n as usize];
+                    if seen.0 == at {
+                        statement.uses[seen.1].1 += 1;
+                    } else {
+                        *seen = (at, statement.uses.len());
+                        statement.uses.push((n, 1));
+                    }
+                };
+                for edit in &stmt.edits {
+                    for piece in &edit.pieces {
+                        if let Piece::Name(key) = piece {
+                            add(key);
+                        }
+                    }
+                }
+                for piece in &stmt.trailer {
+                    if let Piece::Name(key) = piece {
+                        add(key);
+                    }
+                }
+                // The name in its own declaration, which an anonymous function has not.
+                if let Some(n) = statement.declares.filter(|_| matches!(stmt.form, Form::Plain)) {
+                    if let Some(own) = statement.uses.iter_mut().find(|u| u.0 == n) {
+                        own.1 -= 1;
+                    }
+                    statement.uses.retain(|u| u.1 > 0);
+                }
+                told.statements[at] = Some(statement);
+            }
+        }
+        for statements in held.chunk_by(|a, b| a.module == b.module) {
+            self.tell_body(statements, &mut told);
+        }
+        Some(told)
+    }
+
+    /// Writes the statements of a cut body that lie between `at`, with a cut after each. Those that no edit touches are written together, which is
+    /// one copy (and in a rebuild a text that is there already).
+    #[allow(clippy::too_many_arguments)]
+    fn render_statements(&self, module: &Module, at: &[u32], lone: &[bool], edits: &[Edit], names: &Names, out: &mut String, cuts: &mut Vec<usize>, held: &mut Vec<BodyStatement>) {
+        // The parts that an edit touches, on their edges too.
+        let mut touched = vec![self.mapping; lone.len()];
+        for e in edits {
+            let (first, last) = (at.partition_point(|&c| c < e.start).saturating_sub(1), at.partition_point(|&c| c <= e.end));
+            touched[first.min(lone.len())..last.min(lone.len()).max(first.min(lone.len()))].fill(true);
+        }
+        let mut k = 0;
+        while k < lone.len() {
+            let mut end = k + 1;
+            while !touched[k] && end < lone.len() && !touched[end] {
+                end += 1;
+            }
+            let from = out.len();
+            if touched[k] {
+                out.push_str(&self.render(module.id, at[k], at[end], edits, names));
+            } else {
+                self.copy(out, module.id, at[k], at[end]);
+            }
+            let whole = out.len() - from == (at[end] - at[k]) as usize;
+            if end - k > 1 && !whole {
+                // Something else was left out of it: one at a time.
+                out.truncate(from);
+                touched[k..end].fill(true);
+                continue;
+            }
+            for i in k..end {
+                if lone[i] {
+                    held.push(BodyStatement { cut: cuts.len(), module: module.id, from: at[i], to: at[i + 1] });
+                }
+                cuts.push(if i + 1 == end { out.len() } else { from + (at[i + 1] - at[k]) as usize });
+            }
+            k = end;
+        }
+    }
+
+    /// What is known of the statements of one CommonJS module that is cut: the functions among them that are used once, and where. That is all that
+    /// is moved there, so the uses of other names are not told.
+    fn tell_body(&self, statements: &[BodyStatement], told: &mut crate::minify::Told) {
+        let id = statements[0].module;
+        let module = self.graph.module(id);
+        let Some(found) = self.used_once.get(&id) else { return };
+        for s in statements {
+            told.statements[s.cut] = Some(Default::default());
+        }
+        // The statements stand in the text as in the source. The one that holds a place:
+        let at = |pos: u32| Some(statements.partition_point(|s| s.to <= pos)).filter(|&k| k < statements.len() && statements[k].from <= pos);
+        for f in found {
+            // It is the statement, and not something in it.
+            let own = at(f.start).filter(|&k| statements[k].to == f.end && blank(&module.source[statements[k].from as usize..f.start as usize]));
+            let (Some(own), Some(user)) = (own, at(f.used)) else { continue };
+            let number = told.names.len() as u32;
+            told.names.push(f.name.clone());
+            if let Some(s) = &mut told.statements[statements[own].cut] {
+                s.declares = Some(number);
+            }
+            if let Some(s) = &mut told.statements[statements[user].cut] {
+                s.uses.push((number, 1));
+            }
+        }
+    }
+
     /// What follows a decorated class: its `__decorate` calls.
     fn render_trailer(&self, id: ModuleId, stmt: &Stmt, names: &Names) -> String {
         let mut out = String::new();
@@ -5114,9 +5425,13 @@ impl Bundler<'_> {
         };
         // Where a top-level statement has ended, so the minifier can work on the parts side by side.
         let mut cuts: Vec<usize> = Vec::new();
+        // The ES modules written, each with the place in `cuts` of the end of its first statement.
+        let mut ran: Vec<(ModuleId, usize)> = Vec::new();
         // Text kept as it is around the bodies of big CommonJS modules that are cut into pieces, and those bodies.
         let mut fixed: Vec<std::ops::Range<usize>> = Vec::new();
         let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
+        // The statements in them.
+        let mut held: Vec<BodyStatement> = Vec::new();
         let mut shared_names: Vec<(std::ops::Range<usize>, usize, bool)> = Vec::new();
         let mut head = 0;
         // Externals reach CommonJS and IIFE output through `require` or a global, with the
@@ -5414,12 +5729,37 @@ impl Bundler<'_> {
                 out.push_str(&self.render(module.id, nest.prefix.0, nest.prefix.1, edits, names));
                 fixed.push(at..out.len());
                 cuts.push(out.len());
-                let body_from = out.len();
-                for pair in nest.cuts.windows(2) {
-                    out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
+                let body = bodies.len();
+                bodies.push(out.len()..out.len());
+                let mut inner = nest.inner.iter().peekable();
+                let mut k = 0;
+                while k + 1 < nest.cuts.len() {
+                    let Some(function) = inner.next_if(|f| f.prefix.0 == nest.cuts[k]) else {
+                        // Up to the next function that is cut itself.
+                        let end = inner.peek().map_or(nest.cuts.len() - 1, |f| nest.cuts.partition_point(|&c| c < f.prefix.0));
+                        self.render_statements(module, &nest.cuts[k..=end], &nest.lone[k..end], edits, names, &mut out, &mut cuts, &mut held);
+                        k = end;
+                        continue;
+                    };
+                    k += 1;
+                    // The words of the opening are `function`, the function's name and its parameters. (With a source map the text starts and ends
+                    // with tags, which count as words or as part of the first one.)
+                    let at = out.len();
+                    let open = self.render(module.id, function.prefix.0, function.prefix.1, edits, names);
+                    let own = crate::minify::word_spans(&open).into_iter().skip(1).take(1 + function.params);
+                    shared_names.extend(own.enumerate().map(|(k, w)| (at + w.start..at + w.end, if k == 0 { scope } else { bodies.len() + 1 }, true)));
+                    out.push_str(&open);
+                    fixed.push(at..out.len());
+                    cuts.push(out.len());
+                    let from = out.len();
+                    self.render_statements(module, &function.cuts, &function.lone, edits, names, &mut out, &mut cuts, &mut held);
+                    bodies.push(from..out.len());
+                    let at = out.len();
+                    out.push_str(&self.render(module.id, function.suffix.0, function.suffix.1, edits, names));
+                    fixed.push(at..out.len());
                     cuts.push(out.len());
                 }
-                bodies.push(body_from..out.len());
+                bodies[body].end = out.len();
                 let at = out.len();
                 out.push_str(&self.render(module.id, nest.suffix.0, nest.suffix.1, edits, names));
                 let close_at = out.len();
@@ -5611,6 +5951,7 @@ impl Bundler<'_> {
                         }
                     }
                     let first = cuts.len();
+                    ran.push((*id, first));
                     for stmt in &code.stmts {
                         out.push_str(&self.render_stmt(*id, stmt, names));
                         out.push('\n');
@@ -5655,6 +5996,7 @@ impl Bundler<'_> {
             cuts.clear();
             fixed.clear();
             bodies.clear();
+            held.clear();
             shared_names.clear();
         }
         let mut tail = None;
@@ -5721,7 +6063,10 @@ impl Bundler<'_> {
                 shift(&mut head);
             }
         }
-        let layout = crate::minify::Layout { head, tail: tail.unwrap_or(out.len()), cuts, reserved: if format == Format::Iife { self.global_name.iter().cloned().collect() } else { Vec::new() }, fixed, names: shared_names, bodies };
+        // The functions of modules that start lazily stand together in the text, with no cut between them.
+        let lazy = graph.modules.iter().any(|m| m.kind == ModuleKind::Esm && self.wrapped.contains(&m.id) && self.in_chunk(m.id, chunk));
+        let told = if !lazy { self.tell(&ran, &held, cuts.len(), names).map(std::sync::Arc::new) } else { None };
+        let layout = crate::minify::Layout { head, tail: tail.unwrap_or(out.len()), reserved: if format == Format::Iife { self.global_name.iter().cloned().collect() } else { Vec::new() }, told, cuts, fixed, names: shared_names, bodies };
         (out, layout)
     }
 }

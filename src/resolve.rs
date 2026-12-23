@@ -77,6 +77,9 @@ const LIST_AFTER: u32 = 6;
 #[derive(Default)]
 pub struct RealFs {
     folders: Mutex<FastMap<PathBuf, Folder>>,
+    /// The real path of each folder that was on the way to one asked for.
+    #[cfg(target_os = "linux")]
+    real: Mutex<FastMap<PathBuf, PathBuf>>,
 }
 
 impl RealFs {
@@ -105,8 +108,11 @@ impl RealFs {
                 return None;
             }
         };
-        let read = std::fs::read_dir(dir).ok().map(|entries| {
-            entries
+        let read = match std::fs::read_dir(dir) {
+            // Nothing is in a folder that is not there (`node_modules` next to each file that asks for a package).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(FastMap::default()),
+            Err(_) => None,
+            Ok(entries) => Some(entries
                 .flatten()
                 .map(|e| {
                     let kind = match e.file_type() {
@@ -116,8 +122,8 @@ impl RealFs {
                     };
                     (e.file_name(), kind)
                 })
-                .collect::<FastMap<_, _>>()
-        });
+                .collect::<FastMap<_, _>>()),
+        };
         let mut folders = self.folders.lock().unwrap();
         let folder = folders.entry(dir.to_path_buf()).or_default();
         match read {
@@ -136,6 +142,36 @@ impl RealFs {
     #[cfg(not(target_os = "linux"))]
     fn listed(&self, _path: &Path) -> Option<Listed> {
         None
+    }
+
+    /// `path` with its links followed, by way of its folder's real path, which is worked out once: the folders of a build share most of what is
+    /// above them. `None` leaves it to the system: a path that is not there, one that is not plain, or more links than one has reason to follow.
+    #[cfg(target_os = "linux")]
+    fn real(&self, path: &Path, links: u32) -> Option<PathBuf> {
+        if let Some(real) = self.real.lock().unwrap().get(path) {
+            return Some(real.clone());
+        }
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return path.has_root().then(|| path.to_path_buf()) };
+        let place = self.real(dir, links)?.join(name);
+        let real = match std::fs::read_link(&place) {
+            // Not a link.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => place,
+            Ok(target) if links > 0 => {
+                // `..` after a name is the folder above where that name leads, which the text does not tell. At the start it is above a real path.
+                let mut named = false;
+                for part in target.components() {
+                    match part {
+                        std::path::Component::Normal(_) => named = true,
+                        std::path::Component::ParentDir if named => return None,
+                        _ => {}
+                    }
+                }
+                self.real(&normalize(&place.parent()?.join(target)), links - 1)?
+            }
+            _ => return None,
+        };
+        self.real.lock().unwrap().insert(path.to_path_buf(), real.clone());
+        Some(real)
     }
 }
 
@@ -195,6 +231,10 @@ impl FileSystem for RealFs {
     }
 
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if let Some(real) = (path.is_absolute() && normalize(path) == path).then(|| self.real(path, 16)).flatten() {
+            return Ok(real);
+        }
         std::fs::canonicalize(path).map(|p| without_verbatim_prefix(&p))
     }
 
@@ -247,7 +287,7 @@ impl FileSystem for MemFs {
 }
 
 /// Which kind of request is being resolved. It picks the `import` or `require` condition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolveKind {
     Import,
     Require,
@@ -360,10 +400,15 @@ pub struct Package {
     /// `"type": "module"`.
     pub is_module: bool,
     pub side_effects: SideEffects,
-    json: Json,
+    json: Arc<Json>,
 }
 
 impl Package {
+    /// The same package reached by another path (a link to its folder).
+    fn at(&self, dir: &Path) -> Package {
+        Package { dir: dir.to_path_buf(), name: self.name.clone(), version: self.version.clone(), is_module: self.is_module, side_effects: self.side_effects.clone(), json: self.json.clone() }
+    }
+
     /// Whether a file of this package may have side effects. `path` must lie under `dir`.
     pub fn file_has_side_effects(&self, path: &Path) -> bool {
         match &self.side_effects {
@@ -439,6 +484,8 @@ pub struct ResolverMemo {
     /// What a path that was written out (`./a.js` made absolute) resolved to, with the key saying whether only a directory was meant: a file that
     /// many modules import is looked for once.
     paths: Mutex<FastMap<(PathBuf, bool), Resolved>>,
+    /// What a package's name resolved to, by the folder of the file that asks: the files of a folder import the same few packages.
+    named: Mutex<FastMap<(PathBuf, String, ResolveKind), Resolved>>,
 }
 
 /// What an `exports` target turned out to be. `null` blocks a path, while an unmatched
@@ -476,6 +523,10 @@ impl Resolver {
         }
         // A name that starts with `/` is a path from the root. On Windows it has no drive, so `Path` does not call it absolute and
         // joining it to a folder would put the drive of that folder in front of it; the virtual modules of a build (`/@rathkit/...`) are named so.
+        let named = (!self.options.browser_map && !is_relative(specifier) && !specifier.starts_with('/')).then(|| (from_dir.to_path_buf(), specifier.to_string(), kind));
+        if let Some(found) = named.as_ref().and_then(|key| self.memo.named.lock().unwrap().get(key).cloned()) {
+            return Ok(found);
+        }
         let rooted = specifier.starts_with('/') && !Path::new(specifier).is_absolute();
         let path = if is_relative(specifier) || rooted || Path::new(specifier).is_absolute() {
             let joined = normalize(&if rooted { PathBuf::from(specifier) } else { from_dir.join(specifier) });
@@ -509,7 +560,11 @@ impl Resolver {
                 return Ok(found);
             }
         }
-        Ok(Resolved { path, package })
+        let found = Resolved { path, package };
+        if let Some(key) = named {
+            self.memo.named.lock().unwrap().insert(key, found.clone());
+        }
+        Ok(found)
     }
 
     /// What a package's `browser` map says about `specifier` as written in a file of `from_dir`.
@@ -633,18 +688,31 @@ impl Resolver {
             return cached.clone();
         }
         let file = dir.join("package.json");
-        let package = if self.fs.is_file(&file) {
+        let package = if !self.fs.is_file(&file) {
+            Ok(None)
+        } else if let Some(package) = self.linked_package(dir) {
+            Ok(Some(Arc::new(package)))
+        } else {
             let bad = |message: String| ResolveError::BadPackageJson { path: file.clone(), message };
             self.fs
                 .read_to_string(&file)
                 .map_err(|e| bad(e.to_string()))
                 .and_then(|text| Json::parse(&text).map_err(|e| bad(e.to_string())))
                 .map(|json| Some(Arc::new(Package::from_json(dir, json))))
-        } else {
-            Ok(None)
         };
         self.memo.packages.lock().unwrap().insert(dir.to_path_buf(), package.clone());
         package
+    }
+
+    /// The package of a folder that is a link, taken from the folder it leads to: pnpm links a package into the `node_modules` of each package
+    /// that asks for it, and its `package.json` was read and parsed once for each. `None` when `dir` is no link, or there is something to say
+    /// about the file, which is said with the path that was asked for.
+    fn linked_package(&self, dir: &Path) -> Option<Package> {
+        if !self.fs.may_be_link(dir) {
+            return None;
+        }
+        let real = self.fs.canonicalize(dir).ok().filter(|real| real != dir)?;
+        self.read_package(&real).ok().flatten().map(|package| package.at(dir))
     }
 
     // ---- files and directories -----------------------------------------------------------
@@ -938,7 +1006,7 @@ impl Package {
             version: json.get("version").and_then(Json::as_str).map(String::from),
             is_module: json.get("type").and_then(Json::as_str) == Some("module"),
             side_effects,
-            json,
+            json: Arc::new(json),
         }
     }
 }

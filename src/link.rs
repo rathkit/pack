@@ -12,7 +12,6 @@
 //! time instead.
 
 use crate::fxhash::FastMap as HashMap;
-use std::collections::BTreeSet;
 
 use crate::ast::NodeId;
 use crate::graph::{Diagnostic, Edge, Graph, ModuleId, ModuleKind, Severity};
@@ -173,17 +172,13 @@ pub fn export_names(graph: &Graph, module: ModuleId) -> Vec<String> {
 }
 
 fn exports_of(graph: &Graph, module: ModuleId) -> Vec<(String, Binding)> {
-    let mut names = BTreeSet::new();
-    Linker { graph }.collect_names(module, &mut names, &mut Vec::new(), true);
-    names.into_iter().filter_map(|n| resolve_export(graph, module, &n).map(|binding| (n, binding))).collect()
+    Linker { graph }.names_of(module).into_iter().filter_map(|n| resolve_export(graph, module, n).map(|binding| (n.to_string(), binding))).collect()
 }
 
 /// What the exports of `module` whose name `wanted` accepts refer to: `export_names` and `resolve_export` of each, without resolving the
 /// names nobody asks about.
 pub fn exported_bindings(graph: &Graph, module: ModuleId, wanted: impl Fn(&str) -> bool) -> Vec<Binding> {
-    let mut names = BTreeSet::new();
-    Linker { graph }.collect_names(module, &mut names, &mut Vec::new(), true);
-    names.into_iter().filter(|n| wanted(n)).filter_map(|n| resolve_export(graph, module, &n)).collect()
+    Linker { graph }.names_of(module).into_iter().filter(|n| wanted(n)).filter_map(|n| resolve_export(graph, module, n)).collect()
 }
 
 struct Linker<'a> {
@@ -197,9 +192,9 @@ struct ImportSite<'a> {
     name: &'a ImportName,
 }
 
-impl Linker<'_> {
+impl<'a> Linker<'a> {
     /// Finds what `site` refers to.
-    fn follow(&self, site: &ImportSite, set: &mut Vec<(ModuleId, String)>) -> Lookup {
+    fn follow(&self, site: &ImportSite<'a>, set: &mut Vec<(ModuleId, &'a str)>) -> Lookup {
         let module = self.graph.module(site.module);
         match &module.edges[site.request] {
             // Already reported where the specifier failed to resolve.
@@ -214,23 +209,27 @@ impl Linker<'_> {
     }
 
     /// The specification's `ResolveExport`: what `name` means as an export of `module`.
-    fn resolve_export(&self, module_id: ModuleId, name: &str, set: &mut Vec<(ModuleId, String)>) -> Lookup {
+    fn resolve_export(&self, module_id: ModuleId, name: &'a str, set: &mut Vec<(ModuleId, &'a str)>) -> Lookup {
         let module = self.graph.module(module_id);
         if module.kind != ModuleKind::Esm {
             let name = if name == "default" { ImportName::Default } else { ImportName::Named(name.to_string()) };
             return Lookup::Found(Binding::CommonJs { module: module_id, name });
         }
-        // Coming back to a name already being resolved is a cycle with no answer.
-        if set.iter().any(|(m, n)| *m == module_id && n == name) {
+        // An `export *` looks for a name in one module after the other: most of them do not have it and lead nowhere.
+        if module.record.star_exports.is_empty() && module.record.export(name).is_none() {
             return Lookup::NotFound;
         }
-        set.push((module_id, name.to_string()));
+        // Coming back to a name already being resolved is a cycle with no answer.
+        if set.iter().any(|(m, n)| *m == module_id && *n == name) {
+            return Lookup::NotFound;
+        }
+        set.push((module_id, name));
         let result = self.resolve_in(module_id, name, set);
         set.pop();
         result
     }
 
-    fn resolve_in(&self, module_id: ModuleId, name: &str, set: &mut Vec<(ModuleId, String)>) -> Lookup {
+    fn resolve_in(&self, module_id: ModuleId, name: &'a str, set: &mut Vec<(ModuleId, &'a str)>) -> Lookup {
         let module = self.graph.module(module_id);
         if let Some(entry) = module.record.export(name) {
             return match &entry.source {
@@ -278,7 +277,16 @@ impl Linker<'_> {
         }
     }
 
-    fn collect_names(&self, module_id: ModuleId, names: &mut BTreeSet<String>, seen: &mut Vec<ModuleId>, top: bool) {
+    /// The names `module` exports, sorted: those of `export *` too, whether or not they mean one thing.
+    fn names_of(&self, module: ModuleId) -> Vec<&'a str> {
+        let mut names = Vec::new();
+        self.collect_names(module, &mut names, &mut Vec::new(), true);
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    fn collect_names(&self, module_id: ModuleId, names: &mut Vec<&'a str>, seen: &mut Vec<ModuleId>, top: bool) {
         if seen.contains(&module_id) {
             return;
         }
@@ -289,7 +297,7 @@ impl Linker<'_> {
         }
         for export in &module.record.exports {
             if top || export.exported != "default" {
-                names.insert(export.exported.clone());
+                names.push(&export.exported);
             }
         }
         for &request in &module.record.star_exports {

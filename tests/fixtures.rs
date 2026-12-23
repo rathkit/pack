@@ -944,6 +944,88 @@ fn the_body_of_a_commonjs_module_can_be_minified_in_pieces() {
     }
 }
 
+/// A big function of such a module is cut as well (the type checker of TypeScript is one function of two megabytes): its names are a scope inside the
+/// module's, which can hide a name of the module, read it, or run before the module has given it a value.
+#[test]
+fn a_big_function_of_a_commonjs_module_is_cut_too() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch("nested-function");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    let functions = r#"
+var early = first(1);
+var level = 7;
+var shared = 'module';
+let counter = 0;
+function first(n) {
+  var seen = typeof level + n;
+  function look() { return seen + ':' + level; }
+  var kept = look;
+  return kept;
+}
+function second(host, extra) {
+  var shared = 'function';
+  function name() { return shared + host.name + extra; }
+  extra = extra + 1;
+  counter += extra;
+  var api = { name, self: second, count: () => counter, later, args: arguments.length };
+  return api;
+  function later() { return [typeof never, shared, inner(2)]; }
+  function inner(k) { return k > 0 ? inner(k - 1) + k : level; }
+  var never = 'not reached';
+}
+function twin() { return 'first of two'; }
+// Read once, by a function that is read once itself.
+/* What stands between functions stays there. */ function deep(n) { return helper(n) + 1; }
+function twin() { return 'second of two'; }
+function helper(n) { return n * level; }
+function hides(first, level) {
+  var second = first + level;
+  function sum() { return first + level + second; }
+  { let level = 100; second += level; }
+  return sum() + shared;
+}
+function strict() {
+  'use strict';
+  var self = this;
+  return typeof self;
+}
+function defaults(a = level, b = () => a) {
+  var c = b() + 1;
+  function d() { return a + c; }
+  return d();
+}
+function* numbers(n) {
+  var from = n;
+  yield from;
+  yield from + level;
+}
+async function waits(n) {
+  var got = await n;
+  function twice() { return got * 2; }
+  return twice();
+}
+"#;
+    let ends = "exports.run = () => [early(), first(2)(), second({ name: 'H' }, 4), hides(1, 2), strict(), defaults(), [...numbers(3)], twin(), deep(2)];\nexports.waits = waits;\n";
+    write("flat.cjs", &format!("{functions}{ends}"));
+    write("iife.cjs", &format!("((module) => {{{functions}{}}})(module);\n", ends.replace("exports.", "module.exports.")));
+    write(
+        "main.js",
+        "import flat from './flat.cjs';\nimport iife from './iife.cjs';\nfor (const m of [flat, iife]) {\n  const [a, b, s, ...rest] = m.run();\n  console.log(a, b, s.name(), s.self === undefined, s.count(), s.later().join(), s.args, JSON.stringify(rest), await m.waits(4));\n}\n",
+    );
+    let line = "undefined1:7 number2:7 functionH5 false 5 undefined,function,10 2 [\"106module\",\"undefined\",15,[3,10],\"second of two\",15] 8";
+    let expected = format!("{line}\n{line}");
+    for flags in [&["--minify"][..], &["--minify", "--keep-names"][..], &["--minify", "--sourcemap"][..]] {
+        let off = build_and_run(&dir, flags, &[("RATHKIT_NEST", "off"), ("RATHKIT_FRAGMENT_BYTES", "1")]);
+        assert_eq!(off, expected, "{flags:?}: cutting off");
+        for size in ["1", "150", "400"] {
+            let cut = build_and_run(&dir, flags, &[("RATHKIT_NEST_BYTES", size), ("RATHKIT_FRAGMENT_BYTES", "1"), ("RATHKIT_FRAGMENTS", "strict")]);
+            assert_eq!(cut, expected, "{flags:?}: cut from {size} bytes on: {}", std::fs::read_to_string(dir.join("out.mjs")).unwrap());
+        }
+    }
+}
+
 /// React's development files are one statement: a condition, then a function called at once. Its body is cut too, and still runs only when the
 /// condition says so.
 #[test]

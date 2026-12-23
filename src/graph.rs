@@ -452,7 +452,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         None => Resolver::with_fs(Box::new(RealFs::new()), options.resolve.clone()),
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, limit: 1 };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), limit: 1 };
     let Processed { mut module, targets, diagnostics } = context.process(0, path, None).ok()?;
     if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
         return None;
@@ -534,7 +534,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     }
     let threads = if options.threads == 0 { crate::par::workers() } else { options.threads };
     let state = (Mutex::new(shared), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, limit: threads.max(1) };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), limit: threads.max(1) };
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
@@ -599,7 +599,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         slots.push(at);
     }
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver, options, state: &state, limit: 1 };
+    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), limit: 1 };
     let mut fresh = Vec::with_capacity(slots.len());
     for &at in &slots {
         let old = &graph.modules[at];
@@ -663,11 +663,14 @@ fn links_alike(a: &Module, b: &Module) -> bool {
         && x.exports.iter().zip(&y.exports).all(|(p, q)| p.exported == q.exported && p.source == q.source)
 }
 
+/// See `Shared::next_file`.
+const LONG_QUEUE: usize = 32;
+
 /// How many imports of a file are handed to the other workers at a time.
 const AHEAD: usize = 4;
 
 /// The size in bytes from which the imports at the top of a file are handed out before it is parsed, which takes a quarter of a millisecond.
-const LONG_FILE: usize = 32 << 10;
+const LONG_FILE: usize = 16 << 10;
 
 #[derive(Default)]
 struct Shared {
@@ -676,7 +679,7 @@ struct Shared {
     modules: Vec<Option<Box<Module>>>,
     paths: Vec<PathBuf>,
     by_path: crate::fxhash::FastMap<PathBuf, usize>,
-    queue: Vec<usize>,
+    queue: std::collections::VecDeque<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
     /// Workers waiting for something to be queued.
@@ -692,6 +695,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// The file to read next: the one that was found first, or it could be a big one that is begun when all the others are done. Of a long queue
+    /// the one found last, whose folder and package were just looked at.
+    fn next_file(&mut self) -> Option<usize> {
+        if self.queue.len() > LONG_QUEUE { self.queue.pop_back() } else { self.queue.pop_front() }
+    }
+
     /// Returns the slot for `path`, queueing the file the first time it is seen.
     fn register(&mut self, path: PathBuf) -> usize {
         if let Some(&slot) = self.by_path.get(&path) {
@@ -701,7 +710,7 @@ impl Shared {
         self.modules.push(None);
         self.paths.push(path.clone());
         self.by_path.insert(path, slot);
-        self.queue.push(slot);
+        self.queue.push_back(slot);
         self.pending += 1;
         slot
     }
@@ -712,6 +721,8 @@ struct Context<'a> {
     resolver: &'a Resolver,
     options: &'a GraphOptions,
     state: &'a (Mutex<Shared>, Condvar),
+    /// How many files are queued, and one more when discovery is done, for those who look at it without the lock.
+    ready: std::sync::atomic::AtomicUsize,
     /// The most workers there are.
     limit: usize,
 }
@@ -738,13 +749,24 @@ impl<'a> Context<'a> {
         loop {
             let (slot, path) = {
                 let mut shared = lock.lock().unwrap();
+                let mut looked = false;
                 loop {
-                    if let Some(slot) = shared.queue.pop() {
+                    if let Some(slot) = shared.next_file() {
+                        self.ready.store(shared.queue.len(), std::sync::atomic::Ordering::Relaxed);
                         break (slot, shared.paths[slot].clone());
                     }
                     if shared.pending == 0 {
                         return;
                     }
+                    // It counts as busy meanwhile: a file that is queued is left to it (see `hand_out`).
+                    if !looked {
+                        looked = true;
+                        drop(shared);
+                        crate::par::soon(|| self.ready.load(std::sync::atomic::Ordering::Relaxed) > 0);
+                        shared = lock.lock().unwrap();
+                        continue;
+                    }
+                    looked = false;
                     shared.sleeping += 1;
                     shared = wake.wait(shared).unwrap();
                     shared.sleeping -= 1;
@@ -825,6 +847,7 @@ impl<'a> Context<'a> {
         // A sleeper for each of them; everyone when the last job is done.
         let added = spare.min(shared.sleeping);
         let done = shared.pending == 0;
+        self.ready.store(shared.queue.len() + usize::from(done), std::sync::atomic::Ordering::Relaxed);
         // The files that no sleeper will take get workers of their own, up to the limit.
         let backlog = spare.saturating_sub(shared.sleeping);
         let more = if done { 0 } else { backlog.min(self.limit - shared.spawned) };
@@ -1152,11 +1175,11 @@ impl<'a> Context<'a> {
                 options.strict_null_checks = self.options.strict_null_checks;
                 // What a big file imports at its top is read beside it, not after it: the two halves of three.js took twice as long one after the
                 // other. TypeScript is left alone, where an import that is only of types is no import.
-                if let Some(ahead) = ahead.filter(|_| source.len() >= LONG_FILE && !options.ts && !matches!(mode, Mode::Script)) {
+                if let Some(ahead) = ahead.filter(|_| source.len() >= LONG_FILE && !options.ts) {
                     let targets: Vec<Target> = leading_imports(&source)
                         .into_iter()
-                        .map(|specifier| {
-                            let request = Request { specifier: specifier.to_string(), kind: RequestKind::Static, attrs: Vec::new(), span: Default::default() };
+                        .map(|(specifier, kind)| {
+                            let request = Request { specifier: specifier.to_string(), kind, attrs: Vec::new(), span: Default::default() };
                             // What there is to say about it is said when the file has been read.
                             self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new())
                         })
@@ -1433,7 +1456,7 @@ fn syntax_for(path: &Path) -> ParseOptions {
 /// Parses a file, returning the tree and whether it was read as an ES module.
 /// The files named by the imports a text begins with, up to the first that is anything but plain. Only a hint of what the parser finds: an
 /// import left out here is found there.
-fn leading_imports(source: &str) -> Vec<&str> {
+fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
     use crate::lexer::{Kind, Kw, Lexer, Punct};
     let mut out = Vec::new();
     let Ok(mut lexer) = Lexer::new(source) else { return out };
@@ -1464,8 +1487,34 @@ fn leading_imports(source: &str) -> Vec<&str> {
         if attributes || text.contains('\\') {
             return out;
         }
-        out.push(text);
+        out.push((text, RequestKind::Static));
         while token.as_ref().is_some_and(|t| t.kind == Kind::Punct(Punct::Semi)) {
+            token = next();
+        }
+    }
+    // `var a = require("a"), b = require("b");`
+    let is = |t: &Option<crate::lexer::Token>, kind: Kind| t.as_ref().is_some_and(|t| t.kind == kind && !t.escaped);
+    while [Kw::Var, Kw::Const].iter().any(|&w| is(&token, Kind::Keyword(w))) || token.as_ref().is_some_and(|t| t.kind == Kind::Ident && &source[t.start as usize..t.end as usize] == "let") {
+        loop {
+            if !is(&next(), Kind::Ident) || !is(&next(), Kind::Punct(Punct::Eq)) {
+                return out;
+            }
+            let Some(callee) = next() else { return out };
+            if &source[callee.start as usize..callee.end as usize] != "require" || !is(&next(), Kind::Punct(Punct::LParen)) {
+                return out;
+            }
+            let Some(name) = next().filter(|t| t.kind == Kind::String) else { return out };
+            let text = &source[name.start as usize + 1..name.end as usize - 1];
+            if text.contains('\\') || !is(&next(), Kind::Punct(Punct::RParen)) {
+                return out;
+            }
+            out.push((text, RequestKind::Require));
+            token = next();
+            if !is(&token, Kind::Punct(Punct::Comma)) {
+                break;
+            }
+        }
+        while is(&token, Kind::Punct(Punct::Semi)) {
             token = next();
         }
     }
@@ -1744,7 +1793,7 @@ mod thread_tests {
 
     #[test]
     fn the_imports_at_the_top_are_found_and_nothing_else() {
-        let find = |text: &str| leading_imports(text).join(" ");
+        let find = |text: &str| leading_imports(text).into_iter().map(|(name, _)| name).collect::<Vec<_>>().join(" ");
         assert_eq!(find("/* a */ import './a';\nimport b from \"b\"\nimport c, { d, default as e } from './c'; // x\nimport * as f from 'f'\nlet x; import './late';"), "./a b ./c f");
         assert_eq!(find("#!/usr/bin/env node\n'use strict';\nimport { 'any name' as x, from } from './a'; import from from './from';"), "./a ./from");
         assert_eq!(find("import './a'; import('./b'); import './c';"), "./a");
@@ -1755,6 +1804,11 @@ mod thread_tests {
         assert_eq!(find("import './a'; import { b"), "./a");
         assert_eq!(find("import './a'; import { b } from 'unclosed"), "./a");
         assert_eq!(find("var x = 1;"), "");
+        assert_eq!(find("'use strict';\nvar a = require('a'), b = require(\"./b\");\nconst c = require('c')\nlet d = require('d').e, f = require('f');"), "a ./b c d");
+        assert_eq!(find("var a = require('a'), b = 1, c = require('c');"), "a");
+        assert_eq!(find("var a = require('./\\u0061'); var b = require('b');"), "");
+        assert_eq!(find("var a = require(b), c = require('c');"), "");
+        assert_eq!(leading_imports("import 'a'; var b = require('b');"), [("a", RequestKind::Static), ("b", RequestKind::Require)]);
         assert_eq!(find(""), "");
     }
 

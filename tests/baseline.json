@@ -11,23 +11,23 @@
     "react/plain": {
       "bytes": 501254,
       "gzip": 98510,
-      "rssKb": 14440
+      "rssKb": 14704
     },
     "react/min": {
       "bytes": 222866,
-      "gzip": 67302,
-      "rssKb": 14536
+      "gzip": 66861,
+      "rssKb": 16228
     },
     "react/min-map": {
       "bytes": 222909,
-      "gzip": 67332,
-      "map": 863157,
-      "rssKb": 16532
+      "gzip": 66894,
+      "map": 863184,
+      "rssKb": 17360
     },
     "rxjs/plain": {
       "bytes": 48652,
       "gzip": 10396,
-      "rssKb": 12572
+      "rssKb": 12628
     },
     "rxjs/min": {
       "bytes": 22107,
@@ -37,24 +37,24 @@
     "rxjs/min-map": {
       "bytes": 22149,
       "gzip": 6745,
-      "map": 221037,
-      "rssKb": 13700
+      "map": 221103,
+      "rssKb": 13788
     },
     "lodash/plain": {
       "bytes": 173309,
       "gzip": 39053,
-      "rssKb": 19040
+      "rssKb": 19084
     },
     "lodash/min": {
-      "bytes": 72882,
-      "gzip": 24638,
-      "rssKb": 18540
+      "bytes": 72901,
+      "gzip": 24621,
+      "rssKb": 19352
     },
     "lodash/min-map": {
-      "bytes": 72926,
-      "gzip": 24671,
-      "map": 768065,
-      "rssKb": 21072
+      "bytes": 72945,
+      "gzip": 24654,
+      "map": 767392,
+      "rssKb": 21424
     },
     "three/plain": {
       "bytes": 861457,
@@ -62,15 +62,15 @@
       "rssKb": 25932
     },
     "three/min": {
-      "bytes": 504423,
-      "gzip": 123815,
-      "rssKb": 26620
+      "bytes": 504380,
+      "gzip": 123799,
+      "rssKb": 27152
     },
     "three/min-map": {
-      "bytes": 504466,
-      "gzip": 123850,
-      "map": 2746610,
-      "rssKb": 32080
+      "bytes": 504423,
+      "gzip": 123835,
+      "map": 2747914,
+      "rssKb": 32360
     },
     "ts5/plain": {
       "bytes": 7792487,
@@ -78,15 +78,15 @@
       "rssKb": 86280
     },
     "ts5/min": {
-      "bytes": 3482819,
-      "gzip": 974698,
-      "rssKb": 90276
+      "bytes": 3483418,
+      "gzip": 974114,
+      "rssKb": 95824
     },
     "ts5/min-map": {
-      "bytes": 3482860,
-      "gzip": 974724,
-      "map": 13656910,
-      "rssKb": 119120
+      "bytes": 3483459,
+      "gzip": 974139,
+      "map": 13654580,
+      "rssKb": 123996
     }
   }
 }

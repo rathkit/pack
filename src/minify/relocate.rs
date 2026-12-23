@@ -1,10 +1,10 @@
-//! A function declared in one piece of a bundle whose only reference in the bundle is one call in another piece is moved, as text, into the
-//! piece of the call, in front of the top-level statement that holds the call. The pass of that piece then writes it at the call when that is
+//! A function declared in one piece of a bundle that is used once in the bundle, in another piece, is moved, as text, into the piece of the
+//! use, in front of the top-level statement that holds it. The pass of that piece then writes it there when that is
 //! safe (as for any function called once in one text: `single_use_values`, with its check of what the names mean there); when it does not, only a
 //! declaration has moved. Without this the two pieces could not see each other, and a bundle cut into pieces wrote such functions apart.
 //!
-//! Only for bundles whose pieces are all at the bundle's own top level (no CommonJS bodies, no text kept between statements), where a function
-//! declaration hoists over the whole top level, so moving it keeps what it means.
+//! The two have to be in the same body: the bundle's own top level, or a function whose body is cut (a CommonJS module, a big function of one).
+//! A function declaration hoists over all of it, so moving it there keeps what it means.
 //!
 //! What a piece declares and refers to (`Scan`) depends on its text alone, so it is kept between builds of a watching process: a rebuild reads the
 //! scans of the pieces that did not change, joins them (cheap), and only the pieces whose text the join changed are minified again.
@@ -29,7 +29,7 @@ struct Statement {
 #[derive(Clone, Copy, PartialEq)]
 enum Declares {
     Function,
-    /// `const x = ...` of a value that nothing can tell where it was made (`plain`).
+    /// `const x = ...` of a value that nothing can tell where it was made (`plain`), or a class like that (`plain_class`).
     Constant,
 }
 
@@ -37,8 +37,6 @@ enum Declares {
 struct Use {
     statement: u32,
     name: u32,
-    /// The one use is the callee of a call (not `new`).
-    call: bool,
     count: u32,
 }
 
@@ -57,10 +55,10 @@ pub(super) struct Known {
 }
 
 /// How a piece is read, here and to be written (`analyze`): the two share the tree.
-pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().as_fragment();
+pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().with_line_ends().as_fragment();
 
 /// Whether an expression makes the same value wherever it stands and does nothing else: it reads no name before it is used.
-fn plain(ast: &Ast, n: NodeId) -> bool {
+pub(crate) fn plain(ast: &Ast, n: NodeId) -> bool {
     match ast[n].kind {
         NodeKind::Function { .. } | NodeKind::Regex | NodeKind::Null | NodeKind::Bool(_) | NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::BigInt(_) => true,
         NodeKind::Array(items) => ast.list(items).iter().all(|&i| plain(ast, i)),
@@ -70,6 +68,15 @@ fn plain(ast: &Ast, n: NodeId) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Whether a class makes the same class wherever it is declared: nothing runs when it is, and it reads no name.
+pub(crate) fn plain_class(ast: &Ast, class: NodeId) -> bool {
+    let NodeKind::Class { superclass: None, members, .. } = ast[class].kind else { return false };
+    ast.decorators_of(class).is_empty()
+        && ast.list(members).iter().all(|&m| {
+            matches!(ast[m].kind, NodeKind::ClassMethod { .. } | NodeKind::ClassField { .. }) && !ast[m].has(flags::COMPUTED) && !ast[m].has(flags::STATIC) && ast.decorators_of(m).is_empty()
+        })
 }
 
 fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
@@ -86,6 +93,7 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
         let declares = (|| {
             let (name, what) = match ast[s].kind {
                 NodeKind::Function { name: Some(name), .. } => (name, Declares::Function),
+                NodeKind::Class { name: Some(name), .. } if plain_class(ast, s) => (name, Declares::Constant),
                 NodeKind::VarDecl { kind: VarKind::Const, decls } => {
                     let &[one] = ast.list(decls) else { return None };
                     let NodeKind::VarDeclarator { target, init: Some(init) } = ast[one].kind else { return None };
@@ -137,14 +145,13 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
             known.count += 1;
             continue;
         }
-        let call = tree.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Call { callee, .. } if callee == n) && !ast[p].has(flags::OPTIONAL));
         last[name as usize] = uses.len();
-        uses.push(Use { statement, name, call, count: 1 });
+        uses.push(Use { statement, name, count: 1 });
     }
     for (sym, (_, met, statement)) in movable {
         let symbol = sem.symbol(sym);
         // The value of a constant is a write.
-        let own = u32::from(statements[statement].declares.is_some_and(|(_, what)| what == Declares::Constant));
+        let own = u32::from(statements[statement].variables);
         if symbol.reads.saturating_add(symbol.writes) != met.saturating_add(own) {
             statements[statement].declares = None;
         }
@@ -153,27 +160,136 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
     Some((found, parsed))
 }
 
+/// The scans of the pieces by what the maker of the text said of it. They differ from what `scan` finds in little: text it said nothing of counts
+/// every word that is such a name as two uses, which keeps the name where it is. A function may be moved whatever is counted, since its declaration
+/// means the same anywhere at the top level; a constant only when all its uses are in one statement, and each of them is told or in such text.
+fn scans_told(source: &str, ranges: &[Range<usize>], layout: &Layout, told: &Told) -> Option<Vec<Arc<Scan>>> {
+    let numbers: crate::fxhash::FastMap<&str, u32> = told.names.iter().enumerate().map(|(i, name)| (name.as_str(), i as u32)).collect();
+    let mut scans = Vec::with_capacity(ranges.len());
+    let mut cuts = layout.cuts.iter().zip(&told.statements).peekable();
+    for range in ranges {
+        let mut scan = Scan { names: Vec::new(), statements: Vec::new(), uses: Vec::new() };
+        // The places in `scan.names` of the names the piece has.
+        let mut local: crate::fxhash::FastMap<u32, u32> = Default::default();
+        let mut name = |scan: &mut Scan, n: u32| {
+            *local.entry(n).or_insert_with(|| {
+                scan.names.push(told.names[n as usize].clone());
+                scan.names.len() as u32 - 1
+            })
+        };
+        let mut evals = false;
+        let mut at = range.start;
+        while at < range.end {
+            let (end, statement) = match cuts.peek() {
+                Some(&(&cut, _)) if cut <= at => {
+                    cuts.next();
+                    continue;
+                }
+                Some(&(&cut, statement)) if cut <= range.end => (cut, statement.as_ref()),
+                _ => (range.end, None),
+            };
+            // The white space and comments before a statement stay where they are.
+            let at_text = at + super::skip_blank(&source[at..end]);
+            let text = source[at_text..end].trim_end();
+            let number = scan.statements.len() as u32;
+            let span = at_text - range.start..at_text - range.start + text.len();
+            at = end;
+            if text.is_empty() {
+                continue;
+            }
+            let Some(statement) = statement else {
+                for word in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '\u{200c}' || c == '\u{200d}')) {
+                    evals |= word == "eval";
+                    // `x.name` is a property, `...name` is not.
+                    let before = &text[..word.as_ptr() as usize - text.as_ptr() as usize];
+                    if before.ends_with('.') && !before.ends_with("...") {
+                        continue;
+                    }
+                    if let Some(&n) = numbers.get(word) {
+                        let name = name(&mut scan, n);
+                        scan.uses.push(Use { statement: number, name, count: 2 });
+                    }
+                }
+                scan.statements.push(Statement { span, declares: None, in_order: false, variables: false });
+                continue;
+            };
+            evals |= statement.evals;
+            for &(n, count) in &statement.uses {
+                let name = name(&mut scan, n);
+                scan.uses.push(Use { statement: number, name, count });
+            }
+            let what = if text.starts_with("function") || text.starts_with("async function") {
+                Some(Declares::Function)
+            } else if text.starts_with("const ") || text.starts_with("class ") {
+                Some(Declares::Constant)
+            } else {
+                None
+            };
+            let declares = statement.declares.zip(what).map(|(n, what)| (name(&mut scan, n), what));
+            let variables = ["var ", "let ", "const "].iter().any(|word| text.starts_with(word));
+            scan.statements.push(Statement { span, declares, in_order: variables || statement.expression, variables });
+        }
+        if evals {
+            scan.statements.iter_mut().for_each(|s| s.declares = None);
+        }
+        scans.push(Arc::new(scan));
+    }
+    Some(scans)
+}
+
 type Key = (usize, u64, u64);
 type Scans = std::collections::HashMap<Key, (u64, Option<Arc<Scan>>)>;
 static SCANS: Mutex<Option<Scans>> = Mutex::new(None);
 
-/// The bundle with some functions moved, where its pieces are now, and how to find where a place of the new text stood in the old.
+/// The pieces that some functions were moved from or to. All other text stays as it is.
 pub(super) struct Moved {
-    pub text: String,
-    pub ranges: Vec<Range<usize>>,
-    pub layout: Layout,
-    /// `(start in the new text, length, start in the old text)`, in order, for every part of the new text.
-    map: Vec<(usize, usize, usize)>,
+    /// `None` for a piece that was not touched.
+    pieces: Vec<Option<MovedPiece>>,
+}
+
+/// A piece made of parts of the old text. The thread that reads it first puts it together.
+struct MovedPiece {
+    /// Where each part starts in the piece, what it is of the old text, and whether it is a line break that stands in for that.
+    parts: Vec<(usize, Range<usize>, bool)>,
+    len: usize,
+    text: std::sync::OnceLock<String>,
 }
 
 impl Moved {
-    /// Where the byte `at` of the new text stood in the old one.
-    pub fn old_offset(&self, at: usize) -> usize {
-        let i = self.map.partition_point(|&(start, _, _)| start <= at);
-        match i.checked_sub(1).map(|i| self.map[i]) {
-            Some((start, len, old)) if at <= start + len => old + (at - start),
-            _ => at,
+    /// The text of the piece `i`, which was `range` of `source`.
+    pub fn text<'a>(&'a self, i: usize, source: &'a str, range: &Range<usize>) -> &'a str {
+        let Some(piece) = &self.pieces[i] else { return &source[range.clone()] };
+        piece.text.get_or_init(|| {
+            let mut text = String::with_capacity(piece.len);
+            for (_, old, line_break) in &piece.parts {
+                text.push_str(if *line_break { "\n" } else { &source[old.clone()] });
+            }
+            text
+        })
+    }
+
+    /// Where the byte `at` of the piece `i`, which was `range`, stood in the old text.
+    pub fn old_offset(&self, i: usize, at: usize, range: &Range<usize>) -> usize {
+        let Some(piece) = &self.pieces[i] else { return range.start + at };
+        match piece.parts.partition_point(|&(start, ..)| start <= at).checked_sub(1) {
+            Some(k) => piece.parts[k].1.start + (at - piece.parts[k].0),
+            None => range.start + at,
         }
+    }
+
+    /// The whole text with the moves, and where its pieces are.
+    #[cfg(test)]
+    fn whole(&self, source: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+        let (mut text, mut places, mut at) = (String::new(), Vec::new(), 0);
+        for (i, r) in ranges.iter().enumerate() {
+            text.push_str(&source[at..r.start]);
+            let start = text.len();
+            text.push_str(self.text(i, source, r));
+            places.push(start..text.len());
+            at = r.end;
+        }
+        text.push_str(&source[at..]);
+        (text, places)
     }
 }
 
@@ -188,24 +304,22 @@ enum Part {
     Break(usize),
 }
 
-/// The most bytes a function may have to be moved in the second round (see `relocate`).
-const SMALL: usize = 300;
+/// The most bytes that are put into one piece, unless the bundle is so large that this is less than a quarter of a piece.
+const TAKES_IN: usize = 24 * 1024;
 
-/// The same in a small bundle, where a function on its own resembles little.
-const SMALL_IN_SMALL: usize = 600;
-
-/// Moves functions in two rounds. One that was moved may hold the only use of another, which can follow it then; in the second round only
-/// small ones do: a big function taken away from the code it resembles costs more in the compressed size than the call it saves. Which statement
-/// uses what is known from the scans, so the second round reads no text again.
+/// Moves functions to where they are used. One that is used by a function that moves itself goes with it, however long the chain is (a serializer
+/// has a function for each kind of value, that is called by one other). Which statement uses what is known from the scans, so no text is read again.
 /// In a `small` bundle a constant of a plain value that is read once goes to where it is read too, as one pass would write it there. In a big one
 /// that costs more than it saves: the values stand beside others like them.
 /// `known` is what is known of each piece of `source`, and after a move of each piece of the text it gives.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, small: bool, known: &mut [Known]) -> Option<Moved> {
-    if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || !layout.bodies.is_empty() || !layout.fixed.is_empty() || ranges.len() < 2 {
+    if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || ranges.len() < 2 {
         return None;
     }
     // The scan of every piece: kept from the last build when its text is the same.
+    let told = layout.told.as_ref().filter(|told| !keep && told.statements.len() == layout.cuts.len());
+    let scopes: Vec<usize> = ranges.iter().map(|r| layout.scope_at(r)).collect();
     let cached: Vec<Option<Option<Arc<Scan>>>> = if keep {
         let guard = SCANS.lock().expect("scans");
         keys.iter().map(|k| guard.as_ref().and_then(|m| m.get(k)).map(|(_, s)| s.clone())).collect()
@@ -213,7 +327,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         vec![None; ranges.len()]
     };
     // One that was not touched since the last round is known.
-    let wanted = |i: usize| cached[i].is_none() && known[i].scan.is_none();
+    let wanted = |i: usize| told.is_none() && cached[i].is_none() && known[i].scan.is_none();
     let fresh = super::fragments::par_map(ranges, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
     for (known, fresh) in known.iter_mut().zip(fresh) {
         if let Some((scan, tree)) = fresh {
@@ -230,7 +344,10 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         map.retain(|_, (used, _)| *used + 1 >= build);
     }
     // A piece that did not parse alone: leave the bundle as it is.
-    let scans: Vec<Arc<Scan>> = scans.into_iter().collect::<Option<_>>()?;
+    let scans: Vec<Arc<Scan>> = match told {
+        Some(told) => scans_told(source, ranges, layout, told)?,
+        None => scans.into_iter().collect::<Option<_>>()?,
+    };
     // Text outside the pieces may read a name (an export list).
     let mut outside = String::new();
     let mut at = 0;
@@ -243,15 +360,13 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     // Every statement of the bundle, by number, with the piece it is in; and per name of the bundle, who uses it.
     struct Placed {
         piece: usize,
-        /// The piece it was in at first.
-        home: usize,
         variables: bool,
         span: Range<usize>,
     }
     let mut placed: Vec<Placed> = Vec::with_capacity(scans.iter().map(|s| s.statements.len()).sum());
     let mut numbers: crate::fxhash::FastMap<&str, usize> = Default::default();
-    // Per name: the uses, as (statement, how many, whether the first is a call).
-    let mut uses: Vec<Vec<(usize, u32, bool)>> = Vec::new();
+    // Per name: the uses, as (statement, how many).
+    let mut uses: Vec<Vec<(usize, u32)>> = Vec::new();
     let mut declared: Vec<Option<(usize, &str, Declares)>> = Vec::new();
     let mut in_order: Vec<bool> = Vec::new();
     let mut parts: Vec<Vec<Part>> = Vec::with_capacity(ranges.len());
@@ -268,7 +383,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
             })
             .collect();
         for u in &scan.uses {
-            uses[local[u.name as usize]].push((first + u.statement as usize, u.count, u.call));
+            uses[local[u.name as usize]].push((first + u.statement as usize, u.count));
         }
         let mut list = Vec::with_capacity(scan.statements.len() * 2 + 1);
         let mut at = range.start;
@@ -282,78 +397,131 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
             at = span.end;
             declared.push(s.declares.map(|(f, what)| (local[f as usize], scan.names[f as usize].as_str(), what)));
             in_order.push(s.in_order);
-            placed.push(Placed { piece: i, home: i, variables: s.variables, span });
+            placed.push(Placed { piece: i, variables: s.variables, span });
         }
         list.push(Part::Gap(at, range.end));
         parts.push(list);
     }
+    // Of two functions with one name in one body the last counts, so their order must stay. (In two bodies they are two names, but the uses of a
+    // name are counted by its text.)
+    let mut declarations = vec![0u32; uses.len()];
+    for (name, ..) in declared.iter().flatten() {
+        declarations[*name] += 1;
+    }
+    let budget = TAKES_IN.max(source.len() / 128);
     let mut touched = vec![false; ranges.len()];
     let mut moved = 0usize;
-    for max_bytes in [usize::MAX, if small { SMALL_IN_SMALL } else { SMALL }] {
-        // The functions to move, in the order they stand in, each with the statement it goes in front of.
-        let mut moves: Vec<(usize, usize)> = Vec::new();
-        for (from, list) in parts.iter().enumerate() {
-            for part in list {
-                let Part::Statement(f) = *part else { continue };
-                let Some((name, text, what)) = declared[f] else { continue };
-                // One use in the whole bundle, in another piece.
-                let &[(user, 1, call)] = uses[name].as_slice() else { continue };
-                // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
-                let fits = match what {
-                    Declares::Function => call,
-                    Declares::Constant => small && in_order[user] && placed[user].piece > from,
-                };
-                if !fits {
-                    continue;
+    // The one statement that uses what a statement declares, when the declaration may stand in front of it.
+    let user = |f: usize| -> Option<usize> {
+        let (name, text, what) = declared[f]?;
+        // One use in the whole bundle.
+        let &[(user, 1)] = uses[name].as_slice() else { return None };
+        if declarations[name] != 1 || scopes[placed[f].piece] != scopes[placed[user].piece] {
+            return None;
+        }
+        // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
+        let fits = match what {
+            Declares::Function => true,
+            Declares::Constant => small && in_order[user] && user > f,
+        };
+        (fits && user != f && !word_in(&outside, text)).then_some(user)
+    };
+    let mut users: Vec<Option<usize>> = (0..placed.len()).map(user).collect();
+    // Where each statement ends up: the piece of its user, which may go to its own user in turn. `None` until it is known.
+    // What a piece takes in is kept in bounds: one thread writes it, and the bundle is done no sooner than its longest piece. Each move saves as
+    // little as the next, so the biggest stay behind, and what is only used by those goes to them.
+    let goes = loop {
+        let mut goes: Vec<Option<(usize, bool)>> = vec![None; placed.len()];
+        let mut path: Vec<usize> = Vec::new();
+        let mut on_path = vec![false; placed.len()];
+        for s in 0..placed.len() {
+            let mut at = s;
+            while goes[at].is_none() {
+                match users[at] {
+                    // Of two that only call each other one stays.
+                    Some(user) if !on_path[user] => {
+                        on_path[at] = true;
+                        path.push(at);
+                        at = user;
+                    }
+                    _ => goes[at] = Some((placed[at].piece, false)),
                 }
-                if placed[user].piece == from || placed[f].span.len() > max_bytes || word_in(&outside, text) {
-                    continue;
-                }
-                if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
-                    eprintln!("relocate {text} ({} bytes) piece {from} -> {}", placed[f].span.len(), placed[user].piece);
-                }
-                // In front of the declarations right before its reader: those may be written in the reader too, for which they must stay next to it.
-                let mut at = user;
-                let stays = |s: usize| placed[s].piece == placed[s].home;
-                while what == Declares::Constant && at > 0 && stays(at) && stays(at - 1) && placed[at - 1].piece == placed[at].piece && placed[at - 1].variables {
-                    at -= 1;
-                }
-                moves.push((f, at));
+            }
+            while let Some(f) = path.pop() {
+                on_path[f] = false;
+                let (to, _) = goes[at].expect("known");
+                let moves = to != placed[f].piece;
+                goes[f] = Some((if moves { to } else { placed[f].piece }, moves));
+                at = f;
             }
         }
-        if moves.is_empty() {
-            break;
+        let mut comes: Vec<Vec<usize>> = vec![Vec::new(); ranges.len()];
+        for (f, goes) in goes.iter().enumerate() {
+            if let Some((to, true)) = *goes {
+                comes[to].push(f);
+            }
         }
-        moved += moves.len();
-        // What is put in front of each statement, and what goes from where it was.
-        let mut before: crate::fxhash::FastMap<usize, Vec<usize>> = Default::default();
-        let mut gone: crate::fxhash::FastSet<usize> = Default::default();
-        let mut changed = vec![false; ranges.len()];
-        for &(f, user) in &moves {
-            before.entry(user).or_default().push(f);
-            gone.insert(f);
-            changed[placed[f].piece] = true;
-            changed[placed[user].piece] = true;
+        let mut over = false;
+        for list in &mut comes {
+            let mut bytes: usize = list.iter().map(|&f| placed[f].span.len()).sum();
+            if bytes <= budget {
+                continue;
+            }
+            list.sort_by_key(|&f| (placed[f].span.len(), f));
+            while bytes > budget {
+                let Some(f) = list.pop() else { break };
+                bytes -= placed[f].span.len();
+                users[f] = None;
+                over = true;
+            }
         }
-        for (piece, list) in parts.iter_mut().enumerate().filter(|(i, _)| changed[*i]) {
-            touched[piece] = true;
-            let old = std::mem::take(list);
-            for part in old {
-                if let Part::Statement(s) = part {
-                    for &f in before.get(&s).into_iter().flatten() {
-                        list.push(Part::Statement(f));
-                        list.push(Part::Break(placed[f].span.end));
-                    }
-                    if gone.contains(&s) {
-                        continue;
-                    }
-                }
+        if !over {
+            break goes;
+        }
+    };
+    let moves = |s: usize| goes[s].is_some_and(|(_, moves)| moves);
+    // What is put in front of each statement, in the order it stood in.
+    let mut before: crate::fxhash::FastMap<usize, Vec<usize>> = Default::default();
+    for f in (0..placed.len()).filter(|&f| moves(f)) {
+        let user = users[f].expect("what moves has a user");
+        // In front of the declarations right before its reader: those may be written in the reader too, for which they must stay next to it.
+        let mut at = user;
+        if declared[f].is_some_and(|(_, _, what)| what == Declares::Constant) && !moves(user) {
+            while at > 0 && placed[at - 1].piece == placed[at].piece && placed[at - 1].variables && !moves(at - 1) {
+                at -= 1;
+            }
+        }
+        before.entry(at).or_default().push(f);
+        let to = goes[f].map_or(0, |(to, _)| to);
+        if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
+            eprintln!("relocate {} ({} bytes) piece {} -> {to}", declared[f].map_or("", |d| d.1), placed[f].span.len(), placed[f].piece);
+        }
+        touched[placed[f].piece] = true;
+        touched[to] = true;
+        moved += 1;
+    }
+    for (list, _) in parts.iter_mut().zip(&touched).filter(|(_, touched)| **touched) {
+        for part in std::mem::take(list) {
+            let Part::Statement(s) = part else {
                 list.push(part);
+                continue;
+            };
+            if moves(s) {
+                continue;
             }
-        }
-        let to: Vec<usize> = moves.iter().map(|&(_, user)| placed[user].piece).collect();
-        for (&(f, _), to) in moves.iter().zip(to) {
-            placed[f].piece = to;
+            // Each after what goes in front of it.
+            let mut stack: Vec<(usize, bool)> = vec![(s, false)];
+            while let Some((s, ready)) = stack.pop() {
+                if !ready {
+                    stack.push((s, true));
+                    stack.extend(before.get(&s).into_iter().flatten().rev().map(|&f| (f, false)));
+                    continue;
+                }
+                list.push(Part::Statement(s));
+                if moves(s) {
+                    list.push(Part::Break(placed[s].span.end));
+                }
+            }
         }
     }
     if moved == 0 {
@@ -362,44 +530,32 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     if std::env::var_os("RATHKIT_TIMING").is_some() {
         eprintln!("  relocate: {moved} functions");
     }
-    let mut text = String::with_capacity(source.len() + moved);
-    let mut new_ranges = Vec::with_capacity(ranges.len());
-    let mut map: Vec<(usize, usize, usize)> = Vec::new();
-    let mut push = |text: &mut String, part: &str, old: usize| {
-        if part.is_empty() {
-            return;
-        }
-        match map.last_mut() {
-            // Goes on where the last one ended.
-            Some((_, len, from)) if *from + *len == old => *len += part.len(),
-            _ => map.push((text.len(), part.len(), old)),
-        }
-        text.push_str(part);
-    };
-    let mut at = 0;
-    for ((r, list), touched) in ranges.iter().zip(&parts).zip(&touched) {
-        push(&mut text, &source[at..r.start], at);
-        let piece_start = text.len();
-        if *touched {
-            for part in list {
-                match *part {
-                    Part::Gap(from, to) => push(&mut text, &source[from..to], from),
-                    Part::Statement(s) => push(&mut text, &source[placed[s].span.clone()], placed[s].span.start),
-                    Part::Break(old) => push(&mut text, "\n", old),
-                }
+    let put_together = |list: &[Part]| {
+        let mut parts: Vec<(usize, Range<usize>, bool)> = Vec::new();
+        let mut len = 0;
+        for part in list {
+            let (old, line_break) = match *part {
+                Part::Gap(from, to) => (from..to, false),
+                Part::Statement(s) => (placed[s].span.clone(), false),
+                Part::Break(old) => (old..old + 1, true),
+            };
+            if old.is_empty() {
+                continue;
             }
-        } else {
-            push(&mut text, &source[r.clone()], r.start);
+            len += old.len();
+            match parts.last_mut() {
+                // Goes on where the last one ended.
+                Some((_, last, false)) if !line_break && last.end == old.start => last.end = old.end,
+                _ => parts.push((len - old.len(), old, line_break)),
+            }
         }
-        new_ranges.push(piece_start..text.len());
-        at = r.end;
-    }
-    push(&mut text, &source[at..], at);
+        MovedPiece { parts, len, text: Default::default() }
+    };
+    let pieces = parts.iter().zip(&touched).map(|(list, &touched)| touched.then(|| put_together(list))).collect();
     for (known, _) in known.iter_mut().zip(&touched).filter(|(_, touched)| **touched) {
         *known = Known::default();
     }
-    let tail = (layout.tail + text.len()).saturating_sub(source.len());
-    Some(Moved { layout: Layout { tail, ..layout.clone() }, text, ranges: new_ranges, map })
+    Some(Moved { pieces })
 }
 
 fn word_in(text: &str, word: &str) -> bool {
@@ -432,16 +588,90 @@ mod tests {
         let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), ..Layout::default() };
         let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
         let moved = relocate(&source, &ranges, &layout, &[], false, 0, false, &mut known).expect("a function is moved");
-        assert!(moved.text[moved.ranges[1].clone()].contains("function moved"), "{}", moved.text);
+        let (text, places) = moved.whole(&source, &ranges);
+        assert!(text[places[1].clone()].contains("function moved"), "{text}");
+        // A place in a function that was moved is where the function stood, and one behind it is where it was.
+        let of = |word: &str| moved.old_offset(1, text.find(word).expect("it is there") - places[1].start, &ranges[1]);
+        for word in ["return a", "log(moved", "log('two"] {
+            assert_eq!(of(word), source.find(word).expect("it was there"), "{word}");
+        }
         // The two pieces of the move are to be read again; the other is as it was.
         assert_eq!(known.iter().map(|k| k.tree.is_some()).collect::<Vec<_>>(), [false, false, true]);
         assert!(known.iter().all(|k| k.tree.is_some() == k.scan.is_some()));
         // The next round moves nothing, and leaves a tree of each piece that is the one of its text.
-        assert!(relocate(&moved.text, &moved.ranges, &moved.layout, &[], false, 0, false, &mut known).is_none());
-        for (known, range) in known.iter().zip(&moved.ranges) {
-            let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&moved.text[range.clone()], PIECE).expect("parses"));
+        assert!(relocate(&text, &places, &Layout { tail: text.len(), ..layout.clone() }, &[], false, 0, false, &mut known).is_none());
+        for (known, range) in known.iter().zip(&places) {
+            let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&text[range.clone()], PIECE).expect("parses"));
             let spans = |p: &parser::Parsed| p.tokens.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
             assert_eq!(spans(tree), spans(&fresh));
         }
+    }
+
+    /// Four pieces of a statement or two; `told` says what the last argument says of each cut, `None` that nothing is known.
+    fn moved_as_told(pieces: &[&str], names: &[&str], statements: Vec<Option<ToldStatement>>, small: bool) -> Option<String> {
+        let source = pieces.concat();
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for p in pieces {
+            let start = ranges.last().map_or(0, |r| r.end);
+            ranges.push(start..start + p.len());
+        }
+        let told = Told { names: names.iter().map(|n| n.to_string()).collect(), statements };
+        let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), told: Some(Arc::new(told)), ..Layout::default() };
+        let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
+        let moved = relocate(&source, &ranges, &layout, &[], false, 0, small, &mut known);
+        assert!(known.iter().all(|k| k.tree.is_none() && k.scan.is_none()), "nothing is read");
+        moved.map(|m| m.whole(&source, &ranges).0)
+    }
+
+    #[test]
+    fn a_function_goes_where_the_one_that_uses_it_goes() {
+        let declares = |n: u32, uses: &[u32]| Some(ToldStatement { declares: Some(n), uses: uses.iter().map(|&n| (n, 1)).collect(), ..Default::default() });
+        let last = |n: u32| Some(ToldStatement { uses: vec![(n, 1)], expression: true, ..Default::default() });
+        let pieces = ["function a() { return 1; }\n", "function b() { return a(); }\n", "function c() { return b; }\n", "log(new c());\n"];
+        let names = ["a", "b", "c"];
+        let told = || vec![declares(0, &[]), declares(1, &[0]), declares(2, &[1]), last(2)];
+        let moved = moved_as_told(&pieces, &names, told(), false).expect("all move");
+        assert_eq!(moved.trim_start(), pieces.concat());
+        // The one use of the first is in its own piece, which it leaves with the other.
+        let two = [&pieces[..2].concat(), pieces[2], pieces[3]];
+        let declared = |of: &str| ["a", "b", "c"].map(|n| of.matches(&format!("function {n}(")).count());
+        assert_eq!(declared(&moved_as_told(&two, &names, vec![None, declares(2, &[1]), last(2)], false).expect("the last moves")), [1, 1, 1]);
+        // Of two that only call each other one stays.
+        let round = ["function a() { return b(); }\n", "function b() { return a(); }\n"];
+        let moved = moved_as_told(&round, &["a", "b"], vec![declares(0, &[1]), declares(1, &[0])], false).expect("one goes to the other");
+        assert_eq!(moved.trim_start(), round.concat());
+        // The biggest stay when a piece would take in too much, and what only they use stays or goes to them.
+        let big = format!("function b() {{ a(); return '{}'; }}\n", "x".repeat(TAKES_IN));
+        let moved = moved_as_told(&[pieces[0], "log(1);\n", &big, pieces[2], pieces[3]], &names, vec![declares(0, &[]), Some(ToldStatement::default()), declares(1, &[0]), declares(2, &[1]), last(2)], false);
+        let moved = moved.expect("the small ones move");
+        let order: Vec<usize> = ["log(1)", "function a(", "function b(", "function c(", "log(new c())"].iter().map(|t| moved.find(t).expect("it is there")).collect();
+        assert!(order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
+    fn what_is_told_of_a_text_moves_what_reading_it_would() {
+        let declares = |n: u32| Some(ToldStatement { declares: Some(n), ..Default::default() });
+        let uses = |n: u32, count: u32| Some(ToldStatement { uses: vec![(n, count)], expression: true, ..Default::default() });
+        let function = ["function f(a) { return a + 1; }\n", "log('one');\n", "log(f(2));\n"];
+        let one = || Some(ToldStatement { expression: true, ..Default::default() });
+        let moved = "log('one');\nfunction f(a) { return a + 1; }\nlog(f(2));\n";
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 1)], false).map(|t| t.trim_start().to_string()).as_deref(), Some(moved));
+        // Used twice.
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 2)], false), None);
+        // Text that nothing is known of has the name: as a word only.
+        let unknown = |text: &str| moved_as_told(&[function[0], text, function[2]], &["f"], vec![declares(0), None, uses(0, 1)], false);
+        assert_eq!(unknown("log({ a: () => f });\n"), None);
+        assert_eq!(unknown("log(...f);\n"), None);
+        assert!(unknown("log(off, $f, f1, a.f);\n").is_some());
+        // What is not written as a function declaration does not hoist (`--target es5` writes some as variables).
+        assert_eq!(moved_as_told(&["var f = wrap(function () {});\n", function[1], function[2]], &["f"], vec![declares(0), one(), uses(0, 1)], false), None);
+        // A constant only goes in a small text, forward, and to what runs in order.
+        let constant = ["const k = 'a value';\n", "log('one');\n", "log(k);\n"];
+        let told = |last| vec![declares(0), one(), last];
+        assert!(moved_as_told(&constant, &["k"], told(uses(0, 1)), true).is_some());
+        assert_eq!(moved_as_told(&constant, &["k"], told(uses(0, 1)), false), None);
+        let late = Some(ToldStatement { uses: vec![(0, 1)], ..Default::default() });
+        assert_eq!(moved_as_told(&[constant[0], constant[1], "function g() { return k; }\n"], &["k"], told(late), true), None);
+        assert_eq!(moved_as_told(&["log(k);\n", constant[1], constant[0]], &["k"], vec![uses(0, 1), one(), declares(0)], true), None);
     }
 }

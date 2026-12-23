@@ -138,7 +138,6 @@ pub fn shake(graph: &Graph, linked: &Linked) -> Shaken {
 
 /// `entry_exports` false: nobody reads what the entries export (an iife with no global name), so only their effects are kept.
 pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Shaken {
-    let enums = EnumTable::build(graph);
     // The `const` and function declarations of every module, so that a purity check can follow an imported name to its value or its body.
     let declared = |i: usize| {
         let module = &graph.modules[i];
@@ -146,7 +145,14 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     };
     // In a rebuild almost every module has its tables already, and reading them costs less than starting threads.
     let rebuild = graph.keeps_modules && graph.modules.iter().any(|m| m.memo.declared.get().is_some());
-    let declared: Vec<&crate::purity::Declared> = if !rebuild && crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
+    let n = graph.modules.len();
+    let (enums, declared): (EnumTable, Vec<&crate::purity::Declared>) = if !rebuild && crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) {
+        // The table of objects that nothing writes is asked for by every thread below. Made by the first of them, the others would wait for it.
+        let tables = || crate::par::join(|| EnumTable::build(graph), || linked.frozen(graph)).0;
+        crate::par::join(tables, || crate::par::map(n, declared))
+    } else {
+        (EnumTable::build(graph), (0..n).map(declared).collect())
+    };
     let world = crate::purity::World { graph, linked, declared: &declared };
     // Each module's parts depend on nothing the others make, so a big program is split up side by side. The map from a symbol to the
     // parts that declare it is made there too: it reads only that module's parts.
@@ -158,7 +164,6 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
         enums.digest().hash(&mut h);
         h.finish()
     });
-    let n = graph.modules.len();
     // What was kept is looked up first, on this thread: threads are started only for the modules that have to be split up again, and in a
     // rebuild those are few.
     let kept: Vec<Result<usize, u64>> = (0..n).map(|i| settings.map_or(Err(0), |settings| kept_parts(graph, linked, i, settings))).collect();
@@ -620,49 +625,57 @@ struct Fresh {
 
 /// The names that `reshaped` code gives another prototype, or a property that a later write would run: `(for every write, for the prototype)`.
 /// `X.prototype = ..`, `X.__proto__ = ..`, `Object.defineProperty(X.prototype, ..)`, `Object.setPrototypeOf(X, ..)` and their like.
-fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (crate::fxhash::FastSet<SymbolId>, crate::fxhash::FastSet<SymbolId>) {
+fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic) -> (crate::fxhash::FastSet<SymbolId>, crate::fxhash::FastSet<SymbolId>) {
     use crate::ast::NodeKind;
-    let (mut all, mut prototype) = (crate::fxhash::FastSet::default(), crate::fxhash::FastSet::default());
     let name_of = |n: NodeId| matches!(ast[n].kind, NodeKind::Ident(_)).then(|| semantic.symbol_of(n)).flatten();
     let named = |n: NodeId| match ast[n].kind {
         NodeKind::PropName(a) | NodeKind::Str(a) => Some(ast.atom(a)),
         _ => None,
     };
-    let mut stack: Vec<NodeId> = ast.list(body).to_vec();
-    while let Some(n) = stack.pop() {
-        ast.for_each_child(n, |c| stack.push(c));
+    // Each name, and whether it is given another prototype only. It does not matter where the code is, so the nodes are taken as they lie in
+    // memory, which is several times as fast as following the tree. (A node the parser made and dropped says one name too many at worst.)
+    let look = |n: NodeId, found: &mut Vec<(SymbolId, bool)>| {
         match ast[n].kind {
             NodeKind::Assign { target, .. } => {
-                let NodeKind::Member { object, prop } = ast[target].kind else { continue };
+                let NodeKind::Member { object, prop } = ast[target].kind else { return };
                 if matches!(named(prop), Some("prototype" | "__proto__")) {
-                    prototype.extend(name_of(object));
+                    found.extend(name_of(object).map(|s| (s, true)));
                     // `X.prototype.__proto__ = ..` gives the prototype a chain.
                     if let NodeKind::Member { object, .. } = ast[object].kind {
-                        prototype.extend(name_of(object));
+                        found.extend(name_of(object).map(|s| (s, true)));
                     }
                 }
             }
             NodeKind::Call { callee, args } => {
-                let NodeKind::Member { object, prop } = ast[callee].kind else { continue };
-                let NodeKind::Ident(global) = ast[object].kind else { continue };
+                let NodeKind::Member { object, prop } = ast[callee].kind else { return };
+                let NodeKind::Ident(global) = ast[object].kind else { return };
                 if !matches!(ast.atom(global), "Object" | "Reflect") || semantic.symbol_of(object).is_some() || !matches!(named(prop), Some("defineProperty" | "defineProperties" | "setPrototypeOf" | "set")) {
-                    continue;
+                    return;
                 }
-                let Some(&first) = ast.list(args).first() else { continue };
+                let Some(&first) = ast.list(args).first() else { return };
                 match ast[first].kind {
-                    NodeKind::Member { object, .. } => prototype.extend(name_of(object)),
-                    _ => all.extend(name_of(first)),
+                    NodeKind::Member { object, .. } => found.extend(name_of(object).map(|s| (s, true))),
+                    _ => found.extend(name_of(first).map(|s| (s, false))),
                 }
             }
             _ => {}
         }
+    };
+    let (mut all, mut prototype) = (crate::fxhash::FastSet::default(), crate::fxhash::FastSet::default());
+    let found = crate::par::gather(ast.node_count(), 1 << 16, |range| {
+        let mut found = Vec::new();
+        crate::ast::Ast::numbered(range).for_each(|n| look(n, &mut found));
+        found
+    });
+    for (symbol, only_prototype) in found {
+        if only_prototype { prototype.insert(symbol) } else { all.insert(symbol) };
     }
     (all, prototype)
 }
 
 fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> Fresh {
     use crate::ast::{flags, MethodKind, NodeKind, PropKind};
-    let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic, body);
+    let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic);
     // `prototypes`: the classes declared so far, which a plain class may extend.
     let plain_class = |class: NodeId, prototypes: &crate::fxhash::FastSet<SymbolId>| -> bool {
         let NodeKind::Class { superclass, members, .. } = ast[class].kind else { return false };
