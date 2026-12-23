@@ -83,6 +83,11 @@ Peak memory is bounded, and `tools/run-worstcase.mjs` fails when it is not ([mem
 made, the per-module scans are dropped before the minifier runs (unless the build is kept for a rebuild), and the arena stores nodes as small
 integers. The numbers are in [benchmarks.md](benchmarks.md).
 
+On 64-bit Linux the program (not the library) has an allocator of its own for blocks up to 512 bytes (`src/alloc.rs`); bigger ones and all other
+systems use the system's. A freed block goes to a list of the thread that frees it, and a list of 4 KB to all threads, so that a server that
+rebuilds for hours finds its blocks again. Its tests count what is taken from the system over thousands of rounds: a change there that loses a few
+bytes for each thread shows only in a long watch session.
+
 ## Where Pack trails its goals
 
 The goal of the 0.6.0 milestones is to be first on every workload of every chart on the site. Today:

@@ -326,8 +326,8 @@ struct Search<'a> {
     /// Where the declaration that is to be moved starts.
     before: u32,
     init: NodeId,
-    /// The names that a function other than the one that declares them reads or writes (worked out when a search first needs them).
-    captured: &'a std::sync::OnceLock<crate::fxhash::FastSet<crate::semantic::SymbolId>>,
+    /// By symbol, whether a function other than the one that declares it reads or writes it (worked out when a search first needs them).
+    captured: &'a std::sync::OnceLock<Vec<bool>>,
 }
 
 impl Search<'_> {
@@ -357,30 +357,27 @@ impl Search<'_> {
         }
     }
 
-    /// The names that a function other than the one that declares them reads or writes: nothing that runs in between can change the others.
-    fn captured(&self) -> &crate::fxhash::FastSet<crate::semantic::SymbolId> {
+    /// By symbol, whether a function other than the one that declares it reads or writes it: nothing that runs in between can change the others.
+    fn captured(&self) -> &[bool] {
         self.captured.get_or_init(|| {
             let ast = self.ast;
-            let boundary = |mut n: NodeId| -> Option<NodeId> {
-                while let Some(p) = self.tree.parent[n.index()] {
-                    if matches!(ast[p].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_)) {
-                        return Some(p);
-                    }
-                    n = p;
-                }
-                None
-            };
-            let mut home: crate::fxhash::FastMap<crate::semantic::SymbolId, Option<NodeId>> = Default::default();
-            let mut out = crate::fxhash::FastSet::default();
+            // The function, class or static block each node is in. The walk comes to a node after the one it is in.
+            let mut home: Vec<Option<NodeId>> = vec![None; self.tree.parent.len()];
+            for &n in &self.tree.order {
+                home[n.index()] = self.tree.parent[n.index()].and_then(|p| match ast[p].kind {
+                    NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_) => Some(p),
+                    _ => home[p.index()],
+                });
+            }
+            let mut out = vec![false; self.sem.symbols().count()];
             for &n in &self.tree.order {
                 if !matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::BindingIdent(_)) {
                     continue;
                 }
                 let Some(sym) = self.sem.symbol_of(n) else { continue };
-                let declared = *home.entry(sym).or_insert_with(|| self.sem.symbol(sym).decl.and_then(boundary));
                 // A parameter is declared in its function, not outside it: its declaration is inside the function that holds it.
-                if boundary(n) != declared && !out.contains(&sym) {
-                    out.insert(sym);
+                if home[n.index()] != self.sem.symbol(sym).decl.and_then(|d| home[d.index()]) {
+                    out[sym.index()] = true;
                 }
             }
             out
@@ -396,7 +393,7 @@ impl Search<'_> {
         let Some(s) = self.sem.symbol_of(target) else { return false };
         let symbol = self.sem.symbol(s);
         // A name of the top level can also be reached from outside the text (a script's globals), so only names of functions are looked at.
-        if s == self.sym || symbol.flags & symbol_flags::DYNAMIC != 0 || symbol.scope == self.sem.root_scope() || self.captured().contains(&s) {
+        if s == self.sym || symbol.flags & symbol_flags::DYNAMIC != 0 || symbol.scope == self.sem.root_scope() || self.captured()[s.index()] {
             return false;
         }
         match symbol.kind {

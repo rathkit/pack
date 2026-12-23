@@ -515,8 +515,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     let mut leaves: HashSet<(ModuleId, SymbolId)> = HashSet::default();
     for module in &graph.modules {
         if exposed[module.id.index()] {
-            for name in crate::link::export_names(graph, module.id) {
-                if let Some(Binding::Symbol { module: at, symbol }) = crate::link::resolve_export(graph, module.id, &name) {
+            for (_, binding) in linked.exports(graph, module.id) {
+                if let Binding::Symbol { module: at, symbol } = *binding {
                     leaves.insert((at, symbol));
                 }
             }
@@ -536,14 +536,13 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     }
     let (comp, size) = components(graph);
     let mut found: HashMap<(ModuleId, SymbolId), Candidate> = HashMap::default();
-    for module in &graph.modules {
-        let shake = &shaken.modules[module.id.index()];
-        if module.kind != ModuleKind::Esm || module.parsed.is_none() || !shake.included {
-            continue;
-        }
-        for candidate in module_constants(module, shake, &leaves, &blocked, size[module.id.index()] > 1) {
-            found.insert((module.id, candidate.symbol), candidate);
-        }
+    let modules: Vec<&crate::graph::Module> = graph.modules.iter().filter(|m| m.kind == ModuleKind::Esm && m.parsed.is_some() && shaken.modules[m.id.index()].included).collect();
+    let constants = |i: usize| module_constants(modules[i], &shaken.modules[modules[i].id.index()], &leaves, &blocked, size[modules[i].id.index()] > 1);
+    // A rebuild has little else to do, and starting threads would be most of it.
+    let split = !graph.keeps_modules && crate::par::worth_it(modules.len(), modules.iter().map(|m| m.source.len()).sum());
+    let candidates: Vec<Vec<Candidate>> = if split { crate::par::map_big_first(modules.len(), |i| modules[i].source.len(), constants) } else { (0..modules.len()).map(constants).collect() };
+    for (module, candidates) in modules.iter().zip(candidates) {
+        found.extend(candidates.into_iter().map(|c| ((module.id, c.symbol), c)));
     }
     // `export default false`, `true` or `null`: the importers' reads take the value, so that what it decides can be left out. The
     // declaration has no declarator to drop here and may stay (a namespace object reads it), so a longer value is not written: it

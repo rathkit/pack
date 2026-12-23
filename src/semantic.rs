@@ -300,7 +300,7 @@ impl ScopeBuilder {
             symbols: Vec::with_capacity(source_len / 60),
             bindings: Vec::with_capacity(source_len / 60),
             initial_writes: Vec::new(),
-            refs: Vec::with_capacity(source_len / 20),
+            refs: Vec::with_capacity(source_len / 8),
             current: ScopeId(0),
             pending_hoists: Vec::new(),
             export_decls: Vec::new(),

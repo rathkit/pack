@@ -1,3 +1,10 @@
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod alloc;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[global_allocator]
+static ALLOCATOR: alloc::Blocks = alloc::Blocks;
+
 use std::process::ExitCode;
 use std::time::Instant;
 

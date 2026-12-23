@@ -355,7 +355,8 @@ impl<'a> Parser<'a> {
             no_conditional: false,
             in_consequent: false,
             record_tokens: options.record_tokens,
-            tokens: Vec::new(),
+            // Dense code has a token for every three bytes. Room that is not used is never touched, and so costs nothing.
+            tokens: if options.record_tokens { Vec::with_capacity(size / 3 + 16) } else { Vec::new() },
             asi: Vec::new(),
             eof_asi: false,
             fragment: options.fragment,
@@ -389,7 +390,7 @@ impl<'a> Parser<'a> {
             self.tokens.push(self.tok);
         }
         self.prev_end = self.tok.end;
-        self.tok = self.lexer.next_token()?;
+        self.tok = self.lexer.token()?;
         if !self.in_type {
             self.join_gt();
         }

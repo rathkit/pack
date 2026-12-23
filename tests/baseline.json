@@ -11,82 +11,82 @@
     "react/plain": {
       "bytes": 501254,
       "gzip": 98510,
-      "rssKb": 13340
+      "rssKb": 14440
     },
     "react/min": {
       "bytes": 222866,
       "gzip": 67302,
-      "rssKb": 13652
+      "rssKb": 14536
     },
     "react/min-map": {
       "bytes": 222909,
       "gzip": 67332,
       "map": 863157,
-      "rssKb": 15536
+      "rssKb": 16532
     },
     "rxjs/plain": {
       "bytes": 48652,
       "gzip": 10396,
-      "rssKb": 11416
+      "rssKb": 12572
     },
     "rxjs/min": {
       "bytes": 22107,
       "gzip": 6705,
-      "rssKb": 11348
+      "rssKb": 12624
     },
     "rxjs/min-map": {
       "bytes": 22149,
       "gzip": 6745,
       "map": 221037,
-      "rssKb": 12760
+      "rssKb": 13700
     },
     "lodash/plain": {
       "bytes": 173309,
       "gzip": 39053,
-      "rssKb": 17520
+      "rssKb": 19040
     },
     "lodash/min": {
       "bytes": 72882,
       "gzip": 24638,
-      "rssKb": 17280
+      "rssKb": 18540
     },
     "lodash/min-map": {
       "bytes": 72926,
       "gzip": 24671,
       "map": 768065,
-      "rssKb": 19296
+      "rssKb": 21072
     },
     "three/plain": {
       "bytes": 861457,
       "gzip": 160064,
-      "rssKb": 22744
+      "rssKb": 25932
     },
     "three/min": {
       "bytes": 504423,
       "gzip": 123815,
-      "rssKb": 24312
+      "rssKb": 26620
     },
     "three/min-map": {
       "bytes": 504466,
       "gzip": 123850,
       "map": 2746610,
-      "rssKb": 29632
+      "rssKb": 32080
     },
     "ts5/plain": {
       "bytes": 7792487,
       "gzip": 1462596,
-      "rssKb": 83916
+      "rssKb": 86280
     },
     "ts5/min": {
       "bytes": 3482819,
       "gzip": 974698,
-      "rssKb": 87968
+      "rssKb": 90276
     },
     "ts5/min-map": {
       "bytes": 3482860,
       "gzip": 974724,
       "map": 13656910,
-      "rssKb": 117068
+      "rssKb": 119120
     }
   }
 }

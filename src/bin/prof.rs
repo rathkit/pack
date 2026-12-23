@@ -69,8 +69,8 @@ static ALLOCATOR: Counting = Counting;
 
 // ---- sampling -------------------------------------------------------------------------------
 
-const DEPTH: usize = 20;
-const MAX_SAMPLES: usize = 400_000;
+const DEPTH: usize = 200;
+const MAX_SAMPLES: usize = 40_000;
 const SIGPROF: i32 = 27;
 const ITIMER_PROF: i32 = 2;
 const SA_SIGINFO: i32 = 4;

@@ -611,11 +611,11 @@ impl Ast {
 
     pub(crate) fn new(source_len: usize) -> Ast {
         // Real programs average roughly one node per 6 to 8 bytes of source.
-        let mut nodes = Vec::with_capacity(source_len / 6 + 8);
+        let mut nodes = Vec::with_capacity(source_len / 3 + 8);
         // Index 0 is a placeholder so `NodeId` can be non-zero and `Option<NodeId>` stays 4 bytes.
         nodes.push(Node { kind: NodeKind::Empty, span: Span::default(), flags: 0 });
         let root = NodeId(NonZeroU32::new(1).unwrap());
-        Ast { nodes, lists: Vec::with_capacity(source_len / 16), imports: Vec::new(), exports: Vec::new(), jsx_elements: Vec::new(), erased: Vec::new(), rewrites: Vec::new(), param_props: Vec::new(), ts_commonjs: false, decorators: Vec::new(), type_meta: std::collections::HashMap::new(), class_bodies: Vec::new(), uses_jsx: false, variable_import: false, atoms: Interner::with_source_len(source_len), root }
+        Ast { nodes, lists: Vec::with_capacity(source_len / 8), imports: Vec::new(), exports: Vec::new(), jsx_elements: Vec::new(), erased: Vec::new(), rewrites: Vec::new(), param_props: Vec::new(), ts_commonjs: false, decorators: Vec::new(), type_meta: std::collections::HashMap::new(), class_bodies: Vec::new(), uses_jsx: false, variable_import: false, atoms: Interner::with_source_len(source_len), root }
     }
 
     pub(crate) fn alloc(&mut self, kind: NodeKind, span: Span, flags: u8) -> NodeId {
