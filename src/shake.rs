@@ -16,7 +16,7 @@
 //! Granularity is the statement: `const a = 1, b = f();` is one part. Splitting declarators
 //! is a later refinement.
 
-use std::collections::HashMap;
+use crate::fxhash::FastMap as HashMap;
 
 use crate::ast::NodeId;
 use crate::enums::EnumTable;
@@ -74,19 +74,20 @@ pub struct ModuleShake {
     pub live: Vec<bool>,
     /// Module-level symbols that something that stays asks for. A declaration kept for what its
     /// initializer does, whose name is not here, does not need the name.
-    pub demanded: std::collections::HashSet<SymbolId>,
+    pub demanded: crate::fxhash::FastSet<SymbolId>,
     /// `demanded` is complete (tree shaking ran); without it every name must be assumed to be used.
     pub demand_known: bool,
     /// The writes of properties inside functions that stay only with the object they write (see `Conditional`), and which of them do.
     pub conditionals: std::sync::Arc<Vec<Conditional>>,
     pub conditional_live: Vec<bool>,
     /// The statements of `conditionals` that do not stay: the writer leaves them out.
-    pub removed: std::collections::HashSet<NodeId>,
+    pub removed: crate::fxhash::FastSet<NodeId>,
 }
 
 #[derive(Debug)]
 pub struct Shaken {
-    pub modules: Vec<ModuleShake>,
+    /// Shared with what the graph keeps for the next build.
+    pub modules: Vec<std::sync::Arc<ModuleShake>>,
     /// The enum members the bundle replaces by their values; the parts do not use the enums for them.
     pub enums: EnumTable,
     /// The reads of properties of objects that nothing writes were folded into their values (see `frozen`): the bundle writes them so.
@@ -127,7 +128,7 @@ pub fn keep_everything(graph: &Graph) -> Shaken {
         module.live = vec![true; module.parts.len()];
         module.conditional_live = vec![true; module.conditionals.len()];
     }
-    Shaken { modules, enums: EnumTable::empty(), frozen_folded: false }
+    Shaken { modules: modules.into_iter().map(std::sync::Arc::new).collect(), enums: EnumTable::empty(), frozen_folded: false }
 }
 
 /// Decides what to keep, starting from the graph's entry points.
@@ -160,7 +161,7 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     let n = graph.modules.len();
     // What was kept is looked up first, on this thread: threads are started only for the modules that have to be split up again, and in a
     // rebuild those are few.
-    let kept: Vec<Result<Tables, u64>> = (0..n).map(|i| settings.map_or(Err(0), |settings| kept_parts(graph, linked, i, settings))).collect();
+    let kept: Vec<Result<usize, u64>> = (0..n).map(|i| settings.map_or(Err(0), |settings| kept_parts(graph, linked, i, settings))).collect();
     let missing: Vec<usize> = (0..n).filter(|&i| kept[i].is_err()).collect();
     let build = |k: usize| -> Tables {
         let i = missing[k];
@@ -176,8 +177,19 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     };
     let count = missing.len();
     let bytes = missing.iter().map(|&i| graph.modules[i].source.len()).sum();
-    let mut made = if crate::par::worth_it(count, bytes) { crate::par::map(count, build) } else { (0..count).map(build).collect() }.into_iter();
-    let built: Vec<Tables> = kept.into_iter().map(|k| k.unwrap_or_else(|_| made.next().expect("one for each module that was not kept"))).collect();
+    let made: Vec<Tables> = if crate::par::worth_it(count, bytes) { crate::par::map(count, build) } else { (0..count).map(build).collect() };
+    if graph.keeps_modules {
+        if let Some(modules) = kept_answer(graph, linked, entry_exports, &kept, &missing, &made) {
+            return Shaken { modules, enums, frozen_folded: true };
+        }
+    }
+    let mut made = made.into_iter();
+    let built: Vec<Tables> = (0..n)
+        .map(|i| match kept[i] {
+            Ok(_) => graph.modules[i].memo.shaken.lock().unwrap().as_ref().expect("looked at above").tables.clone(),
+            Err(_) => made.next().expect("one for each module that was not kept"),
+        })
+        .collect();
     let mut modules = Vec::with_capacity(n);
     let (mut by_symbol, mut cond_by_symbol) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for (module, by, cond) in built {
@@ -196,9 +208,62 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     shaker.run();
     for module in &mut modules {
         module.demand_known = true;
-        module.removed = module.conditionals.iter().zip(&module.conditional_live).filter(|(_, live)| !**live).map(|(c, _)| c.stmt).collect();
+        module.removed = removed_by(module);
+    }
+    let modules: Vec<std::sync::Arc<ModuleShake>> = modules.into_iter().map(std::sync::Arc::new).collect();
+    if graph.keeps_modules {
+        let jsx = (graph.jsx.automatic, graph.jsx.factory.clone(), graph.jsx.fragment.clone());
+        *graph.kept_shake.lock().unwrap() = Some(Answer { links: linked.links.clone(), entry_exports, jsx, modules: modules.clone() });
     }
     Shaken { modules, enums, frozen_folded: true }
+}
+
+/// The statements of `conditionals` that do not stay.
+fn removed_by(module: &ModuleShake) -> crate::fxhash::FastSet<NodeId> {
+    module.conditionals.iter().zip(&module.conditional_live).filter(|(_, live)| !**live).map(|(c, _)| c.stmt).collect()
+}
+
+/// How many builds took the answer of the last one, which statements stay (for tests).
+pub static REUSED_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What tree shaking came to in the last build of a graph, kept with the graph. `graph::patch` drops it when a file read again differs in
+/// what `Shaker` reads of a module besides its parts.
+pub struct Answer {
+    links: std::sync::Arc<crate::link::Links>,
+    entry_exports: bool,
+    jsx: (bool, String, String),
+    modules: Vec<std::sync::Arc<ModuleShake>>,
+}
+
+/// The answer of the last build, when following the names again would come to it: imports lead where they led, and the statements of every
+/// module declare and use the same names. `kept` has the parts each module kept, `made` the new ones of `missing`.
+fn kept_answer(graph: &Graph, linked: &Linked, entry_exports: bool, kept: &[Result<usize, u64>], missing: &[usize], made: &[Tables]) -> Option<Vec<std::sync::Arc<ModuleShake>>> {
+    let mut slot = graph.kept_shake.lock().unwrap();
+    let answer = slot.as_mut()?;
+    let jsx = (answer.jsx.0, answer.jsx.1.as_str(), answer.jsx.2.as_str());
+    if !std::sync::Arc::ptr_eq(&answer.links, &linked.links) || answer.entry_exports != entry_exports || jsx != (graph.jsx.automatic, &graph.jsx.factory, &graph.jsx.fragment) || answer.modules.len() != kept.len() {
+        return None;
+    }
+    let same_parts = kept.iter().zip(&answer.modules).all(|(k, was)| k.is_err() || *k == Ok(std::sync::Arc::as_ptr(&was.parts) as usize));
+    if !same_parts || !missing.iter().zip(made).all(|(&i, (now, ..))| parts_alike(now, &answer.modules[i])) {
+        return None;
+    }
+    for (&i, (now, ..)) in missing.iter().zip(made) {
+        // The statements are those of the new text; which of them stay is what it was.
+        let was = &answer.modules[i];
+        let mut module = ModuleShake { parts: now.parts.clone(), conditionals: now.conditionals.clone(), ..ModuleShake::clone(was) };
+        module.removed = removed_by(&module);
+        answer.modules[i] = std::sync::Arc::new(module);
+    }
+    REUSED_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(answer.modules.clone())
+}
+
+/// Whether two readings of a module are the same to `Shaker`: the same statements in what they declare, use and do, wherever in the file.
+fn parts_alike(a: &ModuleShake, b: &ModuleShake) -> bool {
+    let part = |(p, q): (&Part, &Part)| p.declares == q.declares && p.uses == q.uses && p.effects == q.effects && p.default_value == q.default_value && p.on == q.on;
+    let conditional = |(p, q): (&Conditional, &Conditional)| p.on == q.on && p.uses == q.uses;
+    a.parts.len() == b.parts.len() && a.conditionals.len() == b.conditionals.len() && a.parts.iter().zip(b.parts.iter()).all(part) && a.conditionals.iter().zip(b.conditionals.iter()).all(conditional)
 }
 
 /// How many modules kept the parts of the last build (for tests).
@@ -227,8 +292,8 @@ fn identity(module: &crate::graph::Module) -> u64 {
     h.finish()
 }
 
-/// The parts a module kept from the last build, if everything they were made from is the same; else the signature to keep new ones under.
-fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64) -> Result<Tables, u64> {
+/// Which parts a module kept from the last build (their address, to tell them by), if everything they were made from is the same; else the signature to keep new ones under.
+fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64) -> Result<usize, u64> {
     use std::hash::{Hash, Hasher};
     let module = &graph.modules[i];
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -240,7 +305,7 @@ fn kept_parts(graph: &Graph, linked: &Linked, i: usize, settings: u64) -> Result
     match kept.as_ref().filter(|k| k.sig == sig && k.frozen.as_ref() == frozen && k.deps.iter().all(|&(d, was)| identity(graph.module(d)) == was)) {
         Some(k) => {
             REUSED_PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(k.tables.clone())
+            Ok(std::sync::Arc::as_ptr(&k.tables.0.parts) as usize)
         }
         None => Err(sig),
     }
@@ -552,16 +617,16 @@ struct CondCtx<'a> {
 #[derive(Default)]
 struct Fresh {
     /// A write to `X.p` can be left out.
-    values: std::collections::HashSet<SymbolId>,
+    values: crate::fxhash::FastSet<SymbolId>,
     /// A write to `X.prototype.p` can be left out too: `X` is a function or class whose prototype is the one it was made with.
-    prototypes: std::collections::HashSet<SymbolId>,
+    prototypes: crate::fxhash::FastSet<SymbolId>,
 }
 
 /// The names that `reshaped` code gives another prototype, or a property that a later write would run: `(for every write, for the prototype)`.
 /// `X.prototype = ..`, `X.__proto__ = ..`, `Object.defineProperty(X.prototype, ..)`, `Object.setPrototypeOf(X, ..)` and their like.
-fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (std::collections::HashSet<SymbolId>, std::collections::HashSet<SymbolId>) {
+fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (crate::fxhash::FastSet<SymbolId>, crate::fxhash::FastSet<SymbolId>) {
     use crate::ast::NodeKind;
-    let (mut all, mut prototype) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let (mut all, mut prototype) = (crate::fxhash::FastSet::default(), crate::fxhash::FastSet::default());
     let name_of = |n: NodeId| matches!(ast[n].kind, NodeKind::Ident(_)).then(|| semantic.symbol_of(n)).flatten();
     let named = |n: NodeId| match ast[n].kind {
         NodeKind::PropName(a) | NodeKind::Str(a) => Some(ast.atom(a)),
@@ -603,7 +668,7 @@ fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, bod
     use crate::ast::{flags, MethodKind, NodeKind, PropKind};
     let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic, body);
     // `prototypes`: the classes declared so far, which a plain class may extend.
-    let plain_class = |class: NodeId, prototypes: &std::collections::HashSet<SymbolId>| -> bool {
+    let plain_class = |class: NodeId, prototypes: &crate::fxhash::FastSet<SymbolId>| -> bool {
         let NodeKind::Class { superclass, members, .. } = ast[class].kind else { return false };
         superclass.is_none_or(|s| matches!(ast[s].kind, NodeKind::Ident(_)) && semantic.symbol_of(s).is_some_and(|s| prototypes.contains(&s)))
             && ast.decorators_of(class).is_empty()
@@ -728,7 +793,7 @@ fn collect_uses(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, roo
     use crate::ast::NodeKind;
 let mut uses = Vec::new();
     stack.push(root_node);
-    let mut written = std::collections::HashSet::new();
+    let mut written = crate::fxhash::FastSet::default();
     while let Some(node) = stack.pop() {
         match ast[node].kind {
             NodeKind::Assign { target, .. } => {
@@ -821,7 +886,7 @@ let mut uses = Vec::new();
 /// The `const` declarations of an ES module's top level that name one plain name, by symbol: the initializer.
 fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
-    let mut consts = HashMap::new();
+    let mut consts = HashMap::default();
     let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return consts };
     use crate::ast::NodeKind;
     let (ast, semantic) = (&parsed.ast, &parsed.semantic);
@@ -845,14 +910,14 @@ fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
 }
 
 /// Whether the module calls `eval` directly anywhere: the code it runs can read and assign every name of the module.
-fn has_direct_eval(semantic: &crate::semantic::Semantic) -> bool {
+pub(crate) fn has_direct_eval(semantic: &crate::semantic::Semantic) -> bool {
     semantic.scope(semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0
 }
 
 /// The function declarations of an ES module's top level, by the symbol they declare.
 fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
-    let mut functions = HashMap::new();
+    let mut functions = HashMap::default();
     let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return functions };
     use crate::ast::NodeKind;
     let (ast, semantic) = (&parsed.ast, &parsed.semantic);
@@ -893,7 +958,7 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
         }
     };
     let own_consts;
-    let mut collected = HashMap::new();
+    let mut collected = HashMap::default();
     let consts = match world {
         Some(w) => &w.declared[id.index()].consts,
         None => {

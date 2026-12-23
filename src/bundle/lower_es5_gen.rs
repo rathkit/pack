@@ -40,7 +40,7 @@ struct Gen {
 
 impl Gen {
     fn new(kind: GenKind) -> Gen {
-        Gen { kind, cases: vec![(0, Vec::new())], syms: 1, vars: Vec::new(), jumps: Vec::new(), pending: Vec::new(), yields: HashMap::new(), hoisted: Vec::new(), failed: false }
+        Gen { kind, cases: vec![(0, Vec::new())], syms: 1, vars: Vec::new(), jumps: Vec::new(), pending: Vec::new(), yields: HashMap::default(), hoisted: Vec::new(), failed: false }
     }
 
     fn emit(&mut self, pieces: Vec<Piece>) {

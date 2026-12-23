@@ -569,7 +569,7 @@ fn graph(args: &[String]) -> ExitCode {
             eprintln!("{file}: error: {}", d.message);
             errors += 1;
         }
-        let bound: usize = linked.imports.iter().map(|m| m.len()).sum();
+        let bound: usize = linked.links.imports.iter().map(|m| m.len()).sum();
         println!("linked {bound} import bindings, {} link errors", linked.diagnostics.len());
     }
     if shake_report {
@@ -1803,7 +1803,7 @@ fn write_depfile(job: &Job) -> Result<(), String> {
 /// The declarations and the metafile are written once.
 fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
     use rathkit_pack::bundle::Format;
-    let mut outcome = Outcome { ok: true, watched: Vec::new(), error: None };
+    let mut outcome = Outcome { ok: true, watched: Vec::new(), error: None, rewritten: Vec::new() };
     // ES modules are split when there are several entries, so what they share is written once. CommonJS cannot be split: each entry is
     // built on its own then, and carries what it needs.
     let mut plan: Vec<(Format, Vec<String>)> = Vec::new();
@@ -1856,6 +1856,7 @@ fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
         let one = run_build(&run);
         outcome.ok &= one.ok;
         outcome.watched.extend(one.watched);
+        outcome.rewritten.extend(one.rewritten);
         if one.error.is_some() {
             outcome.error = one.error;
         }
@@ -2084,6 +2085,8 @@ struct Outcome {
     watched: Vec<std::path::PathBuf>,
     /// What went wrong, for the page.
     error: Option<String>,
+    /// The output files that were there before the build wrote them: writing one again changes no folder's list of files.
+    rewritten: Vec<std::path::PathBuf>,
 }
 
 /// How a run of the command ended: with an exit code, or by asking to be started again (the
@@ -2137,13 +2140,14 @@ fn is_webpack_config(file: &str) -> bool {
 /// One build: plugins' `buildStart`, the graph, link, shake, bundle, the output hooks, and
 /// writing the files.
 fn run_build(job: &Job) -> Outcome {
+    let patched_before = rathkit_pack::graph::PATCHED_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
     use rathkit_pack::graph::{Severity, build};
     let cwd = &job.cwd;
     let options = &job.options;
     let (outfile, outdir) = (&job.outfile, &job.outdir);
     let plugin_host = &job.host;
     let mut bundle_options = job.bundle_options.clone();
-    let mut outcome = Outcome { ok: false, watched: Vec::new(), error: None };
+    let mut outcome = Outcome { ok: false, watched: Vec::new(), error: None, rewritten: Vec::new() };
     if let Some(host) = plugin_host {
         if let Err(message) = host.build_start() {
             eprintln!("error: {message}");
@@ -2285,7 +2289,8 @@ fn run_build(job: &Job) -> Outcome {
     }
     bundle_options.entry_names = entry_names;
     if timing {
-        eprintln!("  graph: {:.1} ms ({} modules){}", started.elapsed().as_secs_f64() * 1000.0, graph.modules.len(), rathkit_pack::par::memory_note());
+        let patched = if rathkit_pack::graph::PATCHED_BUILDS.load(std::sync::atomic::Ordering::Relaxed) > patched_before { ", patched" } else { "" };
+        eprintln!("  graph: {:.1} ms ({} modules{patched}){}", started.elapsed().as_secs_f64() * 1000.0, graph.modules.len(), rathkit_pack::par::memory_note());
     }
     let linked_at = Instant::now();
     let linked = rathkit_pack::link::link(&graph);
@@ -2473,6 +2478,7 @@ fn run_build(job: &Job) -> Outcome {
             eprintln!("error: refusing to overwrite the input file {} (pass --allow-overwrite to do it anyway)", module.path.display());
             return outcome;
         }
+        outcome.rewritten = planned;
     }
     let mut status = match result {
         Ok(output) if outdir.is_some() => {
@@ -2798,8 +2804,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                             }
                         }
                         // A file or folder no build read has appeared, gone or moved beside the ones that were: it may change where an
-                        // import is found (`./a` is `a.ts` now, not `a.js`), though it starts no build by itself.
-                        if !known && !path.extension().is_some_and(|e| e == "map") {
+                        // import is found (`./a` is `a.ts` now, not `a.js`), though it starts no build by itself. An output that the
+                        // last build wrote over itself is not one: with the output beside the sources that is every build.
+                        if !known && !path.extension().is_some_and(|e| e == "map") && !outcome.rewritten.contains(&path) {
                             resolutions_dirty = true;
                         }
                     }

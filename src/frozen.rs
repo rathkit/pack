@@ -20,7 +20,7 @@ use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked, exported_bindings};
 use crate::module::{ExportSource, ImportName, RequestKind};
 use crate::semantic::{Semantic, SymbolId, SymbolKind, scope_flags, symbol_flags};
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
 use std::sync::Arc;
 
 /// The properties of one object with a value that is known, by property name.
@@ -84,8 +84,8 @@ struct Candidate {
 /// The properties of the object literal `init` when it is plain, with the ones whose value is known.
 fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<(Props, HashSet<String>)> {
     let NodeKind::Object(list) = ast[init].kind else { return None };
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut props = Props::new();
+    let mut seen: HashSet<&str> = HashSet::default();
+    let mut props = Props::default();
     let mut values = Vec::new();
     for &p in ast.list(list) {
         let NodeKind::Property { key, value, kind: PropKind::Init | PropKind::Method } = ast[p].kind else { return None };
@@ -107,7 +107,7 @@ fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<(Props, HashS
         }
     }
     // Looking through the functions is only worth it for an object that has a value to give.
-    let callable = if props.is_empty() { HashSet::new() } else { values.into_iter().filter(|&(_, v)| ignores_receiver(ast, v)).map(|(n, _)| n.to_string()).collect() };
+    let callable = if props.is_empty() { HashSet::default() } else { values.into_iter().filter(|&(_, v)| ignores_receiver(ast, v)).map(|(n, _)| n.to_string()).collect() };
     Some((props, callable))
 }
 
@@ -133,7 +133,7 @@ fn ignores_receiver(ast: &Ast, value: NodeId) -> bool {
 /// The frozen objects of the bundle. Empty when there are none.
 pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::new();
+    let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::default();
     for module in &graph.modules {
         let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { continue };
         let (ast, sem) = (&parsed.ast, &parsed.semantic);
@@ -167,11 +167,11 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
         return Frozen::default();
     }
     // The names that lead to a candidate: its own, and the imports in other modules that resolve to it.
-    let mut local: Vec<HashMap<SymbolId, usize>> = vec![HashMap::new(); graph.modules.len()];
+    let mut local: Vec<HashMap<SymbolId, usize>> = vec![HashMap::default(); graph.modules.len()];
     for (&(module, symbol), &c) in &by_symbol {
         local[module.index()].insert(symbol, c);
     }
-    for (m, imports) in linked.imports.iter().enumerate() {
+    for (m, imports) in linked.links.imports.iter().enumerate() {
         for (&symbol, binding) in imports {
             if let Binding::Symbol { module, symbol: target } = binding {
                 if let Some(&c) = by_symbol.get(&(*module, *target)) {
@@ -252,7 +252,7 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             ast.for_each_child(n, |child| stack.push((child, Some(n), parent)));
         }
     }
-    let mut tables: Vec<ModuleTable> = vec![ModuleTable::new(); graph.modules.len()];
+    let mut tables: Vec<ModuleTable> = vec![ModuleTable::default(); graph.modules.len()];
     for (m, names) in local.iter().enumerate() {
         for (&symbol, &c) in names {
             if !candidates[c].bad {
@@ -266,7 +266,7 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
 /// Every name a candidate can be exported under: what its own module exports it as, and whatever that is renamed to by the modules that
 /// pass it on. A name some other value also has is in the set too, which only means it is looked up.
 fn exported_as<'a>(graph: &'a Graph, candidates: &HashMap<(ModuleId, SymbolId), usize>) -> HashSet<&'a str> {
-    let mut names: HashSet<&str> = HashSet::new();
+    let mut names: HashSet<&str> = HashSet::default();
     for module in &graph.modules {
         for export in &module.record.exports {
             if matches!(export.source, ExportSource::Local(s) if candidates.contains_key(&(module.id, s))) {

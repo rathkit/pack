@@ -12,7 +12,7 @@
 use crate::ast::{Ast, BinOp, NodeId, NodeKind, UnaryOp, flags};
 use crate::semantic::{Semantic, SymbolId};
 use std::cell::Cell;
-use std::collections::HashMap;
+use crate::fxhash::FastMap as HashMap;
 
 thread_local! {
     /// The modules whose text the analysis on this thread has looked at besides the one it was started for (see `record_reads`).

@@ -78,7 +78,7 @@ pub struct Memo {
     /// The scan of the module: its edits and what registering them did; opaque here.
     pub scan: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     /// The names the module uses, which the bundler avoids when it names what it moves to the top level.
-    pub names: std::sync::OnceLock<ModuleNames>,
+    pub names: std::sync::OnceLock<Arc<ModuleNames>>,
     /// The parts tree shaking cuts the module into when nothing from outside it is known (`shake::keep_everything`), with the
     /// definitions of the build they were made under.
     pub parts: std::sync::OnceLock<(String, crate::shake::ModuleShake)>,
@@ -249,6 +249,13 @@ pub struct Graph {
     pub watch_dirs: Vec<PathBuf>,
     /// The graph was built with a cache: its modules may be kept for another build, with what is worked out about them.
     pub keeps_modules: bool,
+    /// The final names of the last build of this graph, with all they were made from; opaque here (see `Bundler::allocate_names`). A graph that is
+    /// patched keeps them, with its module ids; one that is walked again starts without.
+    pub kept_names: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// Where the imports of the modules lead, when the graph has been linked without an error and nothing that decides it has changed since.
+    pub kept_links: Mutex<Option<Arc<crate::link::Links>>>,
+    /// What tree shaking came to in the last build of this graph.
+    pub kept_shake: Mutex<Option<crate::shake::Answer>>,
     /// The working folder and entry points the graph was built for (when built with a cache), so a later build for the same ones may patch it.
     pub built_for: Option<(PathBuf, Vec<String>)>,
 }
@@ -467,7 +474,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, built_for: None })
+    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -623,9 +630,39 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         return None;
     }
     for (at, module) in slots.into_iter().zip(fresh) {
+        if !links_alike(&graph.modules[at], &module) {
+            *graph.kept_links.lock().unwrap() = None;
+        }
+        if !needs_alike(&graph.modules[at], &module, options.jsx.automatic) {
+            *graph.kept_shake.lock().unwrap() = None;
+        }
         graph.modules[at] = module;
     }
     Some(())
+}
+
+/// Whether two readings of a module bring the same into the bundle besides what their statements use: the modules they ask for and how, a
+/// direct `eval` (which may name any import), and what JSX calls.
+fn needs_alike(a: &Module, b: &Module, automatic: bool) -> bool {
+    let facts = |m: &Module| m.parsed.as_ref().map(|p| (crate::shake::has_direct_eval(&p.semantic), p.ast.uses_jsx));
+    a.side_effects == b.side_effects
+        && a.record.jsx_runtime == b.record.jsx_runtime
+        && a.record.requests.iter().map(|r| r.kind).eq(b.record.requests.iter().map(|r| r.kind))
+        && facts(a) == facts(b)
+        // The classic transform's factory is looked up in the module's own names.
+        && (automatic || facts(b).is_none_or(|(_, jsx)| !jsx))
+}
+
+/// Whether linking finds the same in two readings of a module whose requests lead to the same places: it looks at the kind of the module
+/// and at what it imports and exports, symbols and nodes by number.
+fn links_alike(a: &Module, b: &Module) -> bool {
+    let (x, y) = (&a.record, &b.record);
+    a.kind == b.kind
+        && x.star_exports == y.star_exports
+        && x.imports.len() == y.imports.len()
+        && x.imports.iter().zip(&y.imports).all(|(p, q)| (p.request, p.local, &p.name) == (q.request, q.local, &q.name))
+        && x.exports.len() == y.exports.len()
+        && x.exports.iter().zip(&y.exports).all(|(p, q)| p.exported == q.exported && p.source == q.source)
 }
 
 #[derive(Default)]
@@ -1413,7 +1450,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, built_for: None }
+    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None }
 }
 
 const NODE_BUILTINS: &[&str] = &[

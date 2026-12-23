@@ -11,7 +11,8 @@
 //! external modules cannot be checked ahead of time; they link to a property lookup at run
 //! time instead.
 
-use std::collections::{BTreeSet, HashMap};
+use crate::fxhash::FastMap as HashMap;
+use std::collections::BTreeSet;
 
 use crate::ast::NodeId;
 use crate::graph::{Diagnostic, Edge, Graph, ModuleId, ModuleKind, Severity};
@@ -41,11 +42,23 @@ impl Binding {
     }
 }
 
+/// Where the imports of every module lead. The graph keeps it for the next build, which takes it when no file that changed imports or
+/// exports anything else (see `graph::patch`).
+#[derive(Debug, Default)]
+pub struct Links {
+    /// Indexed by module: each import binding's symbol and where it leads.
+    pub imports: Vec<HashMap<SymbolId, Binding>>,
+    /// Indexed by module: see `Linked::import_digest`.
+    digests: std::sync::OnceLock<Vec<u64>>,
+}
+
+/// How many builds took the links of the last one; for tests.
+pub static REUSED_LINKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The result of linking a graph.
 #[derive(Debug, Default)]
 pub struct Linked {
-    /// Indexed by module: each import binding's symbol and where it leads.
-    pub imports: Vec<HashMap<SymbolId, Binding>>,
+    pub links: std::sync::Arc<Links>,
     pub diagnostics: Vec<Diagnostic>,
     /// The objects nothing writes (`frozen`), worked out the first time something asks.
     frozen: std::sync::OnceLock<crate::frozen::Frozen>,
@@ -64,20 +77,23 @@ impl Linked {
     /// A number for where every import of `module` leads (whatever the order they are listed in).
     pub fn import_digest(&self, module: ModuleId) -> u64 {
         use std::hash::{Hash, Hasher};
-        self.imports[module.index()]
-            .iter()
-            .map(|entry| {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                entry.hash(&mut h);
-                h.finish()
-            })
-            .fold(0u64, u64::wrapping_add)
+        let of_module = |imports: &HashMap<SymbolId, Binding>| {
+            imports
+                .iter()
+                .map(|entry| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    entry.hash(&mut h);
+                    h.finish()
+                })
+                .fold(0u64, u64::wrapping_add)
+        };
+        self.links.digests.get_or_init(|| self.links.imports.iter().map(of_module).collect())[module.index()]
     }
 
     /// Where the import binding `symbol` of `module` leads. `None` for symbols that are not
     /// imports, and for imports that failed to link.
     pub fn binding(&self, module: ModuleId, symbol: SymbolId) -> Option<&Binding> {
-        self.imports[module.index()].get(&symbol)
+        self.links.imports[module.index()].get(&symbol)
     }
 }
 
@@ -89,10 +105,15 @@ enum Lookup {
 
 /// Resolves every import and re-export in the graph.
 pub fn link(graph: &Graph) -> Linked {
+    if let Some(links) = graph.kept_links.lock().unwrap().as_ref() {
+        REUSED_LINKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Linked { links: links.clone(), ..Linked::default() };
+    }
     let linker = Linker { graph };
-    let mut linked = Linked { imports: Vec::with_capacity(graph.modules.len()), diagnostics: Vec::new(), frozen: Default::default() };
+    let mut linked = Linked::default();
+    let mut imports = Vec::with_capacity(graph.modules.len());
     for module in &graph.modules {
-        let mut bindings = HashMap::new();
+        let mut bindings = HashMap::default();
         let record = &module.record;
         for entry in &record.imports {
             let origin = ImportSite { module: module.id, request: entry.request, name: &entry.name };
@@ -118,7 +139,11 @@ pub fn link(graph: &Graph) -> Linked {
                 Lookup::Ambiguous => linked.diagnostics.push(linker.ambiguous(module.id, *request, name, graph.module(module.id).ast_pos(export.node))),
             }
         }
-        linked.imports.push(bindings);
+        imports.push(bindings);
+    }
+    linked.links = std::sync::Arc::new(Links { imports, digests: Default::default() });
+    if graph.keeps_modules && linked.diagnostics.is_empty() {
+        *graph.kept_links.lock().unwrap() = Some(linked.links.clone());
     }
     linked.diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     linked

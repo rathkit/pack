@@ -131,7 +131,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     } else {
         vec![None; ranges.len()]
     };
-    let fresh: Vec<Option<Option<Arc<Scan>>>> = super::fragments::par_map(ranges.len(), |i| if cached[i].is_some() { None } else { Some(scan(&source[ranges[i].clone()]).map(Arc::new)) });
+    let fresh: Vec<Option<Option<Arc<Scan>>>> = super::fragments::par_map(ranges.len(), |i| cached[i].is_none(), |i| if cached[i].is_some() { None } else { Some(scan(&source[ranges[i].clone()]).map(Arc::new)) });
     let scans: Vec<Option<Arc<Scan>>> = (0..ranges.len()).map(|i| cached[i].clone().unwrap_or_else(|| fresh[i].clone().flatten())).collect();
     if keep {
         let mut guard = SCANS.lock().expect("scans");

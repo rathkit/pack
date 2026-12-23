@@ -20,6 +20,12 @@ about stability.
 
 ### Changed
 
+- Watching: what tree shaking kept is taken from the last build when the statements of the files that changed declare and use the same names. A plain rebuild of a project of 501 modules takes 3.7 ms, from 4.3 ms.
+- Watching with the output beside the sources (`rkp bundle main.js --outfile bundle.js --watch`): the output that a build writes over itself is no longer taken for a new file, after which every import was looked up again. A rebuild of a project of 501 modules takes 4.1 ms this way, from 9.5 ms.
+- Watching: where imports lead is taken from the last build when no file that changed imports or exports anything else. A plain rebuild of the monorepo benchmark takes 2.4 ms, from 3.2 ms.
+- Watching: the names given to what modules declare are taken from the last build when everything they are made from is the same, which it is after most edits.
+- Linking, tree shaking and the bundler look things up with the fast hasher everywhere, and the search for CommonJS exports nothing reads is left out when a program has no CommonJS module. A minified rebuild of a project of 501 modules takes 8.0 ms, from 9.5 ms.
+- Watching with `--minify`: the second round of moving functions between pieces keeps what it read of each piece from the last build, as the first does, and threads are started only for pieces that have work. A rebuild takes 2 to 4 ms less (datefns 9.0 to 7.0 ms, a project of 501 modules 13.6 to 9.6 ms).
 - Watching: the text of a module is kept with its scan and written again only when a name in it changed, and names are given out faster. After an edit in a project of 501 modules (no source map) the time to write the bundle is 0.2 ms, from 1.7 ms.
 - Watching: a module that imports others keeps its scan when something it reaches changes in a way it cannot read (the body of an ES module, not its imports and exports), where it was scanned again for any change in anything it reached. On a 501-module project the rebuild after an edit scans one module instead of about 250 (3.1 ms to 0.4 ms of a 9 ms rebuild).
 - Minified style sheets: `@layer a;@layer b;` is written `@layer a,b;`, a later block of a layer goes into the first block of that layer (or takes the place of the statement that only named it), a layer whose rules are all empty is written as a statement, and `flex-direction` with `flex-wrap` is written `flex-flow`. On 156 self-contained real style sheets the bytes that lightningcss writes fewer fell from 1,636 to 754.

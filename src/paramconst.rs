@@ -20,7 +20,7 @@ use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked, export_names, resolve_export};
 use crate::module::{ExportSource, ImportName, RequestKind};
 use crate::semantic::{Semantic, SymbolId, scope_flags};
-use std::collections::HashMap;
+use crate::fxhash::FastMap as HashMap;
 
 /// What the analysis found: the parameters that have one value, and the parameters that are an object at every call whose properties have
 /// one value (`options?.representation` where every caller writes `{ representation: 'date' }` or passes nothing).
@@ -47,7 +47,7 @@ pub struct PropFacts {
     /// A property that has one value in every object that is passed.
     pub props: HashMap<String, Const>,
     /// A property that does not: it is read as it is.
-    pub varies: std::collections::HashSet<String>,
+    pub varies: crate::fxhash::FastSet<String>,
     /// Some call passes nothing (or `undefined`): `p?.k` is `undefined` there and `p.k` is an error.
     pub nothing: bool,
 }
@@ -206,12 +206,12 @@ fn declarations(module: &crate::graph::Module, shake: &crate::shake::ModuleShake
 }
 
 /// The top-level statements of a module that tree shaking leaves out, and, of a declaration that stays, the declarators it leaves out.
-pub(crate) fn dead_statements(shake: &crate::shake::ModuleShake) -> std::collections::HashSet<NodeId> {
+pub(crate) fn dead_statements(shake: &crate::shake::ModuleShake) -> crate::fxhash::FastSet<NodeId> {
     if !shake.demand_known {
         return Default::default();
     }
     let parts = || shake.parts.iter().zip(&shake.live);
-    let live: std::collections::HashSet<NodeId> = parts().filter(|(_, l)| **l).map(|(part, _)| part.stmt).collect();
+    let live: crate::fxhash::FastSet<NodeId> = parts().filter(|(_, l)| **l).map(|(part, _)| part.stmt).collect();
     parts().filter(|(_, l)| !**l).filter_map(|(part, _)| if live.contains(&part.stmt) { part.declarator } else { Some(part.stmt) }).collect()
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn exposed_modules(graph: &Graph) -> Vec<bool> {
 /// The parameters of the bundle that have one value at every call. Empty when there is nothing to say.
 pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) -> ParamConsts {
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::new();
+    let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::default();
     for module in &graph.modules {
         // A function tree shaking left out is not written, so nothing it would be told matters.
         let shake = &shaken.modules[module.id.index()];
@@ -281,7 +281,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         return ParamConsts::default();
     }
     // `export default addDays;` gives the function a second name, the one `import addDays from './addDays'` binds: the expression that is exported.
-    let mut default_alias: HashMap<(ModuleId, NodeId), usize> = HashMap::new();
+    let mut default_alias: HashMap<(ModuleId, NodeId), usize> = HashMap::default();
     for module in &graph.modules {
         let Some(parsed) = module.parsed.as_ref() else { continue };
         for export in &module.record.exports {
@@ -293,11 +293,11 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     // The names that lead to a candidate: its own, and the imports in other modules that resolve to it.
-    let mut local: Vec<HashMap<SymbolId, usize>> = vec![HashMap::new(); graph.modules.len()];
+    let mut local: Vec<HashMap<SymbolId, usize>> = vec![HashMap::default(); graph.modules.len()];
     for (&(module, symbol), &c) in &by_symbol {
         local[module.index()].insert(symbol, c);
     }
-    for (m, imports) in linked.imports.iter().enumerate() {
+    for (m, imports) in linked.links.imports.iter().enumerate() {
         for (&symbol, binding) in imports {
             match binding {
                 Binding::Symbol { module, symbol: target } => {
@@ -383,7 +383,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     }
     // The symbol of each parameter, to find the value a call passes when it passes a parameter on.
-    let mut param_at: HashMap<(ModuleId, SymbolId), (usize, usize)> = HashMap::new();
+    let mut param_at: HashMap<(ModuleId, SymbolId), (usize, usize)> = HashMap::default();
     for (c, candidate) in candidates.iter().enumerate() {
         for (i, p) in candidate.params.iter().enumerate() {
             if let Some(symbol) = p {

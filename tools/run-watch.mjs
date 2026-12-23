@@ -169,3 +169,51 @@ try {
     if (process.platform !== 'win32') throw error;
   }
 }
+
+// The output beside the sources: writing it again is no reason to look every import up again, and a file that is new beside them still is.
+{
+  const beside = mkdtempSync(join(tmpdir(), 'watch-beside-'));
+  const put = (name, text) => writeFileSync(join(beside, name), text);
+  put('main.js', 'import { a } from "./a";\nconsole.log(a);\n');
+  put('a.js', 'export const a = "v0";\n');
+  const watcher = spawn(bin, ['bundle', 'main.js', '--outfile', 'bundle.js', '--watch', '--no-config'], { cwd: beside, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_TIMING: '1' } });
+  let heard = '';
+  watcher.stderr.on('data', (d) => (heard += d));
+  const wait = async (what, check) => {
+    const start = Date.now();
+    while (Date.now() - start < 15000) {
+      if (check()) return;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`timed out waiting for ${what}\n${heard}`);
+  };
+  const built = (text) => existsSync(join(beside, 'bundle.js')) && readFileSync(join(beside, 'bundle.js'), 'utf8').includes(text) && /watching \d+ files[^\n]*\n$/.test(heard);
+  let problem = null;
+  try {
+    await wait('the first build', () => built('v0'));
+    for (const n of [1, 2, 3]) {
+      heard = '';
+      put('a.js', `export const a = "v${n}${'!'.repeat(n)}";\n`);
+      await wait(`rebuild ${n}`, () => built(`v${n}!`));
+    }
+    // Only where the watcher hears of every change (Linux) is a graph patched at all.
+    if (process.platform === 'linux' && !/graph: .*patched/.test(heard)) throw new Error(`the third rebuild looked every import up again\n${heard}`);
+    put('a.ts', 'export const a: string = "from-ts";\n');
+    put('main.js', 'import { a } from "./a";\nconsole.log(a, 1);\n');
+    await wait('the new file taking the import', () => built('from-ts'));
+  } catch (error) {
+    problem = error;
+  }
+  watcher.kill('SIGKILL');
+  await new Promise((r) => watcher.on('exit', r));
+  if (problem) {
+    console.log(`FAIL watch with the output beside the sources: ${problem.message}`);
+    process.exit(1);
+  }
+  console.log('watch with the output beside the sources: imports are kept, and a new file beside them is seen');
+  try {
+    rmSync(beside, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  } catch (error) {
+    if (process.platform !== 'win32') throw error;
+  }
+}

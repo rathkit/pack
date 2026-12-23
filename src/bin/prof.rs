@@ -6,7 +6,8 @@
 //!     target/prof/profiling/prof PHASE ITERATIONS FILE...
 //!
 //! PHASE is `lex`, `parse` (which includes scope analysis), or `retain` (parse and keep every
-//! result alive, to measure how much memory a build holds). Set PROF_OUT=samples.txt to write raw stack samples
+//! result alive, to measure how much memory a build holds). `rebuild` edits the file PROF_EDIT and builds the entry again on every pass, keeping
+//! what a watching build keeps (PROF_MINIFY: minified). Set PROF_OUT=samples.txt to write raw stack samples
 //! for `tools/prof-report.py`. Only the measured phase is sampled; reading files and
 //! building the inputs for later phases is not.
 
@@ -249,12 +250,12 @@ fn snapshot() -> (usize, usize, usize, usize) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
-        eprintln!("usage: prof lex|parse|retain|minify ITERATIONS FILE...");
+        eprintln!("usage: prof lex|parse|retain|minify|build|rebuild ITERATIONS FILE...");
         std::process::exit(2);
     }
     let phase = args[0].as_str();
     let iterations: usize = args[1].parse().expect("iterations");
-    let sources: Vec<String> = if phase == "build" { Vec::new() } else { args[2..].iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect() };
+    let sources: Vec<String> = if phase == "build" || phase == "rebuild" { Vec::new() } else { args[2..].iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect() };
     let entries: Vec<String> = args[2..].to_vec();
 
     // Inputs for later phases are built before sampling starts. Files that do not parse as
@@ -271,7 +272,9 @@ fn main() {
     let started = Instant::now();
     ENABLED.store(true, Relaxed);
     let mut checksum = 0usize;
-    for _ in 0..iterations {
+    let mut rebuild_cache = None;
+    let mut edited: Option<String> = None;
+    for pass in 0..iterations {
         match phase {
             "lex" => {
                 for s in &usable {
@@ -309,6 +312,35 @@ fn main() {
                         options.minify = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: true };
                     }
                     checksum += rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).map_or(0, |o| o.code.len());
+                }
+            }
+            "rebuild" => {
+                // What a watching build does after an edit of PROF_EDIT: everything that can be is kept from the pass before.
+                let cwd = std::env::current_dir().unwrap();
+                let cache = rebuild_cache.get_or_insert_with(|| {
+                    rathkit_pack::minify::keep_pieces(true);
+                    let cache = std::sync::Arc::new(rathkit_pack::graph::ModuleCache::default());
+                    cache.reuse_resolutions(true);
+                    cache
+                });
+                let file = std::fs::canonicalize(std::env::var("PROF_EDIT").expect("PROF_EDIT: the file to edit")).unwrap();
+                let original = edited.get_or_insert_with(|| std::fs::read_to_string(&file).unwrap());
+                std::fs::write(&file, format!("{original}\nglobalThis.__edit = {};\n", 100_000 + pass)).unwrap();
+                if pass > 0 {
+                    cache.changes_are_known(Some([file.clone()].into_iter().collect()));
+                }
+                let graph = rathkit_pack::graph::build(&cwd, &entries, &rathkit_pack::graph::GraphOptions { cache: Some(cache.clone()), ..Default::default() });
+                let linked = rathkit_pack::link::link(&graph);
+                let shaken = rathkit_pack::shake::shake(&graph, &linked);
+                let mut options = rathkit_pack::bundle::Options { keep_scans: true, ..Default::default() };
+                if std::env::var_os("PROF_MINIFY").is_some() {
+                    options.minify = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, ..Default::default() };
+                }
+                checksum += rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).map_or(0, |o| o.code.len());
+                cache.changes_are_known(None);
+                cache.store(graph);
+                if pass + 1 == iterations {
+                    std::fs::write(&file, original).unwrap();
                 }
             }
             other => panic!("unknown phase {other}"),

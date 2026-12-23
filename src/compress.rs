@@ -5167,6 +5167,16 @@ fn is_plain_identifier(text: &str) -> bool {
 
 /// The shortest way to write the number `text`, if shorter than `text`.
 pub(crate) fn shorten_number(text: &str) -> Option<String> {
+    // Nearly every number is a whole one that is as short as it gets: an exponent pays from three zeros at the end (`1000` is `1e3`, `100`
+    // stays). Up to 15 digits every whole number is a different value, so none has a shorter spelling that reads back the same.
+    let digits = text.as_bytes();
+    if digits.len() <= 15 && digits.iter().all(u8::is_ascii_digit) && (digits.len() == 1 || digits[0] != b'0') && !digits.ends_with(b"000") {
+        return None;
+    }
+    spell_shorter(text)
+}
+
+fn spell_shorter(text: &str) -> Option<String> {
     let clean: String = text.chars().filter(|&c| c != '_').collect();
     let b = clean.as_bytes();
     // `017` and `08` mean other things in sloppy code; leave them.
@@ -5248,6 +5258,18 @@ fn shortest(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::shorten_number;
+
+    #[test]
+    fn whole_numbers_left_alone_have_no_shorter_spelling() {
+        let edges = (1..=15).flat_map(|n| {
+            let top = 10u64.pow(n);
+            [top - 1, top, top + 1, top - 100, top + 100, top - 10, top + 10, top / 2, top / 8 * 3]
+        });
+        for n in (0..200_000).chain(edges) {
+            let text = n.to_string();
+            assert_eq!(shorten_number(&text), super::spell_shorter(&text), "{text}");
+        }
+    }
 
     #[test]
     fn numbers_take_their_shortest_spelling() {

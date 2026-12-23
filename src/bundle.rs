@@ -30,7 +30,7 @@ mod refresh;
 mod registry;
 mod std_decorators;
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
 use crate::json::Json;
 use std::fmt::Write as _;
 
@@ -181,7 +181,7 @@ fn names_written(id: ModuleId, stmts: &[Stmt]) -> Option<HashSet<Key>> {
             Piece::Init(_) | Piece::DynamicChunk(_) => false,
         })
     }
-    let mut found = HashSet::new();
+    let mut found = HashSet::default();
     for stmt in stmts {
         match &stmt.form {
             Form::Plain => {}
@@ -517,6 +517,9 @@ impl Helpers {
 /// How many scans were taken from the module they were kept with instead of being made again, over the life of the process (for tests).
 pub static REUSED_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How many builds took the names of the last one (see `Bundler::allocate_names`); for tests.
+pub static REUSED_NAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The same for the text of modules (`EsmCode::written`).
 pub static REUSED_TEXTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -708,6 +711,20 @@ struct Traced {
 /// The name each key is written as.
 type Names = crate::fxhash::FastMap<Key, String>;
 
+/// The names of a build and everything `allocate_names` made them from, kept with the graph for the next build.
+struct KeptNames {
+    /// What each module of the bundle uses. The same `Arc` is the same module, not read again since.
+    used: Vec<(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)>,
+    /// The modules with a direct `eval`.
+    evals: Vec<ModuleId>,
+    entries: Vec<ModuleId>,
+    keys: Vec<Key>,
+    refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
+    /// The name each of `keys` would have if nothing else had it.
+    bases: Vec<String>,
+    names: std::sync::Arc<Names>,
+}
+
 /// A piece of output text that came from a module: a copy of source text from `start`, or a
 /// replacement for the text between `start` and `end`.
 #[derive(Clone, Copy, Debug)]
@@ -776,8 +793,8 @@ impl<'a> Bundler<'a> {
             cjs_cuts: Default::default(),
             keys: Vec::new(),
             key_refs: Default::default(),
-            code: HashMap::new(),
-            ns_entries: HashMap::new(),
+            code: HashMap::default(),
+            ns_entries: HashMap::default(),
             pending_ns: Vec::new(),
             helpers: Helpers::default(),
             errors: Vec::new(),
@@ -804,11 +821,11 @@ impl<'a> Bundler<'a> {
             temp_count: 0,
             entry_names: Vec::new(),
             federation: None,
-            ready_calls: HashMap::new(),
+            ready_calls: HashMap::default(),
             format: Format::Esm,
             global_name: None,
             globals: Vec::new(),
-            wrapped: HashSet::new(),
+            wrapped: HashSet::default(),
             splitting: false,
             module_groups: ModuleGroups::default(),
             plan: ChunkPlan::default(),
@@ -992,7 +1009,7 @@ impl<'a> Bundler<'a> {
         // Groups can make chunks that import from each other (a vendors chunk whose package calls back into the app's own chunk): the
         // layout is made again without the group of a chunk that is in a cycle, and a warning names it. The chunks of the
         // roots alone have no cycle, so this ends.
-        let mut dropped: HashSet<usize> = HashSet::new();
+        let mut dropped: HashSet<usize> = HashSet::default();
         let (names, links) = loop {
             self.plan = if self.preserve { self.preserve_plan(&roots, options) } else if self.splitting { self.split_plan(&roots, &dropped) } else { self.single_plan() };
             self.ready_calls.clear();
@@ -1085,7 +1102,7 @@ impl<'a> Bundler<'a> {
         let Some(binding) = resolve_export(graph, core, "ready") else { return };
         let fallbacks: Vec<std::path::PathBuf> = federation.fallback_paths();
         let reach = |starts: Vec<ModuleId>, dynamic: bool| -> HashSet<ModuleId> {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let mut stack = starts;
             while let Some(id) = stack.pop() {
                 if !seen.insert(id) {
@@ -1234,7 +1251,7 @@ impl<'a> Bundler<'a> {
             }
             text
         };
-        let mut used: HashSet<String> = HashSet::new();
+        let mut used: HashSet<String> = HashSet::default();
         let ext = self.out_extension(".js");
         for c in 0..n {
             let chunk = &self.plan.chunks[c];
@@ -1358,7 +1375,7 @@ impl<'a> Bundler<'a> {
                 sheets.sort_by_key(|m| position[m.index()]);
                 // `@import "x" screen` wraps what x holds.
                 // The conditions pass on to what the sheet imports in turn; a sheet imported more than once keeps the first wrapping.
-                let mut wrappers: HashMap<ModuleId, Vec<String>> = HashMap::new();
+                let mut wrappers: HashMap<ModuleId, Vec<String>> = HashMap::default();
                 let mut work: Vec<ModuleId> = sheets.clone();
                 let mut visits = 0usize;
                 while let Some(id) = work.pop() {
@@ -1463,8 +1480,8 @@ impl<'a> Bundler<'a> {
                 let mut map = None;
                 if mapping {
                     let mut builder = crate::sourcemap::Builder::default();
-                    let mut slots: HashMap<ModuleId, u32> = HashMap::new();
-                    let mut inputs: HashMap<ModuleId, crate::sourcemap::Positions> = HashMap::new();
+                    let mut slots: HashMap<ModuleId, u32> = HashMap::default();
+                    let mut inputs: HashMap<ModuleId, crate::sourcemap::Positions> = HashMap::default();
                     let mut generated = crate::sourcemap::Positions::new(&out);
                     for &(offset, id, source) in &anchors {
                         let module = graph.module(id);
@@ -1497,7 +1514,7 @@ impl<'a> Bundler<'a> {
         }
         // A copied file is written when something that stays in the bundle uses its value: a script that
         // kept the import, or a style sheet that points to it with `url()`.
-        let mut used_by_sheets = std::collections::HashSet::new();
+        let mut used_by_sheets = crate::fxhash::FastSet::default();
         for module in graph.modules.iter().filter(|m| m.css.is_some() && self.included(m.id)) {
             for edge in &module.edges {
                 if let Edge::Module(target) = edge {
@@ -1505,7 +1522,7 @@ impl<'a> Bundler<'a> {
                 }
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::fxhash::FastSet::default();
         for module in &graph.modules {
             if let (true, Some(asset)) = (self.included(module.id) || used_by_sheets.contains(&module.id), &module.asset) {
                 if seen.insert(asset.name.clone()) {
@@ -2196,10 +2213,10 @@ impl<'a> Bundler<'a> {
             }
         };
         let extension = self.out_extension(".js");
-        let mut used: HashSet<String> = HashSet::new();
+        let mut used: HashSet<String> = HashSet::default();
         let mut chunks: Vec<Chunk> = Vec::new();
         let mut of_module = vec![None; graph.modules.len()];
-        let mut root_chunk = HashMap::new();
+        let mut root_chunk = HashMap::default();
         let name_of = |id: ModuleId, used: &mut HashSet<String>| -> String {
             let path = &graph.module(id).path;
             let clean = |text: &str| text.chars().map(|c| if c.is_control() || "\"#$%&*+,:;<=>?[]^`{|}\\".contains(c) { '_' } else { c }).collect::<String>();
@@ -2317,7 +2334,7 @@ impl<'a> Bundler<'a> {
         }
         // A root whose chunk is reached by no other root carries its exports itself; otherwise
         // it gets a thin file of its own that re-exports from the shared chunks.
-        let mut root_chunk = HashMap::new();
+        let mut root_chunk = HashMap::default();
         let popcount = |bits: &[u64]| bits.iter().map(|w| w.count_ones()).sum::<u32>();
         for (index, &root) in roots.iter().enumerate() {
             let own = of_module[root.index()];
@@ -2333,7 +2350,7 @@ impl<'a> Bundler<'a> {
             root_chunk.insert(root, chunk);
         }
         // File names: entries by their own name, the rest by a hash of their contents' paths.
-        let mut used: HashSet<String> = HashSet::new();
+        let mut used: HashSet<String> = HashSet::default();
         let entry_count = graph.entries.len();
         let order_of_root: HashMap<ModuleId, usize> = roots.iter().enumerate().map(|(i, &r)| (r, i)).collect();
         // The chunks of groups are named last, so a name a group asks for never takes the file name of an entry.
@@ -2448,9 +2465,9 @@ impl<'a> Bundler<'a> {
             }
         }
         // A group (or a chunk of an unnamed one) that is too small is given up, and its modules go to their next choice.
-        let mut refused: HashSet<(ModuleId, usize)> = HashSet::new();
+        let mut refused: HashSet<(ModuleId, usize)> = HashSet::default();
         loop {
-            let mut sizes: HashMap<(usize, Vec<u64>), (usize, Vec<ModuleId>)> = HashMap::new();
+            let mut sizes: HashMap<(usize, Vec<u64>), (usize, Vec<ModuleId>)> = HashMap::default();
             for (id, eligible) in &candidates {
                 let Some(&g) = eligible.iter().find(|g| !refused.contains(&(*id, **g))) else { continue };
                 let key = if groups[g].name.is_some() { Vec::new() } else { reach[id.index()].clone() };
@@ -2524,7 +2541,7 @@ impl<'a> Bundler<'a> {
     fn bound_modules(&self, id: ModuleId) -> Vec<ModuleId> {
         // Only imports that are used: one the shaker found no use for does not make the module it names part of the entry.
         let shaken = &self.shaken.modules[id.index()];
-        let mut modules: Vec<ModuleId> = self.linked.imports[id.index()].iter().filter(|(symbol, _)| !shaken.demand_known || shaken.demanded.contains(symbol)).filter_map(|(_, b)| self.binding_module(b)).collect();
+        let mut modules: Vec<ModuleId> = self.linked.links.imports[id.index()].iter().filter(|(symbol, _)| !shaken.demand_known || shaken.demanded.contains(symbol)).filter_map(|(_, b)| self.binding_module(b)).collect();
         // `import * as N from "pkg"` and `N.name`: the name is declared in a module that only files of re-exports (left out of the output)
         // connect to `pkg`, so the module that declares what is used is added here.
         for (part, live) in shaken.parts.iter().zip(&shaken.live) {
@@ -2579,7 +2596,7 @@ impl<'a> Bundler<'a> {
     fn chunk_links(&self, root_exports: &[(ModuleId, Vec<(String, Vec<Piece>)>)], order: &[Item]) -> ChunkLinks {
         let graph = self.graph;
         let n = self.plan.chunks.len();
-        let mut used: HashMap<Key, std::collections::BTreeSet<usize>> = HashMap::new();
+        let mut used: HashMap<Key, std::collections::BTreeSet<usize>> = HashMap::default();
         for (key, referencers) in &self.key_refs {
             // Between the modules of one file nothing is linked: only what comes from outside it matters.
             if n == 1 && !matches!(key, Key::External(..)) {
@@ -2628,7 +2645,7 @@ impl<'a> Bundler<'a> {
         }
         // Which chunks must run first: the ones whose modules this chunk imports, and the
         // ones whose names it uses, in the order the original modules would have run.
-        let mut position: HashMap<ModuleId, usize> = HashMap::new();
+        let mut position: HashMap<ModuleId, usize> = HashMap::default();
         for (i, item) in order.iter().enumerate() {
             let (Item::Run(m) | Item::RunLazy(m) | Item::RunCommonJs(m)) = item;
             position.entry(*m).or_insert(i);
@@ -2641,7 +2658,7 @@ impl<'a> Bundler<'a> {
             if self.plan.chunks[c].modules.is_empty() {
                 for &root in &self.plan.chunks[c].roots {
                     let mut stack = vec![root];
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     while let Some(id) = stack.pop() {
                         if !seen.insert(id) {
                             continue;
@@ -2989,7 +3006,7 @@ impl<'a> Bundler<'a> {
             self.journal = Some(Vec::new());
         }
         let defines = self.module_defines(module.id);
-        let mut scanner = Scanner { bundler: self, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::new(), chain_members: HashSet::new(), chain_outer: HashSet::new(), call_callees: HashSet::new(), passed: HashSet::new(), ast: &parsed.ast, semantic: &parsed.semantic, edits: Vec::new(), statement_starts: HashSet::new(), shorthand: HashSet::new(), skip: HashSet::new(), written: HashSet::new(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::new(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() };
+        let mut scanner = Scanner { bundler: self, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast: &parsed.ast, semantic: &parsed.semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() };
         let code = if module.kind == ModuleKind::Esm && scanner.bundler.registry { scanner.scan_registry(id) } else if module.kind == ModuleKind::Esm { scanner.scan_esm(id) } else { scanner.scan_wrapped(id) };
         self.code.insert(id, code);
         if let (Some(salt), Some((temp_count, temps, errors, aliases, outer))) = (key, before) {
@@ -4131,51 +4148,55 @@ impl Bundler<'_> {
     }
 
     /// Final names for everything that needs one.
-    fn allocate_names(&self) -> Names {
+    fn allocate_names(&self) -> std::sync::Arc<Names> {
         let graph = self.graph;
         let mut globals: crate::fxhash::FastSet<&str> = RESERVED.iter().copied().collect();
         let mut nested: crate::fxhash::FastMap<ModuleId, &crate::fxhash::FastSet<String>> = Default::default();
         // What a module uses is worked out once for as long as the module is kept. A build that keeps nothing holds it here only, so it
         // is gone when the names are made instead of sitting in every module until the process ends.
-        let mut worked_out: Vec<(ModuleId, crate::graph::ModuleNames)> = Vec::new();
+        let mut worked_out: Vec<(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)> = Vec::new();
         let used_by = |module: &Module, parsed: &crate::parser::Parsed| {
             let root = parsed.semantic.root_scope();
             let wrapped = module.kind != ModuleKind::Esm;
-            crate::graph::ModuleNames {
+            std::sync::Arc::new(crate::graph::ModuleNames {
                 unresolved: parsed.semantic.unresolved().iter().filter_map(|&node| if let NodeKind::Ident(name) = parsed.ast[node].kind { Some(parsed.ast.atom(name)) } else { None }).collect::<HashSet<&str>>().into_iter().map(str::to_string).collect(),
                 // What an inner scope declares can capture a reference to a bundle-level name.
                 nested: parsed.semantic.symbols().filter(|(_, s)| wrapped || s.scope != root).map(|(_, s)| parsed.ast.atom(s.name).to_string()).collect(),
-            }
+            })
         };
         for module in &graph.modules {
             if !self.included(module.id) {
                 continue;
             }
             let Some(parsed) = module.parsed.as_ref() else { continue };
-            if graph.keeps_modules {
-                let used = module.memo.names.get_or_init(|| used_by(module, parsed));
-                globals.extend(used.unresolved.iter().map(String::as_str));
-                nested.insert(module.id, &used.nested);
-            } else {
-                worked_out.push((module.id, used_by(module, parsed)));
+            let used = if graph.keeps_modules { module.memo.names.get_or_init(|| used_by(module, parsed)).clone() } else { used_by(module, parsed) };
+            worked_out.push((module.id, used));
+        }
+        let has_eval = |m: ModuleId| graph.module(m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0);
+        if graph.keeps_modules {
+            if let Some(kept) = graph.kept_names.lock().unwrap().as_ref().and_then(|k| k.downcast_ref::<KeptNames>()) {
+                if self.same_names(kept, &worked_out, &has_eval) {
+                    REUSED_NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return kept.names.clone();
+                }
             }
         }
         for (id, used) in &worked_out {
             globals.extend(used.unresolved.iter().map(String::as_str));
             nested.insert(*id, &used.nested);
         }
-        let mut names: Names = Names::default();
-        let mut taken: crate::fxhash::FastSet<String> = Default::default();
+        let mut names: Names = Names::with_capacity_and_hasher(self.keys.len(), Default::default());
+        let mut taken: crate::fxhash::FastSet<String> = crate::fxhash::FastSet::with_capacity_and_hasher(self.keys.len(), Default::default());
         // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
         let rank = |k: &Key| match k {
-            Key::Symbol(m, _) if graph.module(*m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0) => 0,
+            Key::Symbol(m, _) if has_eval(*m) => 0,
             Key::Symbol(m, _) if graph.entries.contains(m) => 1,
             _ => 2,
         };
-        let mut order: Vec<&Key> = self.keys.iter().collect();
-        order.sort_by_cached_key(|k| rank(k));
-        for key in order {
-            let base = self.base_name(key);
+        let bases: Vec<String> = self.keys.iter().map(|k| self.base_name(k)).collect();
+        let mut order: Vec<(&Key, &String)> = self.keys.iter().zip(&bases).collect();
+        order.sort_by_cached_key(|(k, _)| rank(k));
+        for (key, base) in order {
             let refs = &self.key_refs[key];
             let mut n = 1;
             let name = loop {
@@ -4185,7 +4206,7 @@ impl Bundler<'_> {
                     continue;
                 }
                 let captured = refs.iter().flatten().any(|r| {
-                    let own = matches!(key, Key::Symbol(m, _) if m == r) && candidate == base;
+                    let own = matches!(key, Key::Symbol(m, _) if m == r) && candidate == *base;
                     !own && nested.get(r).is_some_and(|set| set.contains(&candidate))
                 });
                 if !captured {
@@ -4195,7 +4216,38 @@ impl Bundler<'_> {
             taken.insert(name.clone());
             names.insert(key.clone(), name);
         }
+        let names = std::sync::Arc::new(names);
+        if graph.keeps_modules {
+            let evals = worked_out.iter().map(|(id, _)| *id).filter(|id| has_eval(*id)).collect();
+            let kept = KeptNames { evals, entries: graph.entries.clone(), keys: self.keys.clone(), refs: self.key_refs.clone(), bases, names: names.clone(), used: worked_out };
+            *graph.kept_names.lock().unwrap() = Some(Box::new(kept));
+        }
         names
+    }
+
+    /// Whether naming would come to what it came to in the last build of the graph: everything it looks at is the same. Compared, not
+    /// hashed: a wrong answer would be a wrong program.
+    fn same_names(&self, kept: &KeptNames, used: &[(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)], has_eval: &dyn Fn(ModuleId) -> bool) -> bool {
+        if used.len() != kept.used.len() || self.graph.entries != kept.entries || self.keys != kept.keys {
+            return false;
+        }
+        let mut read_again: Vec<ModuleId> = Vec::new();
+        for ((id, now), (kept_id, before)) in used.iter().zip(&kept.used) {
+            if id != kept_id {
+                return false;
+            }
+            if std::sync::Arc::ptr_eq(now, before) {
+                continue;
+            }
+            let set = |names: &[String]| names.iter().cloned().collect::<crate::fxhash::FastSet<String>>();
+            if now.nested != before.nested || (now.unresolved != before.unresolved && set(&now.unresolved) != set(&before.unresolved)) || has_eval(*id) != kept.evals.contains(id) {
+                return false;
+            }
+            read_again.push(*id);
+        }
+        // A symbol of a module that was read again is a number that may now stand for another name.
+        let renamed = |(key, base): (&Key, &String)| matches!(key, Key::Symbol(m, _) if read_again.contains(m)) && self.base_name(key) != *base;
+        !self.keys.iter().zip(&kept.bases).any(renamed) && self.key_refs == kept.refs
     }
 }
 
@@ -5411,8 +5463,8 @@ impl Scanner<'_, '_> {
         }
         if self.shared_names.is_none() {
             let ast = self.ast;
-            let mut seen = HashSet::new();
-            let mut shared = HashSet::new();
+            let mut seen = HashSet::default();
+            let mut shared = HashSet::default();
             if let NodeKind::Program(body) = ast[ast.root].kind {
                 for &stmt in ast.list(body) {
                     let decl = match ast[stmt].kind {
@@ -5453,7 +5505,7 @@ impl Scanner<'_, '_> {
         pieces.push(text(if self.bundler.legacy { "(function (" } else { "((" }));
         pieces.extend(target.iter().cloned());
         pieces.push(text(if self.bundler.legacy { ") {\n" } else { ") => {\n" }));
-        let mut values: HashMap<crate::ast::Atom, EnumValue> = HashMap::new();
+        let mut values: HashMap<crate::ast::Atom, EnumValue> = HashMap::default();
         let mut auto: Option<f64> = Some(0.0);
         let mut previous: Option<String> = None;
         for &member in self.ast.list(members) {
