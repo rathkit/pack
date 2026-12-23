@@ -401,3 +401,26 @@ fn a_name_is_looked_up_once_for_each_folder_and_kind() {
     }
     assert_eq!(resolver.memo.named.lock().unwrap().len(), 3);
 }
+
+/// pnpm links one package into the `node_modules` of every package that asks for it.
+#[cfg(unix)]
+#[test]
+fn a_package_linked_from_two_places_is_read_once() {
+    let root = std::env::temp_dir().join(format!("rk-linked-package-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("store")).unwrap();
+    std::fs::write(root.join("store/package.json"), r#"{ "name": "shared", "version": "1.2.3", "type": "module", "sideEffects": ["./a.js"] }"#).unwrap();
+    let places = ["one", "two"].map(|name| root.join(name));
+    for place in &places {
+        std::os::unix::fs::symlink(root.join("store"), place).unwrap();
+    }
+    let r = Resolver::new(ResolveOptions::default());
+    let [one, two] = places.each_ref().map(|place| r.read_package(place).unwrap().expect("a package"));
+    assert!(Arc::ptr_eq(&one.json, &two.json), "its text was parsed twice");
+    for (package, place) in [(&one, &places[0]), (&two, &places[1])] {
+        assert_eq!(&package.dir, place, "it is told by the path that was asked for");
+        assert_eq!((package.name.as_deref(), package.is_module), (Some("shared"), true));
+        assert!(package.file_has_side_effects(&place.join("a.js")) && !package.file_has_side_effects(&place.join("b.js")));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

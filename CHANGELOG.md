@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A big file is read into memory that is asked for in one go, what it imports is looked for on several threads, and unused CommonJS exports and functions used once are found in fewer passes: a minified build of react takes 10.9 ms where it took 11.9 and three.js 24.4 where it took 25.4.
 - A very big function inside a CommonJS module (256 KB or more, such as the type checker of TypeScript) is minified in pieces side by side, as the module around it was, and a function used once goes to the piece of the function that uses it there too. The text of a very long piece is written on several threads.
 - Tables that several threads need are made before those threads start, where the first to ask made one and the others waited: which objects nothing writes, and what a module that is taken whole exports. Two or three big modules are split up side by side, where that began at four: three.js builds 7% faster.
 - A package that is linked into several folders, as pnpm does, has its `package.json` read and parsed once, where it was once for each link: 100 reads for the 30 packages of d3.
