@@ -66,6 +66,7 @@ pub fn map_on<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) 
             }
             let result = f(i);
             done.lock().expect("results")[i] = Some(result);
+            between();
         }
     });
     done.into_inner().expect("results").into_iter().map(|r| r.expect("every item ran")).collect()
@@ -108,6 +109,8 @@ pub struct Team {
     /// The caller's, for as long as `Progress::helping` is not 0 or the call is in the queue (see `help`).
     work: *const Work<'static>,
     progress: Arc<Progress>,
+    /// The call was made by a thread that does a piece of other work.
+    inner: bool,
 }
 
 // SAFETY: what `work` points to is `Sync`, and `help` keeps it alive while another thread can reach it.
@@ -139,6 +142,51 @@ struct Pool {
 
 static POOL: Mutex<Pool> = Mutex::new(Pool { calls: VecDeque::new(), idle: 0, threads: 0 });
 static CALLED: Condvar = Condvar::new();
+/// How many of the calls in the queue are from inside other work.
+static INNER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// How many pieces of work this thread is in.
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Does the work of a call taken from the queue, which `helping` counts already.
+fn answer(call: Team) {
+    DEPTH.set(DEPTH.get() + 1);
+    // SAFETY: the call was in the queue, so `help` had not returned, and it does not before `helping` is 0 again.
+    let result = catch_unwind(AssertUnwindSafe(|| unsafe { (*call.work)(&call) }));
+    DEPTH.set(DEPTH.get() - 1);
+    let mut state = call.progress.state.lock().expect("progress");
+    state.helping -= 1;
+    if let Err(panic) = result {
+        state.panic.get_or_insert(panic);
+    }
+    if state.helping == 0 {
+        call.progress.done.notify_one();
+    }
+}
+
+/// Between two items of a list, or two steps of one: helps those who asked from inside an item of their own first. An item that asks for help is a
+/// long one, and the list is done no sooner than its longest.
+///
+/// Only a thread that is in no work but the list's does: what it takes can wait for something, and so can what is under it. Nothing may wait for
+/// the rest of an item that calls this (a value another thread was promised), or two items could wait for each other.
+pub fn between() {
+    if DEPTH.get() != 1 {
+        return;
+    }
+    while INNER.load(Ordering::Relaxed) > 0 {
+        let call = {
+            let mut pool = POOL.lock().expect("pool");
+            let Some(at) = pool.calls.iter().position(|c| c.inner) else { return };
+            let call = pool.calls.remove(at).expect("a call");
+            INNER.fetch_sub(1, Ordering::Relaxed);
+            call.progress.state.lock().expect("progress").helping += 1;
+            call
+        };
+        answer(call);
+    }
+}
 
 /// A thread of the pool: takes calls for as long as the program runs.
 fn helper() {
@@ -152,18 +200,11 @@ fn helper() {
         };
         // Counted before the lock is given back: from here `help` waits for this thread.
         call.progress.state.lock().expect("progress").helping += 1;
+        if call.inner {
+            INNER.fetch_sub(1, Ordering::Relaxed);
+        }
         drop(pool);
-        // SAFETY: the call was in the queue, so `help` had not returned, and it does not before `helping` is 0 again.
-        let result = catch_unwind(AssertUnwindSafe(|| unsafe { (*call.work)(&call) }));
-        let mut state = call.progress.state.lock().expect("progress");
-        state.helping -= 1;
-        if let Err(panic) = result {
-            state.panic.get_or_insert(panic);
-        }
-        if state.helping == 0 {
-            call.progress.done.notify_one();
-        }
-        drop(state);
+        answer(call);
         pool = POOL.lock().expect("pool");
     }
 }
@@ -177,6 +218,9 @@ impl Team {
         let (wake, start) = {
             let mut pool = POOL.lock().expect("pool");
             pool.calls.extend(std::iter::repeat_n(self.clone(), helpers));
+            if self.inner {
+                INNER.fetch_add(helpers, Ordering::Relaxed);
+            }
             let waiting = pool.calls.len();
             let start = waiting.saturating_sub(pool.idle).min(workers().saturating_sub(1).saturating_sub(pool.threads));
             pool.threads += start;
@@ -201,11 +245,20 @@ pub fn help(helpers: usize, work: &Work<'_>) {
     let progress = Arc::new(Progress::default());
     // SAFETY: only the lifetime changes. Every copy of the pointer is in the queue, from where it is removed below, or with a thread that is
     // counted in `helping`, which is waited for below; nothing between the two returns or unwinds.
-    let team = Team { work: unsafe { std::mem::transmute::<*const Work<'_>, *const Work<'static>>(work) }, progress: progress.clone() };
+    let team = Team { work: unsafe { std::mem::transmute::<*const Work<'_>, *const Work<'static>>(work) }, progress: progress.clone(), inner: DEPTH.get() > 0 };
     team.ask(helpers);
+    DEPTH.set(DEPTH.get() + 1);
     let own = catch_unwind(AssertUnwindSafe(|| work(&team)));
+    DEPTH.set(DEPTH.get() - 1);
     // What no one has taken is not needed any more.
-    POOL.lock().expect("pool").calls.retain(|c| !Arc::ptr_eq(&c.progress, &progress));
+    {
+        let mut pool = POOL.lock().expect("pool");
+        let before = pool.calls.len();
+        pool.calls.retain(|c| !Arc::ptr_eq(&c.progress, &progress));
+        if team.inner {
+            INNER.fetch_sub(before - pool.calls.len(), Ordering::Relaxed);
+        }
+    }
     let mut state = progress.state.lock().expect("progress");
     while state.helping > 0 {
         state = progress.done.wait(state).expect("progress");

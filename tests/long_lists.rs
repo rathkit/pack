@@ -1,5 +1,5 @@
-//! The statements of a long list (a program, the body of a big function) are scanned side by side, and a big file is parsed that way. What is
-//! written must be what one thread writes.
+//! The statements of a long list (a program, the body of a big function) are scanned side by side, and so is what the minifier decides
+//! about them; a big file is parsed that way. What is written must be what one thread writes.
 
 use std::process::Command;
 
@@ -24,6 +24,7 @@ fn same(name: &str, files: &[(&str, &str)]) {
             let mut c = Command::new(env!("CARGO_BIN_EXE_rkp"));
             c.current_dir(&dir).args(["bundle", files[0].0, "--format=esm", "--platform=node", "--outfile", "out.mjs", "--define", "MODE=\"fast\""]);
             c.args(minify.then_some("--minify")).env("RATHKIT_AHEAD_BYTES", bytes).env("RATHKIT_SCAN_BYTES", if bytes == "0" { "999999999" } else { bytes });
+            c.env("RATHKIT_PLAN_BYTES", if bytes == "0" { "999999999" } else { bytes });
             let r = c.output().unwrap();
             assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
             assert_eq!(node("out.mjs"), expected, "cut: {bytes}, minified: {minify}");
