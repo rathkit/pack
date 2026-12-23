@@ -16,7 +16,7 @@ pub struct Origin {
 
 /// Where the mappings written so far leave off: each segment is written relative to the one
 /// before, so this is what the next one needs to know.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Encoder {
     line: u32,
     last_column: u32,
@@ -78,6 +78,39 @@ impl Encoder {
     }
 }
 
+impl Encoder {
+    /// The state after `n` more segments, read from the last back: only the last few say where they leave off. `segment` is the line, the
+    /// column and the origin of one, or `None` for one that is left out. The same as `add` for each in order.
+    pub fn after(self, n: usize, segment: impl Fn(usize) -> Option<(u32, u32, Option<Origin>)>) -> Encoder {
+        let mut end = self;
+        let mut back = (0..n).rev().filter_map(&segment).peekable();
+        let Some(&(line, _, last)) = back.peek() else { return end };
+        end.mapped = last.is_some();
+        if line > self.line {
+            (end.line, end.last_column, end.started) = (line, 0, false);
+        }
+        let (mut column, mut origin, mut name) = (false, false, false);
+        while let Some((at, col, from)) = back.next() {
+            // Text with no origin is a segment only after text that has one.
+            if !column && at == end.line && (from.is_some() || back.peek().map_or(self.mapped, |(_, _, before)| before.is_some())) {
+                (end.last_column, end.started, column) = (col, true, true);
+            }
+            if let Some(o) = from {
+                if !origin {
+                    (end.last_source, end.last_origin_line, end.last_origin_column, origin) = (o.source as i64, o.line as i64, o.column as i64, true);
+                }
+                if let (false, Some(n)) = (name, o.name) {
+                    (end.last_name, name) = (n as i64, true);
+                }
+            }
+            if origin && name && (column || at < end.line) {
+                break;
+            }
+        }
+        end
+    }
+}
+
 /// Below this many bytes of source text a map is written with the texts escaped in place; above it they are escaped side by side first.
 pub const IN_PLACE_BYTES: usize = 8 << 20;
 
@@ -89,7 +122,7 @@ pub struct Builder<'a> {
     /// Texts of sources that were already escaped for JSON (with their quotes), in place of `contents`.
     ready: Vec<Option<String>>,
     pub names: Vec<String>,
-    name_index: std::collections::HashMap<String, u32>,
+    name_index: crate::fxhash::FastMap<String, u32>,
     mappings: String,
     encoder: Encoder,
 }
@@ -110,13 +143,13 @@ impl<'a> Builder<'a> {
         (self.sources.len() - 1) as u32
     }
 
-    pub fn add_name(&mut self, name: &str) -> u32 {
-        if let Some(&i) = self.name_index.get(name) {
+    pub fn add_name(&mut self, name: String) -> u32 {
+        if let Some(&i) = self.name_index.get(&name) {
             return i;
         }
-        self.names.push(name.to_string());
-        let i = (self.names.len() - 1) as u32;
-        self.name_index.insert(name.to_string(), i);
+        let i = self.names.len() as u32;
+        self.names.push(name.clone());
+        self.name_index.insert(name, i);
         i
     }
 
@@ -139,7 +172,25 @@ impl<'a> Builder<'a> {
 
     /// The finished map as JSON. `file` is the generated file's name.
     pub fn finish(&self, file: &str) -> String {
-        let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + self.mappings.len() + 4096;
+        let mut out = self.head(file, self.mappings.len());
+        out.push_str(&self.mappings);
+        out.push_str("\"}");
+        out
+    }
+
+    /// The map as JSON up to its mappings, which the caller appends (`mappings` is about how long they are) with a closing `"}`: it takes
+    /// what the sources and names are, and can be written while the mappings are.
+    pub fn head(&self, file: &str, mappings: usize) -> String {
+        let mut out = self.sources_part(file, mappings, |_| None).0;
+        self.names_part(&mut out);
+        out
+    }
+
+    /// The first part of `head`: the sources and their texts, which is most of a map, and where in it each text stands (with its quotes).
+    /// `room` is about how much is to follow. `made` gives the texts that were escaped before.
+    pub fn sources_part<'t>(&self, file: &str, room: usize, made: impl Fn(usize) -> Option<&'t str>) -> (String, Vec<std::ops::Range<usize>>) {
+        let mut places = Vec::with_capacity(self.sources.len());
+        let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + room + 4096;
         let mut out = String::with_capacity(size);
         out.push_str("{\"version\":3,\"file\":");
         out.push_str(&json_string(file));
@@ -162,11 +213,13 @@ impl<'a> Builder<'a> {
                     if i > 0 {
                         out.push(',');
                     }
-                    match (&self.ready[i], text) {
+                    let start = out.len();
+                    match (made(i).or(self.ready[i].as_deref()), text) {
                         (Some(ready), _) => out.push_str(ready),
                         (None, Some(text)) => escape_into(&mut out, text),
                         (None, None) => out.push_str("null"),
                     }
+                    places.push(start..out.len());
                 }
             } else {
                 let escaped = escape_all(&texts);
@@ -181,6 +234,11 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        (out, places)
+    }
+
+    /// The rest of `head`, after `sources_part` of the same sources.
+    pub fn names_part(&self, out: &mut String) {
         out.push_str("],\"names\":[");
         for (i, n) in self.names.iter().enumerate() {
             if i > 0 {
@@ -196,13 +254,8 @@ impl<'a> Builder<'a> {
             out.push_str(&ignored.join(","));
             out.push_str("],");
         }
-        out.push_str("\"mappings\":");
         // Base64 digits, `,` and `;`: nothing to escape.
-        out.push('"');
-        out.push_str(&self.mappings);
-        out.push('"');
-        out.push('}');
-        out
+        out.push_str("\"mappings\":\"");
     }
 }
 
@@ -499,6 +552,19 @@ fn percent_decode_str(text: &str) -> String {
 
 /// `path` as seen from the directory `base`, with `/` separators: `../src/a.ts`.
 pub fn relative(base: &std::path::Path, path: &std::path::Path) -> String {
+    // Most files are below the folder, and then the rest of the path is the answer.
+    #[cfg(not(windows))]
+    if let (Some(base), Some(path)) = (base.to_str(), path.to_str()) {
+        if let Some(rest) = path.strip_prefix(base).and_then(|rest| rest.strip_prefix('/')) {
+            if !base.is_empty() && !rest.is_empty() && !rest.ends_with('/') && !rest.starts_with(['/', '.']) && !rest.contains("//") && !rest.contains("/.") {
+                return rest.to_string();
+            }
+        }
+    }
+    relative_by_parts(base, path)
+}
+
+fn relative_by_parts(base: &std::path::Path, path: &std::path::Path) -> String {
     let base: Vec<_> = base.components().collect();
     let path_parts: Vec<_> = path.components().collect();
     let common = base.iter().zip(&path_parts).take_while(|(a, b)| a == b).count();
@@ -510,6 +576,12 @@ pub fn relative(base: &std::path::Path, path: &std::path::Path) -> String {
         parts.push(c.as_os_str().to_string_lossy().into_owned());
     }
     parts.join("/")
+}
+
+/// How many UTF-16 units the text of `bytes` (UTF-8, whole characters) has: one for each byte that begins a character, and one more for a
+/// character of four bytes. Minified code is one line, which every thread that traces a part of it counts from the start.
+fn utf16_len(bytes: &[u8]) -> u32 {
+    bytes.iter().map(|&b| u32::from(b & 0xC0 != 0x80) + u32::from(b >= 0xF0)).sum()
 }
 
 /// Line and UTF-16 column of byte offsets in one text. Asking in increasing order is cheap.
@@ -620,9 +692,7 @@ impl<'a> Positions<'a> {
         }
         let (cached_offset, cached_line, cached_column) = self.cache;
         let (from, mut column) = if cached_line == line && cached_offset <= offset && cached_offset >= start { (cached_offset, cached_column) } else { (start, 0) };
-        for c in self.text[from as usize..offset as usize].chars() {
-            column += c.len_utf16() as u32;
-        }
+        column += utf16_len(&self.text.as_bytes()[from as usize..offset as usize]);
         self.cache = (offset, line, column);
         (line as u32, column)
     }
@@ -684,6 +754,62 @@ mod tests {
         vlq(&mut s, -1);
         vlq(&mut s, 16);
         assert_eq!(s, "ACDgB");
+    }
+
+    #[test]
+    fn the_state_read_from_the_end_is_the_one_walking_leaves() {
+        // A small generator: lines that go up now and then, segments with and without an origin or a name, and some left out.
+        let mut seed = 7u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for round in 0..20_000 {
+            let mut start = Encoder::default();
+            let mut line = 0;
+            // The first run makes the state that the second starts from.
+            for _ in 0..2 {
+                let count = next(7) as usize;
+                let mut column = 0;
+                let segments: Vec<Option<(u32, u32, Option<Origin>)>> = (0..count)
+                    .map(|_| {
+                        line += u32::from(next(4) == 0) * (1 + next(2));
+                        column += 1 + next(9);
+                        let origin = (next(3) > 0).then(|| Origin { source: next(3), line: next(50), column: next(50), name: (next(3) == 0).then(|| next(9)) });
+                        (next(6) > 0).then_some((line, column, origin))
+                    })
+                    .collect();
+                let mut walked = start;
+                let mut text = String::new();
+                for (line, column, origin) in segments.iter().flatten() {
+                    walked.add::<true>(&mut text, *line, *column, *origin);
+                }
+                assert_eq!(start.after(segments.len(), |i| segments[i]), walked, "round {round}: {segments:?} from {start:?}");
+                start = walked;
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_below_the_folder_is_the_one_its_parts_make() {
+        let bases = ["/a/b", "/a/b/", "/a", "/", "", "a", "/a/./b", "/a//b", "/a/b/.."];
+        let paths = ["/a/b/c.js", "/a/b", "/a/b/", "/a/bc/d.js", "/a/b/c/d.js", "/a/b//c.js", "/a/b/./c.js", "/a/b/../c.js", "/a/b/.c/d.js", "/a/b/c/", "/a/b/c/.", "/a/b/é/ü.js", "/x/y.js", "a/b.js", "b.js", ""];
+        for base in bases {
+            for path in paths {
+                let (base, path) = (std::path::Path::new(base), std::path::Path::new(path));
+                assert_eq!(relative(base, path), relative_by_parts(base, path), "{path:?} from {base:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn utf16_units_are_counted_from_the_bytes() {
+        let text = "aé€𝒳\u{10FFFF}\u{2028}z\u{7FF}\u{800}\u{FFFF}\u{10000}".repeat(5);
+        for (i, _) in text.char_indices() {
+            assert_eq!(utf16_len(&text.as_bytes()[..i]) as usize, text[..i].encode_utf16().count());
+        }
     }
 
     #[test]
