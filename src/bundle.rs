@@ -3607,6 +3607,7 @@ impl<'a> Scanner<'_, 'a> {
             NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } if ast.list(decls).len() == 1 => {
                 matches!(ast[ast.list(decls)[0]].kind, NodeKind::VarDeclarator { target, init: Some(init) } if matches!(ast[target].kind, NodeKind::BindingIdent(_)) && crate::minify::relocate::plain(ast, init))
             }
+            NodeKind::Class { .. } => crate::minify::relocate::plain_class(ast, decl),
             _ => false,
         };
         Some(Stmt { start, end, edits, form, shape, declares, trailer, terminate, drop_binding, expression, constant })
@@ -5073,7 +5074,7 @@ impl Bundler<'_> {
                         defaults[id.index()] = number;
                         key.clone()
                     }
-                    (Form::Plain, shape, &[symbol]) if matches!(shape, Shape::Function) || stmt.constant => {
+                    (Form::Plain | Form::Class { decorated: false, .. }, shape, &[symbol]) if matches!(shape, Shape::Function) || stmt.constant => {
                         let of_module = &mut symbols[id.index()];
                         if of_module.len() <= symbol.index() {
                             of_module.resize(symbol.index() + 1, NONE);
@@ -5097,39 +5098,32 @@ impl Bundler<'_> {
         let mut last: Vec<(usize, usize)> = vec![(usize::MAX, 0); told.names.len()];
         for (id, first) in ran {
             let module = self.graph.module(*id);
-            let source = module.source.as_bytes();
             let evals = module.parsed.as_ref().is_some_and(|p| crate::shake::has_direct_eval(&p.semantic));
-            // `f(`, and not `new f(`.
-            let called = |edit: &Edit| {
-                let next = source[edit.end as usize..].iter().find(|b| !b.is_ascii_whitespace());
-                let before = source[..edit.start as usize].trim_ascii_end();
-                next == Some(&b'(') && !before.ends_with(b"new")
-            };
             for (k, stmt) in stmts(id).iter().enumerate() {
                 let at = first + k;
                 let mut statement = told.statements[at].take().unwrap_or_default();
                 statement.expression = stmt.expression;
                 statement.evals = evals && module.source[stmt.start as usize..stmt.end as usize].contains("eval");
-                let mut add = |key: &Key, call: &dyn Fn() -> bool| {
+                let mut add = |key: &Key| {
                     let Some(n) = number_of(key) else { return };
                     let seen = &mut last[n as usize];
                     if seen.0 == at {
                         statement.uses[seen.1].1 += 1;
                     } else {
                         *seen = (at, statement.uses.len());
-                        statement.uses.push((n, 1, call()));
+                        statement.uses.push((n, 1));
                     }
                 };
                 for edit in &stmt.edits {
                     for piece in &edit.pieces {
                         if let Piece::Name(key) = piece {
-                            add(key, &|| edit.pieces.len() == 1 && edit.shorthand.is_none() && called(edit));
+                            add(key);
                         }
                     }
                 }
                 for piece in &stmt.trailer {
                     if let Piece::Name(key) = piece {
-                        add(key, &|| false);
+                        add(key);
                     }
                 }
                 // The name in its own declaration, which an anonymous function has not.

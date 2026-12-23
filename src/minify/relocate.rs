@@ -1,5 +1,5 @@
-//! A function declared in one piece of a bundle whose only reference in the bundle is one call in another piece is moved, as text, into the
-//! piece of the call, in front of the top-level statement that holds the call. The pass of that piece then writes it at the call when that is
+//! A function declared in one piece of a bundle that is used once in the bundle, in another piece, is moved, as text, into the piece of the
+//! use, in front of the top-level statement that holds it. The pass of that piece then writes it there when that is
 //! safe (as for any function called once in one text: `single_use_values`, with its check of what the names mean there); when it does not, only a
 //! declaration has moved. Without this the two pieces could not see each other, and a bundle cut into pieces wrote such functions apart.
 //!
@@ -29,7 +29,7 @@ struct Statement {
 #[derive(Clone, Copy, PartialEq)]
 enum Declares {
     Function,
-    /// `const x = ...` of a value that nothing can tell where it was made (`plain`).
+    /// `const x = ...` of a value that nothing can tell where it was made (`plain`), or a class like that (`plain_class`).
     Constant,
 }
 
@@ -37,8 +37,6 @@ enum Declares {
 struct Use {
     statement: u32,
     name: u32,
-    /// The one use is the callee of a call (not `new`).
-    call: bool,
     count: u32,
 }
 
@@ -72,6 +70,15 @@ pub(crate) fn plain(ast: &Ast, n: NodeId) -> bool {
     }
 }
 
+/// Whether a class makes the same class wherever it is declared: nothing runs when it is, and it reads no name.
+pub(crate) fn plain_class(ast: &Ast, class: NodeId) -> bool {
+    let NodeKind::Class { superclass: None, members, .. } = ast[class].kind else { return false };
+    ast.decorators_of(class).is_empty()
+        && ast.list(members).iter().all(|&m| {
+            matches!(ast[m].kind, NodeKind::ClassMethod { .. } | NodeKind::ClassField { .. }) && !ast[m].has(flags::COMPUTED) && !ast[m].has(flags::STATIC) && ast.decorators_of(m).is_empty()
+        })
+}
+
 fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
     let parsed = parser::parse(text, PIECE).ok()?;
     let (ast, sem) = (&parsed.ast, &parsed.semantic);
@@ -86,6 +93,7 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
         let declares = (|| {
             let (name, what) = match ast[s].kind {
                 NodeKind::Function { name: Some(name), .. } => (name, Declares::Function),
+                NodeKind::Class { name: Some(name), .. } if plain_class(ast, s) => (name, Declares::Constant),
                 NodeKind::VarDecl { kind: VarKind::Const, decls } => {
                     let &[one] = ast.list(decls) else { return None };
                     let NodeKind::VarDeclarator { target, init: Some(init) } = ast[one].kind else { return None };
@@ -137,14 +145,13 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
             known.count += 1;
             continue;
         }
-        let call = tree.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Call { callee, .. } if callee == n) && !ast[p].has(flags::OPTIONAL));
         last[name as usize] = uses.len();
-        uses.push(Use { statement, name, call, count: 1 });
+        uses.push(Use { statement, name, count: 1 });
     }
     for (sym, (_, met, statement)) in movable {
         let symbol = sem.symbol(sym);
         // The value of a constant is a write.
-        let own = u32::from(statements[statement].declares.is_some_and(|(_, what)| what == Declares::Constant));
+        let own = u32::from(statements[statement].variables);
         if symbol.reads.saturating_add(symbol.writes) != met.saturating_add(own) {
             statements[statement].declares = None;
         }
@@ -198,20 +205,20 @@ fn scans_told(source: &str, ranges: &[Range<usize>], layout: &Layout, told: &Tol
                     }
                     if let Some(&n) = numbers.get(word) {
                         let name = name(&mut scan, n);
-                        scan.uses.push(Use { statement: number, name, call: false, count: 2 });
+                        scan.uses.push(Use { statement: number, name, count: 2 });
                     }
                 }
                 scan.statements.push(Statement { span, declares: None, in_order: false, variables: false });
                 continue;
             };
             evals |= statement.evals;
-            for &(n, count, call) in &statement.uses {
+            for &(n, count) in &statement.uses {
                 let name = name(&mut scan, n);
-                scan.uses.push(Use { statement: number, name, call, count });
+                scan.uses.push(Use { statement: number, name, count });
             }
             let what = if text.starts_with("function") || text.starts_with("async function") {
                 Some(Declares::Function)
-            } else if text.starts_with("const ") {
+            } else if text.starts_with("const ") || text.starts_with("class ") {
                 Some(Declares::Constant)
             } else {
                 None
@@ -263,15 +270,11 @@ enum Part {
     Break(usize),
 }
 
-/// The most bytes a function may have to be moved in the second round (see `relocate`).
-const SMALL: usize = 300;
+/// The most bytes that are put into one piece, unless the bundle is so large that this is less than a quarter of a piece.
+const TAKES_IN: usize = 24 * 1024;
 
-/// The same in a small bundle, where a function on its own resembles little.
-const SMALL_IN_SMALL: usize = 600;
-
-/// Moves functions in two rounds. One that was moved may hold the only use of another, which can follow it then; in the second round only
-/// small ones do: a big function taken away from the code it resembles costs more in the compressed size than the call it saves. Which statement
-/// uses what is known from the scans, so the second round reads no text again.
+/// Moves functions to where they are used. One that is used by a function that moves itself goes with it, however long the chain is (a serializer
+/// has a function for each kind of value, that is called by one other). Which statement uses what is known from the scans, so no text is read again.
 /// In a `small` bundle a constant of a plain value that is read once goes to where it is read too, as one pass would write it there. In a big one
 /// that costs more than it saves: the values stand beside others like them.
 /// `known` is what is known of each piece of `source`, and after a move of each piece of the text it gives.
@@ -322,15 +325,13 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     // Every statement of the bundle, by number, with the piece it is in; and per name of the bundle, who uses it.
     struct Placed {
         piece: usize,
-        /// The piece it was in at first.
-        home: usize,
         variables: bool,
         span: Range<usize>,
     }
     let mut placed: Vec<Placed> = Vec::with_capacity(scans.iter().map(|s| s.statements.len()).sum());
     let mut numbers: crate::fxhash::FastMap<&str, usize> = Default::default();
-    // Per name: the uses, as (statement, how many, whether the first is a call).
-    let mut uses: Vec<Vec<(usize, u32, bool)>> = Vec::new();
+    // Per name: the uses, as (statement, how many).
+    let mut uses: Vec<Vec<(usize, u32)>> = Vec::new();
     let mut declared: Vec<Option<(usize, &str, Declares)>> = Vec::new();
     let mut in_order: Vec<bool> = Vec::new();
     let mut parts: Vec<Vec<Part>> = Vec::with_capacity(ranges.len());
@@ -347,7 +348,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
             })
             .collect();
         for u in &scan.uses {
-            uses[local[u.name as usize]].push((first + u.statement as usize, u.count, u.call));
+            uses[local[u.name as usize]].push((first + u.statement as usize, u.count));
         }
         let mut list = Vec::with_capacity(scan.statements.len() * 2 + 1);
         let mut at = range.start;
@@ -361,78 +362,122 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
             at = span.end;
             declared.push(s.declares.map(|(f, what)| (local[f as usize], scan.names[f as usize].as_str(), what)));
             in_order.push(s.in_order);
-            placed.push(Placed { piece: i, home: i, variables: s.variables, span });
+            placed.push(Placed { piece: i, variables: s.variables, span });
         }
         list.push(Part::Gap(at, range.end));
         parts.push(list);
     }
+    let budget = TAKES_IN.max(source.len() / 128);
     let mut touched = vec![false; ranges.len()];
     let mut moved = 0usize;
-    for max_bytes in [usize::MAX, if small { SMALL_IN_SMALL } else { SMALL }] {
-        // The functions to move, in the order they stand in, each with the statement it goes in front of.
-        let mut moves: Vec<(usize, usize)> = Vec::new();
-        for (from, list) in parts.iter().enumerate() {
-            for part in list {
-                let Part::Statement(f) = *part else { continue };
-                let Some((name, text, what)) = declared[f] else { continue };
-                // One use in the whole bundle, in another piece.
-                let &[(user, 1, call)] = uses[name].as_slice() else { continue };
-                // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
-                let fits = match what {
-                    Declares::Function => call,
-                    Declares::Constant => small && in_order[user] && placed[user].piece > from,
-                };
-                if !fits {
-                    continue;
+    // The one statement that uses what a statement declares, when the declaration may stand in front of it.
+    let user = |f: usize| -> Option<usize> {
+        let (name, text, what) = declared[f]?;
+        // One use in the whole bundle.
+        let &[(user, 1)] = uses[name].as_slice() else { return None };
+        // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
+        let fits = match what {
+            Declares::Function => true,
+            Declares::Constant => small && in_order[user] && user > f,
+        };
+        (fits && user != f && !word_in(&outside, text)).then_some(user)
+    };
+    let mut users: Vec<Option<usize>> = (0..placed.len()).map(user).collect();
+    // Where each statement ends up: the piece of its user, which may go to its own user in turn. `None` until it is known.
+    // What a piece takes in is kept in bounds: one thread writes it, and the bundle is done no sooner than its longest piece. Each move saves as
+    // little as the next, so the biggest stay behind, and what is only used by those goes to them.
+    let goes = loop {
+        let mut goes: Vec<Option<(usize, bool)>> = vec![None; placed.len()];
+        let mut path: Vec<usize> = Vec::new();
+        let mut on_path = vec![false; placed.len()];
+        for s in 0..placed.len() {
+            let mut at = s;
+            while goes[at].is_none() {
+                match users[at] {
+                    // Of two that only call each other one stays.
+                    Some(user) if !on_path[user] => {
+                        on_path[at] = true;
+                        path.push(at);
+                        at = user;
+                    }
+                    _ => goes[at] = Some((placed[at].piece, false)),
                 }
-                if placed[user].piece == from || placed[f].span.len() > max_bytes || word_in(&outside, text) {
-                    continue;
-                }
-                if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
-                    eprintln!("relocate {text} ({} bytes) piece {from} -> {}", placed[f].span.len(), placed[user].piece);
-                }
-                // In front of the declarations right before its reader: those may be written in the reader too, for which they must stay next to it.
-                let mut at = user;
-                let stays = |s: usize| placed[s].piece == placed[s].home;
-                while what == Declares::Constant && at > 0 && stays(at) && stays(at - 1) && placed[at - 1].piece == placed[at].piece && placed[at - 1].variables {
-                    at -= 1;
-                }
-                moves.push((f, at));
+            }
+            while let Some(f) = path.pop() {
+                on_path[f] = false;
+                let (to, _) = goes[at].expect("known");
+                let moves = to != placed[f].piece;
+                goes[f] = Some((if moves { to } else { placed[f].piece }, moves));
+                at = f;
             }
         }
-        if moves.is_empty() {
-            break;
+        let mut comes: Vec<Vec<usize>> = vec![Vec::new(); ranges.len()];
+        for (f, goes) in goes.iter().enumerate() {
+            if let Some((to, true)) = *goes {
+                comes[to].push(f);
+            }
         }
-        moved += moves.len();
-        // What is put in front of each statement, and what goes from where it was.
-        let mut before: crate::fxhash::FastMap<usize, Vec<usize>> = Default::default();
-        let mut gone: crate::fxhash::FastSet<usize> = Default::default();
-        let mut changed = vec![false; ranges.len()];
-        for &(f, user) in &moves {
-            before.entry(user).or_default().push(f);
-            gone.insert(f);
-            changed[placed[f].piece] = true;
-            changed[placed[user].piece] = true;
+        let mut over = false;
+        for list in &mut comes {
+            let mut bytes: usize = list.iter().map(|&f| placed[f].span.len()).sum();
+            if bytes <= budget {
+                continue;
+            }
+            list.sort_by_key(|&f| (placed[f].span.len(), f));
+            while bytes > budget {
+                let Some(f) = list.pop() else { break };
+                bytes -= placed[f].span.len();
+                users[f] = None;
+                over = true;
+            }
         }
-        for (piece, list) in parts.iter_mut().enumerate().filter(|(i, _)| changed[*i]) {
-            touched[piece] = true;
-            let old = std::mem::take(list);
-            for part in old {
-                if let Part::Statement(s) = part {
-                    for &f in before.get(&s).into_iter().flatten() {
-                        list.push(Part::Statement(f));
-                        list.push(Part::Break(placed[f].span.end));
-                    }
-                    if gone.contains(&s) {
-                        continue;
-                    }
-                }
+        if !over {
+            break goes;
+        }
+    };
+    let moves = |s: usize| goes[s].is_some_and(|(_, moves)| moves);
+    // What is put in front of each statement, in the order it stood in.
+    let mut before: crate::fxhash::FastMap<usize, Vec<usize>> = Default::default();
+    for f in (0..placed.len()).filter(|&f| moves(f)) {
+        let user = users[f].expect("what moves has a user");
+        // In front of the declarations right before its reader: those may be written in the reader too, for which they must stay next to it.
+        let mut at = user;
+        if declared[f].is_some_and(|(_, _, what)| what == Declares::Constant) && !moves(user) {
+            while at > 0 && placed[at - 1].piece == placed[at].piece && placed[at - 1].variables && !moves(at - 1) {
+                at -= 1;
+            }
+        }
+        before.entry(at).or_default().push(f);
+        let to = goes[f].map_or(0, |(to, _)| to);
+        if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
+            eprintln!("relocate {} ({} bytes) piece {} -> {to}", declared[f].map_or("", |d| d.1), placed[f].span.len(), placed[f].piece);
+        }
+        touched[placed[f].piece] = true;
+        touched[to] = true;
+        moved += 1;
+    }
+    for (list, _) in parts.iter_mut().zip(&touched).filter(|(_, touched)| **touched) {
+        for part in std::mem::take(list) {
+            let Part::Statement(s) = part else {
                 list.push(part);
+                continue;
+            };
+            if moves(s) {
+                continue;
             }
-        }
-        let to: Vec<usize> = moves.iter().map(|&(_, user)| placed[user].piece).collect();
-        for (&(f, _), to) in moves.iter().zip(to) {
-            placed[f].piece = to;
+            // Each after what goes in front of it.
+            let mut stack: Vec<(usize, bool)> = vec![(s, false)];
+            while let Some((s, ready)) = stack.pop() {
+                if !ready {
+                    stack.push((s, true));
+                    stack.extend(before.get(&s).into_iter().flatten().rev().map(|&f| (f, false)));
+                    continue;
+                }
+                list.push(Part::Statement(s));
+                if moves(s) {
+                    list.push(Part::Break(placed[s].span.end));
+                }
+            }
         }
     }
     if moved == 0 {
@@ -541,30 +586,54 @@ mod tests {
     }
 
     #[test]
+    fn a_function_goes_where_the_one_that_uses_it_goes() {
+        let declares = |n: u32, uses: &[u32]| Some(ToldStatement { declares: Some(n), uses: uses.iter().map(|&n| (n, 1)).collect(), ..Default::default() });
+        let last = |n: u32| Some(ToldStatement { uses: vec![(n, 1)], expression: true, ..Default::default() });
+        let pieces = ["function a() { return 1; }\n", "function b() { return a(); }\n", "function c() { return b; }\n", "log(new c());\n"];
+        let names = ["a", "b", "c"];
+        let told = || vec![declares(0, &[]), declares(1, &[0]), declares(2, &[1]), last(2)];
+        let moved = moved_as_told(&pieces, &names, told(), false).expect("all move");
+        assert_eq!(moved.trim_start(), pieces.concat());
+        // The one use of the first is in its own piece, which it leaves with the other.
+        let two = [&pieces[..2].concat(), pieces[2], pieces[3]];
+        let declared = |of: &str| ["a", "b", "c"].map(|n| of.matches(&format!("function {n}(")).count());
+        assert_eq!(declared(&moved_as_told(&two, &names, vec![None, declares(2, &[1]), last(2)], false).expect("the last moves")), [1, 1, 1]);
+        // Of two that only call each other one stays.
+        let round = ["function a() { return b(); }\n", "function b() { return a(); }\n"];
+        let moved = moved_as_told(&round, &["a", "b"], vec![declares(0, &[1]), declares(1, &[0])], false).expect("one goes to the other");
+        assert_eq!(moved.trim_start(), round.concat());
+        // The biggest stay when a piece would take in too much, and what only they use stays or goes to them.
+        let big = format!("function b() {{ a(); return '{}'; }}\n", "x".repeat(TAKES_IN));
+        let moved = moved_as_told(&[pieces[0], "log(1);\n", &big, pieces[2], pieces[3]], &names, vec![declares(0, &[]), Some(ToldStatement::default()), declares(1, &[0]), declares(2, &[1]), last(2)], false);
+        let moved = moved.expect("the small ones move");
+        let order: Vec<usize> = ["log(1)", "function a(", "function b(", "function c(", "log(new c())"].iter().map(|t| moved.find(t).expect("it is there")).collect();
+        assert!(order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
     fn what_is_told_of_a_text_moves_what_reading_it_would() {
         let declares = |n: u32| Some(ToldStatement { declares: Some(n), ..Default::default() });
-        let uses = |n: u32, count: u32, call: bool| Some(ToldStatement { uses: vec![(n, count, call)], expression: true, ..Default::default() });
+        let uses = |n: u32, count: u32| Some(ToldStatement { uses: vec![(n, count)], expression: true, ..Default::default() });
         let function = ["function f(a) { return a + 1; }\n", "log('one');\n", "log(f(2));\n"];
         let one = || Some(ToldStatement { expression: true, ..Default::default() });
         let moved = "log('one');\nfunction f(a) { return a + 1; }\nlog(f(2));\n";
-        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 1, true)], false).map(|t| t.trim_start().to_string()).as_deref(), Some(moved));
-        // Used twice, or not called.
-        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 2, true)], false), None);
-        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 1, false)], false), None);
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 1)], false).map(|t| t.trim_start().to_string()).as_deref(), Some(moved));
+        // Used twice.
+        assert_eq!(moved_as_told(&function, &["f"], vec![declares(0), one(), uses(0, 2)], false), None);
         // Text that nothing is known of has the name: as a word only.
-        let unknown = |text: &str| moved_as_told(&[function[0], text, function[2]], &["f"], vec![declares(0), None, uses(0, 1, true)], false);
+        let unknown = |text: &str| moved_as_told(&[function[0], text, function[2]], &["f"], vec![declares(0), None, uses(0, 1)], false);
         assert_eq!(unknown("log({ a: () => f });\n"), None);
         assert_eq!(unknown("log(...f);\n"), None);
         assert!(unknown("log(off, $f, f1, a.f);\n").is_some());
         // What is not written as a function declaration does not hoist (`--target es5` writes some as variables).
-        assert_eq!(moved_as_told(&["var f = wrap(function () {});\n", function[1], function[2]], &["f"], vec![declares(0), one(), uses(0, 1, true)], false), None);
+        assert_eq!(moved_as_told(&["var f = wrap(function () {});\n", function[1], function[2]], &["f"], vec![declares(0), one(), uses(0, 1)], false), None);
         // A constant only goes in a small text, forward, and to what runs in order.
         let constant = ["const k = 'a value';\n", "log('one');\n", "log(k);\n"];
         let told = |last| vec![declares(0), one(), last];
-        assert!(moved_as_told(&constant, &["k"], told(uses(0, 1, false)), true).is_some());
-        assert_eq!(moved_as_told(&constant, &["k"], told(uses(0, 1, false)), false), None);
-        let late = Some(ToldStatement { uses: vec![(0, 1, false)], ..Default::default() });
+        assert!(moved_as_told(&constant, &["k"], told(uses(0, 1)), true).is_some());
+        assert_eq!(moved_as_told(&constant, &["k"], told(uses(0, 1)), false), None);
+        let late = Some(ToldStatement { uses: vec![(0, 1)], ..Default::default() });
         assert_eq!(moved_as_told(&[constant[0], constant[1], "function g() { return k; }\n"], &["k"], told(late), true), None);
-        assert_eq!(moved_as_told(&["log(k);\n", constant[1], constant[0]], &["k"], vec![uses(0, 1, false), one(), declares(0)], true), None);
+        assert_eq!(moved_as_told(&["log(k);\n", constant[1], constant[0]], &["k"], vec![uses(0, 1), one(), declares(0)], true), None);
     }
 }

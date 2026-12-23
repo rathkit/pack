@@ -64,8 +64,8 @@ pub struct Told {
 pub struct ToldStatement {
     /// The function, or the constant of a plain value, that is all it declares: a place in `Told::names`.
     pub declares: Option<u32>,
-    /// The uses of names of `Told::names`: which, how many, and whether the first is the callee of a call.
-    pub uses: Vec<(u32, u32, bool)>,
+    /// The uses of names of `Told::names`: which, and how many.
+    pub uses: Vec<(u32, u32)>,
     /// It is an expression.
     pub expression: bool,
     /// It has a direct `eval`, which may use any name.
@@ -73,10 +73,10 @@ pub struct ToldStatement {
 }
 
 /// Bundles smaller than this are not worth cutting.
-const MIN_BYTES: usize = 48 * 1024;
+const MIN_BYTES: usize = 24 * 1024;
 
 /// The least size of a piece, outside watch mode.
-const PIECE_BYTES: usize = 24 * 1024;
+const PIECE_BYTES: usize = 8 * 1024;
 
 /// Below this a bundle is a small one (see `relocate`).
 const SMALL_BUNDLE: usize = 96 * 1024;
@@ -177,7 +177,7 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     let forced = std::env::var("RATHKIT_FRAGMENT_BYTES").ok().and_then(|v| v.parse::<usize>().ok());
     // A build that stays up to rebuild (watch mode) cuts smaller bundles too, so that a change minifies the one piece it is in and keeps the rest: the
     // second look at a whole small bundle is most of what a minified rebuild costs. The text is up to one percent larger than a build that is run
-    // once makes of the same files, which is never cut under 48 KB.
+    // once makes of the same files.
     let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, PIECE_BYTES) };
     if forced.is_none() && size < least {
         return Vec::new();
@@ -1343,12 +1343,12 @@ export { counter as total, bump };
     }
 
     #[test]
-    fn a_bundle_of_sixty_kilobytes_is_cut_and_a_small_one_is_not() {
+    fn a_bundle_of_thirty_kilobytes_is_cut_and_a_small_one_is_not() {
         // Lines of 1 KB, each a statement.
         let layout = |len: usize| Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
         assert!(pieces(120 * 1024, &layout(120 * 1024)).len() > 1);
-        assert!(pieces(60 * 1024, &layout(60 * 1024)).len() > 1);
-        assert!(pieces(40 * 1024, &layout(40 * 1024)).is_empty());
+        assert!(pieces(30 * 1024, &layout(30 * 1024)).len() > 1);
+        assert!(pieces(20 * 1024, &layout(20 * 1024)).is_empty());
     }
 
     #[test]
