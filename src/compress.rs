@@ -1796,11 +1796,13 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     // The reads the plan leaves out or writes as something else, of the names that could go.
     let late = (extra.declarators.is_empty() && extra.statements.is_empty() && !shared.items.is_empty()).then(|| {
         // A declaration that became the `return` of its value is used: the read that went is the one it was written for.
-        let symbols: crate::fxhash::FastSet<crate::semantic::SymbolId> = shared.items.iter().filter(|i| !ctx.inlined.contains(&i.stmt)).map(|i| i.sym).collect();
+        // By symbol: the walk comes to every name of the text, and few of them are of these.
+        let mut could_go = vec![false; sem.symbols().count()];
+        shared.items.iter().filter(|i| !ctx.inlined.contains(&i.stmt)).for_each(|i| could_go[i.sym.index()] = true);
         let (actions, rescued) = (&ctx.actions.all, &ctx.rescued);
         let gone = crate::par::gather(shared.tree.order.len(), MANY_NODES, |stretch| {
             let left_out = |&n: &NodeId| {
-                matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && !rescued.contains(&n) && sem.symbol_of(n).is_some_and(|s| symbols.contains(&s)) && {
+                matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && sem.symbol_of(n).is_some_and(|s| could_go[s.index()]) && !rescued.contains(&n) && {
                     let at = tokens.partition_point(|t| t.start < ast[n].span.start);
                     at < tokens.len() && matches!(actions[at], Action::Skip | Action::Text(_))
                 }
