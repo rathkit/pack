@@ -1810,7 +1810,7 @@ fn write_depfile(job: &Job) -> Result<(), String> {
 /// The declarations and the metafile are written once.
 fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
     use rathkit_pack::bundle::Format;
-    let mut outcome = Outcome { ok: true, watched: Vec::new(), error: None, rewritten: Vec::new() };
+    let mut outcome = Outcome { ok: true, watched: Vec::new(), optional: Vec::new(), error: None, rewritten: Vec::new() };
     // ES modules are split when there are several entries, so what they share is written once. CommonJS cannot be split: each entry is
     // built on its own then, and carries what it needs.
     let mut plan: Vec<(Format, Vec<String>)> = Vec::new();
@@ -1863,6 +1863,7 @@ fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
         let one = run_build(&run);
         outcome.ok &= one.ok;
         outcome.watched.extend(one.watched);
+        outcome.optional.extend(one.optional);
         outcome.rewritten.extend(one.rewritten);
         if one.error.is_some() {
             outcome.error = one.error;
@@ -2090,6 +2091,8 @@ struct Outcome {
     ok: bool,
     /// Files whose change should start another build.
     watched: Vec<std::path::PathBuf>,
+    /// Those of them that may not be there.
+    optional: Vec<std::path::PathBuf>,
     /// What went wrong, for the page.
     error: Option<String>,
     /// The output files that were there before the build wrote them: writing one again changes no folder's list of files.
@@ -2154,7 +2157,7 @@ fn run_build(job: &Job) -> Outcome {
     let (outfile, outdir) = (&job.outfile, &job.outdir);
     let plugin_host = &job.host;
     let mut bundle_options = job.bundle_options.clone();
-    let mut outcome = Outcome { ok: false, watched: Vec::new(), error: None, rewritten: Vec::new() };
+    let mut outcome = Outcome { ok: false, watched: Vec::new(), optional: Vec::new(), error: None, rewritten: Vec::new() };
     if let Some(host) = plugin_host {
         if let Err(message) = host.build_start() {
             eprintln!("error: {message}");
@@ -2225,10 +2228,10 @@ fn run_build(job: &Job) -> Outcome {
             }
         }
         outcome.watched.extend(job.workers.watched.lock().unwrap().drain(..));
-        outcome.watched.extend(graph.watch_dirs.iter().cloned());
+        outcome.optional.extend(graph.watch_dirs.iter().cloned());
     }
     if let Some(host) = plugin_host {
-        outcome.watched.extend(host.watch_files());
+        outcome.optional.extend(host.watch_files());
         let failure = graph.diagnostics.iter().find(|d| d.severity == Severity::Error).map(|d| d.message.clone());
         if let Err(message) = host.module_graph(&graph, &entries) {
             eprintln!("error: {message}");
@@ -2729,8 +2732,11 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     let mut stamps: std::collections::HashMap<std::path::PathBuf, Stamp> = std::collections::HashMap::new();
     // A file seen for the first time is stamped as it was when the build began; if it changed after that, the next look rebuilds.
     let remember = |outcome: &Outcome, stamps: &mut std::collections::HashMap<std::path::PathBuf, Stamp>, began: std::time::SystemTime| {
-        let paths = outcome.watched.iter().chain(config_path.iter()).chain(job.restart_files.iter());
-        *stamps = carry_stamps(paths, stamps, began);
+        // A file the build read stays one that was there, whoever else names it.
+        let read: std::collections::HashSet<_> = if outcome.optional.is_empty() { Default::default() } else { outcome.watched.iter().collect() };
+        let optional = outcome.optional.iter().chain(job.restart_files.iter()).filter(|p| !read.contains(p)).collect();
+        let paths = outcome.watched.iter().chain(outcome.optional.iter()).chain(config_path.iter()).chain(job.restart_files.iter());
+        *stamps = carry_stamps(paths, stamps, &optional, began);
         eprintln!("watching {} files (Ctrl-C to stop)", stamps.len());
     };
     remember(&outcome, &mut stamps, began);
@@ -2960,14 +2966,19 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     if restart { Done::Restart } else { Done::Exit(if outcome.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }) }
 }
 
+/// A stamp no file has.
+const NO_FILES: (std::time::SystemTime, u64) = (std::time::UNIX_EPOCH, u64::MAX);
+
 /// The stamps to keep after a build: those already known stay; a file seen for the first time gets the stamp it has now, unless
 /// it was written after the build began (the build may have read it before), in which case it gets one no real file has,
-/// so the next look finds it changed.
-fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, began: std::time::SystemTime) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
+/// so the next look finds it changed. So does a file that is gone by now: the build read it. Only the `optional` ones may be missing from the
+/// start (a file a plugin waits for, a folder a glob names).
+fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, optional: &std::collections::HashSet<&std::path::PathBuf>, began: std::time::SystemTime) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
     let mut next = std::collections::HashMap::new();
     for path in paths {
         let kept = known.get(path).cloned().unwrap_or_else(|| match stamp(path) {
-            Some((modified, _)) if modified > began => Some((std::time::UNIX_EPOCH, u64::MAX)),
+            Some((modified, _)) if modified > began => Some(NO_FILES),
+            None if !optional.contains(path) => Some(NO_FILES),
             now => now,
         });
         next.insert(path.clone(), kept);
@@ -2996,18 +3007,33 @@ mod tests {
         let (before, during) = (dir.join("before.js"), dir.join("during.js"));
         std::fs::write(&before, "1").unwrap();
         std::fs::write(&during, "1").unwrap();
-        let known = std::collections::HashMap::new();
+        let (known, none) = (std::collections::HashMap::new(), std::collections::HashSet::new());
         let paths = [before.clone(), during.clone()];
         // The build began after `before` was written and before `during` was.
         let began = std::fs::metadata(&before).unwrap().modified().unwrap();
         std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(5)).unwrap();
-        let next = carry_stamps(paths.iter(), &known, began);
+        let next = carry_stamps(paths.iter(), &known, &none, began);
         assert_eq!(next[&before], stamp(&before));
         assert_ne!(next[&during], stamp(&during), "a file changed during the build must look changed");
         // A build that began later sees both as they are.
-        let later = carry_stamps(paths.iter(), &known, SystemTime::now() + Duration::from_secs(60));
+        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(60));
         assert_eq!(later[&during], stamp(&during));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_removed_right_after_the_build_that_read_it_is_found_changed_by_the_next_look() {
+        // Neither is there: one was read by the build, the other is a path a plugin asked to be told about.
+        let dir = std::env::temp_dir().join(format!("rkp-carry-gone-{}", std::process::id()));
+        let (read, asked) = (dir.join("read.js"), dir.join("asked.js"));
+        let paths = [read.clone(), asked.clone()];
+        let optional = std::collections::HashSet::from([&asked]);
+        let next = carry_stamps(paths.iter(), &std::collections::HashMap::new(), &optional, SystemTime::now());
+        assert_ne!(next[&read], stamp(&read), "a file that is gone since the build must look changed");
+        assert_eq!(next[&asked], None);
+        // Once the watcher knows that it is gone, it is no change any more.
+        let known = std::collections::HashMap::from([(read.clone(), None)]);
+        assert_eq!(carry_stamps(paths.iter(), &known, &optional, SystemTime::now())[&read], None);
     }
 }
 

@@ -65,6 +65,7 @@ about stability.
 
 ### Fixed
 
+- `--watch` and the dev server: a file removed right after the first build that read it is noticed. The import it had taken (`./a` finding a new `a.ts` before `a.js`) kept its text in the output until another file was added or removed.
 - `rkp serve`: a page asked for in the moment between the server starting to listen and its first build starting was answered from the source files. It waits for the build now.
 - A call of a function that a direct `eval` in its module can replace is no longer left out: the output threw a `ReferenceError` or lost what the replacement did.
 - A module with a direct `eval` keeps the declarations and imports that only the evaluated code refers to (the output threw a `ReferenceError`), and its names are no longer the ones changed when another module declares the same name (the `eval` read the other module's value). The README says what `eval` still cannot find in a bundle.
