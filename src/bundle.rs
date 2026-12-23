@@ -476,6 +476,9 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
         // Each reads the whole program and none what another found.
         let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
         let (params, tops, cjs, once) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
+            // Two of them ask for all that these modules export. Listed by the first to ask, the other would wait for each.
+            let exposed: Vec<ModuleId> = graph.modules.iter().zip(crate::paramconst::exposed_modules(graph)).filter(|(_, exposed)| *exposed).map(|(m, _)| m.id).collect();
+            crate::par::map(exposed.len(), |i| linked.exports(graph, exposed[i]).len());
             let ((params, once), (tops, cjs)) = crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
             (params, tops, cjs, once)
         } else {
