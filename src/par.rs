@@ -17,9 +17,9 @@ pub fn workers() -> usize {
     *WORKERS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
-/// Whether `bytes` of work in `items` pieces is enough to pay for starting threads.
+/// Whether `bytes` of work in `items` pieces is enough to pay for starting threads. Of a few pieces, only when they are big ones.
 pub fn worth_it(items: usize, bytes: usize) -> bool {
-    items >= 4 && bytes >= 48 * 1024 && workers() > 1
+    bytes >= 48 * 1024 && (items >= 4 || items >= 2 && bytes >= 256 * 1024) && workers() > 1
 }
 
 /// `f(0)`, `f(1)`, ... `f(n - 1)`, each taken by the first free thread (the caller's thread is one of them), results in order.
@@ -420,7 +420,8 @@ mod tests {
 
     #[test]
     fn small_work_is_not_worth_threads() {
-        assert!(!worth_it(2, 10 << 20));
+        assert!(!worth_it(1, 10 << 20));
+        assert!(!worth_it(2, 100 << 10));
         assert!(!worth_it(100, 1024));
     }
 }

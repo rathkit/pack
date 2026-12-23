@@ -625,49 +625,57 @@ struct Fresh {
 
 /// The names that `reshaped` code gives another prototype, or a property that a later write would run: `(for every write, for the prototype)`.
 /// `X.prototype = ..`, `X.__proto__ = ..`, `Object.defineProperty(X.prototype, ..)`, `Object.setPrototypeOf(X, ..)` and their like.
-fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> (crate::fxhash::FastSet<SymbolId>, crate::fxhash::FastSet<SymbolId>) {
+fn reshaped(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic) -> (crate::fxhash::FastSet<SymbolId>, crate::fxhash::FastSet<SymbolId>) {
     use crate::ast::NodeKind;
-    let (mut all, mut prototype) = (crate::fxhash::FastSet::default(), crate::fxhash::FastSet::default());
     let name_of = |n: NodeId| matches!(ast[n].kind, NodeKind::Ident(_)).then(|| semantic.symbol_of(n)).flatten();
     let named = |n: NodeId| match ast[n].kind {
         NodeKind::PropName(a) | NodeKind::Str(a) => Some(ast.atom(a)),
         _ => None,
     };
-    let mut stack: Vec<NodeId> = ast.list(body).to_vec();
-    while let Some(n) = stack.pop() {
-        ast.for_each_child(n, |c| stack.push(c));
+    // Each name, and whether it is given another prototype only. It does not matter where the code is, so the nodes are taken as they lie in
+    // memory, which is several times as fast as following the tree. (A node the parser made and dropped says one name too many at worst.)
+    let look = |n: NodeId, found: &mut Vec<(SymbolId, bool)>| {
         match ast[n].kind {
             NodeKind::Assign { target, .. } => {
-                let NodeKind::Member { object, prop } = ast[target].kind else { continue };
+                let NodeKind::Member { object, prop } = ast[target].kind else { return };
                 if matches!(named(prop), Some("prototype" | "__proto__")) {
-                    prototype.extend(name_of(object));
+                    found.extend(name_of(object).map(|s| (s, true)));
                     // `X.prototype.__proto__ = ..` gives the prototype a chain.
                     if let NodeKind::Member { object, .. } = ast[object].kind {
-                        prototype.extend(name_of(object));
+                        found.extend(name_of(object).map(|s| (s, true)));
                     }
                 }
             }
             NodeKind::Call { callee, args } => {
-                let NodeKind::Member { object, prop } = ast[callee].kind else { continue };
-                let NodeKind::Ident(global) = ast[object].kind else { continue };
+                let NodeKind::Member { object, prop } = ast[callee].kind else { return };
+                let NodeKind::Ident(global) = ast[object].kind else { return };
                 if !matches!(ast.atom(global), "Object" | "Reflect") || semantic.symbol_of(object).is_some() || !matches!(named(prop), Some("defineProperty" | "defineProperties" | "setPrototypeOf" | "set")) {
-                    continue;
+                    return;
                 }
-                let Some(&first) = ast.list(args).first() else { continue };
+                let Some(&first) = ast.list(args).first() else { return };
                 match ast[first].kind {
-                    NodeKind::Member { object, .. } => prototype.extend(name_of(object)),
-                    _ => all.extend(name_of(first)),
+                    NodeKind::Member { object, .. } => found.extend(name_of(object).map(|s| (s, true))),
+                    _ => found.extend(name_of(first).map(|s| (s, false))),
                 }
             }
             _ => {}
         }
+    };
+    let (mut all, mut prototype) = (crate::fxhash::FastSet::default(), crate::fxhash::FastSet::default());
+    let found = crate::par::gather(ast.node_count(), 1 << 16, |range| {
+        let mut found = Vec::new();
+        crate::ast::Ast::numbered(range).for_each(|n| look(n, &mut found));
+        found
+    });
+    for (symbol, only_prototype) in found {
+        if only_prototype { prototype.insert(symbol) } else { all.insert(symbol) };
     }
     (all, prototype)
 }
 
 fn fresh_values(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, body: crate::ast::List) -> Fresh {
     use crate::ast::{flags, MethodKind, NodeKind, PropKind};
-    let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic, body);
+    let (reshaped_all, reshaped_prototype) = reshaped(ast, semantic);
     // `prototypes`: the classes declared so far, which a plain class may extend.
     let plain_class = |class: NodeId, prototypes: &crate::fxhash::FastSet<SymbolId>| -> bool {
         let NodeKind::Class { superclass, members, .. } = ast[class].kind else { return false };
