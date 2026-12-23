@@ -251,7 +251,7 @@ impl Bundler<'_> {
         let (mut definitions, mut modules) = (String::new(), Vec::new());
         for from in (0..n).step_by(batch) {
             let count = batch.min(n - from);
-            let written = if threaded { crate::par::map_with_stack(count, crate::par::DEEP_STACK, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
+            let written = if threaded { crate::par::map(count, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
             for (definition, module) in written.into_iter().flatten() {
                 definitions.push_str(&definition);
                 modules.push(module);

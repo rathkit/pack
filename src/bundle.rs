@@ -431,13 +431,49 @@ pub struct ChunkInfo {
 pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options) -> Result<Output, Vec<Diagnostic>> {
     let mut b = Bundler::new(graph, linked, shaken);
     if options.minify.any() {
-        b.param_consts = std::sync::Arc::new(crate::paramconst::analyze(graph, linked, shaken));
+        let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "off");
+        let whole = options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none();
         // A constant written as its value leaves its declaration with nothing to read it: one chunk holds all of it.
-        if options.minify.syntax && graph.entries.len() == 1 && !options.splitting && !options.preserve_modules && !options.hmr && options.federation.is_none() && std::env::var_os("RATHKIT_TOPCONST").is_none_or(|v| v != "off") {
-            b.top_consts = std::sync::Arc::new(crate::topconst::analyze(graph, linked, shaken));
+        let tops = whole && graph.entries.len() == 1 && !options.splitting && on("RATHKIT_TOPCONST");
+        let cjs = whole && options.format == Format::Esm && on("RATHKIT_CJS_SHAKE");
+        let timing = std::env::var_os("RATHKIT_TIMING").is_some();
+        let timed = |name: &str, started: std::time::Instant| {
+            if timing {
+                eprintln!("  {name}: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+            }
+        };
+        let param_consts = || {
+            let started = std::time::Instant::now();
+            let found = crate::paramconst::analyze(graph, linked, shaken);
+            timed("constant parameters", started);
+            found
+        };
+        let top_consts = || {
+            let started = std::time::Instant::now();
+            let found = crate::topconst::analyze(graph, linked, shaken);
+            timed("top-level constants", started);
+            found
+        };
+        let cjs_cuts = || {
+            let started = std::time::Instant::now();
+            let found = crate::cjs_exports::plan(graph, &|id| shaken.modules[id.index()].included);
+            timed("unused CommonJS exports", started);
+            found
+        };
+        // Each reads the whole program and none what another found.
+        let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
+        let (params, tops, cjs) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
+            let (params, (tops, cjs)) = crate::par::join(param_consts, || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            (params, tops, cjs)
+        } else {
+            (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts))
+        };
+        b.param_consts = std::sync::Arc::new(params);
+        if let Some(found) = tops {
+            b.top_consts = std::sync::Arc::new(found);
         }
-        if options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none() && options.format == Format::Esm && std::env::var_os("RATHKIT_CJS_SHAKE").is_none_or(|v| v != "off") {
-            b.cjs_cuts = std::sync::Arc::new(crate::cjs_exports::plan(graph, &|id| shaken.modules[id.index()].included));
+        if let Some(found) = cjs {
+            b.cjs_cuts = std::sync::Arc::new(found);
         }
     }
     b.run(options)
@@ -707,7 +743,7 @@ struct Ahead {
 struct DeferredMap {
     file: String,
     code: String,
-    anchors: Vec<crate::minify::Anchor>,
+    anchors: crate::minify::Anchors,
     spans: Vec<Span>,
     prep: SourcePrep,
     options: Options,
@@ -763,13 +799,13 @@ fn shown_path(module: &Module, options: &Options) -> String {
 
 /// The segments of one range of anchors with the sources and names they used.
 #[derive(Default)]
-struct Traced {
+struct Traced<'m> {
     entries: Vec<Entry>,
     /// (module, slot in that module's own input map or `u32::MAX` for the module itself, whose path is known without tracing)
     keys: crate::fxhash::FastMap<(u32, u32), u32>,
     sources: Vec<((u32, u32), String, SourceText)>,
-    name_keys: crate::fxhash::FastMap<String, u32>,
-    names: Vec<String>,
+    name_keys: crate::fxhash::FastMap<&'m str, u32>,
+    names: Vec<&'m str>,
     /// The first entry that a replacement wrote.
     first_replacement: Option<usize>,
     /// The replacement that wrote the last such entry, or `NONE`.
@@ -795,7 +831,7 @@ struct Start {
     names: Vec<u32>,
 }
 
-impl Traced {
+impl Traced<'_> {
     /// The segments as they stand in the map.
     fn write(&self, start: Start) -> String {
         let Start { mut encoder, sources, names } = start;
@@ -825,7 +861,7 @@ impl Traced {
         }
         let mut old: Vec<Option<_>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
         self.sources = sources.into_iter().map(|i| old[i].take().expect("listed once")).collect();
-        self.names = names.into_iter().map(|i| std::mem::take(&mut self.names[i])).collect();
+        self.names = names.into_iter().map(|i| self.names[i]).collect();
     }
 }
 
@@ -902,6 +938,15 @@ const TAG_NUMBER_END: char = '\u{E003}';
 
 /// Below this much source a scan takes about a millisecond, which starting threads does not repay (measured on the benchmark workloads).
 const SCAN_PARALLEL_BYTES: usize = 256 * 1024;
+
+/// `RATHKIT_SCAN_BYTES`: another `BIG_LIST` (for checking small programs).
+fn scan_split_bytes() -> Option<usize> {
+    static BYTES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("RATHKIT_SCAN_BYTES").ok().and_then(|v| v.parse().ok()))
+}
+
+/// The size in bytes from which the statements of one list are scanned side by side (`Scanner::walk_in_stretches`).
+const BIG_LIST: usize = 512 * 1024;
 
 impl<'a> Bundler<'a> {
     fn new(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken) -> Bundler<'a> {
@@ -1025,8 +1070,7 @@ impl<'a> Bundler<'a> {
         let scan_bytes: usize = included.iter().map(|&id| self.graph.module(id).source.len()).sum();
         // Scanning copies no text, so what `copy` will leave out is worked out beside it, when there is enough of it to pay for a thread.
         let beside = written_as_read && crate::par::worth_it(graph.modules.len(), uncut_bytes(graph, layout));
-        self.cuts = std::thread::scope(|scope| {
-            let cuts = beside.then(|| scope.spawn(move || written_cuts(graph, layout)));
+        let scan = || {
             if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
                 self.scan_in_parallel(&included);
             } else {
@@ -1034,9 +1078,9 @@ impl<'a> Bundler<'a> {
                     self.scan(id);
                 }
             }
-            cuts.map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-        })
-        .unwrap_or_else(|| if written_as_read { written_cuts(graph, layout) } else { Vec::new() });
+        };
+        let cuts = || if written_as_read { written_cuts(graph, layout) } else { Vec::new() };
+        self.cuts = if beside { crate::par::join(scan, cuts).1 } else { (scan(), cuts()).1 };
         if std::env::var_os("RATHKIT_TIMING").is_some() {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
         }
@@ -1184,22 +1228,9 @@ impl<'a> Bundler<'a> {
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
             raws.into_iter().enumerate().map(|(c, raw)| finish(c, raw)).collect()
         } else {
-            let total = raws.len();
-            let queue = std::sync::Mutex::new(raws.into_iter().enumerate().collect::<Vec<_>>());
-            let done: std::sync::Mutex<Vec<Option<Result<OutputFile, Vec<Diagnostic>>>>> = std::sync::Mutex::new((0..total).map(|_| None).collect());
-            let workers = crate::par::workers().min(total);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let Some((c, raw)) = queue.lock().expect("queue").pop() else { break };
-                            let result = finish(c, raw);
-                            done.lock().expect("results")[c] = Some(result);
-                        }
-                    });
-                }
-            });
-            done.into_inner().expect("results").into_iter().map(|r| r.expect("every chunk finished")).collect()
+            let sizes: Vec<usize> = raws.iter().map(|(raw, _)| raw.len()).collect();
+            let raws: Vec<_> = raws.into_iter().map(|raw| std::sync::Mutex::new(Some(raw))).collect();
+            crate::par::map_big_first(raws.len(), |c| sizes[c], |c| finish(c, raws[c].lock().expect("a chunk").take().expect("each chunk is finished once")))
         };
         let mut files = Vec::new();
         for result in results {
@@ -1718,7 +1749,7 @@ impl<'a> Bundler<'a> {
 
     /// The minifier on a chunk's text. A build that is not kept for the next one (no watch, no dev server) keeps its answer in the
     /// persistent cache instead (`cache.rs`); one that is kept reuses the pieces it still holds.
-    fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut Vec<crate::minify::Anchor>>) -> Result<String, String> {
+    fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut crate::minify::Anchors>) -> Result<String, String> {
         if self.keep_scans {
             crate::minify::minify_chunk(text, layout, settings, anchors)
         } else {
@@ -1756,7 +1787,7 @@ impl<'a> Bundler<'a> {
             _ => options,
         };
         let tagging = std::time::Instant::now();
-        let (text, spans) = self.split_tags(&raw, &mut layout);
+        let (text, spans) = self.split_tags(raw, &mut layout);
         if timing {
             eprintln!("  split tags: {:.1} ms", tagging.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1767,31 +1798,37 @@ impl<'a> Bundler<'a> {
         let preparing = std::time::Instant::now();
         // About how long the segments of a map are: they are made later.
         let room = text.len();
-        let (mut code, anchors, mut prep) = std::thread::scope(|scope| {
-            let escaping = (options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES).then(|| scope.spawn(|| { let t = std::time::Instant::now(); let r = self.escape_sources(marks); if timing { eprintln!("  escape sources: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0); } r }));
-            let write_ahead = options.sources_content && escaping.is_none();
-            let (file, spans) = (&file, &spans);
-            let indexing = scope.spawn(move || {
-                let started = std::time::Instant::now();
-                let index = self.index_sources(marks, options, !settings.any());
-                let written = write_ahead.then(|| self.sources_in_order(file, spans, marks, options, room));
-                if timing {
-                    eprintln!("  index and write sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
-                }
-                (index, written)
-            });
-            let (code, anchors) = if settings.any() {
-                let mut anchors = Vec::new();
+        let much = options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
+        let escape = || {
+            let started = std::time::Instant::now();
+            let escaped = if much { self.escape_sources(marks) } else { Default::default() };
+            if timing && much {
+                eprintln!("  escape sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+            }
+            escaped
+        };
+        let index = || {
+            let started = std::time::Instant::now();
+            let index = self.index_sources(marks, options, !settings.any());
+            let written = (options.sources_content && !much).then(|| self.sources_in_order(&file, &spans, marks, options, room));
+            if timing {
+                eprintln!("  index and write sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+            }
+            (index, written)
+        };
+        let minify = || {
+            if settings.any() {
+                let mut anchors = crate::minify::Anchors::default();
                 let code = self.minify_text(&text, &layout, settings, Some(&mut anchors)).map_err(fail)?;
-                (code, anchors)
+                Ok::<_, Vec<Diagnostic>>((Some(code), anchors))
             } else {
-                let anchors = synthetic_anchors(&text, spans);
-                (text, anchors)
-            };
-            let escaped = escaping.map(|h| h.join().expect("escape")).unwrap_or_default();
-            let ((lines, inputs, shown), written) = indexing.join().expect("index");
-            Ok::<_, Vec<Diagnostic>>((code, anchors, SourcePrep { escaped, lines, inputs, written, shown }))
-        })?;
+                Ok((None, synthetic_anchors(&text, &spans).into()))
+            }
+        };
+        let (minified, (((lines, inputs, shown), written), escaped)) = crate::par::join(minify, || if much { crate::par::join(index, escape) } else { (index(), escape()) });
+        let (code, anchors) = minified?;
+        let mut code = code.unwrap_or(text);
+        let mut prep = SourcePrep { escaped, lines, inputs, written, shown };
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1822,7 +1859,7 @@ impl<'a> Bundler<'a> {
 
     /// The map of a chunk: where its tokens went, with the lines moved down by a banner.
     #[allow(clippy::too_many_arguments)]
-    fn map_of(&self, file: &str, code: &str, anchors: &[crate::minify::Anchor], spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn map_of(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let mapping = std::time::Instant::now();
         let mut map = self.build_map(file, code, anchors, spans, marks, options, prep);
@@ -1844,8 +1881,9 @@ impl<'a> Bundler<'a> {
 
     /// Removes the tags from a chunk's text. What comes back are the pieces of the clean text
     /// that came from source files, in order and not overlapping.
-    fn split_tags(&self, raw: &str, layout: &mut crate::minify::Layout) -> (String, Vec<Span>) {
-        let bytes = raw.as_bytes();
+    /// The text is closed up where it stands: a copy of a big bundle costs more than all the rest here.
+    fn split_tags(&self, raw: String, layout: &mut crate::minify::Layout) -> (String, Vec<Span>) {
+        let mut bytes = raw.into_bytes();
         // The offsets the layout holds move with the text they stand in.
         let mut points: Vec<usize> = Vec::with_capacity(layout.cuts.len() + 2 + 2 * layout.names.len());
         points.push(layout.head);
@@ -1866,7 +1904,8 @@ impl<'a> Bundler<'a> {
         let original_points = std::mem::replace(&mut points, sorted_points);
         let mut moved = vec![0usize; points.len()];
         let mut next_point = 0;
-        let mut out = String::with_capacity(raw.len());
+        // How much of `bytes` is the text without the tags.
+        let mut kept = 0;
         let mut spans: Vec<Span> = Vec::new();
         // Open tags: the mark, whether it replaces text, and where its current piece began.
         let mut open: Vec<(usize, bool, usize)> = Vec::new();
@@ -1892,45 +1931,50 @@ impl<'a> Bundler<'a> {
                 continue;
             }
             while next_point < points.len() && points[next_point] <= i {
-                moved[next_point] = out.len() + points[next_point].saturating_sub(run);
+                moved[next_point] = kept + points[next_point].saturating_sub(run);
                 next_point += 1;
             }
-            out.push_str(&raw[run..i]);
+            bytes.copy_within(run..i, kept);
+            kept += i - run;
             let tag = bytes[i + 2];
             i += 3;
             run = i;
             if tag == 0x82 {
                 // close
                 if let Some((mark, replacement, from)) = open.pop() {
-                    if out.len() > from || replacement {
-                        spans.push(Span { start: from as u32, end: out.len() as u32, mark, replacement });
+                    if kept > from || replacement {
+                        spans.push(Span { start: from as u32, end: kept as u32, mark, replacement });
                     }
                     if let Some(parent) = open.last_mut() {
-                        parent.2 = out.len();
+                        parent.2 = kept;
                     }
                 }
             } else if tag != 0x83 {
                 let mut j = i;
+                let mut mark = 0;
                 while bytes[j] != 0xEE {
+                    mark = mark * 10 + (bytes[j] - b'0') as usize;
                     j += 1;
                 }
-                let mark: usize = raw[i..j].parse().unwrap_or(0);
                 i = j + 3;
                 run = i;
                 if let Some(parent) = open.last() {
                     // The enclosing piece ends where the nested one starts.
-                    if out.len() > parent.2 || parent.1 {
-                        spans.push(Span { start: parent.2 as u32, end: out.len() as u32, mark: parent.0, replacement: parent.1 });
+                    if kept > parent.2 || parent.1 {
+                        spans.push(Span { start: parent.2 as u32, end: kept as u32, mark: parent.0, replacement: parent.1 });
                     }
                 }
-                open.push((mark, tag == 0x81, out.len()));
+                open.push((mark, tag == 0x81, kept));
             }
         }
         while next_point < points.len() {
-            moved[next_point] = out.len() + points[next_point].saturating_sub(run);
+            moved[next_point] = kept + points[next_point].saturating_sub(run);
             next_point += 1;
         }
-        out.push_str(&raw[run..]);
+        bytes.copy_within(run.., kept);
+        kept += bytes.len() - run;
+        bytes.truncate(kept);
+        let out = String::from_utf8(bytes).expect("text without whole characters");
         // `moved` follows the sorted points; put it back in the order they were listed in.
         let mut listed = vec![0usize; moved.len()];
         for (sorted, &original) in order.iter().enumerate() {
@@ -1955,7 +1999,7 @@ impl<'a> Bundler<'a> {
     /// The map for one output file, from where its tokens went and which pieces of its text
     /// came from which source. Ranges of anchors are traced side by side; numbering sources and
     /// names and writing the segments (which depend on what came before) is one pass after.
-    fn build_map(&self, file: &str, code: &str, anchors: &[crate::minify::Anchor], spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn build_map(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let tracing = std::time::Instant::now();
         let generated = crate::sourcemap::Positions::new(code);
@@ -1964,7 +2008,7 @@ impl<'a> Bundler<'a> {
         let least: usize = std::env::var("RATHKIT_MAP_ANCHORS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000).max(1);
         let parts = if anchors.len() < 4 * least { 1 } else { workers.min(anchors.len() / least).max(1) };
         let size = anchors.len().div_ceil(parts).max(1);
-        let ranges: Vec<&[crate::minify::Anchor]> = anchors.chunks(size).collect();
+        let ranges = anchors.ranges(size);
         let lines = (&prep.lines, &prep.inputs);
         let room = anchors.len() * 12 + (64 << 10);
         let guess = prep.written.take();
@@ -1986,8 +2030,8 @@ impl<'a> Bundler<'a> {
             done.builder.names_part(&mut text);
             text
         };
-        // Each range is traced on a thread of its own. What its segments are written relative to (the numbers of the sources and names, and
-        // where the range before leaves off) is handed from each thread to the next, and then they write theirs at the same time.
+        // The ranges are traced side by side. What the segments of each are written relative to (the numbers of the sources and names, and where the
+        // range before leaves off) takes them in order, but little time; then all of them are written side by side.
         let (mut json, written): (String, Vec<String>) = if ranges.len() <= 1 {
             let mut numbering = numbering;
             let written = ranges.iter().map(|r| {
@@ -1998,27 +2042,21 @@ impl<'a> Bundler<'a> {
             let written = written.collect();
             (head(numbering), written)
         } else {
-            std::thread::scope(|scope| {
-                let (first, mut turn) = std::sync::mpsc::channel::<Numbering>();
-                let mut handles = Vec::with_capacity(ranges.len());
-                for r in &ranges {
-                    let (next, after) = std::sync::mpsc::channel();
-                    let mine = std::mem::replace(&mut turn, after);
-                    let generated = generated.clone();
-                    handles.push(scope.spawn(move || {
-                        let mut part = self.trace(r, code, spans, marks, options, generated, lines);
-                        let mut numbering = mine.recv().expect("the range before");
-                        let start = self.number(&mut part, &mut numbering);
-                        // Nobody is there to take it only when another thread has failed, which joining them reports.
-                        let _ = next.send(numbering);
-                        part.write(start)
-                    }));
-                }
-                let _ = first.send(numbering);
-                let head = turn.recv().map(head);
-                let written = handles.into_iter().map(|h| h.join().expect("trace")).collect();
-                (head.expect("the last range"), written)
-            })
+            let mut numbering = numbering;
+            let traced = crate::par::map(ranges.len(), |i| self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines));
+            let starts: Vec<_> = traced
+                .into_iter()
+                .map(|mut part| {
+                    let start = self.number(&mut part, &mut numbering);
+                    std::sync::Mutex::new(Some((part, start)))
+                })
+                .collect();
+            let write = |i: usize| {
+                let (part, start) = starts[i].lock().expect("a range").take().expect("each range is written once");
+                part.write(start)
+            };
+            let (head, written) = crate::par::join(move || head(numbering), || crate::par::map(starts.len(), write));
+            (head, written)
         };
         for text in written {
             json.push_str(&text);
@@ -2033,7 +2071,7 @@ impl<'a> Bundler<'a> {
     /// Gives the sources and names of a range their places in the map, and leaves out the repeat of a replacement that the range before wrote.
     /// A range lists them in the order it first uses them, so the lists are numbered and the segments are not looked at one by one.
     /// Returns what the segments of the range are written with.
-    fn number<'m>(&'m self, part: &mut Traced, all: &mut Numbering<'m, '_>) -> Start {
+    fn number<'m>(&'m self, part: &mut Traced<'m>, all: &mut Numbering<'m, '_>) -> Start {
         // Everything a replacement wrote answers to where the replaced text began; once is enough. A range has left out its own repeats.
         if let Some(first) = part.first_replacement.filter(|&i| part.entries[i].replacement == all.last_replacement) {
             part.entries[first].line = NONE;
@@ -2089,7 +2127,11 @@ impl<'a> Bundler<'a> {
         let (mut from, mut to) = (start, len);
         if (ast[biggest].span.end - ast[biggest].span.start) as usize * 10 >= module.source.len() * 6 {
             // `(function () { ... })()` or `(() => { ... })()`: the statements of its block.
-            let NodeKind::ExprStmt(call) = ast[biggest].kind else { return None };
+            let NodeKind::ExprStmt(mut call) = ast[biggest].kind else { return None };
+            // `"production" !== process.env.NODE_ENV && (function () { ... })()`: what decides whether it runs is kept as text.
+            while let NodeKind::Binary { right, .. } = ast[call].kind {
+                call = right;
+            }
             let NodeKind::Call { callee, .. } = ast[call].kind else { return None };
             let NodeKind::Function { body, .. } = ast[callee].kind else { return None };
             if ast[callee].has(flags::EXPR_BODY) {
@@ -2192,21 +2234,23 @@ impl<'a> Bundler<'a> {
     }
 
     /// Where each anchor of one range came from, without numbering anything yet.
-    fn trace(&self, anchors: &[crate::minify::Anchor], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced {
+    fn trace<'m>(&'m self, anchors: &[(u32, &[crate::minify::Anchor])], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&'m crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &'m crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced<'m> {
         let (lines, inputs) = prep;
         // What is known about each module once it has been met.
         struct Known<'m> {
             positions: crate::sourcemap::Positions<'m>,
-            input: Option<std::sync::Arc<crate::sourcemap::Input>>,
+            input: Option<&'m crate::sourcemap::Input>,
+            /// Its place in `Traced::sources`, when it has no map of its own.
+            slot: Option<u32>,
         }
         let mut known: Vec<Option<Known>> = (0..self.graph.modules.len()).map(|_| None).collect();
-        let mut out = Traced { entries: Vec::with_capacity(anchors.len()), last_replacement: NONE, ..Traced::default() };
-        let Some(first) = anchors.first() else {
+        let mut out = Traced { entries: Vec::with_capacity(anchors.iter().map(|(_, list)| list.len()).sum()), last_replacement: NONE, ..Traced::default() };
+        let Some(first) = anchors.first().and_then(|(_, list)| list.first()) else {
             return out;
         };
         let mut at = spans.partition_point(|s| s.end <= first.inp);
         let mut last_replacement: Option<usize> = None;
-        for anchor in anchors {
+        for anchor in anchors.iter().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by))) {
             // Code that is written elsewhere than it stood (a value at the read of its name) goes back in the text.
             if at > 0 && spans[at - 1].end > anchor.inp {
                 at = spans.partition_point(|s| s.end <= anchor.inp);
@@ -2238,10 +2282,8 @@ impl<'a> Bundler<'a> {
                     None => crate::sourcemap::Positions::new(&module.source),
                 },
                 // A file that was itself built from other files says so in its own map.
-                input: match inputs.get(&(mark.module.index() as u32)) {
-                    Some(shared) => shared.clone(),
-                    None => crate::sourcemap::Input::find(&module.path, &module.source).map(std::sync::Arc::new),
-                },
+                input: inputs.get(&(mark.module.index() as u32)).expect("every module with a mark was indexed").as_deref(),
+                slot: None,
             });
             let (origin_line, origin_column) = state.positions.at(offset);
             // A name is worth recording when an identifier is written differently than in the source.
@@ -2251,7 +2293,7 @@ impl<'a> Bundler<'a> {
                 Some(was) if was != now && is_identifier_name(was) && is_identifier_name(now) => Some(was),
                 _ => None,
             };
-            let (source, line_in, column_in) = match &state.input {
+            let (source, line_in, column_in) = match state.input {
                 Some(input) => {
                     let Some(hit) = input.lookup(origin_line, origin_column).filter(|h| h.source != u32::MAX) else {
                         out.entries.push(Entry { line, column, replacement, source: NONE, origin_line: 0, origin_column: 0, name: NONE });
@@ -2274,8 +2316,8 @@ impl<'a> Bundler<'a> {
                     (slot, hit.line, hit.origin_column)
                 }
                 None => {
-                    let key = (mark.module.index() as u32, u32::MAX);
-                    let slot = *out.keys.entry(key).or_insert_with(|| {
+                    let slot = *state.slot.get_or_insert_with(|| {
+                        let key = (mark.module.index() as u32, u32::MAX);
                         out.sources.push((key, String::new(), if options.sources_content { SourceText::Module(mark.module) } else { SourceText::None }));
                         out.sources.len() as u32 - 1
                     });
@@ -2286,8 +2328,8 @@ impl<'a> Bundler<'a> {
                 Some(n) => match out.name_keys.get(n) {
                     Some(&i) => i,
                     None => {
-                        out.names.push(n.to_string());
-                        out.name_keys.insert(n.to_string(), out.names.len() as u32 - 1);
+                        out.names.push(n);
+                        out.name_keys.insert(n, out.names.len() as u32 - 1);
                         out.names.len() as u32 - 1
                     }
                 },
@@ -3101,7 +3143,7 @@ impl<'a> Bundler<'a> {
     /// other. A scan that made an error is made again here, so the errors keep their order.
     fn scan_in_parallel(&mut self, included: &[ModuleId]) {
         let this = &*self;
-        let scanned = crate::par::map_with_stack(included.len(), crate::par::DEEP_STACK, |i| {
+        let scanned = crate::par::map_big_first(included.len(), |i| this.graph.module(included[i]).source.len(), |i| {
             let mut fork = this.scan_fork();
             fork.journal = Some(Vec::new());
             fork.scan(included[i]);
@@ -3160,7 +3202,7 @@ impl<'a> Bundler<'a> {
             self.journal = Some(Vec::new());
         }
         let defines = self.module_defines(module.id);
-        let mut scanner = Scanner { bundler: self, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast: &parsed.ast, semantic: &parsed.semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() };
+        let mut scanner = Scanner::new(self, module, &parsed.ast, &parsed.semantic, defines);
         let code = if module.kind == ModuleKind::Esm && scanner.bundler.registry { scanner.scan_registry(id) } else if module.kind == ModuleKind::Esm { scanner.scan_esm(id) } else { scanner.scan_wrapped(id) };
         self.code.insert(id, code);
         if let (Some(salt), Some((temp_count, temps, errors, aliases, outer))) = (key, before) {
@@ -3363,6 +3405,12 @@ struct Scanner<'b, 'a> {
     name_hint: Option<(NodeId, String)>,
     /// The state of the es5 rewrites (`lower_es5.rs`).
     es5: lower_es5::State,
+}
+
+impl<'b, 'a> Scanner<'b, 'a> {
+    fn new(bundler: &'b mut Bundler<'a>, module: &'a Module, ast: &'a Ast, semantic: &'a Semantic, defines: crate::define::Defines) -> Scanner<'b, 'a> {
+        Scanner { bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
+    }
 }
 
 impl<'a> Scanner<'_, 'a> {
@@ -3817,6 +3865,61 @@ impl<'a> Scanner<'_, 'a> {
         self.walk_in(node, wrapped, false)
     }
 
+    /// Walks the statements of a long list side by side, as `scan_in_parallel` does with modules: stretches of them are walked by scanners of their
+    /// own, and what each asked of the bundler and changed in the text is put together in order. `false`: nothing was done, and the list is to be
+    /// walked as any other. That is so where a rewrite could need to know of what stands before (an older target, JSX, TypeScript), and when a
+    /// stretch used what the bundle numbers in order.
+    fn walk_in_stretches(&mut self, list: &[NodeId], wrapped: bool, this_bound: bool) -> bool {
+        let plain = self.bundler.target.is_esnext() && !self.bundler.registry && !self.bundler.hot && !self.bundler.legacy && !self.ast.uses_jsx && !self.module.parsed.as_ref().is_some_and(|p| p.is_ts);
+        if !plain || crate::par::workers() < 2 || !self.private_scopes.is_empty() {
+            return false;
+        }
+        let (ast, semantic, module) = (self.ast, self.semantic, self.module);
+        let size = |n: NodeId| (ast[n].span.end - ast[n].span.start) as usize;
+        let most = scan_split_bytes().unwrap_or(BIG_LIST) / 4;
+        let mut stretches: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        for (i, &statement) in list.iter().enumerate() {
+            match stretches.last_mut() {
+                Some((range, bytes)) if *bytes + size(statement) <= most => {
+                    range.end = i + 1;
+                    *bytes += size(statement);
+                }
+                _ => stretches.push((i..i + 1, size(statement))),
+            }
+        }
+        if stretches.len() < 2 {
+            return false;
+        }
+        let (bundler, defines, starts, skip) = (&*self.bundler, &self.defines, &self.statement_starts, &self.skip);
+        let (fn_depth, in_wrapper, top_decl) = (self.fn_depth, self.in_wrapper, self.top_decl);
+        let walked = crate::par::map_big_first(stretches.len(), |i| stretches[i].1, |i| {
+            let statements = &list[stretches[i].0.clone()];
+            let mut fork = bundler.scan_fork();
+            fork.journal = Some(Vec::new());
+            let mut scanner = Scanner::new(&mut fork, module, ast, semantic, defines.clone());
+            (scanner.fn_depth, scanner.in_wrapper, scanner.top_decl) = (fn_depth, in_wrapper, top_decl);
+            scanner.skip = skip.clone();
+            scanner.statement_starts.extend(statements.iter().map(|&n| ast[n].span.start).filter(|start| starts.contains(start)));
+            for &statement in statements {
+                scanner.walk_in(statement, wrapped, this_bound);
+            }
+            let (edits, has_tla, needs_require) = (std::mem::take(&mut scanner.edits), scanner.has_tla, scanner.needs_require);
+            let clean = fork.errors.is_empty() && fork.temp_count == 0 && fork.temps.is_empty() && fork.alias_values.is_empty();
+            clean.then(|| (edits, has_tla, needs_require, fork.journal.take().unwrap_or_default(), std::mem::take(&mut fork.helpers)))
+        });
+        let Some(walked) = walked.into_iter().collect::<Option<Vec<_>>>() else { return false };
+        for (edits, has_tla, needs_require, journal, helpers) in walked {
+            self.edits.extend(edits);
+            self.has_tla |= has_tla;
+            self.needs_require |= needs_require;
+            for (key, from) in journal {
+                self.bundler.register(key, from);
+            }
+            self.bundler.helpers.or(&helpers);
+        }
+        true
+    }
+
     /// `this_bound`: an enclosing function or class member gives `this` a value, so the
     /// module's own `this` (undefined) is not what it means here.
     fn walk_in(&mut self, node: NodeId, wrapped: bool, this_bound: bool) {
@@ -3827,6 +3930,11 @@ impl<'a> Scanner<'_, 'a> {
                 if matches!(ast[statement].kind, NodeKind::ExprStmt(_)) {
                     self.statement_starts.insert(ast[statement].span.start);
                 }
+            }
+            let span = ast[node].span;
+            // These hold nothing but the list (a `case` has a test as well).
+            if (span.end - span.start) as usize >= scan_split_bytes().unwrap_or(BIG_LIST) && matches!(ast[node].kind, NodeKind::Program(_) | NodeKind::Block(_)) && self.walk_in_stretches(ast.list(list), wrapped, this_bound) {
+                return;
             }
         }
         if self.bundler.registry {
@@ -4533,8 +4641,8 @@ fn relative_specifier(from: &str, to: &str) -> String {
 }
 
 fn is_identifier_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+    text.as_bytes().first().is_some_and(|b| part(b) && !b.is_ascii_digit()) && text.as_bytes().iter().all(part)
 }
 
 /// `code` with a banner before it and a footer after it, each on lines of their own.

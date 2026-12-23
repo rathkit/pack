@@ -487,7 +487,128 @@ pub struct Ast {
     pub root: NodeId,
 }
 
+/// Where the nodes of a tree went that was put at the end of another (`Ast::splice`).
+#[derive(Clone, Copy)]
+pub(crate) struct Shift {
+    nodes: u32,
+    lists: u32,
+}
+
+impl Shift {
+    pub(crate) fn of(self, node: NodeId) -> NodeId {
+        NodeId(NonZeroU32::new(node.0.get() + self.nodes).expect("not zero"))
+    }
+}
+
+impl NodeKind {
+    /// Whether it can be moved into another tree: it stands in no table of its own, and is no TypeScript or JSX.
+    fn is_plain(&self) -> bool {
+        use NodeKind::*;
+        !matches!(
+            self,
+            Import(_) | ImportSpecifier { .. } | ImportDefault(_) | ImportNamespace(_) | ExportNamed(_) | ExportSpecifier { .. } | ExportDefault(_) | ExportAll { .. } | ImportAttr { .. }
+                | TsEnum { .. } | TsEnumMember { .. } | TsNamespace { .. } | TsExport(_) | JsxElement(_) | JsxFragment { .. } | JsxAttr { .. } | JsxSpreadAttr(_) | JsxText(_)
+        )
+    }
+
+    /// The same with every node, list and name it holds as they are called in another tree.
+    fn shifted(self, by: Shift, atoms: &[Atom]) -> NodeKind {
+        use NodeKind::*;
+        let n = |id: NodeId| by.of(id);
+        let o = |id: Option<NodeId>| id.map(|id| by.of(id));
+        let l = |list: List| List { start: list.start + by.lists, len: list.len };
+        let a = |atom: Atom| atoms[atom.index()];
+        match self {
+            Ident(x) => Ident(a(x)),
+            PropName(x) => PropName(a(x)),
+            PrivateName(x) => PrivateName(a(x)),
+            BigInt(x) => BigInt(a(x)),
+            Str(x) => Str(a(x)),
+            BindingIdent(x) => BindingIdent(a(x)),
+            Break(x) => Break(x.map(a)),
+            Continue(x) => Continue(x.map(a)),
+            Template { quasis, exprs } => Template { quasis: l(quasis), exprs: l(exprs) },
+            TemplateElement { cooked, raw } => TemplateElement { cooked: cooked.map(a), raw: a(raw) },
+            TaggedTemplate { tag, quasi } => TaggedTemplate { tag: n(tag), quasi: n(quasi) },
+            Array(x) => Array(l(x)),
+            Object(x) => Object(l(x)),
+            Property { key, value, kind } => Property { key: n(key), value: n(value), kind },
+            Spread(x) => Spread(n(x)),
+            Function { name, params, body } => Function { name: o(name), params: l(params), body: n(body) },
+            Class { name, superclass, members } => Class { name: o(name), superclass: o(superclass), members: l(members) },
+            ClassMethod { key, value, kind } => ClassMethod { key: n(key), value: n(value), kind },
+            ClassField { key, value } => ClassField { key: n(key), value: o(value) },
+            StaticBlock(x) => StaticBlock(l(x)),
+            Unary { op, arg } => Unary { op, arg: n(arg) },
+            Update { op, arg } => Update { op, arg: n(arg) },
+            Binary { op, left, right } => Binary { op, left: n(left), right: n(right) },
+            Assign { op, target, value } => Assign { op, target: n(target), value: n(value) },
+            Conditional { test, cons, alt } => Conditional { test: n(test), cons: n(cons), alt: n(alt) },
+            Call { callee, args } => Call { callee: n(callee), args: l(args) },
+            New { callee, args } => New { callee: n(callee), args: l(args) },
+            Member { object, prop } => Member { object: n(object), prop: n(prop) },
+            Chain(x) => Chain(n(x)),
+            Sequence(x) => Sequence(l(x)),
+            Yield(x) => Yield(o(x)),
+            Await(x) => Await(n(x)),
+            ImportCall { source, options } => ImportCall { source: n(source), options: o(options) },
+            ObjectPattern(x) => ObjectPattern(l(x)),
+            ArrayPattern(x) => ArrayPattern(l(x)),
+            AssignPattern { target, default } => AssignPattern { target: n(target), default: n(default) },
+            Rest(x) => Rest(n(x)),
+            PatternProp { key, value } => PatternProp { key: n(key), value: n(value) },
+            Program(x) => Program(l(x)),
+            VarDecl { kind, decls } => VarDecl { kind, decls: l(decls) },
+            VarDeclarator { target, init } => VarDeclarator { target: n(target), init: o(init) },
+            ExprStmt(x) => ExprStmt(n(x)),
+            Block(x) => Block(l(x)),
+            If { test, cons, alt } => If { test: n(test), cons: n(cons), alt: o(alt) },
+            For { init, test, update, body } => For { init: o(init), test: o(test), update: o(update), body: n(body) },
+            ForIn { left, right, body } => ForIn { left: n(left), right: n(right), body: n(body) },
+            ForOf { left, right, body } => ForOf { left: n(left), right: n(right), body: n(body) },
+            While { test, body } => While { test: n(test), body: n(body) },
+            DoWhile { body, test } => DoWhile { body: n(body), test: n(test) },
+            Return(x) => Return(o(x)),
+            Throw(x) => Throw(n(x)),
+            Try { block, handler, finalizer } => Try { block: n(block), handler: o(handler), finalizer: o(finalizer) },
+            Catch { param, body } => Catch { param: o(param), body: n(body) },
+            Switch { disc, cases } => Switch { disc: n(disc), cases: l(cases) },
+            Case { test, body } => Case { test: o(test), body: l(body) },
+            Labeled { label, body } => Labeled { label: a(label), body: n(body) },
+            With { object, body } => With { object: n(object), body: n(body) },
+            This | Super | Null | Bool(_) | Num(_) | Regex | Hole | ImportMeta | NewTarget | Empty | Debugger => self,
+            // `is_plain` lets none of these through.
+            Import(_) | ImportSpecifier { .. } | ImportDefault(_) | ImportNamespace(_) | ExportNamed(_) | ExportSpecifier { .. } | ExportDefault(_) | ExportAll { .. } | ImportAttr { .. }
+            | TsEnum { .. } | TsEnumMember { .. } | TsNamespace { .. } | TsExport(_) | JsxElement(_) | JsxFragment { .. } | JsxAttr { .. } | JsxSpreadAttr(_) | JsxText(_) => unreachable!("not a plain node"),
+        }
+    }
+}
+
 impl Ast {
+    /// Whether `splice` can take this tree.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.imports.is_empty() && self.exports.is_empty() && self.jsx_elements.is_empty() && self.erased.is_empty() && self.rewrites.is_empty() && self.param_props.is_empty() && self.decorators.is_empty()
+            && self.type_meta.is_empty() && self.class_bodies.is_empty() && !self.uses_jsx && !self.ts_commonjs && self.nodes.iter().all(|n| n.kind.is_plain())
+    }
+
+    /// The names of `other` as this tree calls them, by their number there, each made here in the order it was made there.
+    pub(crate) fn adopt_names(&mut self, other: &Ast) -> Vec<Atom> {
+        let mut atoms = Vec::with_capacity(other.atoms.ends.len());
+        atoms.push(known::YIELD);
+        atoms.extend((1..other.atoms.ends.len()).map(|id| self.atoms.intern_hashed(other.atoms.slice(id), other.atoms.hashes[id])));
+        atoms
+    }
+
+    /// Puts the nodes of `other` after those of this tree, as if they had been made here. `atoms`: from `adopt_names`.
+    pub(crate) fn splice(&mut self, other: Ast, atoms: &[Atom]) -> Shift {
+        let by = Shift { nodes: self.nodes.len() as u32 - 1, lists: self.lists.len() as u32 };
+        assert!(self.nodes.len() + other.nodes.len() < u32::MAX as usize && self.lists.len() + other.lists.len() < u32::MAX as usize, "too many syntax nodes");
+        self.nodes.extend(other.nodes[1..].iter().map(|n| Node { kind: n.kind.shifted(by, atoms), span: n.span, flags: n.flags }));
+        self.lists.extend(other.lists.iter().map(|&n| by.of(n)));
+        self.variable_import |= other.variable_import;
+        by
+    }
+
     pub(crate) fn new(source_len: usize) -> Ast {
         // Real programs average roughly one node per 6 to 8 bytes of source.
         let mut nodes = Vec::with_capacity(source_len / 6 + 8);
@@ -685,6 +806,12 @@ impl Ast {
     /// Every node made, in no order that matters; some were given up while parsing.
     pub fn all(&self) -> &[Node] {
         &self.nodes
+    }
+
+    /// The number of every node made.
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> impl Iterator<Item = NodeId> {
+        (1..self.nodes.len() as u32).map(|i| NodeId(NonZeroU32::new(i).expect("not zero")))
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -1065,7 +1192,10 @@ impl Interner {
     }
 
     fn intern(&mut self, text: &str) -> Atom {
-        let hash = hash_text(text.as_bytes());
+        self.intern_hashed(text, hash_text(text.as_bytes()))
+    }
+
+    fn intern_hashed(&mut self, text: &str, hash: u32) -> Atom {
         let mask = self.table.len() - 1;
         let mut slot = hash as usize & mask;
         loop {

@@ -29,7 +29,7 @@ pub fn record_reads<R>(f: impl FnOnce() -> R) -> (R, Vec<crate::graph::ModuleId>
     (result, read)
 }
 
-fn note_read(module: crate::graph::ModuleId) {
+pub fn note_read(module: crate::graph::ModuleId) {
     READS.with(|r| {
         if let Some(list) = r.borrow_mut().as_mut() {
             list.push(module);

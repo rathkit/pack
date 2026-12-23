@@ -122,7 +122,7 @@ pub fn keep_everything(graph: &Graph) -> Shaken {
     };
     let n = graph.modules.len();
     let unsplit = graph.modules.iter().filter(|m| !graph.keeps_modules || m.memo.parts.get().is_none()).map(|m| m.source.len()).sum();
-    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, unsplit) { crate::par::map(n, parts) } else { (0..n).map(parts).collect() };
+    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, unsplit) { crate::par::map_big_first(n, |i| graph.modules[i].source.len(), parts) } else { (0..n).map(parts).collect() };
     for module in &mut modules {
         module.included = true;
         module.live = vec![true; module.parts.len()];
@@ -177,7 +177,7 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     };
     let count = missing.len();
     let bytes = missing.iter().map(|&i| graph.modules[i].source.len()).sum();
-    let made: Vec<Tables> = if crate::par::worth_it(count, bytes) { crate::par::map(count, build) } else { (0..count).map(build).collect() };
+    let made: Vec<Tables> = if crate::par::worth_it(count, bytes) { crate::par::map_big_first(count, |k| graph.modules[missing[k]].source.len(), build) } else { (0..count).map(build).collect() };
     if graph.keeps_modules {
         if let Some(modules) = kept_answer(graph, linked, entry_exports, &kept, &missing, &made) {
             return Shaken { modules, enums, frozen_folded: true };
@@ -938,8 +938,30 @@ fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId>
     functions
 }
 
+/// The statements of a list in ranges of about `bytes` of source each, in order.
+pub(crate) fn statement_ranges<'a>(ast: &crate::ast::Ast, statements: &'a [NodeId], bytes: u32) -> Vec<&'a [NodeId]> {
+    let mut out = Vec::new();
+    let (mut from, mut size) = (0, 0);
+    for (i, &s) in statements.iter().enumerate() {
+        size += ast[s].span.end - ast[s].span.start;
+        if size >= bytes {
+            out.push(&statements[from..=i]);
+            (from, size) = (i + 1, 0);
+        }
+    }
+    if from < statements.len() {
+        out.push(&statements[from..]);
+    }
+    out
+}
+
 /// Splits an ES module's top level into parts. Other kinds of module have none.
 fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>, world: Option<&crate::purity::World>) -> ModuleShake {
+    build_parts_in(graph, id, enums, world, 32 << 10)
+}
+
+/// `build_parts`, with the statements shared out in ranges of `range` bytes.
+fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>, world: Option<&crate::purity::World>, range: u32) -> ModuleShake {
     let module = graph.module(id);
     let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { return ModuleShake::default() };
     use crate::ast::NodeKind;
@@ -967,77 +989,94 @@ fn build_parts(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linked)>
             &own_consts
         }
     };
-    let purity = Purity { source: &module.source, ast, semantic, defines, pure_calls: &graph.pure_calls, functions: Some(functions), consts: Some(consts), world: world.map(|w| (w, id)), depth: std::cell::Cell::new(0), primitives: Vec::new() };
-    let mut parts = Vec::new();
-    let mut stack = Vec::new();
+    let new_purity = || Purity { source: &module.source, ast, semantic, defines, pure_calls: &graph.pure_calls, functions: Some(functions), consts: Some(consts), world: world.map(|w| (w, id)), depth: std::cell::Cell::new(0), primitives: Vec::new() };
     let fresh = fresh_values(ast, semantic, body);
-    let cond = CondCtx { fresh: &fresh, purity: &purity, found: Default::default() };
     // With a direct `eval` every statement stays, and so does every write inside a function.
     let eval = has_direct_eval(semantic);
-    for &stmt in ast.list(body) {
-        match ast[stmt].kind {
-            NodeKind::Import(_) | NodeKind::ExportAll { .. } => continue,
-            NodeKind::ExportNamed(export) if ast.export(export).decl.is_none() => continue,
-            _ => {}
-        }
-        let mut declares = Vec::new();
-        let mut default_value = None;
-        let declaration = match ast[stmt].kind {
-            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
-            NodeKind::ExportDefault(value) => {
-                default_value = Some(value);
-                value
+    let split = |statements: &[NodeId]| -> (Vec<Part>, Vec<Conditional>) {
+        let mut parts = Vec::new();
+        let mut stack = Vec::new();
+        let purity = new_purity();
+        let cond = CondCtx { fresh: &fresh, purity: &purity, found: Default::default() };
+        for &stmt in statements {
+            match ast[stmt].kind {
+                NodeKind::Import(_) | NodeKind::ExportAll { .. } => continue,
+                NodeKind::ExportNamed(export) if ast.export(export).decl.is_none() => continue,
+                _ => {}
             }
-            _ => stmt,
-        };
-        match ast[declaration].kind {
-            NodeKind::Function { name: Some(n), .. } | NodeKind::Class { name: Some(n), .. } if ast[declaration].has(crate::ast::flags::DECL) => {
-                declares.extend(semantic.symbol_of(n));
-            }
-            NodeKind::TsEnum { name, .. } | NodeKind::TsNamespace { name, .. } => declares.extend(semantic.symbol_of(name)),
-            NodeKind::VarDecl { decls, .. } => {
-                let mut idents = Vec::new();
-                for &d in ast.list(decls) {
-                    if let NodeKind::VarDeclarator { target, .. } = ast[d].kind {
-                        crate::semantic::binding_idents(ast, target, &mut idents);
-                    }
+            let mut declares = Vec::new();
+            let mut default_value = None;
+            let declaration = match ast[stmt].kind {
+                NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+                NodeKind::ExportDefault(value) => {
+                    default_value = Some(value);
+                    value
                 }
-                declares.extend(idents.into_iter().filter_map(|i| semantic.symbol_of(i)));
-            }
-            _ => {}
-        }
-        let uses_of = |root_node: NodeId, stack: &mut Vec<NodeId>| collect_uses(ast, semantic, root, defines, enums, id, root_node, stack, (!eval).then_some(&cond));
-        // A `var`/`let`/`const` of several declarators is one part for each, so that an unused one can go while the others stay.
-        if let NodeKind::VarDecl { decls, .. } = ast[declaration].kind {
-            let list = ast.list(decls);
-            if list.len() > 1 {
-                for &d in list {
-                    let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+                _ => stmt,
+            };
+            match ast[declaration].kind {
+                NodeKind::Function { name: Some(n), .. } | NodeKind::Class { name: Some(n), .. } if ast[declaration].has(crate::ast::flags::DECL) => {
+                    declares.extend(semantic.symbol_of(n));
+                }
+                NodeKind::TsEnum { name, .. } | NodeKind::TsNamespace { name, .. } => declares.extend(semantic.symbol_of(name)),
+                NodeKind::VarDecl { decls, .. } => {
                     let mut idents = Vec::new();
-                    crate::semantic::binding_idents(ast, target, &mut idents);
-                    let declares: Vec<SymbolId> = idents.into_iter().filter_map(|i| semantic.symbol_of(i)).collect();
-                    // Destructuring reads properties and runs iterators, so only plain names are free of effects.
-                    let effects = !(matches!(ast[target].kind, NodeKind::BindingIdent(_)) && init.is_none_or(|i| purity.expr_is_pure(i)));
-                    let uses = uses_of(d, &mut stack);
-                    parts.push(Part { stmt, declares, uses, effects, default_value: None, declarator: Some(d), on: None });
+                    for &d in ast.list(decls) {
+                        if let NodeKind::VarDeclarator { target, .. } = ast[d].kind {
+                            crate::semantic::binding_idents(ast, target, &mut idents);
+                        }
+                    }
+                    declares.extend(idents.into_iter().filter_map(|i| semantic.symbol_of(i)));
                 }
+                _ => {}
+            }
+            let uses_of = |root_node: NodeId, stack: &mut Vec<NodeId>| collect_uses(ast, semantic, root, defines, enums, id, root_node, stack, (!eval).then_some(&cond));
+            // A `var`/`let`/`const` of several declarators is one part for each, so that an unused one can go while the others stay.
+            if let NodeKind::VarDecl { decls, .. } = ast[declaration].kind {
+                let list = ast.list(decls);
+                if list.len() > 1 {
+                    for &d in list {
+                        let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+                        let mut idents = Vec::new();
+                        crate::semantic::binding_idents(ast, target, &mut idents);
+                        let declares: Vec<SymbolId> = idents.into_iter().filter_map(|i| semantic.symbol_of(i)).collect();
+                        // Destructuring reads properties and runs iterators, so only plain names are free of effects.
+                        let effects = !(matches!(ast[target].kind, NodeKind::BindingIdent(_)) && init.is_none_or(|i| purity.expr_is_pure(i)));
+                        let uses = uses_of(d, &mut stack);
+                        parts.push(Part { stmt, declares, uses, effects, default_value: None, declarator: Some(d), on: None });
+                    }
+                    continue;
+                }
+            }
+            // `X.p = value;` at the top: kept with `X` and not for its effect.
+            if let Some((on, value)) = conditional_write(ast, semantic, root, &fresh, &purity, stmt) {
+                let uses = uses_of(value, &mut stack);
+                parts.push(Part { stmt, declares: Vec::new(), uses, effects: false, default_value: None, declarator: None, on: Some(on) });
                 continue;
             }
+            let uses = uses_of(stmt, &mut stack);
+            parts.push(Part { stmt, declares, uses, effects: !purity.statement_is_pure(stmt), default_value, declarator: None, on: None });
         }
-        // `X.p = value;` at the top: kept with `X` and not for its effect.
-        if let Some((on, value)) = conditional_write(ast, semantic, root, &fresh, &purity, stmt) {
-            let uses = uses_of(value, &mut stack);
-            parts.push(Part { stmt, declares: Vec::new(), uses, effects: false, default_value: None, declarator: None, on: Some(on) });
-            continue;
+        (parts, cond.found.into_inner())
+    };
+    // The statements are looked at one by one, so those of a big module are shared out.
+    let ranges = statement_ranges(ast, ast.list(body), range);
+    let (mut parts, conditionals) = if ranges.len() < 4 || crate::par::workers() < 2 {
+        split(ast.list(body))
+    } else {
+        let made = crate::par::map(ranges.len(), |i| crate::purity::record_reads(|| split(ranges[i])));
+        let (mut parts, mut conditionals) = (Vec::new(), Vec::new());
+        for ((more, found), read) in made {
+            read.into_iter().for_each(crate::purity::note_read);
+            parts.extend(more);
+            conditionals.extend(found);
         }
-        let uses = uses_of(stmt, &mut stack);
-        parts.push(Part { stmt, declares, uses, effects: !purity.statement_is_pure(stmt), default_value, declarator: None, on: None });
-    }
+        (parts, conditionals)
+    };
     if eval {
         parts.iter_mut().for_each(|p| p.effects = true);
     }
     let live = vec![false; parts.len()];
-    let conditionals = cond.found.into_inner();
     let conditional_live = vec![false; conditionals.len()];
     ModuleShake { included: false, parts: parts.into(), live, demanded: Default::default(), demand_known: false, conditionals: conditionals.into(), conditional_live, removed: Default::default() }
 }

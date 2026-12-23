@@ -9,84 +9,84 @@
   },
   "cells": {
     "react/plain": {
-      "bytes": 592017,
-      "gzip": 106994,
-      "rssKb": 12900
+      "bytes": 501254,
+      "gzip": 98510,
+      "rssKb": 13340
     },
     "react/min": {
-      "bytes": 232782,
-      "gzip": 69931,
-      "rssKb": 16260
+      "bytes": 222866,
+      "gzip": 67302,
+      "rssKb": 13652
     },
     "react/min-map": {
-      "bytes": 232826,
-      "gzip": 69963,
-      "map": 873706,
-      "rssKb": 20576
+      "bytes": 222909,
+      "gzip": 67332,
+      "map": 863157,
+      "rssKb": 15536
     },
     "rxjs/plain": {
-      "bytes": 60793,
-      "gzip": 11173,
-      "rssKb": 11400
+      "bytes": 48652,
+      "gzip": 10396,
+      "rssKb": 11416
     },
     "rxjs/min": {
-      "bytes": 24598,
-      "gzip": 7396,
-      "rssKb": 10264
+      "bytes": 22107,
+      "gzip": 6705,
+      "rssKb": 11348
     },
     "rxjs/min-map": {
-      "bytes": 24641,
-      "gzip": 7435,
-      "map": 228709,
-      "rssKb": 11524
+      "bytes": 22149,
+      "gzip": 6745,
+      "map": 221037,
+      "rssKb": 12760
     },
     "lodash/plain": {
-      "bytes": 182313,
-      "gzip": 39729,
-      "rssKb": 17800
+      "bytes": 173309,
+      "gzip": 39053,
+      "rssKb": 17520
     },
     "lodash/min": {
-      "bytes": 76474,
-      "gzip": 26710,
-      "rssKb": 18036
+      "bytes": 72882,
+      "gzip": 24638,
+      "rssKb": 17280
     },
     "lodash/min-map": {
-      "bytes": 76519,
-      "gzip": 26741,
-      "map": 775694,
-      "rssKb": 23032
+      "bytes": 72926,
+      "gzip": 24671,
+      "map": 768065,
+      "rssKb": 19296
     },
     "three/plain": {
-      "bytes": 899735,
-      "gzip": 168055,
-      "rssKb": 21356
+      "bytes": 861457,
+      "gzip": 160064,
+      "rssKb": 22744
     },
     "three/min": {
-      "bytes": 526242,
-      "gzip": 130622,
-      "rssKb": 32444
+      "bytes": 504423,
+      "gzip": 123815,
+      "rssKb": 24312
     },
     "three/min-map": {
-      "bytes": 526286,
-      "gzip": 130656,
-      "map": 2790986,
-      "rssKb": 39084
+      "bytes": 504466,
+      "gzip": 123850,
+      "map": 2746610,
+      "rssKb": 29632
     },
     "ts5/plain": {
-      "bytes": 8412756,
-      "gzip": 1510828,
-      "rssKb": 78336
+      "bytes": 7792487,
+      "gzip": 1462596,
+      "rssKb": 83916
     },
     "ts5/min": {
-      "bytes": 3549297,
-      "gzip": 996085,
-      "rssKb": 170116
+      "bytes": 3482819,
+      "gzip": 974698,
+      "rssKb": 87968
     },
     "ts5/min-map": {
-      "bytes": 3549339,
-      "gzip": 996113,
-      "map": 13913143,
-      "rssKb": 204712
+      "bytes": 3482860,
+      "gzip": 974724,
+      "map": 13656910,
+      "rssKb": 117068
     }
   }
 }

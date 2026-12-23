@@ -182,6 +182,15 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
     single.then_some(init)
 }
 
+/// What a text that is a piece of a bundle is told of the bundle's top level.
+#[derive(Default)]
+pub(crate) struct Outside {
+    /// The top-level names of the piece that nothing else declares or reads.
+    pub own: crate::fxhash::FastSet<String>,
+    /// Names declared outside the piece that have their value before anything in it runs, and keep it.
+    pub settled: crate::fxhash::FastSet<String>,
+}
+
 /// `let a = f(); g(a);` is `g(f());`: declarations of a name inside a function that is read once, first thing in the statement that follows.
 /// The declarator (the last of its declaration) by the node that reads the name; the value is written there and the declarator is left out.
 ///
@@ -193,12 +202,11 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
 ///
 /// `gone`: declarators and statements that are not written for other reasons. `shared_top`: as for `single_use_values`, the top-level
 /// names that only this text reads.
-pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&Outside>) -> crate::fxhash::FastMap<NodeId, NodeId> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let root = sem.root_scope();
     let module = sem.scope(root).kind == ScopeKind::Module;
-    let mut out = crate::fxhash::FastMap::default();
-    let captured = std::cell::OnceCell::new();
+    let captured = std::sync::OnceLock::new();
     // The functions whose parameters can change through `arguments`.
     let with_arguments: crate::fxhash::FastSet<crate::semantic::ScopeId> = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect();
     // Whether the declarator `d` of the declaration `declaration` can move into `first`, the expression that runs next.
@@ -210,81 +218,86 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
         let Some(sym) = sem.symbol_of(target) else { return };
         let symbol = sem.symbol(sym);
         // A top-level name of a script is a property of the global object; one that another piece reads is not this text's to remove.
-        let kept = symbol.scope == root && (!module || shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))));
+        let kept = symbol.scope == root && (!module || shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name))));
         if kept || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             return;
         }
-        let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init, captured: &captured };
+        let search = Search { ast, sem, tree, shared_top, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init, captured: &captured };
         if let Reached::Use(usage) = search.visit(first, 0) {
             out.insert(d, usage);
         }
     };
-    for &n in &tree.order {
-        let list = match ast[n].kind {
-            NodeKind::Program(list) | NodeKind::Block(list) => list,
-            NodeKind::Case { body, .. } => body,
-            _ => continue,
-        };
-        for &statement in ast.list(list) {
-            let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[statement].kind else { continue };
-            let decls = ast.list(decls);
-            if gone.contains(&statement) || decls.iter().any(|d| gone.contains(d)) {
-                continue;
-            }
-            for pair in decls.windows(2) {
-                if let NodeKind::VarDeclarator { init: Some(next), .. } = ast[pair[1]].kind {
-                    consider(&mut out, statement, pair[0], next);
-                }
-            }
-        }
-        // From the last declaration to the first, so that what is known of the later ones is there for the earlier ones: `let a = f(); let b = g(); h(a, b);`
-        // moves `b` into the call, and then `a` stands next to it. The statement right after is always tried first, as it was before.
-        let statements = ast.list(list);
-        for at in (0..statements.len().saturating_sub(1)).rev() {
-            let mut next = at + 1;
-            let mut tries = vec![next];
-            while next + 1 < statements.len() && moved_declaration(ast, statements[next], &out) {
-                next += 1;
-                tries = vec![at + 1, next];
-            }
-            for next in tries {
-                let pair = [statements[at], statements[next]];
-                let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { break };
+    // What is found for one list says nothing of another.
+    let found = crate::par::gather(tree.order.len(), MANY_NODES, |stretch| {
+        let mut out = crate::fxhash::FastMap::default();
+        for &n in &tree.order[stretch] {
+            let list = match ast[n].kind {
+                NodeKind::Program(list) | NodeKind::Block(list) => list,
+                NodeKind::Case { body, .. } => body,
+                _ => continue,
+            };
+            for &statement in ast.list(list) {
+                let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[statement].kind else { continue };
                 let decls = ast.list(decls);
-                let Some(&declarator) = decls.last() else { break };
-                if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
+                if gone.contains(&statement) || decls.iter().any(|d| gone.contains(d)) {
                     continue;
                 }
-                // `let n = x; return n;` has its own rule (`inline_returned`).
-                if inline_returned(ast, sem, pair[0], pair[1]).is_some() {
-                    continue;
-                }
-                let first = match ast[pair[1]].kind {
-                    NodeKind::Return(Some(arg)) | NodeKind::Throw(arg) => arg,
-                    NodeKind::ExprStmt(e) if !ast[pair[1]].has(flags::DIRECTIVE) => e,
-                    NodeKind::If { test, .. } => test,
-                    NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
-                        let Some(&d) = ast.list(decls).first() else { continue };
-                        let NodeKind::VarDeclarator { init: Some(i), .. } = ast[d].kind else { continue };
-                        if gone.contains(&d) {
-                            continue;
-                        }
-                        i
+                for pair in decls.windows(2) {
+                    if let NodeKind::VarDeclarator { init: Some(next), .. } = ast[pair[1]].kind {
+                        consider(&mut out, statement, pair[0], next);
                     }
-                    _ => continue,
-                };
-                // Not when the others have moved into it: the declaration would be left with nothing.
-                if decls.len() > 1 && decls[..decls.len() - 1].iter().all(|d| out.contains_key(d)) {
-                    continue;
                 }
-                consider(&mut out, pair[0], declarator, first);
-                if out.contains_key(&declarator) {
-                    break;
+            }
+            // From the last declaration to the first, so that what is known of the later ones is there for the earlier ones: `let a = f(); let b = g(); h(a, b);`
+            // moves `b` into the call, and then `a` stands next to it. The statement right after is always tried first, as it was before.
+            let statements = ast.list(list);
+            for at in (0..statements.len().saturating_sub(1)).rev() {
+                let mut next = at + 1;
+                let mut tries = vec![next];
+                while next + 1 < statements.len() && moved_declaration(ast, statements[next], &out) {
+                    next += 1;
+                    tries = vec![at + 1, next];
+                }
+                for next in tries {
+                    let pair = [statements[at], statements[next]];
+                    let NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } = ast[pair[0]].kind else { break };
+                    let decls = ast.list(decls);
+                    let Some(&declarator) = decls.last() else { break };
+                    if gone.contains(&pair[0]) || gone.contains(&pair[1]) || decls.iter().any(|d| gone.contains(d)) {
+                        continue;
+                    }
+                    // `let n = x; return n;` has its own rule (`inline_returned`).
+                    if inline_returned(ast, sem, pair[0], pair[1]).is_some() {
+                        continue;
+                    }
+                    let first = match ast[pair[1]].kind {
+                        NodeKind::Return(Some(arg)) | NodeKind::Throw(arg) => arg,
+                        NodeKind::ExprStmt(e) if !ast[pair[1]].has(flags::DIRECTIVE) => e,
+                        NodeKind::If { test, .. } => test,
+                        NodeKind::VarDecl { kind: VarKind::Var | VarKind::Let | VarKind::Const, decls } => {
+                            let Some(&d) = ast.list(decls).first() else { continue };
+                            let NodeKind::VarDeclarator { init: Some(i), .. } = ast[d].kind else { continue };
+                            if gone.contains(&d) {
+                                continue;
+                            }
+                            i
+                        }
+                        _ => continue,
+                    };
+                    // Not when the others have moved into it: the declaration would be left with nothing.
+                    if decls.len() > 1 && decls[..decls.len() - 1].iter().all(|d| out.contains_key(d)) {
+                        continue;
+                    }
+                    consider(&mut out, pair[0], declarator, first);
+                    if out.contains_key(&declarator) {
+                        break;
+                    }
                 }
             }
         }
-    }
-    out
+        out.into_iter().collect()
+    });
+    found.into_iter().collect()
 }
 
 /// A declaration of one name whose value is written where the name is read (`movable_values`), so it runs no earlier than there.
@@ -307,20 +320,23 @@ struct Search<'a> {
     ast: &'a Ast,
     sem: &'a Semantic,
     tree: &'a Walk,
+    shared_top: Option<&'a Outside>,
     with_arguments: &'a crate::fxhash::FastSet<crate::semantic::ScopeId>,
     sym: crate::semantic::SymbolId,
     /// Where the declaration that is to be moved starts.
     before: u32,
     init: NodeId,
     /// The names that a function other than the one that declares them reads or writes (worked out when a search first needs them).
-    captured: &'a std::cell::OnceCell<crate::fxhash::FastSet<crate::semantic::SymbolId>>,
+    captured: &'a std::sync::OnceLock<crate::fxhash::FastSet<crate::semantic::SymbolId>>,
 }
 
 impl Search<'_> {
     /// Whether reading `n` cannot throw and gives the same before the moved value is evaluated as after.
     fn stable(&self, n: NodeId) -> bool {
         use crate::semantic::{SymbolKind, symbol_flags};
-        let Some(s) = self.sem.symbol_of(n) else { return false };
+        let Some(s) = self.sem.symbol_of(n) else {
+            return self.shared_top.is_some_and(|top| matches!(self.ast[n].kind, NodeKind::Ident(name) if top.settled.contains(self.ast.atom(name))));
+        };
         let symbol = self.sem.symbol(s);
         if symbol.flags & symbol_flags::DYNAMIC != 0 {
             return false;
@@ -542,7 +558,7 @@ const LARGE_CLASS: u32 = 2048;
 ///
 /// Creating the class must run nothing, so it extends nothing and has no computed key, static field or static block. A large one stays: it
 /// compresses against the code around it, and moved away it costs more gzip bytes than its name did.
-pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId)> {
+pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>) -> Vec<(NodeId, NodeId)> {
     use crate::semantic::{ScopeKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -560,7 +576,7 @@ pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_
         let Some(sym) = sem.symbol_of(name) else { continue };
         let symbol = sem.symbol(sym);
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
-        let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+        let elsewhere = symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name)));
         if ast[n].span.end - ast[n].span.start > LARGE_CLASS {
             continue;
         }
@@ -634,7 +650,7 @@ pub(crate) fn unread_names(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<(NodeI
 ///
 /// The value is made once either way: no function, loop or block stands between the declaration and the read, and the read
 /// comes after it. Making it runs nothing, and what it reads at once keeps its value. A function stays where it is called.
-pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId, NodeId)> {
+pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>) -> Vec<(NodeId, NodeId, NodeId)> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let parent = &tree.parent;
     let root = sem.root_scope();
@@ -666,7 +682,7 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         let symbol = sem.symbol(sym);
         let written = if value == n { 0 } else { 1 };
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
-        let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+        let elsewhere = symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name)));
         if symbol.reads != 1 || symbol.writes != written || global || elsewhere || symbol.kind == SymbolKind::Import || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             continue;
         }
@@ -1098,7 +1114,7 @@ pub(crate) fn idle_items(ast: &Ast, sem: &Semantic, defines: &crate::define::Def
 ///
 /// `shared_top`: the text is a piece of a bundle, so what it declares at its top level may be read by the other pieces, and the one read
 /// this text holds is not all of them. Such names are left alone, except those it lists: names no other piece declares or reads.
-pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, Vec<NodeId>> {
+pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>) -> crate::fxhash::FastMap<NodeId, Vec<NodeId>> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -1124,7 +1140,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
         }
         let Some(sym) = sem.symbol_of(target) else { continue };
         let symbol = sem.symbol(sym);
-        if symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) {
+        if symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name))) {
             continue;
         }
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
@@ -1201,7 +1217,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
 /// Declarations `let n = t;` of a name that is read more than once and never assigned, where `t` is a name that is never assigned either (a
 /// parameter, or a `let` or `const` that is set where it is declared and comes before): the declarator by the nodes that read `n` and the
 /// symbol of `t`. Every read is the name `t`, and the declarator is left out; the names are tied so that both are written alike.
-pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>, strict: bool) -> crate::fxhash::FastMap<NodeId, (Vec<NodeId>, crate::semantic::SymbolId)> {
+pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>, strict: bool) -> crate::fxhash::FastMap<NodeId, (Vec<NodeId>, crate::semantic::SymbolId)> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -1228,7 +1244,7 @@ pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         }
         let (symbol, source) = (sem.symbol(sym), sem.symbol(src));
         // The alias: set once, here, read more than once, and nothing else can see it.
-        if symbol.scope == root && (shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) || sem.scope(root).kind != ScopeKind::Module) {
+        if symbol.scope == root && (shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name))) || sem.scope(root).kind != ScopeKind::Module) {
             continue;
         }
         if symbol.reads == 0 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || (symbol.flags | source.flags) & (symbol_flags::EXPORTED | symbol_flags::DYNAMIC) != 0 {
@@ -1531,7 +1547,7 @@ pub(crate) fn unused_items(source: &str, ast: &Ast, sem: &Semantic, tree: &Walk)
 }
 
 /// Which of `items` go, when the reads in `gone` (a name read by code the minifier leaves out) are not counted.
-pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Unused {
+pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&Outside>) -> Unused {
     use crate::semantic::{SymbolId, scope_flags, symbol_flags};
     let root = sem.root_scope();
     let mut items: Vec<Item> = items.to_vec();
@@ -1556,7 +1572,7 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
             let symbol = sem.symbol(items[k].sym);
             let left = reads.get(&items[k].sym).copied().unwrap_or_else(|| symbol.reads.saturating_sub(gone_reads.get(&items[k].sym).copied().unwrap_or(0)));
             // A top-level name that another piece reads is not this text's to remove.
-            let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+            let elsewhere = symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name)));
             // At the top level only what was read and no longer is: what nothing ever read is tree shaking's to judge.
             // A script's top level is the global object: what it declares can be read by anything that runs after it.
             let global = symbol.scope == root && sem.scope(root).kind != crate::semantic::ScopeKind::Module;
@@ -1615,24 +1631,48 @@ pub(crate) fn bare_block_scoped(ast: &Ast, statements: &[NodeId]) -> bool {
     })
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
     plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, None, None)
 }
 
 /// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
     let _filler = handoff.map(Filler);
     let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
-    let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
-    let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
-    if let Some(h) = handoff {
-        h.put(called.clone());
-    }
-    let values = std::sync::Arc::new(local_values(ast, sem, &tree));
-    let items = unused_items(source, ast, sem, &tree);
-    let shared = Shared { tree: &tree, values: &values, items: &items, uses: &uses, collapse, renames };
+    // None of these reads what another finds, or changes from one plan of the text to the next.
+    let single = || {
+        let uses = if unnamed { single_use_values(ast, sem, &tree, shared_top) } else { Vec::new() };
+        let called: Vec<(NodeId, NodeId)> = uses.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
+        if let Some(h) = handoff {
+            h.put(called.clone());
+        }
+        (uses, called)
+    };
+    let values = || std::sync::Arc::new(local_values(ast, sem, &tree));
+    let items = || unused_items(source, ast, sem, &tree);
+    let constants = || {
+        let mut found: Vec<(NodeId, Vec<NodeId>)> = inlinable_constants(ast, sem, &tree, shared_top).into_iter().collect();
+        found.sort_by_key(|(d, _)| d.index());
+        found
+    };
+    let aliases = || {
+        // The reads keep their names and are tied to the source's by the renamer: without one the declaration would be missing.
+        let mut found: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = if renames { inlinable_aliases(ast, sem, &tree, shared_top, strict).into_iter().collect() } else { Vec::new() };
+        found.sort_by_key(|(d, _)| d.index());
+        found
+    };
+    let unread = || if unnamed { (unread_names(ast, sem, &tree), single_use_classes(ast, sem, &tree, shared_top)) } else { Default::default() };
+    let calls = || collapsible_calls(ast, sem, &tree, &[]);
+    let (((uses, called), values), ((items, constants), (aliases, ((unread, classes), calls)))) = if source.len() >= SIDE_BY_SIDE {
+        use crate::par::join;
+        join(|| join(single, values), || join(|| join(items, constants), || join(aliases, || join(unread, calls))))
+    } else {
+        ((single(), values()), ((items(), constants()), (aliases(), (unread(), calls()))))
+    };
+    let (starts, ends) = (block_index(tokens, source.len(), |t, edge| t.start < edge).into(), block_index(tokens, source.len(), |t, edge| t.end <= edge).into());
+    let shared = Shared { starts, ends, classes: &classes, tree: &tree, values: &values, items: &items, uses: &uses, constants: &constants, aliases: &aliases, unread: &unread, calls: &calls, collapse, renames };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
@@ -1644,13 +1684,31 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
     plan
 }
 
+/// From this many nodes on they are looked at on several threads.
+const MANY_NODES: usize = 100_000;
+
+/// The size in bytes from which what a plan needs to know of a text is found on several threads.
+const SIDE_BY_SIDE: usize = 64 << 10;
+
 /// What every plan of one text needs.
 struct Shared<'a> {
+    /// `Ctx::tok_start_at` and `Ctx::tok_end_at`.
+    starts: std::sync::Arc<[u32]>,
+    ends: std::sync::Arc<[u32]>,
+    /// What `single_use_classes` found.
+    classes: &'a [(NodeId, NodeId)],
     tree: &'a Walk,
     values: &'a std::sync::Arc<crate::fxhash::FastMap<NodeId, crate::define::Const>>,
     items: &'a [Item],
     /// What `single_use_values` found.
     uses: &'a [(NodeId, NodeId, NodeId)],
+    /// What `inlinable_constants` and `inlinable_aliases` found, in the order of the declarators.
+    constants: &'a [(NodeId, Vec<NodeId>)],
+    aliases: &'a [(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))],
+    /// What `unread_names` found.
+    unread: &'a [(NodeId, NodeId)],
+    /// What `collapsible_calls` found.
+    calls: &'a [Collapse],
     /// Where the names of collapsed calls go as soon as they are known.
     collapse: Option<&'a Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>,
     /// Names are chosen afterward: a parameter can take the name of its argument.
@@ -1659,15 +1717,15 @@ struct Shared<'a> {
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
-fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: block_index(tokens, source.len(), |t, edge| t.start < edge), tok_end_at: block_index(tokens, source.len(), |t, edge| t.end <= edge), barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(false, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
     }
     // Both leave out declarators, so what goes is decided before any of it is cut: two cuts in one statement would overlap.
-    let mut wanted = ctx.inline_constants(shared.tree);
-    ctx.inline_aliases(shared.tree, &mut wanted);
+    let mut wanted = ctx.inline_constants(shared.constants);
+    ctx.inline_aliases(shared.aliases, &mut wanted);
     let constants: Vec<NodeId> = wanted.iter().copied().collect();
     let mut unused = unused_from(shared.items, ast, sem, &Default::default(), shared_top);
     unused.declarators.extend(extra.declarators.iter().copied());
@@ -1680,9 +1738,9 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     ctx.moved = moves.from.keys().copied().collect();
     // `unnamed`: what a class is called may change.
     if unnamed {
-        ctx.move_classes(shared.tree, &mut moves);
+        ctx.move_classes(shared.classes, &mut moves);
         ctx.move_single_uses(shared.uses, &mut moves);
-        for (_, name) in unread_names(ctx.ast, ctx.sem, shared.tree) {
+        for &(_, name) in shared.unread {
             let at = ctx.first_tok(ctx.ast[name].span.start);
             if !ctx.locked[at] {
                 ctx.dead.push((at, at + 1));
@@ -1691,13 +1749,11 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     // Where a value is written in place of a name: a `!` in front of the name would only reach the start of the value.
     ctx.landings = moves.to.keys().copied().collect();
-    let collapsed = ctx.collapse_calls(shared.tree);
+    let collapsed = ctx.collapse_calls(shared.calls);
     if let Some(h) = shared.collapse {
         h.put(collapsed.clone());
     }
-    for &n in &shared.tree.order {
-        ctx.visit(n);
-    }
+    ctx.visit_all(&shared.tree.order);
     // A `,` right before the `}`, `]` or `)` that closes a list is not needed. Not after a hole (`[a,,]` has two elements) or in `[,]`.
     for i in 1..tokens.len().saturating_sub(1) {
         if tokens[i].is(Punct::Comma) && ctx.actions[i] == Action::Keep && ctx.actions[i + 1] == Action::Keep {
@@ -1712,9 +1768,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     let mut interior = vec![false; tokens.len()];
     for &(from, to) in &ctx.dead {
         let to = to.min(tokens.len());
-        for a in &mut ctx.actions[from..to] {
-            *a = Action::Skip;
-        }
+        ctx.actions.fill(from..to, Action::Skip);
         for flag in interior.iter_mut().take(to).skip(from + 1) {
             *flag = true;
         }
@@ -1746,18 +1800,20 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     let late = (extra.declarators.is_empty() && extra.statements.is_empty() && !shared.items.is_empty()).then(|| {
         // A declaration that became the `return` of its value is used: the read that went is the one it was written for.
         let symbols: crate::fxhash::FastSet<crate::semantic::SymbolId> = shared.items.iter().filter(|i| !ctx.inlined.contains(&i.stmt)).map(|i| i.sym).collect();
-        let mut gone: crate::fxhash::FastSet<NodeId> = Default::default();
-        for &n in &shared.tree.order {
-            if matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && !ctx.rescued.contains(&n) && sem.symbol_of(n).is_some_and(|s| symbols.contains(&s)) {
-                let at = tokens.partition_point(|t| t.start < ast[n].span.start);
-                if at < tokens.len() && matches!(ctx.actions[at], Action::Skip | Action::Text(_)) {
-                    gone.insert(n);
+        let (actions, rescued) = (&ctx.actions.all, &ctx.rescued);
+        let gone = crate::par::gather(shared.tree.order.len(), MANY_NODES, |stretch| {
+            let left_out = |&n: &NodeId| {
+                matches!(ast[n].kind, NodeKind::Ident(_)) && !ast[n].has(flags::ASSIGNED) && !rescued.contains(&n) && sem.symbol_of(n).is_some_and(|s| symbols.contains(&s)) && {
+                    let at = tokens.partition_point(|t| t.start < ast[n].span.start);
+                    at < tokens.len() && matches!(actions[at], Action::Skip | Action::Text(_))
                 }
-            }
-        }
+            };
+            shared.tree.order[stretch].iter().copied().filter(left_out).collect()
+        });
+        let gone: crate::fxhash::FastSet<NodeId> = gone.into_iter().collect();
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions, interior, texts: ctx.texts, closers: ctx.closers, bangs: ctx.bangs, bodies: ctx.bodies, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants, swaps: ctx.swaps }, late)
+    (Plan { actions: ctx.actions.all, interior, texts: ctx.texts, closers: ctx.closers.all, bangs: ctx.bangs.all, bodies: ctx.bodies.all, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants, swaps: ctx.swaps }, late)
 }
 
 const BLOCK_BITS: u32 = 5;
@@ -1778,6 +1834,121 @@ fn block_index(tokens: &[Token], len: usize, before: impl Fn(&Token, u32) -> boo
     out
 }
 
+/// One value for each token. In a context that visits a stretch of a long list (`Ctx::visit_side_by_side`) only the values of that stretch and a few
+/// around it are held, and what is looked at outside the stretch is noted.
+struct Slots<T> {
+    /// The values from `from` on.
+    all: Vec<T>,
+    from: usize,
+    /// The tokens of the whole text.
+    len: usize,
+    /// The tokens this context may change.
+    own: std::ops::Range<usize>,
+    /// The tokens after `own` that were looked at: what stands there is visited first when one thread visits everything.
+    looked: std::sync::Mutex<Vec<usize>>,
+    /// Something outside of `own` was changed, or outside of what is held looked at: what this context decided is not used.
+    strayed: std::sync::atomic::AtomicBool,
+}
+
+/// How many values on each side of a stretch are held.
+const AROUND: usize = 64;
+
+impl<T: Copy + PartialEq> Slots<T> {
+    fn new(value: T, len: usize) -> Slots<T> {
+        Slots { all: vec![value; len], from: 0, len, own: 0..len, looked: Default::default(), strayed: Default::default() }
+    }
+
+    /// The values for a context that visits only `own`, which is not empty.
+    fn stretch(&self, own: std::ops::Range<usize>) -> Slots<T> {
+        let from = own.start.saturating_sub(AROUND);
+        let to = (own.end + AROUND).min(self.len);
+        Slots { all: self.all[from..to].to_vec(), from, len: self.len, own, looked: Default::default(), strayed: Default::default() }
+    }
+
+    /// Whether what each of `parts` (in the order they are visited by one thread) decided stands: it changed nothing outside its stretch, and what it
+    /// looked at after it is still as it was when the parts before it are done.
+    fn agree<'p>(parts: impl Iterator<Item = &'p Slots<T>>) -> bool
+    where
+        T: 'p,
+    {
+        let parts: Vec<&Slots<T>> = parts.collect();
+        parts.iter().enumerate().all(|(k, part)| {
+            let as_seen = |&i: &usize| parts[..k].iter().rev().find(|p| p.own.contains(&i)).is_none_or(|p| p.all[i - p.from] == part.all[i - part.from]);
+            !part.strayed.load(std::sync::atomic::Ordering::Relaxed) && part.looked.lock().expect("looked").iter().all(as_seen)
+        })
+    }
+
+    fn take(&mut self, part: &Slots<T>) {
+        self.all[part.own.clone()].copy_from_slice(&part.all[part.own.start - part.from..part.own.end - part.from]);
+    }
+
+    fn get(&self, i: usize) -> Option<&T> {
+        (i < self.len).then(|| &self[i])
+    }
+
+    fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        (i < self.len).then(|| &mut self[i])
+    }
+
+    fn fill(&mut self, range: std::ops::Range<usize>, value: T) {
+        if range.is_empty() {
+            return;
+        }
+        if range.start < self.own.start || range.end > self.own.end {
+            assert!(range.end <= self.len);
+            self.strayed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.all[range.start - self.from..range.end - self.from].fill(value);
+    }
+
+    #[cold]
+    fn outside(&self, i: usize) -> usize {
+        assert!(i < self.len);
+        if i < self.from || i - self.from >= self.all.len() {
+            self.strayed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        }
+        if i >= self.own.end {
+            self.looked.lock().expect("looked").push(i);
+        }
+        i - self.from
+    }
+}
+
+impl<T: Copy + PartialEq> std::ops::Index<usize> for Slots<T> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        if self.own.contains(&i) { &self.all[i - self.from] } else { &self.all[self.outside(i)] }
+    }
+}
+
+impl<T: Copy + PartialEq> std::ops::IndexMut<usize> for Slots<T> {
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        if self.own.contains(&i) {
+            &mut self.all[i - self.from]
+        } else {
+            self.strayed.store(true, std::sync::atomic::Ordering::Relaxed);
+            let at = self.outside(i);
+            &mut self.all[at]
+        }
+    }
+}
+
+/// The size in bytes from which the statements of one list are visited on several threads.
+const LONG_LIST: usize = 256 << 10;
+
+/// The bytes of the text that `n` is.
+fn ast_size(ast: &Ast, n: NodeId) -> usize {
+    (ast[n].span.end - ast[n].span.start) as usize
+}
+
+/// `RATHKIT_PLAN_BYTES`: another `LONG_LIST` (for checking small programs).
+fn long_list() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("RATHKIT_PLAN_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(LONG_LIST))
+}
+
 struct Ctx<'a> {
     /// What decides a condition: nothing the build defined, and the names that have one value inside a function (`local_values`).
     defines: crate::define::Defines,
@@ -1791,19 +1962,19 @@ struct Ctx<'a> {
     tokens: &'a [Token],
     /// For each block of 32 bytes of the text, the first token that starts at or after it, and the number of tokens that end at or before it: where
     /// `first_tok` and `last_tok` start looking, instead of a binary search over every token.
-    tok_start_at: Vec<u32>,
-    tok_end_at: Vec<u32>,
+    tok_start_at: std::sync::Arc<[u32]>,
+    tok_end_at: std::sync::Arc<[u32]>,
     barriers: &'a [u32],
     /// The text is a piece of a bundle: its top-level names may be read by other pieces (see `inlinable_constants`).
-    shared_top: Option<&'a crate::fxhash::FastSet<String>>,
-    parent: Vec<Option<NodeId>>,
-    actions: Vec<Action>,
+    shared_top: Option<&'a Outside>,
+    parent: &'a [Option<NodeId>],
+    actions: Slots<Action>,
     /// Tokens a rewrite has decided on, which later rules (visiting the children) must not change.
-    locked: Vec<bool>,
+    locked: Slots<bool>,
     /// Token ranges `[from, to)` that are left out whatever else was decided.
     dead: Vec<(usize, usize)>,
     /// The tokens of the `else` branches taken out of the tree and of what never runs or does nothing, when there are any: a look back over the text passes them.
-    gone: Vec<bool>,
+    gone: Slots<bool>,
     /// Token ranges written as one value (`fold_constant`): what is inside is not rewritten again.
     folded: Vec<(usize, usize)>,
     kept_semi: Vec<usize>,
@@ -1818,10 +1989,10 @@ struct Ctx<'a> {
     /// Blocks written as `return a, b;` (the braces and the `;` of each statement but the last are replaced; see `block_sequence`).
     seq_returns: crate::fxhash::FastSet<NodeId>,
     aliased: crate::fxhash::FastSet<NodeId>,
-    closers: Vec<bool>,
-    bangs: Vec<bool>,
+    closers: Slots<bool>,
+    bangs: Slots<bool>,
     landings: crate::fxhash::FastSet<usize>,
-    bodies: Vec<u32>,
+    bodies: Slots<u32>,
     /// Statement lists (by their block or `case`) whose statements have been rewritten (an arrow function decides the list of its body before its own turn).
     listed: crate::fxhash::FastSet<NodeId>,
     /// `if` statements that were joined into a `return` of a conditional.
@@ -1846,21 +2017,69 @@ struct Ctx<'a> {
     /// Names are chosen afterward.
     renames: bool,
     texts: Vec<String>,
+    /// The number of the first of `texts`.
+    texts_from: u32,
     text_index: crate::fxhash::FastMap<String, u32>,
+}
+
+impl<'a> Ctx<'a> {
+    /// A context as this one is now, that visits the statements which are the tokens `own`.
+    fn stretch(&self, own: std::ops::Range<usize>) -> Ctx<'a> {
+        Ctx {
+            defines: self.defines.clone(),
+            legacy: self.legacy,
+            strict: self.strict,
+            source: self.source,
+            ast: self.ast,
+            sem: self.sem,
+            tokens: self.tokens,
+            tok_start_at: self.tok_start_at.clone(),
+            tok_end_at: self.tok_end_at.clone(),
+            barriers: self.barriers,
+            shared_top: self.shared_top,
+            parent: self.parent,
+            actions: self.actions.stretch(own.clone()),
+            locked: self.locked.stretch(own.clone()),
+            dead: Vec::new(),
+            gone: self.gone.stretch(own.clone()),
+            folded: self.folded.clone(),
+            kept_semi: Vec::new(),
+            done: self.done.clone(),
+            visited: self.visited.clone(),
+            as_expr: self.as_expr.clone(),
+            inlined: self.inlined.clone(),
+            seq_returns: self.seq_returns.clone(),
+            aliased: self.aliased.clone(),
+            closers: self.closers.stretch(own.clone()),
+            bangs: self.bangs.stretch(own.clone()),
+            landings: self.landings.clone(),
+            bodies: self.bodies.stretch(own),
+            listed: self.listed.clone(),
+            joined_ifs: self.joined_ifs.clone(),
+            consumed: self.consumed.clone(),
+            removed: self.removed.clone(),
+            dropped: Vec::new(),
+            anchor_at: Default::default(),
+            swaps: Default::default(),
+            moved: self.moved.clone(),
+            collapsed: Vec::new(),
+            collapsed_calls: self.collapsed_calls.clone(),
+            rescued: self.rescued.clone(),
+            arrow_decls: self.arrow_decls.clone(),
+            renames: self.renames,
+            texts: Vec::new(),
+            texts_from: self.texts_from + self.texts.len() as u32,
+            text_index: Default::default(),
+        }
+    }
 }
 
 impl Ctx<'_> {
     /// `const k = 5; f(k);` is `f(5);`: see `inlinable_constants`. The use is written as the literal and the declarator goes.
-    fn inline_constants(&mut self, tree: &Walk) -> crate::fxhash::FastSet<NodeId> {
+    fn inline_constants(&mut self, found: &[(NodeId, Vec<NodeId>)]) -> crate::fxhash::FastSet<NodeId> {
         let (ast, tokens) = (self.ast, self.tokens);
-        let found = inlinable_constants(ast, self.sem, tree, self.shared_top);
-        if found.is_empty() {
-            return Default::default();
-        }
-        let mut ordered: Vec<(NodeId, Vec<NodeId>)> = found.into_iter().collect();
-        ordered.sort_by_key(|(d, _)| d.index());
         let mut wanted: crate::fxhash::FastSet<NodeId> = Default::default();
-        for (declarator, usages) in ordered {
+        for &(declarator, ref usages) in found {
             let NodeKind::VarDeclarator { init: Some(init), .. } = ast[declarator].kind else { continue };
             let lit = self.first_tok(ast[init].span.start);
             if !matches!(tokens[lit].kind, Kind::Number | Kind::String) {
@@ -1892,15 +2111,8 @@ impl Ctx<'_> {
     }
 
     /// `let n = t; f(n); g(n);` is `f(t); g(t);`: see `inlinable_aliases`. The names are tied, so the reads stay as they are.
-    fn inline_aliases(&mut self, tree: &Walk, wanted: &mut crate::fxhash::FastSet<NodeId>) {
-        // The reads keep their names and are tied to the source's by the renamer: without one the declaration would be missing.
-        if !self.renames {
-            return;
-        }
-        let found = inlinable_aliases(self.ast, self.sem, tree, self.shared_top, self.strict);
-        let mut ordered: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = found.into_iter().collect();
-        ordered.sort_by_key(|(d, _)| d.index());
-        for (declarator, (uses, src)) in ordered {
+    fn inline_aliases(&mut self, found: &[(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))], wanted: &mut crate::fxhash::FastSet<NodeId>) {
+        for &(declarator, (ref uses, src)) in found {
             let NodeKind::VarDeclarator { target, .. } = self.ast[declarator].kind else { continue };
             let Some(sym) = self.sem.symbol_of(target) else { continue };
             // The reads are written with the name of the source, so each must be one token that nothing else holds.
@@ -1941,8 +2153,8 @@ impl Ctx<'_> {
     }
 
     /// `class X{}; new X` is `new class{}`: see `single_use_classes`.
-    fn move_classes(&mut self, tree: &Walk, moves: &mut Moves) {
-        for (class, usage) in single_use_classes(self.ast, self.sem, tree, self.shared_top) {
+    fn move_classes(&mut self, found: &[(NodeId, NodeId)], moves: &mut Moves) {
+        for &(class, usage) in found {
             let NodeKind::Class { name: Some(name), .. } = self.ast[class].kind else { continue };
             let (from, to) = (self.first_tok(self.ast[class].span.start), self.last_tok(self.ast[class].span.end) + 1);
             let (named, at) = (self.first_tok(self.ast[name].span.start), self.first_tok(self.ast[usage].span.start));
@@ -1984,10 +2196,10 @@ impl Ctx<'_> {
 
     /// A call of a function that is only its returned value is written as the value: see `collapsible_calls`. The parameters that stand for
     /// arguments, with those.
-    fn collapse_calls(&mut self, tree: &Walk) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
+    fn collapse_calls(&mut self, found: &[Collapse]) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
         let ast = self.ast;
         let mut out = std::mem::take(&mut self.collapsed);
-        for c in collapsible_calls(ast, self.sem, tree, &[]) {
+        for c in found {
             let (call, value) = (c.call, c.value);
             if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, value) {
                 continue;
@@ -2252,7 +2464,7 @@ impl Ctx<'_> {
             return Action::Text(id);
         }
         self.texts.push(text.to_string());
-        let id = self.texts.len() as u32 - 1;
+        let id = self.texts_from + self.texts.len() as u32 - 1;
         self.text_index.insert(text.to_string(), id);
         Action::Text(id)
     }
@@ -2385,6 +2597,129 @@ impl Ctx<'_> {
             self.dead.push((first, at + 1));
         }
         true
+    }
+
+    /// Visits every node in `order`, the order of `walk`: a node, then what is in it, the last first.
+    fn visit_all(&mut self, order: &[NodeId]) {
+        let long = long_list();
+        let Some((owner, list)) = (self.source.len() >= long && crate::par::workers() > 1).then(|| self.longest_list(long)).flatten() else {
+            order.iter().for_each(|&n| self.visit(n));
+            return;
+        };
+        let at = order.iter().position(|&n| n == owner).expect("a node of the tree");
+        order[..=at].iter().for_each(|&n| self.visit(n));
+        let inside = &order[at + 1..];
+        // A few for each thread: one that has a long statement does not hold up the rest.
+        let size = (ast_size(self.ast, owner) / (crate::par::workers() * 3)).max(long / 8);
+        let done = self.visit_side_by_side(list, inside, size);
+        inside[done..].iter().for_each(|&n| self.visit(n));
+    }
+
+    /// The block (or program) whose statements are worth sharing out: the first on the way to the biggest statement where no statement is most of it.
+    fn longest_list(&self, long: usize) -> Option<(NodeId, crate::ast::List)> {
+        let ast = self.ast;
+        let size = |n: NodeId| ast_size(ast, n);
+        let mut n = ast.root;
+        while size(n) >= long {
+            let mut biggest: Option<NodeId> = None;
+            ast.for_each_child(n, |c| if biggest.is_none_or(|b| size(c) > size(b)) { biggest = Some(c) });
+            let biggest = biggest?;
+            if let NodeKind::Program(list) | NodeKind::Block(list) = ast[n].kind {
+                if size(biggest) <= size(n) / 2 {
+                    return Some((n, list));
+                }
+            }
+            n = biggest;
+        }
+        None
+    }
+
+    /// Visits the statements of `list`, whose nodes `inside` starts with, in stretches: a context of its own for each, and what they decided is put
+    /// together here. How many nodes were visited: none if a stretch turned out to depend on what another decided.
+    fn visit_side_by_side(&mut self, list: crate::ast::List, inside: &[NodeId], bytes: usize) -> usize {
+        let ast = self.ast;
+        let items = ast.list(list);
+        // Where the nodes of each statement begin in `inside`: the last statement comes first.
+        let mut begins = vec![0; items.len()];
+        let mut at = 0;
+        for (k, &item) in items.iter().enumerate().rev() {
+            while inside[at] != item {
+                at += 1;
+            }
+            begins[k] = at;
+        }
+        let mut stack = vec![items[0]];
+        while let Some(n) = stack.pop() {
+            at += 1;
+            ast.for_each_child(n, |c| stack.push(c));
+        }
+        let end = at;
+        // The stretches, as they are visited: from the last statement to the first.
+        let mut stretches: Vec<std::ops::Range<usize>> = Vec::new();
+        let start_of = |k: usize| ast[items[k]].span.start as usize;
+        let mut to = items.len();
+        for k in (0..items.len()).rev() {
+            let stop = if to == items.len() { ast[items[to - 1]].span.end as usize } else { start_of(to) };
+            if k == 0 || stop.saturating_sub(start_of(k)) >= bytes {
+                stretches.push(k..to);
+                to = k;
+            }
+        }
+        if stretches.len() < 2 {
+            return 0;
+        }
+        let seed = &*self;
+        let parts: Vec<Ctx> = crate::par::map(stretches.len(), |i| {
+            let s = &stretches[i];
+            let to = if s.end == items.len() { seed.last_tok(ast[items[s.end - 1]].span.end) + 1 } else { seed.first_tok(ast[items[s.end]].span.start) };
+            let mut ctx = seed.stretch(seed.first_tok(ast[items[s.start]].span.start)..to);
+            let nodes = begins[s.end - 1]..if s.start == 0 { end } else { begins[s.start - 1] };
+            inside[nodes].iter().for_each(|&n| ctx.visit(n));
+            ctx
+        });
+        let agree = Slots::agree(parts.iter().map(|p| &p.actions))
+            && Slots::agree(parts.iter().map(|p| &p.locked))
+            && Slots::agree(parts.iter().map(|p| &p.gone))
+            && Slots::agree(parts.iter().map(|p| &p.closers))
+            && Slots::agree(parts.iter().map(|p| &p.bangs))
+            && Slots::agree(parts.iter().map(|p| &p.bodies));
+        if !agree {
+            return 0;
+        }
+        let first_text = self.texts_from + self.texts.len() as u32;
+        for part in parts {
+            self.actions.take(&part.actions);
+            self.locked.take(&part.locked);
+            self.gone.take(&part.gone);
+            self.closers.take(&part.closers);
+            self.bangs.take(&part.bangs);
+            self.bodies.take(&part.bodies);
+            // The numbers of the texts are the part's own.
+            let numbers: Vec<Action> = part.texts.iter().map(|text| self.text_action(text)).collect();
+            for action in &mut self.actions.all[part.actions.own.clone()] {
+                if let Action::Text(id) = *action {
+                    if id >= first_text {
+                        *action = numbers[(id - first_text) as usize];
+                    }
+                }
+            }
+            self.dead.extend(part.dead);
+            self.folded.extend(part.folded);
+            self.kept_semi.extend(part.kept_semi);
+            self.dropped.extend(part.dropped);
+            self.anchor_at.extend(part.anchor_at);
+            self.swaps.extend(part.swaps);
+            self.done.extend(part.done);
+            self.visited.extend(part.visited);
+            self.as_expr.extend(part.as_expr);
+            self.inlined.extend(part.inlined);
+            self.seq_returns.extend(part.seq_returns);
+            self.listed.extend(part.listed);
+            self.joined_ifs.extend(part.joined_ifs);
+            self.consumed.extend(part.consumed);
+            self.removed.extend(part.removed);
+        }
+        end
     }
 
     fn visit(&mut self, n: NodeId) {
@@ -2561,8 +2896,7 @@ impl Ctx<'_> {
     /// Leaves out the tokens `[from, to)`, which a look back over the text is to pass.
     fn leave_out(&mut self, from: usize, to: usize) {
         self.dead.push((from, to));
-        self.gone.resize(self.tokens.len(), false);
-        self.gone[from..to].fill(true);
+        self.gone.fill(from..to, true);
     }
 
     /// Marks the items of a sequence that do nothing as left out, with their commas. Never claims the statement: the other rules see it.
@@ -5448,4 +5782,58 @@ pub(crate) fn builtin_callable_without_new(ast: &Ast, sem: &Semantic, callee: No
     !ast[callee].has(flags::PARENTHESIZED)
         && sem.symbol_of(callee).is_none()
         && matches!(ast.atom(name), "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" | "AggregateError" | "Array" | "Object" | "Function")
+}
+
+#[cfg(test)]
+mod slots_tests {
+    use super::*;
+
+    /// Two stretches of ten tokens, as one thread visits them: the later tokens first.
+    fn two(all: &Slots<u32>) -> (Slots<u32>, Slots<u32>) {
+        (all.stretch(5..10), all.stretch(0..5))
+    }
+
+    #[test]
+    fn stretches_that_keep_to_themselves_agree() {
+        let mut all = Slots::new(0u32, 10);
+        let (mut late, mut early) = two(&all);
+        late[7] = 1;
+        early[4] = 2;
+        // Looked at, and not changed there; a look back is at what was there before.
+        assert_eq!((early[5], late[4]), (0, 0));
+        assert!(Slots::agree([&late, &early].into_iter()));
+        all.take(&late);
+        all.take(&early);
+        assert_eq!(all.all, [0, 0, 0, 0, 2, 0, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_look_at_what_another_stretch_changed_is_noticed() {
+        let all = Slots::new(0u32, 10);
+        let (mut late, early) = two(&all);
+        late[5] = 1;
+        assert_eq!(early.get(5), Some(&0));
+        assert!(!Slots::agree([&late, &early].into_iter()));
+    }
+
+    #[test]
+    fn a_change_outside_a_stretch_is_noticed() {
+        let all = Slots::new(0u32, 10);
+        let (mut late, early) = two(&all);
+        late[4] = 1;
+        assert!(!Slots::agree([&late, &early].into_iter()));
+        let (late, mut early) = two(&all);
+        early.fill(3..6, 1);
+        assert!(!Slots::agree([&late, &early].into_iter()));
+    }
+
+    #[test]
+    fn a_look_at_what_a_stretch_does_not_hold_is_noticed() {
+        let all = Slots::new(0u32, 1000);
+        let part = all.stretch(400..500);
+        assert_eq!(part.get(1000), None);
+        assert!(Slots::agree([&part].into_iter()));
+        assert_eq!(part.get(10), Some(&0));
+        assert!(!Slots::agree([&part].into_iter()));
+    }
 }

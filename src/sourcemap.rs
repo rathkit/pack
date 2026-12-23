@@ -121,8 +121,8 @@ pub struct Builder<'a> {
     pub contents: Vec<Option<std::borrow::Cow<'a, str>>>,
     /// Texts of sources that were already escaped for JSON (with their quotes), in place of `contents`.
     ready: Vec<Option<String>>,
-    pub names: Vec<String>,
-    name_index: crate::fxhash::FastMap<String, u32>,
+    pub names: Vec<std::borrow::Cow<'a, str>>,
+    name_index: crate::fxhash::FastMap<std::borrow::Cow<'a, str>, u32>,
     mappings: String,
     encoder: Encoder,
 }
@@ -143,7 +143,8 @@ impl<'a> Builder<'a> {
         (self.sources.len() - 1) as u32
     }
 
-    pub fn add_name(&mut self, name: String) -> u32 {
+    pub fn add_name(&mut self, name: impl Into<std::borrow::Cow<'a, str>>) -> u32 {
+        let name = name.into();
         if let Some(&i) = self.name_index.get(&name) {
             return i;
         }
@@ -311,21 +312,30 @@ fn escape_all(texts: &[Option<&str>]) -> Vec<Option<String>> {
     if workers < 2 || texts.len() < 2 {
         return texts.iter().map(|t| t.map(json_string)).collect();
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(vec![None; texts.len()]);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.min(texts.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(text) = texts.get(i) else { break };
-                if let Some(text) = text {
-                    let escaped = json_string(text);
-                    done.lock().expect("escaped")[i] = Some(escaped);
-                }
-            });
+    crate::par::map_on(workers, texts.len(), |i| texts[i].map(json_string))
+}
+
+/// Where the last `sourceMappingURL=` of a text begins. Every module is looked through for it and few have it, so most bytes are stepped over: a
+/// place where the comment could begin is only looked at when the byte there is one of its letters (Horspool's search, from the end).
+fn last_url(text: &[u8]) -> Option<usize> {
+    const WANTED: &[u8; 17] = b"sourceMappingURL=";
+    /// By the byte at a place: how far before it the next place is.
+    const BACK: [u8; 256] = {
+        let mut back = [WANTED.len() as u8; 256];
+        let mut i = WANTED.len() - 1;
+        while i > 0 {
+            back[WANTED[i] as usize] = i as u8;
+            i -= 1;
         }
-    });
-    done.into_inner().expect("escaped")
+        back
+    };
+    let mut at = text.len().checked_sub(WANTED.len())?;
+    loop {
+        if text[at] == WANTED[0] && text[at..].starts_with(WANTED) {
+            return Some(at);
+        }
+        at = at.checked_sub(BACK[text[at] as usize] as usize)?;
+    }
 }
 
 /// The first index at or after `from` of a byte that `json_string` may have to change: a quote, a backslash, a control character or
@@ -425,7 +435,7 @@ impl Input {
     /// The map `text` (the source of the file at `path`) points to with a trailing
     /// `//# sourceMappingURL=` comment, if there is one and it can be read.
     pub fn find(path: &std::path::Path, text: &str) -> Option<Input> {
-        let at = text.rfind("sourceMappingURL=")?;
+        let at = last_url(text.as_bytes())?;
         let before = text[..at].trim_end_matches([' ', '\t']);
         if !(before.ends_with("//#") || before.ends_with("//@")) {
             return None;
@@ -630,8 +640,9 @@ impl Lines {
     pub fn new(text: &str) -> Lines {
         let bytes = text.as_bytes();
         let mut line_starts = vec![0u32];
-        let workers = crate::par::workers();
-        if bytes.len() < (4 << 20) || workers < 2 {
+        // A part takes a tenth of a millisecond, many times what waking a thread for it does.
+        let workers = crate::par::workers().min(bytes.len() >> 17);
+        if workers < 2 {
             line_starts.extend(breaks(bytes, 0, bytes.len()));
         } else {
             // Parts of the text are scanned side by side. A cut never falls inside a character or
@@ -647,10 +658,7 @@ impl Lines {
                 }
             }
             cuts.push(bytes.len());
-            let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = cuts.windows(2).map(|w| scope.spawn(move || breaks(bytes, w[0], w[1]))).collect();
-                handles.into_iter().map(|h| h.join().expect("scan")).collect()
-            });
+            let parts: Vec<Vec<u32>> = crate::par::map(cuts.len() - 1, |k| breaks(bytes, cuts[k], cuts[k + 1]));
             for part in parts {
                 line_starts.extend(part);
             }
@@ -719,6 +727,23 @@ mod tests {
         }
         out.push('"');
         out
+    }
+
+    #[test]
+    fn the_last_url_is_found_wherever_it_stands() {
+        let wanted = "sourceMappingURL=";
+        // Letters of the comment, parts of it and nearly it, so that every step back is taken.
+        let pieces = ["s", "so", "ource", "Map", "pp", "URL", "=", "L=", "sourceMappingURL", "ourceMappingURL=", "sourceMappingURL:", "x", "\n", "é", " ", wanted];
+        let mut state = 0x9e37_79b9_u32;
+        for round in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..(round % 23) {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Most texts have none.
+                text.push_str(pieces[(state >> 16) as usize % (pieces.len() - usize::from(round % 3 != 0))]);
+            }
+            assert_eq!(super::last_url(text.as_bytes()), text.rfind(wanted), "{text:?}");
+        }
     }
 
     #[test]

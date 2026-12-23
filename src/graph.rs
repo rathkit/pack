@@ -453,7 +453,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
     let context = Context { cwd, resolver: &resolver, options, state: &state, limit: 1 };
-    let Processed { mut module, targets, diagnostics } = context.process(0, path).ok()?;
+    let Processed { mut module, targets, diagnostics } = context.process(0, path, None).ok()?;
     if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
         return None;
     }
@@ -538,9 +538,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
-    std::thread::scope(|scope| {
-        scope.spawn(|| context.work(scope));
-    });
+    crate::par::help(0, &|team| context.work(team));
     let shared = state.0.into_inner().unwrap();
     let mut graph = finish(shared, &entry_slots);
     graph.jsx = options.jsx.clone();
@@ -605,7 +603,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
     let mut fresh = Vec::with_capacity(slots.len());
     for &at in &slots {
         let old = &graph.modules[at];
-        let Ok(Processed { mut module, targets, diagnostics }) = context.process(at, &old.path) else { return None };
+        let Ok(Processed { mut module, targets, diagnostics }) = context.process(at, &old.path, None) else { return None };
         if !diagnostics.is_empty() || module.stamp.is_none() || module.asset.is_some() || module.css.is_some() || targets.len() != old.edges.len() || module.record.requests.len() != targets.len() {
             return None;
         }
@@ -665,12 +663,19 @@ fn links_alike(a: &Module, b: &Module) -> bool {
         && x.exports.iter().zip(&y.exports).all(|(p, q)| p.exported == q.exported && p.source == q.source)
 }
 
+/// How many imports of a file are handed to the other workers at a time.
+const AHEAD: usize = 4;
+
+/// The size in bytes from which the imports at the top of a file are handed out before it is parsed, which takes a quarter of a millisecond.
+const LONG_FILE: usize = 32 << 10;
+
 #[derive(Default)]
 struct Shared {
     /// Slots in discovery order; a slot is filled once its file is processed.
-    modules: Vec<Option<Module>>,
+    /// (Boxed, so that a longer list does not move the modules while the others wait for the lock.)
+    modules: Vec<Option<Box<Module>>>,
     paths: Vec<PathBuf>,
-    by_path: HashMap<PathBuf, usize>,
+    by_path: crate::fxhash::FastMap<PathBuf, usize>,
     queue: Vec<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
@@ -728,7 +733,7 @@ pub enum Target {
 }
 
 impl<'a> Context<'a> {
-    fn work<'scope>(&'scope self, scope: &'scope std::thread::Scope<'scope, 'a>) {
+    fn work(&self, team: &crate::par::Team) {
         let (lock, wake) = self.state;
         loop {
             let (slot, path) = {
@@ -745,7 +750,20 @@ impl<'a> Context<'a> {
                     shared.sleeping -= 1;
                 }
             };
-            let processed = self.process(slot, &path);
+            // A file with many imports (the index of a package) hands them out as it finds them: the others would have nothing to do until it had
+            // looked up the last. The files found keep their order whatever is read first (see `finish`). Plugins are told of a module first.
+            let ahead = |targets: &[Target]| {
+                let mut shared = lock.lock().unwrap();
+                for target in targets {
+                    if let Target::Path(p) = target {
+                        shared.register(p.clone());
+                    }
+                }
+                // This worker takes none of them for a while.
+                self.hand_out(shared, team, 1);
+            };
+            let ahead: Option<&dyn Fn(&[Target])> = if self.limit > 1 && self.options.plugins.is_none() { Some(&ahead) } else { None };
+            let processed = self.process(slot, &path, ahead);
             // Plugins hear of a module as soon as it is read, with what it imports.
             if let (Ok(done), Some(host)) = (&processed, &self.options.plugins) {
                 if host.has("moduleParsed") {
@@ -768,9 +786,10 @@ impl<'a> Context<'a> {
                     host.module_parsed(&done.module.path.to_string_lossy(), &imported, &dynamic, done.module.kind == ModuleKind::Esm, done.module.side_effects, &exports, entry);
                 }
             }
+            let processed = processed.map(|p| (Box::new(p.module), p.targets, p.diagnostics));
             let mut shared = lock.lock().unwrap();
             match processed {
-                Ok(Processed { mut module, targets, diagnostics }) => {
+                Ok((mut module, targets, diagnostics)) => {
                     // A module the next build may take from the cache keeps where its imports went, unless looking them up said something.
                     module.targets = (self.options.cache.is_some() && module.stamp.is_some() && diagnostics.is_empty()).then(|| targets.clone());
                     module.edges = targets
@@ -791,34 +810,39 @@ impl<'a> Context<'a> {
                 Err(diagnostic) => shared.diagnostics.push(diagnostic),
             }
             shared.pending -= 1;
-            // Files that wait for a helper: those beyond one for each worker that is busy (this one among them), because each of
-            // those takes a file from the queue when it is done, which is soon. (Waking a sleeper costs the waker a system call
-            // and the sleeper takes the lock for nothing when the file is gone by then: on a chain of imports, where only
-            // three files are ever in flight, that made every thread past the third a loss.)
-            let busy = shared.spawned - shared.sleeping;
-            let spare = shared.queue.len().saturating_sub(busy);
-            // A sleeper for each of them; everyone when the last job is done.
-            let added = spare.min(shared.sleeping);
-            let done = shared.pending == 0;
-            // The files that no sleeper will take get workers of their own, up to the limit.
-            let backlog = spare.saturating_sub(shared.sleeping);
-            let more = if done { 0 } else { backlog.min(self.limit - shared.spawned) };
-            shared.spawned += more;
-            drop(shared);
-            if done {
-                wake.notify_all();
-            } else {
-                for _ in 0..added {
-                    wake.notify_one();
-                }
-            }
-            for _ in 0..more {
-                scope.spawn(move || self.work(scope));
-            }
+            self.hand_out(shared, team, 0);
         }
     }
 
-    fn process(&self, slot: usize, module_path: &Path) -> Result<Processed, Diagnostic> {
+    /// Wakes or starts workers for the files that no one is about to take. `away`: how many of the busy workers will not be back soon.
+    fn hand_out(&self, mut shared: std::sync::MutexGuard<'_, Shared>, team: &crate::par::Team, away: usize) {
+        // Files that wait for a helper: those beyond one for each worker that is busy (this one among them), because each of
+        // those takes a file from the queue when it is done, which is soon. (Waking a sleeper costs the waker a system call
+        // and the sleeper takes the lock for nothing when the file is gone by then: on a chain of imports, where only
+        // three files are ever in flight, that made every thread past the third a loss.)
+        let busy = shared.spawned - shared.sleeping - away;
+        let spare = shared.queue.len().saturating_sub(busy);
+        // A sleeper for each of them; everyone when the last job is done.
+        let added = spare.min(shared.sleeping);
+        let done = shared.pending == 0;
+        // The files that no sleeper will take get workers of their own, up to the limit.
+        let backlog = spare.saturating_sub(shared.sleeping);
+        let more = if done { 0 } else { backlog.min(self.limit - shared.spawned) };
+        shared.spawned += more;
+        drop(shared);
+        let wake = &self.state.1;
+        if done {
+            wake.notify_all();
+        } else {
+            for _ in 0..added {
+                wake.notify_one();
+            }
+        }
+        team.ask(more);
+    }
+
+    /// `ahead` is given the targets of a file with many imports in groups, as they are found.
+    fn process(&self, slot: usize, module_path: &Path, ahead: Option<&dyn Fn(&[Target])>) -> Result<Processed, Diagnostic> {
         // `./logo.svg?raw`: the file is the part before the `?`; the whole name is what plugins and the output know the module by.
         let (file_path, query) = split_query(module_path);
         let path: &Path = &file_path;
@@ -1126,6 +1150,19 @@ impl<'a> Context<'a> {
                 options.decorator_metadata = self.options.decorator_metadata;
                 options.comments = self.options.drop_comments;
                 options.strict_null_checks = self.options.strict_null_checks;
+                // What a big file imports at its top is read beside it, not after it: the two halves of three.js took twice as long one after the
+                // other. TypeScript is left alone, where an import that is only of types is no import.
+                if let Some(ahead) = ahead.filter(|_| source.len() >= LONG_FILE && !options.ts && !matches!(mode, Mode::Script)) {
+                    let targets: Vec<Target> = leading_imports(&source)
+                        .into_iter()
+                        .map(|specifier| {
+                            let request = Request { specifier: specifier.to_string(), kind: RequestKind::Static, attrs: Vec::new(), span: Default::default() };
+                            // What there is to say about it is said when the file has been read.
+                            self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new())
+                        })
+                        .collect();
+                    ahead(&targets);
+                }
                 let (mut parsed, mut as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                 // `import(\`./dir/${name}.js\`)` becomes a choice among imports of the files that fit (the parser noted there is one).
                 if parsed.ast.variable_import {
@@ -1181,6 +1218,11 @@ impl<'a> Context<'a> {
         let mut targets = Vec::with_capacity(record.requests.len());
         for request in &record.requests {
             targets.push(self.resolve_request(dir, path, request, css.is_some() || false, &mut diagnostics));
+            if targets.len() % AHEAD == 0 {
+                if let Some(ahead) = ahead.filter(|_| record.requests.len() >= 2 * AHEAD) {
+                    ahead(&targets[targets.len() - AHEAD..]);
+                }
+            }
         }
         let side_effects = plugin_side_effects.unwrap_or_else(|| match loader {
             // A value file has no effect of its own: it goes when nothing imports its value. Style sheets always apply.
@@ -1389,6 +1431,47 @@ fn syntax_for(path: &Path) -> ParseOptions {
 }
 
 /// Parses a file, returning the tree and whether it was read as an ES module.
+/// The files named by the imports a text begins with, up to the first that is anything but plain. Only a hint of what the parser finds: an
+/// import left out here is found there.
+fn leading_imports(source: &str) -> Vec<&str> {
+    use crate::lexer::{Kind, Kw, Lexer, Punct};
+    let mut out = Vec::new();
+    let Ok(mut lexer) = Lexer::new(source) else { return out };
+    let mut next = || lexer.next_token().ok().filter(|t| t.kind != Kind::Eof);
+    let mut token = next();
+    // `"use strict";`
+    while token.as_ref().is_some_and(|t| matches!(t.kind, Kind::String | Kind::Punct(Punct::Semi))) {
+        token = next();
+    }
+    while token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::Import) && !t.escaped) {
+        let mut names = false;
+        let text = loop {
+            let Some(t) = next() else { return out };
+            match t.kind {
+                Kind::Punct(Punct::LBrace) => names = true,
+                Kind::Punct(Punct::RBrace) => names = false,
+                // `{ "any name" as x }`
+                Kind::String if names => {}
+                Kind::String => break &source[t.start as usize + 1..t.end as usize - 1],
+                Kind::Ident | Kind::Keyword(_) | Kind::Punct(Punct::Comma | Punct::Star) => {}
+                // `import(...)`, `import.meta`
+                _ => return out,
+            }
+        };
+        token = next();
+        // `with { type: "json" }` has a say in what is read.
+        let attributes = token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::With) || source.get(t.start as usize..t.end as usize) == Some("assert"));
+        if attributes || text.contains('\\') {
+            return out;
+        }
+        out.push(text);
+        while token.as_ref().is_some_and(|t| t.kind == Kind::Punct(Punct::Semi)) {
+            token = next();
+        }
+    }
+    out
+}
+
 fn parse_file(source: &str, mode: Mode, syntax: ParseOptions) -> Result<(Parsed, bool), ParseError> {
     let as_script = ParseOptions { module: false, ..syntax };
     let as_module = ParseOptions { module: true, ..syntax };
@@ -1413,7 +1496,7 @@ fn parse_file(source: &str, mode: Mode, syntax: ParseOptions) -> Result<(Parsed,
 /// Turns the discovery result into the final graph: modules renumbered in depth-first order
 /// from the entries, so the numbering does not depend on thread timing.
 fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
-    let Shared { mut modules, mut diagnostics, mut watch_dirs, .. } = shared;
+    let Shared { mut modules, paths, mut diagnostics, mut watch_dirs, .. } = shared;
     let mut visited = vec![false; modules.len()];
     let mut new_id: Vec<Option<u32>> = vec![None; modules.len()];
     let mut order: Vec<usize> = Vec::new();
@@ -1434,7 +1517,10 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
             }
         }
     }
-    let mut result: Vec<Module> = order.iter().map(|&slot| modules[slot].take().unwrap()).collect();
+    // A file that was read because one with an error names it is in no import: what is wrong with it is not said, whichever was read first.
+    let unasked: crate::fxhash::FastSet<&Path> = visited.iter().zip(&paths).filter(|(seen, _)| !**seen).map(|(_, path)| path.as_path()).collect();
+    diagnostics.retain(|d| d.file.as_deref().is_none_or(|file| !unasked.contains(file)));
+    let mut result: Vec<Module> = order.iter().map(|&slot| *modules[slot].take().unwrap()).collect();
     for (index, module) in result.iter_mut().enumerate() {
         module.id = ModuleId(index as u32);
         for edge in &mut module.edges {
@@ -1617,6 +1703,94 @@ mod thread_tests {
         assert_eq!(one.len(), 401);
         for threads in [2, 3, 4, 16] {
             assert_eq!(shape(threads), one, "threads: {threads}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Imports are handed to the other workers before the file that has them is done: some of them are not there, some come twice, and the
+    /// files import the big one back.
+    #[test]
+    fn every_thread_count_says_the_same_of_a_file_with_missing_imports() {
+        let dir = std::env::temp_dir().join(format!("rk-graph-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut main = String::new();
+        for k in 0..90 {
+            main += &format!("import './leaf{k}.js';\n");
+            match k % 30 {
+                7 => main += &format!("import './missing{k}.js';\n"),
+                11 => main += "import './leaf3.js';\nimport './leaf80.js';\n",
+                _ => {}
+            }
+            std::fs::write(dir.join(format!("leaf{k}.js")), format!("import './main.js';\nimport './leaf{}.js';\nexport const l{k} = {k};\n", (k * 7) % 90)).unwrap();
+        }
+        std::fs::write(dir.join("main.js"), main).unwrap();
+        let found = |threads: usize| {
+            let graph = build(&dir, &["main.js".to_string()], &GraphOptions { threads, ..GraphOptions::default() });
+            let edges = |m: &Module| m.edges.iter().map(|e| if let Edge::Module(t) = e { Some(t.index()) } else { None }).collect::<Vec<_>>();
+            let modules: Vec<_> = graph.modules.iter().map(|m| (m.path.clone(), edges(m))).collect();
+            let said: Vec<_> = graph.diagnostics.iter().map(|d| (d.message.clone(), d.pos)).collect();
+            (modules, said)
+        };
+        let one = found(1);
+        assert_eq!((one.0.len(), one.1.len()), (91, 3), "{:?}", one.1);
+        for threads in [2, 3, 4, 8, 16] {
+            for _ in 0..5 {
+                assert!(found(threads) == one, "threads: {threads}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_imports_at_the_top_are_found_and_nothing_else() {
+        let find = |text: &str| leading_imports(text).join(" ");
+        assert_eq!(find("/* a */ import './a';\nimport b from \"b\"\nimport c, { d, default as e } from './c'; // x\nimport * as f from 'f'\nlet x; import './late';"), "./a b ./c f");
+        assert_eq!(find("#!/usr/bin/env node\n'use strict';\nimport { 'any name' as x, from } from './a'; import from from './from';"), "./a ./from");
+        assert_eq!(find("import './a'; import('./b'); import './c';"), "./a");
+        assert_eq!(find("import './a'; import.meta.url; import './c';"), "./a");
+        assert_eq!(find("import './a'; import data from './b.json' with { type: 'json' }; import './c';"), "./a");
+        assert_eq!(find("import './a'; import data from './b.json'\nassert { type: 'json' };"), "./a");
+        assert_eq!(find("import './\\u0061'; import './b';"), "");
+        assert_eq!(find("import './a'; import { b"), "./a");
+        assert_eq!(find("import './a'; import { b } from 'unclosed"), "./a");
+        assert_eq!(find("var x = 1;"), "");
+        assert_eq!(find(""), "");
+    }
+
+    /// Two big files, the second named at the top of the first, and what it takes when one of them has an error.
+    #[test]
+    fn a_long_file_and_what_it_imports_say_the_same_on_every_thread_count() {
+        let dir = std::env::temp_dir().join(format!("rk-graph-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = |head: &str, tail: &str| format!("{head}\n{}{tail}\n", "/* text */ ;[1, 2, 3].length;\n".repeat(LONG_FILE / 20));
+        std::fs::write(dir.join("small.js"), "export const small = 1;\n").unwrap();
+        std::fs::write(dir.join("broken.js"), "let 1;\n").unwrap();
+        let found = |threads: usize| {
+            let graph = build(&dir, &["main.js".to_string()], &GraphOptions { threads, ..GraphOptions::default() });
+            let modules: Vec<_> = graph.modules.iter().map(|m| (m.path.file_name().unwrap().to_owned(), m.edges.len())).collect();
+            let said: Vec<_> = graph.diagnostics.iter().map(|d| (d.file.as_ref().map(|f| f.file_name().unwrap().to_owned()), d.message.clone(), d.pos)).collect();
+            (modules, said)
+        };
+        let top = "import { small } from './small.js';\nimport './core.js';";
+        // (the first file, the second, how many modules there are and how much is said)
+        for (main, core, modules, said) in [
+            (long(top, "small;"), long("import './small.js';", ""), 3, 0),
+            // The files a broken file names are not in the program, so what is wrong with them is not said.
+            (long("import './broken.js';\nimport './missing.js';", "let 2;"), String::new(), 0, 1),
+            (long("import './broken.js';\nimport './missing.js';", ""), String::new(), 1, 2),
+            (long(top, ""), long("import './broken.js';", "let 2;"), 2, 1),
+        ] {
+            std::fs::write(dir.join("main.js"), main).unwrap();
+            std::fs::write(dir.join("core.js"), core).unwrap();
+            let one = found(1);
+            assert_eq!((one.0.len(), one.1.len()), (modules, said), "{one:?}");
+            for threads in [2, 4, 8] {
+                for _ in 0..10 {
+                    assert_eq!(found(threads), one, "threads: {threads}");
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

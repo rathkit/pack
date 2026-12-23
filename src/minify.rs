@@ -65,13 +65,13 @@ impl Options {
 /// Minifies `source`, an ES module. An error means the text could not be parsed, which would
 /// be a bug in whatever produced it.
 pub fn minify(source: &str, options: &Options) -> Result<String, String> {
-    run(source, options, None, &[], None)
+    run(source, options, None, &[], None, false, None)
 }
 
 /// As `minify`, also saying which names declared inside functions the syntax rewrites left out (for `verify`).
 fn minify_report(source: &str, options: &Options) -> Result<(String, crate::compress::Unused), String> {
     let mut unused = crate::compress::Unused::default();
-    let out = run(source, options, None, &[], Some(&mut unused))?;
+    let out = run(source, options, None, &[], Some(&mut unused), false, None)?;
     Ok((out, unused))
 }
 
@@ -85,19 +85,73 @@ pub struct Anchor {
     pub in_len: u32,
 }
 
+/// The anchors of a text that was made in pieces: a list for each piece, with how much its `out` places move by (a place can move back, so this
+/// wraps). A big bundle has megabytes of them, which are not copied into one list.
+#[derive(Default)]
+pub struct Anchors {
+    pub lists: Vec<(u32, Vec<Anchor>)>,
+}
+
+impl From<Vec<Anchor>> for Anchors {
+    fn from(list: Vec<Anchor>) -> Anchors {
+        Anchors { lists: vec![(0, list)] }
+    }
+}
+
+impl Anchors {
+    pub fn len(&self) -> usize {
+        self.lists.iter().map(|(_, list)| list.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every anchor, with its place in the whole text.
+    pub fn iter(&self) -> impl Iterator<Item = Anchor> + '_ {
+        self.lists.iter().flat_map(|(by, list)| list.iter().map(|a| a.moved(*by)))
+    }
+
+    /// The lists cut into ranges of `size` anchors (the last may have fewer), in order.
+    pub fn ranges(&self, size: usize) -> Vec<Vec<(u32, &[Anchor])>> {
+        let mut out: Vec<Vec<(u32, &[Anchor])>> = Vec::new();
+        let mut room = 0;
+        for (by, list) in &self.lists {
+            let mut rest = list.as_slice();
+            while !rest.is_empty() {
+                if room == 0 {
+                    out.push(Vec::new());
+                    room = size.max(1);
+                }
+                let (now, later) = rest.split_at(room.min(rest.len()));
+                out.last_mut().expect("a range").push((*by, now));
+                room -= now.len();
+                rest = later;
+            }
+        }
+        out
+    }
+}
+
+impl Anchor {
+    pub fn moved(self, by: u32) -> Anchor {
+        Anchor { out: self.out.wrapping_add(by), ..self }
+    }
+}
+
 /// As `minify`, also saying where every token went (for source maps). With no option set the
 /// text comes back unchanged.
 pub fn minify_with_anchors(source: &str, options: &Options) -> Result<(String, Vec<Anchor>), String> {
     let mut anchors = Vec::new();
-    let out = run(source, options, Some(&mut anchors), &[], None)?;
+    let out = run(source, options, Some(&mut anchors), &[], None, false, None)?;
     Ok((out, anchors))
 }
 
 /// One run on a text, for what is written again. The top level is shared with other texts when `shared` is set: nothing declared there is dropped
 /// or written in place.
-pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: bool) -> Result<String, String> {
+pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: Option<&crate::compress::Outside>, more_follows: bool) -> Result<String, String> {
     // A barrier no token is at: the top level is then not private to this text (other pieces read it).
-    run(source, options, anchors, if shared { &[u32::MAX] } else { &[] }, None)
+    run(source, options, anchors, if shared.is_some() { &[u32::MAX] } else { &[] }, None, more_follows, shared)
 }
 
 /// The places of a text made from the one `first` describes: `second` says where its tokens came from in that text, and `first` where
@@ -130,7 +184,7 @@ pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {
 }
 
 /// `barriers`: see `compress::plan`.
-fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>) -> Result<String, String> {
+fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>, more_follows: bool, shared: Option<&crate::compress::Outside>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -158,8 +212,10 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // are made side by side.
     let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
     let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
-    let plan = std::thread::scope(|scope| {
-        let syntax = options.syntax.then(|| scope.spawn(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed))));
+    let nothing_known = crate::compress::Outside::default();
+    let shared = shared.or((!barriers.is_empty()).then_some(&nothing_known));
+    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, shared, &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed)));
+    let mut names = || {
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
             lap("collect facts");
@@ -174,8 +230,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
             facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &collapsed_calls, &mut renames);
             lap("plan renames");
         }
-        syntax.map(|handle| handle.join().expect("the syntax plan"))
-    });
+    };
+    // The names wait for what the syntax plan hands over, so it is the one to go first when no thread is free.
+    let (plan, ()) = if options.syntax { crate::par::join(syntax, names) } else { (None, names()) };
     if let (Some(out), Some(plan)) = (unused_out, plan.as_ref()) {
         *out = plan.unused.clone();
         out.statements.extend(plan.dropped.iter().copied());
@@ -184,7 +241,7 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     }
     plan_private_names(tokens, source, &parsed.semantic, options, &mut renames);
     lap("plans done");
-    let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, false);
+    let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, more_follows, None);
     lap("emit");
     Ok(out)
 }
@@ -629,7 +686,7 @@ impl Facts {
         let mut outer_index: HashMap<Atom, Option<usize>> = HashMap::default();
         let mut outer_names: Vec<String> = Vec::new();
         let mut outer_uses: Vec<(NodeId, usize)> = Vec::new();
-        let mut captures: Vec<Vec<usize>> = vec![Vec::new(); scope_count];
+        let mut captures: Vec<Vec<u32>> = vec![Vec::new(); scope_count];
         if let Some(roots) = roots {
             for &(node, here) in &self.unresolved {
                 let NodeKind::Ident(atom) = ast[node].kind else { continue };
@@ -640,7 +697,7 @@ impl Facts {
                     })
                 });
                 if let Some(k) = slot {
-                    captures[here.index()].push(symbol_count + k);
+                    captures[here.index()].push((symbol_count + k) as u32);
                     outer_uses.push((node, k));
                 }
             }
@@ -650,7 +707,7 @@ impl Facts {
         for &(_, sym, here) in &self.occurrences {
             let c = canon[sym.index()];
             if home_of(c) != Some(here) {
-                captures[here.index()].push(c);
+                captures[here.index()].push(c as u32);
             }
         }
         // A function written where it is called (see `functions_called_in_place`) reaches what it uses from there: the scopes in between may not
@@ -712,14 +769,14 @@ impl Facts {
                 });
             }
             for (here, c) in extra {
-                captures[here.index()].push(c);
+                captures[here.index()].push(c as u32);
             }
             if roots.is_some() {
                 for &(node, _) in &self.unresolved {
                     let NodeKind::Ident(atom) = ast[node].kind else { continue };
                     let Some(&Some(k)) = outer_index.get(&atom) else { continue };
                     holding(ast[node].span.start, &mut |m| {
-                        captures[spans[m].2.index()].push(symbol_count + k);
+                        captures[spans[m].2.index()].push((symbol_count + k) as u32);
                         true
                     });
                 }
@@ -729,9 +786,9 @@ impl Facts {
         // Inner scopes come after outer ones in `order`, so going backwards meets them first.
         for &s in order.iter().rev() {
             let list = &mut captures[s.index()];
+            list.retain(|&c| home_of(c as usize) != Some(s));
             list.sort_unstable();
             list.dedup();
-            list.retain(|&c| home_of(c) != Some(s));
             if let Some(parent) = sem.scope(s).parent {
                 let reached = std::mem::take(&mut captures[s.index()]);
                 captures[parent.index()].extend_from_slice(&reached);
@@ -742,9 +799,18 @@ impl Facts {
 
         let root = sem.root_scope();
         let (kept_names, global_names) = (&avoid.kept, &avoid.globals);
-        let mut names: Vec<Option<String>> = vec![None; symbol_count + outer_names.len()];
+        // The name of each symbol as its place in the row of names (`name_at`). A name that is not in the row keeps nothing from having its own: such a
+        // one is only noted as `OTHER`, and is written as `others` has it.
+        let mut names: Vec<u32> = vec![UNNAMED; symbol_count + outer_names.len()];
+        let mut others: HashMap<usize, String> = HashMap::default();
+        let mut give = |c: usize, name: &str, names: &mut [u32]| {
+            names[c] = place_of(name).unwrap_or_else(|| {
+                others.insert(c, name.to_string());
+                OTHER
+            });
+        };
         for (i, name) in outer_names.iter().enumerate() {
-            names[symbol_count + i] = Some(name.clone());
+            give(symbol_count + i, name, &mut names);
         }
         for (id, sym) in sem.symbols() {
             if canon[id.index()] != id.index() {
@@ -753,47 +819,44 @@ impl Facts {
             // The top level of a fragment is named for the whole bundle.
             let given = roots.filter(|_| sym.scope == root).and_then(|r| r.get(ast.atom(sym.name)));
             if let Some(name) = given {
-                names[id.index()] = Some(name.clone());
+                give(id.index(), name, &mut names);
             } else if fixed[id.index()] {
-                names[id.index()] = Some(ast.atom(sym.name).to_string());
+                give(id.index(), ast.atom(sym.name), &mut names);
             }
         }
-        for scope_id in order {
+        // Which names of the row no scope may give: found once for each name.
+        let mut closed: Vec<bool> = Vec::new();
+        let is_closed = |name: &str| is_reserved(name) || kept_names.contains(name) || global_names.contains(name);
+        // The names this scope may not give, and the symbols it has met: marked with the number of the scope.
+        let mut blocked = Marked::default();
+        let mut met: Vec<u32> = vec![0; symbol_count];
+        for (turn, scope_id) in order.into_iter().enumerate() {
+            let turn = turn as u32 + 1;
             let scope = sem.scope(scope_id);
-            let mut taken: HashSet<String> = HashSet::default();
             let mut todo: Vec<usize> = Vec::new();
-            let mut listed: HashSet<usize> = HashSet::default();
+            blocked.clear(turn);
             for &sym in scope.symbols() {
                 let c = canon[sym.index()];
-                if c != sym.index() || !listed.insert(c) {
+                if c != sym.index() || std::mem::replace(&mut met[c], turn) == turn {
                     continue;
                 }
-                if let Some(name) = &names[c] {
-                    taken.insert(name.clone());
-                } else {
-                    todo.push(c);
+                match names[c] {
+                    UNNAMED => todo.push(c),
+                    name => blocked.insert(name),
                 }
             }
             if todo.is_empty() {
                 continue;
             }
-            let mut forbidden: HashSet<String> = HashSet::default();
-            let mut seen: Vec<usize> = captures[scope_id.index()].clone();
-            seen.sort_unstable();
-            seen.dedup();
-            for c in seen {
-                if let Some(name) = &names[c] {
-                    forbidden.insert(name.clone());
-                }
+            for &c in &captures[scope_id.index()] {
+                blocked.insert(names[c as usize]);
             }
             // A function body kept apart from its parameters may not declare a name the
             // parameters declare, whether or not the body mentions the parameter.
             if scope.kind == ScopeKind::Body {
                 if let Some(parent) = scope.parent {
                     for &sym in sem.scope(parent).symbols() {
-                        if let Some(name) = &names[canon[sym.index()]] {
-                            forbidden.insert(name.clone());
-                        }
+                        blocked.insert(names[canon[sym.index()]]);
                     }
                 }
             }
@@ -809,18 +872,19 @@ impl Facts {
             // The names of a module's top level are read from inside every function, and a function may not give a name to a local that it also
             // reads from outside. The commonest letters belong to the locals, which are far more, so the top level starts after them.
             let mut index = if scope_id == root && roots.is_none() { TOP_LEVEL_SKIP } else { 0 };
-            let mut assigned: Vec<(usize, String)> = Vec::with_capacity(todo.len());
+            let mut assigned: Vec<(usize, u32)> = Vec::with_capacity(todo.len());
             let declared: HashMap<usize, usize> = if todo.len() > FIRST.len() { scope.symbols().iter().map(|s| canon[s.index()]).enumerate().map(|(i, c)| (c, i)).fold(HashMap::default(), |mut m, (i, c)| { m.entry(c).or_insert(i); m }) } else { HashMap::default() };
             for c in todo {
                 let name = loop {
-                    let candidate = name_at(index);
-                    index += 1;
-                    if is_reserved(&candidate) || forbidden.contains(&candidate) || kept_names.contains(candidate.as_str()) || global_names.contains(candidate.as_str()) || taken.contains(&candidate) {
-                        continue;
+                    // The names of the top level begin further on in the row.
+                    while closed.len() <= index {
+                        closed.push(is_closed(&name_at(closed.len())));
                     }
-                    break candidate;
+                    index += 1;
+                    if !closed[index - 1] && !blocked.contains(index as u32 - 1) {
+                        break index as u32 - 1;
+                    }
                 };
-                taken.insert(name.clone());
                 assigned.push((c, name));
             }
             // Among the names of one length, the declarations get them in the order they stand in: what is near in the text gets names that are near
@@ -828,8 +892,8 @@ impl Facts {
             if !declared.is_empty() {
                 let mut start = 0;
                 while start < assigned.len() {
-                    let length = assigned[start].1.len();
-                    let end = start + assigned[start..].iter().take_while(|(_, n)| n.len() == length).count();
+                    let length = length_at(assigned[start].1);
+                    let end = start + assigned[start..].iter().take_while(|(_, n)| length_at(*n) == length).count();
                     let mut run: Vec<usize> = assigned[start..end].iter().map(|&(c, _)| c).collect();
                     run.sort_by_key(|c| declared.get(c).copied().unwrap_or(usize::MAX));
                     for (slot, c) in assigned[start..end].iter_mut().zip(run) {
@@ -839,12 +903,25 @@ impl Facts {
                 }
             }
             for (c, name) in assigned {
-                names[c] = Some(name);
+                names[c] = name;
             }
         }
 
         lap("naming scopes");
-        let name_of = |sym: SymbolId| -> &str { names[canon[sym.index()]].as_deref().unwrap_or_else(|| ast.atom(sem.symbol(sym).name)) };
+        // The row as far as names were given from it; a name further on was there before (`others` has none of the row).
+        let row: Vec<String> = (0..closed.len()).map(name_at).collect();
+        for (c, &name) in names.iter().enumerate() {
+            if name < OTHER && name as usize >= row.len() {
+                others.insert(c, name_at(name as usize));
+            }
+        }
+        let name_of = |sym: SymbolId| -> &str {
+            let c = canon[sym.index()];
+            match names[c] {
+                UNNAMED => ast.atom(sem.symbol(sym).name),
+                name => row.get(name as usize).unwrap_or_else(|| &others[&c]),
+            }
+        };
         // The text of each name is stored once and the tokens point to it.
         let mut text_ids = vec![NO_RENAME; symbol_count];
         for &(node, sym, _) in &self.occurrences {
@@ -962,7 +1039,6 @@ pub(crate) const BODY_SKIP: usize = 14;
 const FIRST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$";
 const REST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$0123456789";
 
-/// The `index`th name: all one-letter names, then two letters, and so on.
 /// Names `#field` and `#method()` of classes: the same name everywhere in the text is written the same short way (most used first), which
 /// keeps what each use refers to, as every private name is looked up in the class that declares it. Left alone where the name can be seen
 /// (a direct `eval` can use it, and `keep_names` keeps what a function is called).
@@ -991,6 +1067,75 @@ fn plan_private_names(tokens: &[Token], source: &str, sem: &Semantic, options: &
     }
 }
 
+/// The place of `name` in the row of names, when it is one of the first few million: `name_at(place_of(name))` is `name`.
+fn place_of(name: &str) -> Option<u32> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
+    }
+    let mut index = FIRST.iter().position(|&b| b == bytes[0])?;
+    let mut scale = FIRST.len();
+    let mut before = 0;
+    // The letter after the first is the one that changes slowest.
+    for &byte in bytes[1..].iter().rev() {
+        before += scale;
+        index += REST.iter().position(|&b| b == byte)? * scale;
+        scale *= REST.len();
+    }
+    Some((before + index) as u32)
+}
+
+/// How long the name at `place` of the row is.
+fn length_at(place: u32) -> usize {
+    let (mut place, mut count, mut length) = (place as usize, FIRST.len(), 1);
+    while place >= count {
+        place -= count;
+        count *= REST.len();
+        length += 1;
+    }
+    length
+}
+
+/// A symbol without a new name, and one whose name is not in the row (see `place_of`).
+const UNNAMED: u32 = u32::MAX;
+const OTHER: u32 = u32::MAX - 1;
+
+/// The names a scope may not give, by their place in the row. It is emptied for each scope without touching what it holds.
+#[derive(Default)]
+struct Marked {
+    turn: u32,
+    near: Vec<u32>,
+    /// The names of a place that is not worth a slot.
+    far: HashSet<u32>,
+}
+
+impl Marked {
+    const NEAR: usize = 1 << 13;
+
+    fn clear(&mut self, turn: u32) {
+        self.near.resize(Self::NEAR, 0);
+        self.turn = turn;
+        if !self.far.is_empty() {
+            self.far.clear();
+        }
+    }
+
+    fn insert(&mut self, name: u32) {
+        match self.near.get_mut(name as usize) {
+            Some(slot) => *slot = self.turn,
+            None if name < OTHER => {
+                self.far.insert(name);
+            }
+            None => {}
+        }
+    }
+
+    fn contains(&self, name: u32) -> bool {
+        self.near.get(name as usize).map_or_else(|| self.far.contains(&name), |&slot| slot == self.turn)
+    }
+}
+
+/// The `index`th name: all one-letter names, then two letters, and so on.
 fn name_at(mut index: usize) -> String {
     let mut out = String::new();
     if index < FIRST.len() {
@@ -1040,10 +1185,17 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'\\' || b >= 0x80
 }
 
+/// Tokens whose places in the output are wanted, in order, and where those that were written as they stand came to start.
+pub(crate) struct Marks {
+    pub tokens: Vec<usize>,
+    pub places: Vec<usize>,
+}
+
 /// `more_follows`: other text will be written right after this, so what ends a statement at
 /// the end of this text has to be written (a `;` that would be last in a file can go).
 #[allow(clippy::too_many_arguments)]
-fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool) -> String {
+fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: &Facts, options: &Options, plan: Option<&Plan>, mut anchors: Option<&mut Vec<Anchor>>, more_follows: bool, mut marks: Option<&mut Marks>) -> String {
+    let mut next_mark = 0;
     let mut out = String::with_capacity(source.len() / 2);
     // A hashbang line is not a token.
     if source.starts_with("#!") {
@@ -1223,6 +1375,12 @@ fn emit(source: &str, tokens: &[Token], renames: &Renames, asi: &[bool], facts: 
         if let (Some(list), false) = (anchors.as_deref_mut(), matches!(tok.kind, Kind::Punct(_))) {
             let at = plan.and_then(|p| p.anchor_at.get(&i)).map_or(tok.start, |&k| tokens[k].start);
             list.push(Anchor { out: out.len() as u32, out_len: text.len() as u32, inp: at, in_len: tok.end - tok.start });
+        }
+        if let Some(marks) = marks.as_deref_mut().filter(|_| top == 0) {
+            next_mark += marks.tokens[next_mark..].partition_point(|&t| t < i);
+            if marks.tokens.get(next_mark) == Some(&i) {
+                marks.places.push(out.len());
+            }
         }
         out.push_str(&text);
         last_start = tok.start;
@@ -2706,6 +2864,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_name_is_found_at_its_place_in_the_row() {
+        for i in (0..20_000).chain([54 + 54 * 64 - 1, 54 + 54 * 64, 230_000, 9_000_000]) {
+            let name = name_at(i);
+            assert_eq!(place_of(&name), Some(i as u32), "{name}");
+            assert_eq!(length_at(i as u32), name.len(), "{name}");
+        }
+        for none in ["", "1a", "a-b", "\u{e9}", "abcde"] {
+            assert_eq!(place_of(none), None);
+        }
+    }
+
     const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
     const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
 
@@ -2756,6 +2926,23 @@ mod tests {
         // A label named like a variable is still a label.
         let out = min("function f(a) { a: for (;;) { if (a) break a; } }");
         assert!(!out.contains("break a"), "{out}");
+    }
+
+    #[test]
+    fn ranges_of_anchors_hold_each_once_in_order() {
+        let anchor = |out: u32| Anchor { out, out_len: 1, inp: out, in_len: 1 };
+        // A list that moves back, an empty one and lists longer and shorter than a range.
+        let anchors = Anchors { lists: vec![(4u32.wrapping_neg(), (4..11).map(anchor).collect()), (7, Vec::new()), (7, vec![anchor(0)]), (8, (0..9).map(anchor).collect())] };
+        let all: Vec<u32> = anchors.iter().map(|a| a.out).collect();
+        assert_eq!(all, (0..17).collect::<Vec<_>>());
+        for size in 1..20 {
+            let ranges = anchors.ranges(size);
+            let lens: Vec<usize> = ranges.iter().map(|r| r.iter().map(|(_, list)| list.len()).sum()).collect();
+            assert!(lens[..lens.len() - 1].iter().all(|&n| n == size) && lens.iter().sum::<usize>() == anchors.len(), "{size}: {lens:?}");
+            let found: Vec<u32> = ranges.iter().flatten().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by).out)).collect();
+            assert_eq!(found, all, "{size}");
+        }
+        assert!(Anchors::default().ranges(3).is_empty() && Anchors::default().is_empty());
     }
 
     #[test]

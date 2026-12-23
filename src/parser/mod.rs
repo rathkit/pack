@@ -7,6 +7,7 @@
 //! Syntax errors stop the parse at the first one; there is no recovery. Not every early
 //! error from the specification is checked yet (see the list in `docs`/the README).
 
+mod ahead;
 mod expr;
 mod jsx;
 mod pattern;
@@ -137,8 +138,10 @@ impl From<LexError> for ParseError {
 type PResult<T> = Result<T, ParseError>;
 
 pub fn parse(src: &str, options: ParseOptions) -> PResult<Parsed> {
-    let mut parser = Parser::new(src, options)?;
-    parser.parse_program()?;
+    ahead::parse_program(src, options, finish)
+}
+
+fn finish(parser: Parser<'_>) -> PResult<Parsed> {
     let is_ts = parser.ts;
     let Parser { mut ast, sb, tokens, asi, eof_asi, lexer, .. } = parser;
     ast.shrink_to_fit();
@@ -294,10 +297,21 @@ struct Parser<'a> {
     /// The subscripts about to be parsed belong to a decorator, which a `[` does not continue:
     /// `@dec [key]() {}` decorates a method with a computed name.
     decorator_subscripts: bool,
+    /// What helpers parse of this file, the number of the segment that is come to next, and, until they are asked for, the helpers.
+    ahead: Option<&'a ahead::Ahead>,
+    ahead_at: usize,
+    team: Option<&'a crate::par::Team>,
+    /// This is the parser that reads the file from its start, and helpers have been asked for.
+    first: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str, options: ParseOptions) -> PResult<Self> {
+        Parser::sized(src, options, src.len())
+    }
+
+    /// With room for the tree of `size` bytes of the text.
+    fn sized(src: &'a str, options: ParseOptions, size: usize) -> PResult<Self> {
         let mut lexer = Lexer::new(src)?.allow_html_comments(!options.module);
         lexer.record_comments = options.comments;
         let tok = lexer.next_token()?;
@@ -306,7 +320,7 @@ impl<'a> Parser<'a> {
             lexer,
             tok,
             prev_end: 0,
-            ast: Ast::new(src.len()),
+            ast: Ast::new(size),
             scratch: Vec::with_capacity(256),
             module: options.module,
             strict: options.module,
@@ -319,7 +333,7 @@ impl<'a> Parser<'a> {
             private_scopes: Vec::new(),
             last_body_strict: false,
             sb: {
-                let mut sb = ScopeBuilder::new(options.module, src.len());
+                let mut sb = ScopeBuilder::new(options.module, size);
                 if options.ts {
                     sb.allow_function_merging();
                 }
@@ -352,6 +366,10 @@ impl<'a> Parser<'a> {
             last_formal_props: Vec::new(),
             pending_decorators: Vec::new(),
             decorator_subscripts: false,
+            ahead: None,
+            ahead_at: 0,
+            team: None,
+            first: false,
         };
         // A leading `>` can never matter, but keep the invariant that `tok` is never a bare Gt.
         parser.join_gt();
@@ -571,6 +589,9 @@ impl<'a> Parser<'a> {
                 // Set last so nested function bodies cannot clobber it.
                 self.last_body_strict = found_strict;
                 return Ok(());
+            }
+            if self.ahead.is_some() && !in_prologue && self.take_ahead() {
+                continue;
             }
             let is_string = self.tok.kind == Kind::String;
             let raw = self.text(self.tok);

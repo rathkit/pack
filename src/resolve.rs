@@ -10,6 +10,8 @@
 //! can later serve virtual files.
 
 use std::collections::HashMap;
+
+use crate::fxhash::FastMap;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -64,7 +66,7 @@ enum Listed {
 struct Folder {
     asked: u32,
     /// `None` until the folder was asked about often enough to be worth reading; then its names (never filled when it could not be read).
-    names: Option<std::sync::Arc<HashMap<std::ffi::OsString, Listed>>>,
+    names: Option<std::sync::Arc<FastMap<std::ffi::OsString, Listed>>>,
     unreadable: bool,
 }
 
@@ -74,7 +76,7 @@ const LIST_AFTER: u32 = 6;
 /// The real file system. Where names are matched exactly (Linux), a folder that the build asks about again and again is read once.
 #[derive(Default)]
 pub struct RealFs {
-    folders: Mutex<HashMap<PathBuf, Folder>>,
+    folders: Mutex<FastMap<PathBuf, Folder>>,
 }
 
 impl RealFs {
@@ -114,7 +116,7 @@ impl RealFs {
                     };
                     (e.file_name(), kind)
                 })
-                .collect::<HashMap<_, _>>()
+                .collect::<FastMap<_, _>>()
         });
         let mut folders = self.folders.lock().unwrap();
         let folder = folders.entry(dir.to_path_buf()).or_default();
@@ -431,12 +433,12 @@ pub struct Resolver {
 pub struct ResolverMemo {
     /// `package.json` by directory; `Ok(None)` records a directory without one, and a file
     /// that does not parse is remembered too so it is read and reported once.
-    packages: Mutex<HashMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
+    packages: Mutex<FastMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
     /// The real path of each directory a file was found in: a build asks for hundreds of files in a few directories.
-    real_dirs: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    real_dirs: Mutex<FastMap<PathBuf, Option<PathBuf>>>,
     /// What a path that was written out (`./a.js` made absolute) resolved to, with the key saying whether only a directory was meant: a file that
     /// many modules import is looked for once.
-    paths: Mutex<HashMap<(PathBuf, bool), Resolved>>,
+    paths: Mutex<FastMap<(PathBuf, bool), Resolved>>,
 }
 
 /// What an `exports` target turned out to be. `null` blocks a path, while an unmatched

@@ -256,6 +256,15 @@ pub(crate) struct Redeclared {
     pub node: NodeId,
 }
 
+/// What a name stands for where it is read.
+enum Meaning {
+    /// A symbol, and whether the name reached it through a `with`.
+    Symbol(SymbolId, bool),
+    /// The `arguments` of the function that has this scope.
+    Arguments(ScopeId, bool),
+    Nothing,
+}
+
 /// Collects scopes, symbols and references while the parser runs.
 pub(crate) struct ScopeBuilder {
     scopes: Vec<Scope>,
@@ -605,6 +614,78 @@ impl ScopeBuilder {
         }
     }
 
+    // ---- a part made apart -------------------------------------------------------------
+
+    /// Whether `splice` can take this builder: nothing in it is about exports, and what was begun is done.
+    pub fn is_plain(&self) -> bool {
+        self.current == ScopeId(0) && self.export_decls.is_empty() && self.export_lists.is_empty() && self.scopes[0].hoisted.is_empty() && !self.merge_functions
+    }
+
+    /// What the declaration `symbol` of the outermost scope of another builder is in the current scope: `Ok(None)` a new symbol, `Ok(Some)` one
+    /// that is there; an error when it may not be declared (see `declare_var` and `declare_lexical`).
+    fn meets(&self, kind: SymbolKind, name: Atom) -> Result<Option<SymbolId>, ()> {
+        let scope = &self.scopes[self.current.index()];
+        let existing = self.find(self.current, name).map(|s| (s, self.symbols[s.index()].kind));
+        if kind.is_lexical() {
+            let parameter = scope.kind == ScopeKind::Body && scope.parent.and_then(|p| self.find(p, name)).is_some_and(|p| self.symbols[p.index()].kind == SymbolKind::Param);
+            return if parameter || existing.is_some_and(|(_, k)| k != SymbolKind::FunctionName) { Err(()) } else { Ok(None) };
+        }
+        match (kind, existing) {
+            (SymbolKind::Var | SymbolKind::Function, None | Some((_, SymbolKind::FunctionName))) => Ok(None),
+            (SymbolKind::Var | SymbolKind::Function, Some((s, SymbolKind::Var | SymbolKind::Function | SymbolKind::Param))) => Ok(Some(s)),
+            _ => Err(()),
+        }
+    }
+
+    /// Whether everything `other` declares in its outermost scope may be declared in the current one. `atoms`: the names of `other` as they are
+    /// called here.
+    pub fn accepts(&self, other: &ScopeBuilder, atoms: &[Atom]) -> bool {
+        self.scopes[self.current.index()].hoisted.is_empty() && other.scopes[0].declared.iter().all(|&s| self.meets(other.symbols[s.index()].kind, atoms[other.symbols[s.index()].name.index()]).is_ok())
+    }
+
+    /// Takes over what `other` recorded, its outermost scope standing for the current one, as if it had been recorded here.
+    pub fn splice(&mut self, other: ScopeBuilder, atoms: &[Atom], nodes: crate::ast::Shift) {
+        let (current, first) = (self.current, self.scopes.len() as u32);
+        let scope_of = |s: ScopeId| if s.0 == 0 { current } else { ScopeId(s.0 - 1 + first) };
+        let name_of = |a: Atom| atoms[a.index()];
+        let ScopeBuilder { scopes, symbols, bindings, initial_writes, refs, pending_hoists, .. } = other;
+        let mut scopes = scopes.into_iter();
+        if scopes.next().expect("the outermost").flags & scope_flags::HAS_EVAL != 0 {
+            self.mark_direct_eval();
+        }
+        let mut ids: Vec<SymbolId> = Vec::with_capacity(symbols.len());
+        for s in symbols {
+            let name = name_of(s.name);
+            if s.scope.0 == 0 {
+                let id = match self.meets(s.kind, name) {
+                    Ok(Some(there)) => there,
+                    _ => {
+                        let id = self.add_symbol(current, name, s.kind, None);
+                        self.symbols[id.index()].decl = s.decl.map(|n| nodes.of(n));
+                        id
+                    }
+                };
+                ids.push(id);
+            } else {
+                ids.push(SymbolId(NonZeroU32::new(self.symbols.len() as u32 + 1).expect("symbol table overflow")));
+                self.symbols.push(Symbol { name, scope: scope_of(s.scope), decl: s.decl.map(|n| nodes.of(n)), ..s });
+            }
+        }
+        let id_of = |s: SymbolId| ids[s.index()];
+        self.scopes.extend(scopes.map(|mut s| {
+            s.parent = s.parent.map(scope_of);
+            s.node = s.node.map(|n| nodes.of(n));
+            s.declared.iter_mut().for_each(|d| *d = id_of(*d));
+            s.hoisted.iter_mut().for_each(|h| *h = name_of(*h));
+            s.index = s.index.map(|index| Box::new(index.iter().map(|(&name, &d)| (name_of(name), id_of(d))).collect()));
+            s
+        }));
+        self.bindings.extend(bindings.into_iter().map(|(n, s)| (nodes.of(n), id_of(s))));
+        self.initial_writes.extend(initial_writes.into_iter().map(|n| nodes.of(n)));
+        self.refs.extend(refs.into_iter().map(|(n, s)| (nodes.of(n), scope_of(s))));
+        self.pending_hoists.extend(pending_hoists.into_iter().map(|(block, s, n)| (scope_of(block), id_of(s), nodes.of(n))));
+    }
+
     // ---- resolution -------------------------------------------------------------------
 
     /// Resolves every recorded reference and checks the export lists. Consumes the builder.
@@ -617,13 +698,31 @@ impl ScopeBuilder {
         }
         let mut unresolved = Vec::new();
         let refs = std::mem::take(&mut self.refs);
-        for (node, scope) in refs {
-            // An identifier later rewritten as a binding (an arrow parameter) is not a reference.
+        // An identifier later rewritten as a binding (an arrow parameter) is not a reference.
+        let builder = &self;
+        let found = crate::par::gather(refs.len(), 50_000, |stretch| {
+            refs[stretch]
+                .iter()
+                .filter_map(|&(node, scope)| match ast[node].kind {
+                    NodeKind::Ident(name) => Some((node, builder.resolve(scope, name))),
+                    _ => None,
+                })
+                .collect()
+        });
+        for (node, meaning) in found {
             let n = &ast[node];
-            let NodeKind::Ident(name) = n.kind else { continue };
             let assigned = n.has(flags::ASSIGNED);
             let (reads, writes) = (!assigned || n.has(flags::READ_ALSO), assigned);
-            match self.resolve(scope, name) {
+            let meaning = match meaning {
+                Meaning::Symbol(sym, through_with) => Some((sym, through_with)),
+                // Made by the first that means it.
+                Meaning::Arguments(scope, through_with) => {
+                    let there = find_symbol(&self.scopes[scope.index()], &self.symbols, known::ARGUMENTS);
+                    Some((there.unwrap_or_else(|| self.add_symbol(scope, known::ARGUMENTS, SymbolKind::Arguments, None)), through_with))
+                }
+                Meaning::Nothing => None,
+            };
+            match meaning {
                 Some((sym, through_with)) => {
                     let s = &mut self.symbols[sym.index()];
                     s.reads += reads as u32;
@@ -646,25 +745,25 @@ impl ScopeBuilder {
         Ok(Semantic { scopes: self.scopes, symbols: self.symbols, ident_symbols, unresolved })
     }
 
-    /// Finds the symbol `name` denotes from `scope`, and whether a `with` scope lay between.
-    fn resolve(&mut self, scope: ScopeId, name: Atom) -> Option<(SymbolId, bool)> {
+    /// What `name` denotes from `scope`, and whether a `with` scope lay between.
+    fn resolve(&self, scope: ScopeId, name: Atom) -> Meaning {
         let mut scope_id = Some(scope);
         let mut through_with = false;
         while let Some(id) = scope_id {
             let s = &self.scopes[id.index()];
             if let Some(sym) = find_symbol(s, &self.symbols, name) {
-                return Some((sym, through_with));
+                return Meaning::Symbol(sym, through_with);
             }
             if s.kind == ScopeKind::With {
                 through_with = true;
             }
             // Every non-arrow function has an implicit `arguments`, created on first use.
             if s.kind == ScopeKind::Function && s.flags & scope_flags::ARROW == 0 && name == known::ARGUMENTS {
-                return Some((self.add_symbol(id, name, SymbolKind::Arguments, None), through_with));
+                return Meaning::Arguments(id, through_with);
             }
             scope_id = s.parent;
         }
-        None
+        Meaning::Nothing
     }
 
     fn mark_exported_declarations(&mut self, ast: &Ast, ident_symbols: &[Option<SymbolId>]) {
