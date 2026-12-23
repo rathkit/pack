@@ -664,7 +664,7 @@ fn links_alike(a: &Module, b: &Module) -> bool {
 }
 
 /// How many imports of a file are handed to the other workers at a time.
-const AHEAD: usize = 16;
+const AHEAD: usize = 4;
 
 /// The size in bytes from which the imports at the top of a file are handed out before it is parsed, which takes a quarter of a millisecond.
 const LONG_FILE: usize = 32 << 10;
