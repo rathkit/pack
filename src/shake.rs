@@ -138,7 +138,6 @@ pub fn shake(graph: &Graph, linked: &Linked) -> Shaken {
 
 /// `entry_exports` false: nobody reads what the entries export (an iife with no global name), so only their effects are kept.
 pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Shaken {
-    let enums = EnumTable::build(graph);
     // The `const` and function declarations of every module, so that a purity check can follow an imported name to its value or its body.
     let declared = |i: usize| {
         let module = &graph.modules[i];
@@ -146,7 +145,14 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     };
     // In a rebuild almost every module has its tables already, and reading them costs less than starting threads.
     let rebuild = graph.keeps_modules && graph.modules.iter().any(|m| m.memo.declared.get().is_some());
-    let declared: Vec<&crate::purity::Declared> = if !rebuild && crate::par::worth_it(graph.modules.len(), graph.modules.iter().map(|m| m.source.len()).sum()) { crate::par::map(graph.modules.len(), declared) } else { (0..graph.modules.len()).map(declared).collect() };
+    let n = graph.modules.len();
+    let (enums, declared): (EnumTable, Vec<&crate::purity::Declared>) = if !rebuild && crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) {
+        // The table of objects that nothing writes is asked for by every thread below. Made by the first of them, the others would wait for it.
+        let tables = || crate::par::join(|| EnumTable::build(graph), || linked.frozen(graph)).0;
+        crate::par::join(tables, || crate::par::map(n, declared))
+    } else {
+        (EnumTable::build(graph), (0..n).map(declared).collect())
+    };
     let world = crate::purity::World { graph, linked, declared: &declared };
     // Each module's parts depend on nothing the others make, so a big program is split up side by side. The map from a symbol to the
     // parts that declare it is made there too: it reads only that module's parts.
@@ -158,7 +164,6 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
         enums.digest().hash(&mut h);
         h.finish()
     });
-    let n = graph.modules.len();
     // What was kept is looked up first, on this thread: threads are started only for the modules that have to be split up again, and in a
     // rebuild those are few.
     let kept: Vec<Result<usize, u64>> = (0..n).map(|i| settings.map_or(Err(0), |settings| kept_parts(graph, linked, i, settings))).collect();
