@@ -70,6 +70,13 @@ fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
 /// the kernel when it is first touched, and while other threads start or map memory each trip waits for them: reading a file of 300 KB took
 /// 0.5 ms for 0.1 ms of work. It is one trip this way.
 pub(crate) fn ask_for_pages<T>(list: &mut Vec<T>, count: usize) {
+    let room = list.spare_capacity_mut();
+    let count = count.min(room.len());
+    ask_for_these_pages(&mut room[..count]);
+}
+
+/// The same for memory that is about to be written.
+pub(crate) fn ask_for_these_pages<T>(room: &mut [std::mem::MaybeUninit<T>]) {
     #[cfg(target_os = "linux")]
     {
         const PAGE: usize = 4096;
@@ -77,18 +84,16 @@ pub(crate) fn ask_for_pages<T>(list: &mut Vec<T>, count: usize) {
         unsafe extern "C" {
             fn madvise(address: *mut u8, len: usize, advice: i32) -> i32;
         }
-        let room = list.spare_capacity_mut();
-        let bytes = count.min(room.len()) * size_of::<T>();
-        let start = room.as_mut_ptr() as usize;
-        // Only whole pages of the list itself. With bigger pages than these, or a kernel before 5.14, the call is refused and nothing is lost.
+        let (start, bytes) = (room.as_mut_ptr() as usize, size_of_val(room));
+        // Only whole pages of the room itself. With bigger pages than these, or a kernel before 5.14, the call is refused and nothing is lost.
         let (from, to) = (start.next_multiple_of(PAGE), (start + bytes) / PAGE * PAGE);
         if from < to {
-            // SAFETY: memory of the list. The call makes its pages present and leaves what is in them.
+            // SAFETY: memory the caller has for itself. The call makes its pages present and leaves what is in them.
             unsafe { madvise(from as *mut u8, to - from, POPULATE_WRITE) };
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (list, count);
+    let _ = room;
 }
 
 pub fn is_file(path: &Path) -> bool {

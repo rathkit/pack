@@ -456,6 +456,8 @@ impl Node {
 }
 
 pub struct Ast {
+    /// Nodes that are still being copied into `nodes` by other threads. It stands before `nodes`: dropping it waits for them.
+    filling: Filling,
     nodes: Vec<Node>,
     lists: Vec<NodeId>,
     imports: Vec<ImportData>,
@@ -492,6 +494,99 @@ pub struct Ast {
 pub(crate) struct Shift {
     nodes: u32,
     lists: u32,
+}
+
+/// Room in the nodes of a tree for those of another, and what goes there.
+pub(crate) struct Room {
+    to: *mut std::mem::MaybeUninit<Node>,
+    /// The first is the placeholder every tree has, which is left out.
+    nodes: Vec<Node>,
+    by: Shift,
+    atoms: std::sync::Arc<Vec<Atom>>,
+}
+
+// SAFETY: `to` points to a part of the list that is this room's alone, and that stays where it is until the room is filled (see `Filling`).
+unsafe impl Send for Room {}
+
+impl Room {
+    fn fill(self) {
+        let count = self.nodes.len() - 1;
+        // SAFETY: `count` nodes of capacity that no one else reads or writes until this room is counted as filled.
+        let to = unsafe { std::slice::from_raw_parts_mut(self.to, count) };
+        crate::reads::ask_for_these_pages(to);
+        for (to, n) in to.iter_mut().zip(&self.nodes[1..]) {
+            to.write(Node { kind: n.kind.shifted(self.by, &self.atoms), span: n.span, flags: n.flags });
+        }
+    }
+}
+
+/// The rooms no one has begun to fill, and how many are not full yet.
+#[derive(Default)]
+pub(crate) struct Rooms {
+    waiting: std::sync::Mutex<std::collections::VecDeque<Room>>,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl Rooms {
+    /// Fills one, if there is one that no one has begun with.
+    pub(crate) fn fill_one(&self) -> bool {
+        /// Counts the room as filled. When filling it panics the nodes are not all there, and no one may go on to read them.
+        struct Filled<'a>(&'a Rooms);
+        impl Drop for Filled<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    std::process::abort();
+                }
+                self.0.left.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let Some(room) = self.waiting.lock().expect("rooms").pop_front() else { return false };
+        let _filled = Filled(self);
+        room.fill();
+        true
+    }
+}
+
+/// The rooms of one tree. Settled when it is dropped, so the memory they are in is not freed under who fills them.
+#[derive(Default)]
+struct Filling {
+    rooms: std::sync::Arc<Rooms>,
+    /// Which nodes they are, for `is_open`.
+    #[cfg(debug_assertions)]
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl Filling {
+    fn add(&mut self, room: Room, _range: std::ops::Range<usize>) {
+        #[cfg(debug_assertions)]
+        self.ranges.push(_range);
+        self.rooms.left.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.rooms.waiting.lock().expect("rooms").push_back(room);
+    }
+
+    fn settle(&mut self) {
+        while self.rooms.fill_one() {}
+        let mut turns = 0u32;
+        while self.rooms.left.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            // Who fills the last is about done.
+            turns += 1;
+            if turns < 1000 { std::hint::spin_loop() } else { std::thread::yield_now() }
+        }
+        #[cfg(debug_assertions)]
+        self.ranges.clear();
+    }
+
+    /// Whether node `i` may not have been written yet.
+    #[cfg(debug_assertions)]
+    fn is_open(&self, i: usize) -> bool {
+        self.ranges.iter().any(|r| r.contains(&i))
+    }
+}
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 impl Shift {
@@ -612,18 +707,57 @@ impl Ast {
         by
     }
 
+    /// As `splice`, leaving the nodes of a big tree to who takes the `Room` from `rooms`: here is only made room for them. Until `settle` they may
+    /// not be looked at.
+    pub(crate) fn splice_later(&mut self, mut other: Ast, atoms: &std::sync::Arc<Vec<Atom>>) -> Shift {
+        let count = other.nodes.len() - 1;
+        let fits = self.nodes.capacity() - self.nodes.len() >= count;
+        if !fits {
+            // The nodes are about to move.
+            self.settle();
+        }
+        if !fits || count * size_of::<Node>() < crate::reads::BIG {
+            return self.splice(other, atoms);
+        }
+        let by = Shift { nodes: self.nodes.len() as u32 - 1, lists: self.lists.len() as u32 };
+        assert!(self.nodes.len() + count < u32::MAX as usize && self.lists.len() + other.lists.len() < u32::MAX as usize, "too many syntax nodes");
+        let start = self.nodes.len();
+        let room = Room { to: self.nodes.spare_capacity_mut().as_mut_ptr(), nodes: std::mem::take(&mut other.nodes), by, atoms: atoms.clone() };
+        // SAFETY: there is capacity for them. `Filling` has the room filled before the list is moved, freed or read: `alloc` and `splice_later` settle
+        // before it grows, `Filling::drop` before it is freed, and the parser settles before it hands the tree to anyone.
+        unsafe { self.nodes.set_len(start + count) };
+        self.filling.add(room, start..start + count);
+        self.lists.extend(other.lists.iter().map(|&n| by.of(n)));
+        self.variable_import |= other.variable_import;
+        by
+    }
+
+    /// Who helps to fill the rooms of `splice_later` takes them from here.
+    pub(crate) fn rooms(&self) -> std::sync::Arc<Rooms> {
+        self.filling.rooms.clone()
+    }
+
+    /// Has every room filled. From here on all nodes can be looked at.
+    pub(crate) fn settle(&mut self) {
+        self.filling.settle();
+    }
+
     pub(crate) fn new(source_len: usize) -> Ast {
         // Real programs average roughly one node per 6 to 8 bytes of source.
         let mut nodes = Vec::with_capacity(source_len / 3 + 8);
         // Index 0 is a placeholder so `NodeId` can be non-zero and `Option<NodeId>` stays 4 bytes.
         nodes.push(Node { kind: NodeKind::Empty, span: Span::default(), flags: 0 });
         let root = NodeId(NonZeroU32::new(1).unwrap());
-        Ast { nodes, lists: Vec::with_capacity(source_len / 8), imports: Vec::new(), exports: Vec::new(), jsx_elements: Vec::new(), erased: Vec::new(), rewrites: Vec::new(), param_props: Vec::new(), ts_commonjs: false, decorators: Vec::new(), type_meta: std::collections::HashMap::new(), class_bodies: Vec::new(), uses_jsx: false, variable_import: false, atoms: Interner::with_source_len(source_len), root }
+        Ast { filling: Filling::default(), nodes, lists: Vec::with_capacity(source_len / 8), imports: Vec::new(), exports: Vec::new(), jsx_elements: Vec::new(), erased: Vec::new(), rewrites: Vec::new(), param_props: Vec::new(), ts_commonjs: false, decorators: Vec::new(), type_meta: std::collections::HashMap::new(), class_bodies: Vec::new(), uses_jsx: false, variable_import: false, atoms: Interner::with_source_len(source_len), root }
     }
 
     pub(crate) fn alloc(&mut self, kind: NodeKind, span: Span, flags: u8) -> NodeId {
         let index = self.nodes.len();
         assert!(index < u32::MAX as usize, "too many syntax nodes");
+        if index == self.nodes.capacity() {
+            // The nodes are about to move.
+            self.settle();
+        }
         self.nodes.push(Node { kind, span, flags });
         NodeId(NonZeroU32::new(index as u32).unwrap())
     }
@@ -799,6 +933,8 @@ impl Ast {
     }
 
     pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        #[cfg(debug_assertions)]
+        assert!(!self.filling.is_open(id.index()), "a node another thread is still writing");
         &mut self.nodes[id.index()]
     }
 
@@ -818,6 +954,8 @@ impl Ast {
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
+        #[cfg(debug_assertions)]
+        assert!(!self.filling.is_open(id.index()), "a node another thread is still writing");
         &self.nodes[id.index()]
     }
 

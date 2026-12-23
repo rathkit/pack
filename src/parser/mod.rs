@@ -154,6 +154,7 @@ pub fn parse(src: &str, options: ParseOptions) -> PResult<Parsed> {
 fn finish(parser: Parser<'_>) -> PResult<Parsed> {
     let is_ts = parser.ts;
     let Parser { mut ast, sb, tokens, asi, eof_asi, lexer, .. } = parser;
+    ast.settle();
     ast.shrink_to_fit();
     let semantic = sb.finish(&ast).map_err(|e| ParseError::new(e.message, e.pos))?;
     let mut legal = lexer.legal;
@@ -312,8 +313,8 @@ struct Parser<'a> {
     ahead: Option<&'a ahead::Ahead>,
     ahead_at: usize,
     team: Option<&'a crate::par::Team>,
-    /// This is the parser that reads the file from its start, and helpers have been asked for.
-    first: bool,
+    /// This is the parser that reads the file from its start, and helpers have been asked for: from this team.
+    first: Option<&'a crate::par::Team>,
 }
 
 impl<'a> Parser<'a> {
@@ -382,7 +383,7 @@ impl<'a> Parser<'a> {
             ahead: None,
             ahead_at: 0,
             team: None,
-            first: false,
+            first: None,
         };
         // A leading `>` can never matter, but keep the invariant that `tok` is never a bare Gt.
         parser.join_gt();

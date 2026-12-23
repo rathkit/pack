@@ -52,6 +52,8 @@ pub(super) struct Ahead {
     over: AtomicBool,
     /// Whether the text is taken to be strict where the segments start.
     strict: bool,
+    /// The rooms in the first parser's tree for the nodes of the segments it has taken (`Ast::splice_later`).
+    rooms: std::sync::OnceLock<std::sync::Arc<crate::ast::Rooms>>,
 }
 
 /// `RATHKIT_AHEAD_BYTES`: the size of the segments, and of the smallest file that is cut into them (for checking small programs); 0 for none.
@@ -105,6 +107,7 @@ impl Ahead {
             reached: AtomicU32::new(0),
             over: AtomicBool::new(false),
             strict: options.module || directive(b'"') || directive(b'\''),
+            rooms: std::sync::OnceLock::new(),
         })
     }
 
@@ -123,6 +126,8 @@ impl Ahead {
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             if i >= self.starts.len() || self.over.load(Ordering::Relaxed) {
+                // The first parser waits for segments, so they come before what it left to do.
+                while self.rooms.get().is_some_and(|rooms| rooms.fill_one()) {}
                 return;
             }
             {
@@ -229,10 +234,12 @@ impl Parser<'_> {
         if self.team.is_some() {
             ahead.reached.store(at, Ordering::Relaxed);
             if at >= ASK_AT || ahead.starts[0] <= at {
-                self.team.take().expect("a team").ask(ahead.starts.len().min(crate::par::workers() - 1));
-                self.first = true;
+                let team = self.team.take().expect("a team");
+                team.ask(ahead.starts.len().min(crate::par::workers() - 1));
+                let _ = ahead.rooms.set(self.ast.rooms());
+                self.first = Some(team);
             }
-        } else if self.first {
+        } else if self.first.is_some() {
             ahead.reached.store(at, Ordering::Relaxed);
         }
         while ahead.starts.get(self.ahead_at).is_some_and(|&s| s < at) {
@@ -258,11 +265,19 @@ impl Parser<'_> {
         let Some(segment) = ahead.take(i) else { return false };
         let Segment { ast, sb, statements, mut tokens, asi, legal, droppable, tok, prev_end, pos, eof_asi } = *segment;
         // A name that is declared already may not be declared again: the parser finds the error itself.
-        let atoms = self.ast.adopt_names(&ast);
+        let atoms = std::sync::Arc::new(self.ast.adopt_names(&ast));
         if !self.sb.accepts(&sb, &atoms) {
             return false;
         }
-        let nodes = self.ast.splice(ast, &atoms);
+        let nodes = match self.first {
+            Some(team) => {
+                let nodes = self.ast.splice_later(ast, &atoms);
+                // Those who parsed the segments may have gone when there were no more.
+                team.ask(1);
+                nodes
+            }
+            None => self.ast.splice(ast, &atoms),
+        };
         self.sb.splice(sb, &atoms, nodes);
         self.scratch.extend(statements.into_iter().map(|n| nodes.of(n)));
         let before = self.tokens.len();
