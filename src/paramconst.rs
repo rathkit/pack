@@ -17,7 +17,7 @@
 use crate::ast::{Ast, BinOp, NodeId, NodeKind, flags};
 use crate::define::{Const, Defines};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
-use crate::link::{Binding, Linked, export_names, resolve_export};
+use crate::link::{Binding, Linked, resolve_export};
 use crate::module::{ExportSource, ImportName, RequestKind};
 use crate::semantic::{Semantic, SymbolId, scope_flags};
 use crate::fxhash::FastMap as HashMap;
@@ -327,14 +327,14 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         if !exposed[module.id.index()] {
             continue;
         }
-        for name in export_names(graph, module.id) {
-            match resolve_export(graph, module.id, &name) {
-                Some(Binding::Symbol { module: at, symbol }) => {
+        for (_, binding) in linked.exports(graph, module.id) {
+            match *binding {
+                Binding::Symbol { module: at, symbol } => {
                     if let Some(&c) = by_symbol.get(&(at, symbol)) {
                         candidates[c].bad = true;
                     }
                 }
-                Some(Binding::DefaultValue { module: at, node }) => {
+                Binding::DefaultValue { module: at, node } => {
                     if let Some(&c) = default_alias.get(&(at, node)) {
                         candidates[c].bad = true;
                     }

@@ -36,7 +36,7 @@ use std::fmt::Write as _;
 
 use crate::ast::{Ast, List, NodeId, NodeKind, flags};
 use crate::graph::{Diagnostic, Edge, Graph, Module, ModuleId, ModuleKind};
-use crate::link::{Binding, Linked, export_names, resolve_export};
+use crate::link::{Binding, Linked, resolve_export};
 use crate::module::{ImportName, RequestKind};
 use crate::semantic::{ScopeKind, Semantic, SymbolId, SymbolKind};
 use crate::enums::{EnumValue, number_text};
@@ -1122,12 +1122,8 @@ impl<'a> Bundler<'a> {
         }
         // Namespace objects bring in the names of everything they expose.
         while let Some(id) = self.pending_ns.pop() {
-            let mut entries = Vec::new();
-            for name in export_names(graph, id) {
-                if let Some(binding) = resolve_export(graph, id, &name) {
-                    entries.push((name, self.binding_pieces(Some(id), &binding)));
-                }
-            }
+            let linked = self.linked;
+            let entries = linked.exports(graph, id).iter().map(|(name, binding)| (name.clone(), self.binding_pieces(Some(id), binding))).collect();
             self.ns_entries.insert(id, entries);
         }
         if !self.errors.is_empty() {
@@ -2481,11 +2477,7 @@ impl<'a> Bundler<'a> {
             let mut stack = vec![root];
             // What the root exports may be declared in a module it reaches only through files of re-exports.
             if graph.module(root).kind == ModuleKind::Esm {
-                for name in export_names(graph, root) {
-                    if let Some(binding) = resolve_export(graph, root, &name) {
-                        stack.extend(self.binding_module(&binding));
-                    }
-                }
+                stack.extend(self.linked.exports(graph, root).iter().filter_map(|(_, binding)| self.binding_module(binding)));
             }
             while let Some(id) = stack.pop() {
                 let bits = &mut reach[id.index()];
@@ -2761,9 +2753,7 @@ impl<'a> Bundler<'a> {
                     }
                     Use::Symbol(symbol) => {
                         if let Some(Binding::Namespace(target)) = self.linked.binding(id, *symbol) {
-                            for name in export_names(self.graph, *target) {
-                                modules.extend(resolve_export(self.graph, *target, &name).and_then(|b| self.binding_module(&b)));
-                            }
+                            modules.extend(self.linked.exports(self.graph, *target).iter().filter_map(|(_, binding)| self.binding_module(binding)));
                         }
                     }
                 }
@@ -3326,10 +3316,9 @@ impl<'a> Bundler<'a> {
                 // An iife with no global name has nobody to hand its exports to (and the shaker kept none of them).
                 ModuleKind::Esm if self.format == Format::Iife && self.global_name.is_none() => {}
                 ModuleKind::Esm => {
-                    for name in export_names(graph, root) {
-                        let Some(binding) = resolve_export(graph, root, &name) else { continue };
-                        let pieces = self.binding_pieces(Some(root), &binding);
-                        out.push((name, pieces));
+                    let linked = self.linked;
+                    for (name, binding) in linked.exports(graph, root) {
+                        out.push((name.clone(), self.binding_pieces(Some(root), binding)));
                     }
                 }
                 _ => {
@@ -4458,13 +4447,12 @@ impl Bundler<'_> {
                 nested: parsed.semantic.symbols().filter(|(_, s)| wrapped || s.scope != root).map(|(_, s)| parsed.ast.atom(s.name).to_string()).collect(),
             })
         };
-        for module in &graph.modules {
-            if !self.included(module.id) {
-                continue;
-            }
-            let Some(parsed) = module.parsed.as_ref() else { continue };
-            let used = if graph.keeps_modules { module.memo.names.get_or_init(|| used_by(module, parsed)).clone() } else { used_by(module, parsed) };
-            worked_out.push((module.id, used));
+        let read: Vec<(&Module, &crate::parser::Parsed)> = graph.modules.iter().filter(|m| self.included(m.id)).filter_map(|m| Some((m, m.parsed.as_ref()?))).collect();
+        if !graph.keeps_modules && crate::par::worth_it(read.len(), read.iter().map(|(m, _)| m.source.len()).sum()) {
+            let used = crate::par::map_big_first(read.len(), |i| read[i].0.source.len(), |i| used_by(read[i].0, read[i].1));
+            worked_out.extend(read.iter().map(|(m, _)| m.id).zip(used));
+        } else {
+            worked_out.extend(read.iter().map(|&(module, parsed)| (module.id, if graph.keeps_modules { module.memo.names.get_or_init(|| used_by(module, parsed)).clone() } else { used_by(module, parsed) })));
         }
         let has_eval = |m: ModuleId| graph.module(m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0);
         if graph.keeps_modules {

@@ -21,7 +21,7 @@ use crate::fxhash::FastMap as HashMap;
 use crate::ast::NodeId;
 use crate::enums::EnumTable;
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
-use crate::link::{Binding, Linked, export_names, resolve_export};
+use crate::link::{Binding, Linked, resolve_export};
 use crate::module::RequestKind;
 use crate::purity::Purity;
 use crate::semantic::SymbolId;
@@ -558,11 +558,7 @@ impl Shaker<'_> {
         if self.graph.module(id).kind != ModuleKind::Esm {
             return;
         }
-        for name in export_names(self.graph, id) {
-            if let Some(binding) = resolve_export(self.graph, id, &name) {
-                self.work.push(Work::Binding(binding));
-            }
-        }
+        self.work.extend(self.linked.exports(self.graph, id).iter().map(|(_, binding)| Work::Binding(binding.clone())));
     }
 }
 

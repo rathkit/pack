@@ -62,12 +62,21 @@ pub struct Linked {
     pub diagnostics: Vec<Diagnostic>,
     /// The objects nothing writes (`frozen`), worked out the first time something asks.
     frozen: std::sync::OnceLock<crate::frozen::Frozen>,
+    /// By module, what `exports` found.
+    exports: std::sync::OnceLock<Vec<std::sync::OnceLock<Vec<(String, Binding)>>>>,
 }
 
 impl Linked {
     /// The objects of the bundle that nothing writes, with the values of their properties that are known.
     pub fn frozen(&self, graph: &Graph) -> &crate::frozen::Frozen {
         self.frozen.get_or_init(|| crate::frozen::analyze(graph, self))
+    }
+
+    /// The names `import * as ns` would expose from `module`, sorted, and what each refers to. Following the names of a module that is made of
+    /// `export *` is a search through every file it names, and several steps of a build ask, so it is done once.
+    pub fn exports(&self, graph: &Graph, module: ModuleId) -> &[(String, Binding)] {
+        let all = self.exports.get_or_init(|| graph.modules.iter().map(|_| Default::default()).collect());
+        all[module.index()].get_or_init(|| exports_of(graph, module))
     }
 
     pub fn has_errors(&self) -> bool {
@@ -160,11 +169,13 @@ pub fn resolve_export(graph: &Graph, module: ModuleId, name: &str) -> Option<Bin
 /// The names `import * as ns` would expose from `module`, sorted. Ambiguous `export *`
 /// names are left out, as the specification does, and `default` is never inherited.
 pub fn export_names(graph: &Graph, module: ModuleId) -> Vec<String> {
-    let linker = Linker { graph };
+    exports_of(graph, module).into_iter().map(|(name, _)| name).collect()
+}
+
+fn exports_of(graph: &Graph, module: ModuleId) -> Vec<(String, Binding)> {
     let mut names = BTreeSet::new();
-    let mut seen = Vec::new();
-    linker.collect_names(module, &mut names, &mut seen, true);
-    names.into_iter().filter(|n| matches!(linker.resolve_export(module, n, &mut Vec::new()), Lookup::Found(_))).collect()
+    Linker { graph }.collect_names(module, &mut names, &mut Vec::new(), true);
+    names.into_iter().filter_map(|n| resolve_export(graph, module, &n).map(|binding| (n, binding))).collect()
 }
 
 /// What the exports of `module` whose name `wanted` accepts refer to: `export_names` and `resolve_export` of each, without resolving the
