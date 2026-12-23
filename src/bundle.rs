@@ -469,7 +469,8 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
             let forced = std::env::var_os("RATHKIT_NEST_BYTES").is_some();
             let big = |m: &&Module| m.kind != ModuleKind::Esm && (forced || m.source.len() >= NEST_BYTES) && shaken.modules[m.id.index()].included;
             // A build that stays up to rebuild reads the pieces themselves, and keeps what it read (see `tell`).
-            let found: HashMap<ModuleId, Vec<UsedOnce>> = graph.modules.iter().filter(|_| !graph.keeps_modules).filter(big).map(|m| (m.id, used_once(m))).collect();
+            let found: Vec<&Module> = graph.modules.iter().filter(|_| !graph.keeps_modules).filter(big).collect();
+            let found = crate::par::map(found.len(), |i| (found[i].id, used_once(found[i]))).into_iter().collect();
             timed("functions used once", started);
             found
         };
@@ -766,15 +767,21 @@ fn used_once(module: &Module) -> Vec<UsedOnce> {
     if crate::shake::has_direct_eval(sem) {
         return Vec::new();
     }
-    const MANY: usize = 1 << 15;
-    let functions = crate::par::gather(ast.node_count(), MANY, |range| {
-        let named = |n: NodeId| {
-            let NodeKind::Function { name: Some(name), .. } = ast[n].kind else { return None };
-            let symbol = sem.symbol(sem.symbol_of(name)?);
-            (symbol.reads == 1 && symbol.writes == 0 && symbol.flags & (DYNAMIC | EXPORTED) == 0).then_some((sem.symbol_of(name)?, n))
+    // The functions, and every name that is the one use of something, in one pass: most of those are of other things, and are passed over below.
+    let found = crate::par::gather(ast.node_count(), 1 << 15, |range| {
+        let once = |n: NodeId| {
+            let (name, declares) = match ast[n].kind {
+                NodeKind::Function { name: Some(name), .. } => (name, true),
+                NodeKind::Ident(_) => (n, false),
+                _ => return None,
+            };
+            let sym = sem.symbol_of(name)?;
+            let symbol = sem.symbol(sym);
+            (symbol.reads == 1 && symbol.writes == 0 && symbol.flags & (DYNAMIC | EXPORTED) == 0).then_some((sym, n, declares))
         };
-        crate::ast::Ast::numbered(range).filter_map(named).collect()
+        crate::ast::Ast::numbered(range).filter_map(once).collect()
     });
+    let functions: Vec<(crate::semantic::SymbolId, NodeId)> = found.iter().filter(|(_, _, declares)| *declares).map(|&(sym, n, _)| (sym, n)).collect();
     let mut at: HashMap<crate::semantic::SymbolId, Option<usize>> = HashMap::default();
     for (k, (sym, _)) in functions.iter().enumerate() {
         // Of two functions with one name the last counts: neither may move.
@@ -783,14 +790,7 @@ fn used_once(module: &Module) -> Vec<UsedOnce> {
     if at.is_empty() {
         return Vec::new();
     }
-    let uses = crate::par::gather(ast.node_count(), MANY, |range| {
-        let used = |n: NodeId| {
-            let NodeKind::Ident(_) = ast[n].kind else { return None };
-            let k = (*at.get(&sem.symbol_of(n)?)?)?;
-            Some((k, ast[n].span.start))
-        };
-        crate::ast::Ast::numbered(range).filter_map(used).collect()
-    });
+    let uses: Vec<(usize, u32)> = found.iter().filter(|(_, _, declares)| !declares).filter_map(|&(sym, n, _)| Some(((*at.get(&sym)?)?, ast[n].span.start))).collect();
     let one = |(k, used): (usize, u32)| {
         let (sym, n) = functions[k];
         UsedOnce { start: ast[n].span.start, end: ast[n].span.end, name: ast.atom(sem.symbol(sym).name).to_string(), used }
