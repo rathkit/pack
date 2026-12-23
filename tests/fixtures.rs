@@ -975,6 +975,11 @@ function second(host, extra) {
   function inner(k) { return k > 0 ? inner(k - 1) + k : level; }
   var never = 'not reached';
 }
+function twin() { return 'first of two'; }
+// Read once, by a function that is read once itself.
+/* What stands between functions stays there. */ function deep(n) { return helper(n) + 1; }
+function twin() { return 'second of two'; }
+function helper(n) { return n * level; }
 function hides(first, level) {
   var second = first + level;
   function sum() { return first + level + second; }
@@ -1002,14 +1007,14 @@ async function waits(n) {
   return twice();
 }
 "#;
-    let ends = "exports.run = () => [early(), first(2)(), second({ name: 'H' }, 4), hides(1, 2), strict(), defaults(), [...numbers(3)]];\nexports.waits = waits;\n";
+    let ends = "exports.run = () => [early(), first(2)(), second({ name: 'H' }, 4), hides(1, 2), strict(), defaults(), [...numbers(3)], twin(), deep(2)];\nexports.waits = waits;\n";
     write("flat.cjs", &format!("{functions}{ends}"));
     write("iife.cjs", &format!("((module) => {{{functions}{}}})(module);\n", ends.replace("exports.", "module.exports.")));
     write(
         "main.js",
         "import flat from './flat.cjs';\nimport iife from './iife.cjs';\nfor (const m of [flat, iife]) {\n  const [a, b, s, ...rest] = m.run();\n  console.log(a, b, s.name(), s.self === undefined, s.count(), s.later().join(), s.args, JSON.stringify(rest), await m.waits(4));\n}\n",
     );
-    let line = "undefined1:7 number2:7 functionH5 false 5 undefined,function,10 2 [\"106module\",\"undefined\",15,[3,10]] 8";
+    let line = "undefined1:7 number2:7 functionH5 false 5 undefined,function,10 2 [\"106module\",\"undefined\",15,[3,10],\"second of two\",15] 8";
     let expected = format!("{line}\n{line}");
     for flags in [&["--minify"][..], &["--minify", "--keep-names"][..], &["--minify", "--sourcemap"][..]] {
         let off = build_and_run(&dir, flags, &[("RATHKIT_NEST", "off"), ("RATHKIT_FRAGMENT_BYTES", "1")]);

@@ -3,8 +3,8 @@
 //! safe (as for any function called once in one text: `single_use_values`, with its check of what the names mean there); when it does not, only a
 //! declaration has moved. Without this the two pieces could not see each other, and a bundle cut into pieces wrote such functions apart.
 //!
-//! Only for bundles whose pieces are all at the bundle's own top level (no CommonJS bodies, no text kept between statements), where a function
-//! declaration hoists over the whole top level, so moving it keeps what it means.
+//! The two have to be in the same body: the bundle's own top level, or a function whose body is cut (a CommonJS module, a big function of one).
+//! A function declaration hoists over all of it, so moving it there keeps what it means.
 //!
 //! What a piece declares and refers to (`Scan`) depends on its text alone, so it is kept between builds of a watching process: a rebuild reads the
 //! scans of the pieces that did not change, joins them (cheap), and only the pieces whose text the join changed are minified again.
@@ -188,9 +188,11 @@ fn scans_told(source: &str, ranges: &[Range<usize>], layout: &Layout, told: &Tol
                 Some(&(&cut, statement)) if cut <= range.end => (cut, statement.as_ref()),
                 _ => (range.end, None),
             };
-            let text = source[at..end].trim_end();
+            // The white space and comments before a statement stay where they are.
+            let at_text = at + super::skip_blank(&source[at..end]);
+            let text = source[at_text..end].trim_end();
             let number = scan.statements.len() as u32;
-            let span = at - range.start..at - range.start + text.len();
+            let span = at_text - range.start..at_text - range.start + text.len();
             at = end;
             if text.is_empty() {
                 continue;
@@ -280,11 +282,12 @@ const TAKES_IN: usize = 24 * 1024;
 /// `known` is what is known of each piece of `source`, and after a move of each piece of the text it gives.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, small: bool, known: &mut [Known]) -> Option<Moved> {
-    if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || !layout.bodies.is_empty() || !layout.fixed.is_empty() || ranges.len() < 2 {
+    if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || ranges.len() < 2 {
         return None;
     }
     // The scan of every piece: kept from the last build when its text is the same.
     let told = layout.told.as_ref().filter(|told| !keep && told.statements.len() == layout.cuts.len());
+    let scopes: Vec<usize> = ranges.iter().map(|r| layout.scope_at(r)).collect();
     let cached: Vec<Option<Option<Arc<Scan>>>> = if keep {
         let guard = SCANS.lock().expect("scans");
         keys.iter().map(|k| guard.as_ref().and_then(|m| m.get(k)).map(|(_, s)| s.clone())).collect()
@@ -367,6 +370,12 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         list.push(Part::Gap(at, range.end));
         parts.push(list);
     }
+    // Of two functions with one name in one body the last counts, so their order must stay. (In two bodies they are two names, but the uses of a
+    // name are counted by its text.)
+    let mut declarations = vec![0u32; uses.len()];
+    for (name, ..) in declared.iter().flatten() {
+        declarations[*name] += 1;
+    }
     let budget = TAKES_IN.max(source.len() / 128);
     let mut touched = vec![false; ranges.len()];
     let mut moved = 0usize;
@@ -375,6 +384,9 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         let (name, text, what) = declared[f]?;
         // One use in the whole bundle.
         let &[(user, 1)] = uses[name].as_slice() else { return None };
+        if declarations[name] != 1 || scopes[placed[f].piece] != scopes[placed[user].piece] {
+            return None;
+        }
         // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
         let fits = match what {
             Declares::Function => true,
@@ -523,7 +535,16 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         *known = Known::default();
     }
     let tail = (layout.tail + text.len()).saturating_sub(source.len());
-    Some(Moved { layout: Layout { tail, ..layout.clone() }, text, ranges: new_ranges, map })
+    // What is not in a piece stands as far behind the piece before it as it did; the ends of a body are ends of pieces.
+    let place = |at: usize| match ranges.partition_point(|r| r.end <= at) {
+        0 => at,
+        k => new_ranges[k - 1].end + (at - ranges[k - 1].end),
+    };
+    let span = |r: &Range<usize>| place(r.start)..place(r.end);
+    let fixed = layout.fixed.iter().map(span).collect();
+    let bodies = layout.bodies.iter().map(span).collect();
+    let names = layout.names.iter().map(|(r, scope, declares)| (span(r), *scope, *declares)).collect();
+    Some(Moved { layout: Layout { tail, fixed, bodies, names, ..layout.clone() }, text, ranges: new_ranges, map })
 }
 
 fn word_in(text: &str, word: &str) -> bool {

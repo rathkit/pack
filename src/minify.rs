@@ -20,7 +20,7 @@ use std::borrow::Cow;
 mod fragments;
 mod leftover;
 pub(crate) mod relocate;
-pub use fragments::{Layout, Told, ToldStatement, REUSED_PIECES, forget_pieces, keep_pieces, minify_chunk, next_build, plain_text, word_spans};
+pub use fragments::{Layout, Told, ToldStatement, REUSED_PIECES, forget_pieces, keep_pieces, minify_chunk, next_build, plain_text, skip_blank, word_spans};
 
 type HashMap<K, V> = crate::fxhash::FastMap<K, V>;
 type HashSet<K> = crate::fxhash::FastSet<K>;

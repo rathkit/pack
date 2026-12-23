@@ -157,7 +157,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
 
 impl Layout {
     /// The scope of the text in `range`: `k + 1` for the innermost body `k` around it, 0 for the bundle's own top level.
-    fn scope_at(&self, range: &std::ops::Range<usize>) -> usize {
+    pub(super) fn scope_at(&self, range: &std::ops::Range<usize>) -> usize {
         self.bodies.iter().rposition(|b| b.start <= range.start && range.end <= b.end).map_or(0, |k| k + 1)
     }
 
@@ -1076,6 +1076,27 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
         }
     }
     Ok(TopLevel { names, avoid: Avoid { kept, globals } })
+}
+
+/// How much white space and comments a text starts with.
+pub fn skip_blank(text: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = &text[at..];
+        let trimmed = rest.trim_start();
+        at += rest.len() - trimmed.len();
+        let comment = if trimmed.starts_with("//") {
+            trimmed.find(['\n', '\r', '\u{2028}', '\u{2029}'])
+        } else if trimmed.starts_with("/*") {
+            trimmed.find("*/").map(|end| end + 2)
+        } else {
+            return at;
+        };
+        match comment {
+            Some(end) => at += end,
+            None => return text.len(),
+        }
+    }
 }
 
 /// Whether a text that is kept as written is safe to take white space and comments out of: no template literal, and no `/` that is not

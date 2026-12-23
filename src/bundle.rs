@@ -464,15 +464,24 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
             timed("unused CommonJS exports", started);
             found
         };
+        let once = || {
+            let started = std::time::Instant::now();
+            let forced = std::env::var_os("RATHKIT_NEST_BYTES").is_some();
+            let big = |m: &&Module| m.kind != ModuleKind::Esm && (forced || m.source.len() >= NEST_BYTES) && shaken.modules[m.id.index()].included;
+            let found: HashMap<ModuleId, Vec<UsedOnce>> = graph.modules.iter().filter(big).map(|m| (m.id, used_once(m))).collect();
+            timed("functions used once", started);
+            found
+        };
         // Each reads the whole program and none what another found.
         let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
-        let (params, tops, cjs) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
-            let (params, (tops, cjs)) = crate::par::join(param_consts, || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
-            (params, tops, cjs)
+        let (params, tops, cjs, once) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
+            let ((params, once), (tops, cjs)) = crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            (params, tops, cjs, once)
         } else {
-            (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts))
+            (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts), once())
         };
         b.param_consts = std::sync::Arc::new(params);
+        b.used_once = std::sync::Arc::new(once);
         if let Some(found) = tops {
             b.top_consts = std::sync::Arc::new(found);
         }
@@ -582,6 +591,8 @@ struct Bundler<'a> {
     top_consts: std::sync::Arc<crate::topconst::TopConsts>,
     /// Statements of CommonJS modules that write exports nothing reads (`cjs_exports`), cut from the text.
     cjs_cuts: std::sync::Arc<crate::cjs_exports::Cuts>,
+    /// Per CommonJS module that may be cut, the functions that are used once (see `tell_body`).
+    used_once: std::sync::Arc<HashMap<ModuleId, Vec<UsedOnce>>>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
     key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
@@ -717,6 +728,8 @@ struct Nest {
     prefix: (u32, u32),
     cuts: Vec<u32>,
     suffix: (u32, u32),
+    /// For each part between two cuts, whether it is one statement (and the white space and comments before it).
+    lone: Vec<bool>,
     /// The big functions among its statements that are cut too, in order. Each starts and ends at one of `cuts`.
     inner: Vec<InnerNest>,
 }
@@ -726,7 +739,67 @@ struct InnerNest {
     prefix: (u32, u32),
     cuts: Vec<u32>,
     suffix: (u32, u32),
+    lone: Vec<bool>,
     params: usize,
+}
+
+/// A function that one name reads: where it stands, its name, and the place of that name.
+struct UsedOnce {
+    start: u32,
+    end: u32,
+    name: String,
+    used: u32,
+}
+
+/// The least size of a CommonJS module whose body is cut.
+const NEST_BYTES: usize = 128 * 1024;
+
+/// The functions of a module that are declared once and read once.
+fn used_once(module: &Module) -> Vec<UsedOnce> {
+    use crate::semantic::symbol_flags::{DYNAMIC, EXPORTED};
+    let Some(parsed) = module.parsed.as_ref() else { return Vec::new() };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    if crate::shake::has_direct_eval(sem) {
+        return Vec::new();
+    }
+    const MANY: usize = 1 << 15;
+    let functions = crate::par::gather(ast.node_count(), MANY, |range| {
+        let named = |n: NodeId| {
+            let NodeKind::Function { name: Some(name), .. } = ast[n].kind else { return None };
+            let symbol = sem.symbol(sem.symbol_of(name)?);
+            (symbol.reads == 1 && symbol.writes == 0 && symbol.flags & (DYNAMIC | EXPORTED) == 0).then_some((sem.symbol_of(name)?, n))
+        };
+        crate::ast::Ast::numbered(range).filter_map(named).collect()
+    });
+    let mut at: HashMap<crate::semantic::SymbolId, Option<usize>> = HashMap::default();
+    for (k, (sym, _)) in functions.iter().enumerate() {
+        // Of two functions with one name the last counts: neither may move.
+        at.entry(*sym).and_modify(|e| *e = None).or_insert(Some(k));
+    }
+    if at.is_empty() {
+        return Vec::new();
+    }
+    let uses = crate::par::gather(ast.node_count(), MANY, |range| {
+        let used = |n: NodeId| {
+            let NodeKind::Ident(_) = ast[n].kind else { return None };
+            let k = (*at.get(&sem.symbol_of(n)?)?)?;
+            Some((k, ast[n].span.start))
+        };
+        crate::ast::Ast::numbered(range).filter_map(used).collect()
+    });
+    let one = |(k, used): (usize, u32)| {
+        let (sym, n) = functions[k];
+        UsedOnce { start: ast[n].span.start, end: ast[n].span.end, name: ast.atom(sem.symbol(sym).name).to_string(), used }
+    };
+    uses.into_iter().map(one).collect()
+}
+
+/// A statement in a body that is cut: the number of the cut that ends it, its module, and the source it is written from.
+struct BodyStatement {
+    cut: usize,
+    module: ModuleId,
+    from: u32,
+    to: u32,
 }
 
 /// What is made about the sources of a chunk while its text is minified: their JSON-escaped texts for the
@@ -975,6 +1048,7 @@ impl<'a> Bundler<'a> {
             param_consts: Default::default(),
             top_consts: Default::default(),
             cjs_cuts: Default::default(),
+            used_once: Default::default(),
             keys: Vec::new(),
             key_refs: Default::default(),
             code: HashMap::default(),
@@ -2126,7 +2200,7 @@ impl<'a> Bundler<'a> {
         // The least size worth it: a smaller module costs more in names shared out than it gains. (`RATHKIT_NEST_BYTES` sets it,
         // for checking small programs; `RATHKIT_NEST=off` turns the cutting off.)
         let forced = std::env::var("RATHKIT_NEST_BYTES").ok().and_then(|v| v.parse::<usize>().ok());
-        if !self.nesting || module.source.len() < forced.unwrap_or(128 * 1024) || std::env::var("RATHKIT_NEST").is_ok_and(|v| v == "off") {
+        if !self.nesting || module.source.len() < forced.unwrap_or(NEST_BYTES) || std::env::var("RATHKIT_NEST").is_ok_and(|v| v == "off") {
             return None;
         }
         let parsed = module.parsed.as_ref()?;
@@ -2184,8 +2258,7 @@ impl<'a> Bundler<'a> {
             let on_edge = sorted[before_at..].iter().take_while(|e| e.0 == at).any(|e| e.1 == at);
             !straddles && !on_edge
         };
-        // Boundaries after statements, about 32 KB apart (the minifier groups them further).
-        let apart = if forced.is_some() { 1 } else { 32 * 1024 };
+        // Boundaries after the statements (the minifier groups them, and moves functions from one group to another).
         // A function that is most of what one thread would have to do alone is cut as well (the type checker of TypeScript is two megabytes).
         // Its parameters must be plain names, and it must not be a generator or an async function: `yield` and `await` mean nothing in a piece.
         let cut_function = |n: NodeId| -> Option<InnerNest> {
@@ -2207,34 +2280,45 @@ impl<'a> Bundler<'a> {
                 return None;
             }
             let mut cuts = vec![open];
+            let mut lone = Vec::with_capacity(list.len() + 1);
+            let mut held = 0;
             for &s in list {
-                let (end, last) = (ast[s].span.end, cuts[cuts.len() - 1]);
-                if end >= last + apart && end < close && safe(end) {
+                held += 1;
+                let end = ast[s].span.end;
+                if end < close && safe(end) {
                     cuts.push(end);
+                    lone.push(held == 1);
+                    held = 0;
                 }
             }
             cuts.push(close);
-            Some(InnerNest { prefix: (span.start, open), cuts, suffix: (close, span.end), params: params.len() })
+            lone.push(held == 1);
+            Some(InnerNest { prefix: (span.start, open), cuts, suffix: (close, span.end), lone, params: params.len() })
         };
         let mut cuts = vec![from];
         let mut functions = Vec::new();
+        let mut lone = Vec::with_capacity(inner.len() + 1);
+        let mut held = 0;
         for &n in &inner {
             let (start, end) = (ast[n].span.start, ast[n].span.end);
-            let last = cuts[cuts.len() - 1];
             if let Some(function) = cut_function(n) {
-                if start > last {
+                if start > cuts[cuts.len() - 1] {
                     cuts.push(start);
+                    lone.push(held == 1);
                 }
-                if end < to {
-                    cuts.push(end);
-                }
+                held = 0;
                 functions.push(function);
-            } else if end >= last + apart && end < to && safe(end) {
+            }
+            held += 1;
+            if end < to && safe(end) {
                 cuts.push(end);
+                lone.push(held == 1);
+                held = 0;
             }
         }
         cuts.push(to);
-        Some(Nest { prefix: (start, from), cuts, suffix: (to, len), inner: functions })
+        lone.push(held == 1);
+        Some(Nest { prefix: (start, from), cuts, suffix: (to, len), lone, inner: functions })
     }
 
     /// What is worked out once about each module a chunk holds, by module number, beside the minifier and not by every range of the trace:
@@ -4771,6 +4855,11 @@ fn mark_names(text: &str, at: usize, names: &mut Vec<(std::ops::Range<usize>, us
     }
 }
 
+/// Whether a text is only white space and comments.
+fn blank(text: &str) -> bool {
+    crate::minify::skip_blank(text) == text.len()
+}
+
 fn json_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
@@ -5102,7 +5191,7 @@ impl Bundler<'_> {
 
     /// What the scan knows of the statements of the modules `ran`, for the minifier, which moves functions between the pieces of the text by it
     /// (`crate::minify::relocate`). `None` when the text is not minified, or was put together from what an earlier build kept.
-    fn tell(&self, ran: &[(ModuleId, usize)], cuts: usize, names: &Names) -> Option<crate::minify::Told> {
+    fn tell(&self, ran: &[(ModuleId, usize)], held: &[BodyStatement], cuts: usize, names: &Names) -> Option<crate::minify::Told> {
         if !self.nesting || self.keep_scans || cuts == 0 || std::env::var_os("RATHKIT_TOLD").is_some_and(|v| v == "off") {
             return None;
         }
@@ -5185,7 +5274,36 @@ impl Bundler<'_> {
                 told.statements[at] = Some(statement);
             }
         }
+        for statements in held.chunk_by(|a, b| a.module == b.module) {
+            self.tell_body(statements, &mut told);
+        }
         Some(told)
+    }
+
+    /// What is known of the statements of one CommonJS module that is cut: the functions among them that are used once, and where. That is all that
+    /// is moved there, so the uses of other names are not told.
+    fn tell_body(&self, statements: &[BodyStatement], told: &mut crate::minify::Told) {
+        let id = statements[0].module;
+        let module = self.graph.module(id);
+        let Some(found) = self.used_once.get(&id) else { return };
+        for s in statements {
+            told.statements[s.cut] = Some(Default::default());
+        }
+        // The statements stand in the text as in the source. The one that holds a place:
+        let at = |pos: u32| Some(statements.partition_point(|s| s.to <= pos)).filter(|&k| k < statements.len() && statements[k].from <= pos);
+        for f in found {
+            // It is the statement, and not something in it.
+            let own = at(f.start).filter(|&k| statements[k].to == f.end && blank(&module.source[statements[k].from as usize..f.start as usize]));
+            let (Some(own), Some(user)) = (own, at(f.used)) else { continue };
+            let number = told.names.len() as u32;
+            told.names.push(f.name.clone());
+            if let Some(s) = &mut told.statements[statements[own].cut] {
+                s.declares = Some(number);
+            }
+            if let Some(s) = &mut told.statements[statements[user].cut] {
+                s.uses.push((number, 1));
+            }
+        }
     }
 
     /// What follows a decorated class: its `__decorate` calls.
@@ -5269,6 +5387,8 @@ impl Bundler<'_> {
         // Text kept as it is around the bodies of big CommonJS modules that are cut into pieces, and those bodies.
         let mut fixed: Vec<std::ops::Range<usize>> = Vec::new();
         let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
+        // The statements in them.
+        let mut held: Vec<BodyStatement> = Vec::new();
         let mut shared_names: Vec<(std::ops::Range<usize>, usize, bool)> = Vec::new();
         let mut head = 0;
         // Externals reach CommonJS and IIFE output through `require` or a global, with the
@@ -5569,9 +5689,12 @@ impl Bundler<'_> {
                 let body = bodies.len();
                 bodies.push(out.len()..out.len());
                 let mut inner = nest.inner.iter().peekable();
-                for pair in nest.cuts.windows(2) {
+                for (pair, &lone) in nest.cuts.windows(2).zip(&nest.lone) {
                     let Some(function) = inner.next_if(|f| f.prefix.0 == pair[0]) else {
                         out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
+                        if lone {
+                            held.push(BodyStatement { cut: cuts.len(), module: module.id, from: pair[0], to: pair[1] });
+                        }
                         cuts.push(out.len());
                         continue;
                     };
@@ -5585,8 +5708,11 @@ impl Bundler<'_> {
                     fixed.push(at..out.len());
                     cuts.push(out.len());
                     let from = out.len();
-                    for pair in function.cuts.windows(2) {
+                    for (pair, &lone) in function.cuts.windows(2).zip(&function.lone) {
                         out.push_str(&self.render(module.id, pair[0], pair[1], edits, names));
+                        if lone {
+                            held.push(BodyStatement { cut: cuts.len(), module: module.id, from: pair[0], to: pair[1] });
+                        }
                         cuts.push(out.len());
                     }
                     bodies.push(from..out.len());
@@ -5832,6 +5958,7 @@ impl Bundler<'_> {
             cuts.clear();
             fixed.clear();
             bodies.clear();
+            held.clear();
             shared_names.clear();
         }
         let mut tail = None;
@@ -5900,7 +6027,7 @@ impl Bundler<'_> {
         }
         // The functions of modules that start lazily stand together in the text, with no cut between them.
         let lazy = graph.modules.iter().any(|m| m.kind == ModuleKind::Esm && self.wrapped.contains(&m.id) && self.in_chunk(m.id, chunk));
-        let told = if fixed.is_empty() && !lazy { self.tell(&ran, cuts.len(), names).map(std::sync::Arc::new) } else { None };
+        let told = if !lazy { self.tell(&ran, &held, cuts.len(), names).map(std::sync::Arc::new) } else { None };
         let layout = crate::minify::Layout { head, tail: tail.unwrap_or(out.len()), reserved: if format == Format::Iife { self.global_name.iter().cloned().collect() } else { Vec::new() }, told, cuts, fixed, names: shared_names, bodies };
         (out, layout)
     }
