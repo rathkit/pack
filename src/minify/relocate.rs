@@ -241,23 +241,55 @@ type Key = (usize, u64, u64);
 type Scans = std::collections::HashMap<Key, (u64, Option<Arc<Scan>>)>;
 static SCANS: Mutex<Option<Scans>> = Mutex::new(None);
 
-/// The bundle with some functions moved, where its pieces are now, and how to find where a place of the new text stood in the old.
+/// The pieces that some functions were moved from or to. All other text stays as it is.
 pub(super) struct Moved {
-    pub text: String,
-    pub ranges: Vec<Range<usize>>,
-    pub layout: Layout,
-    /// `(start in the new text, length, start in the old text)`, in order, for every part of the new text.
-    map: Vec<(usize, usize, usize)>,
+    /// `None` for a piece that was not touched.
+    pieces: Vec<Option<MovedPiece>>,
+}
+
+/// A piece made of parts of the old text. The thread that reads it first puts it together.
+struct MovedPiece {
+    /// Where each part starts in the piece, what it is of the old text, and whether it is a line break that stands in for that.
+    parts: Vec<(usize, Range<usize>, bool)>,
+    len: usize,
+    text: std::sync::OnceLock<String>,
 }
 
 impl Moved {
-    /// Where the byte `at` of the new text stood in the old one.
-    pub fn old_offset(&self, at: usize) -> usize {
-        let i = self.map.partition_point(|&(start, _, _)| start <= at);
-        match i.checked_sub(1).map(|i| self.map[i]) {
-            Some((start, len, old)) if at <= start + len => old + (at - start),
-            _ => at,
+    /// The text of the piece `i`, which was `range` of `source`.
+    pub fn text<'a>(&'a self, i: usize, source: &'a str, range: &Range<usize>) -> &'a str {
+        let Some(piece) = &self.pieces[i] else { return &source[range.clone()] };
+        piece.text.get_or_init(|| {
+            let mut text = String::with_capacity(piece.len);
+            for (_, old, line_break) in &piece.parts {
+                text.push_str(if *line_break { "\n" } else { &source[old.clone()] });
+            }
+            text
+        })
+    }
+
+    /// Where the byte `at` of the piece `i`, which was `range`, stood in the old text.
+    pub fn old_offset(&self, i: usize, at: usize, range: &Range<usize>) -> usize {
+        let Some(piece) = &self.pieces[i] else { return range.start + at };
+        match piece.parts.partition_point(|&(start, ..)| start <= at).checked_sub(1) {
+            Some(k) => piece.parts[k].1.start + (at - piece.parts[k].0),
+            None => range.start + at,
         }
+    }
+
+    /// The whole text with the moves, and where its pieces are.
+    #[cfg(test)]
+    fn whole(&self, source: &str, ranges: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+        let (mut text, mut places, mut at) = (String::new(), Vec::new(), 0);
+        for (i, r) in ranges.iter().enumerate() {
+            text.push_str(&source[at..r.start]);
+            let start = text.len();
+            text.push_str(self.text(i, source, r));
+            places.push(start..text.len());
+            at = r.end;
+        }
+        text.push_str(&source[at..]);
+        (text, places)
     }
 }
 
@@ -498,53 +530,32 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     if std::env::var_os("RATHKIT_TIMING").is_some() {
         eprintln!("  relocate: {moved} functions");
     }
-    let mut text = String::with_capacity(source.len() + moved);
-    let mut new_ranges = Vec::with_capacity(ranges.len());
-    let mut map: Vec<(usize, usize, usize)> = Vec::new();
-    let mut push = |text: &mut String, part: &str, old: usize| {
-        if part.is_empty() {
-            return;
-        }
-        match map.last_mut() {
-            // Goes on where the last one ended.
-            Some((_, len, from)) if *from + *len == old => *len += part.len(),
-            _ => map.push((text.len(), part.len(), old)),
-        }
-        text.push_str(part);
-    };
-    let mut at = 0;
-    for ((r, list), touched) in ranges.iter().zip(&parts).zip(&touched) {
-        push(&mut text, &source[at..r.start], at);
-        let piece_start = text.len();
-        if *touched {
-            for part in list {
-                match *part {
-                    Part::Gap(from, to) => push(&mut text, &source[from..to], from),
-                    Part::Statement(s) => push(&mut text, &source[placed[s].span.clone()], placed[s].span.start),
-                    Part::Break(old) => push(&mut text, "\n", old),
-                }
+    let put_together = |list: &[Part]| {
+        let mut parts: Vec<(usize, Range<usize>, bool)> = Vec::new();
+        let mut len = 0;
+        for part in list {
+            let (old, line_break) = match *part {
+                Part::Gap(from, to) => (from..to, false),
+                Part::Statement(s) => (placed[s].span.clone(), false),
+                Part::Break(old) => (old..old + 1, true),
+            };
+            if old.is_empty() {
+                continue;
             }
-        } else {
-            push(&mut text, &source[r.clone()], r.start);
+            len += old.len();
+            match parts.last_mut() {
+                // Goes on where the last one ended.
+                Some((_, last, false)) if !line_break && last.end == old.start => last.end = old.end,
+                _ => parts.push((len - old.len(), old, line_break)),
+            }
         }
-        new_ranges.push(piece_start..text.len());
-        at = r.end;
-    }
-    push(&mut text, &source[at..], at);
+        MovedPiece { parts, len, text: Default::default() }
+    };
+    let pieces = parts.iter().zip(&touched).map(|(list, &touched)| touched.then(|| put_together(list))).collect();
     for (known, _) in known.iter_mut().zip(&touched).filter(|(_, touched)| **touched) {
         *known = Known::default();
     }
-    let tail = (layout.tail + text.len()).saturating_sub(source.len());
-    // What is not in a piece stands as far behind the piece before it as it did; the ends of a body are ends of pieces.
-    let place = |at: usize| match ranges.partition_point(|r| r.end <= at) {
-        0 => at,
-        k => new_ranges[k - 1].end + (at - ranges[k - 1].end),
-    };
-    let span = |r: &Range<usize>| place(r.start)..place(r.end);
-    let fixed = layout.fixed.iter().map(span).collect();
-    let bodies = layout.bodies.iter().map(span).collect();
-    let names = layout.names.iter().map(|(r, scope, declares)| (span(r), *scope, *declares)).collect();
-    Some(Moved { layout: Layout { tail, fixed, bodies, names, ..layout.clone() }, text, ranges: new_ranges, map })
+    Some(Moved { pieces })
 }
 
 fn word_in(text: &str, word: &str) -> bool {
@@ -577,14 +588,20 @@ mod tests {
         let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), ..Layout::default() };
         let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
         let moved = relocate(&source, &ranges, &layout, &[], false, 0, false, &mut known).expect("a function is moved");
-        assert!(moved.text[moved.ranges[1].clone()].contains("function moved"), "{}", moved.text);
+        let (text, places) = moved.whole(&source, &ranges);
+        assert!(text[places[1].clone()].contains("function moved"), "{text}");
+        // A place in a function that was moved is where the function stood, and one behind it is where it was.
+        let of = |word: &str| moved.old_offset(1, text.find(word).expect("it is there") - places[1].start, &ranges[1]);
+        for word in ["return a", "log(moved", "log('two"] {
+            assert_eq!(of(word), source.find(word).expect("it was there"), "{word}");
+        }
         // The two pieces of the move are to be read again; the other is as it was.
         assert_eq!(known.iter().map(|k| k.tree.is_some()).collect::<Vec<_>>(), [false, false, true]);
         assert!(known.iter().all(|k| k.tree.is_some() == k.scan.is_some()));
         // The next round moves nothing, and leaves a tree of each piece that is the one of its text.
-        assert!(relocate(&moved.text, &moved.ranges, &moved.layout, &[], false, 0, false, &mut known).is_none());
-        for (known, range) in known.iter().zip(&moved.ranges) {
-            let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&moved.text[range.clone()], PIECE).expect("parses"));
+        assert!(relocate(&text, &places, &Layout { tail: text.len(), ..layout.clone() }, &[], false, 0, false, &mut known).is_none());
+        for (known, range) in known.iter().zip(&places) {
+            let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&text[range.clone()], PIECE).expect("parses"));
             let spans = |p: &parser::Parsed| p.tokens.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
             assert_eq!(spans(tree), spans(&fresh));
         }
@@ -603,7 +620,7 @@ mod tests {
         let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
         let moved = relocate(&source, &ranges, &layout, &[], false, 0, small, &mut known);
         assert!(known.iter().all(|k| k.tree.is_none() && k.scan.is_none()), "nothing is read");
-        moved.map(|m| m.text)
+        moved.map(|m| m.whole(&source, &ranges).0)
     }
 
     #[test]

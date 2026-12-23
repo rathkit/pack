@@ -124,13 +124,13 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     }
     // Functions that only another piece calls are moved there (`relocate`).
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
-    let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(source, &ranges, options) } else { Vec::new() };
+    let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(&ranges, source.len(), options, |i| &source[ranges[i].clone()]) } else { Vec::new() };
     let mut known: Vec<super::relocate::Known> = ranges.iter().map(|_| Default::default()).collect();
     let moved = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, source.len() < SMALL_BUNDLE, &mut known);
     let mut trees: Vec<Mutex<Option<parser::Parsed>>> = known.into_iter().map(|k| Mutex::new(k.tree)).collect();
     if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Anchors::default);
-        match in_pieces(&moved.text, &moved.layout, &moved.ranges, options, found.as_mut(), Some(&moved), &trees) {
+        match in_pieces(source, layout, &ranges, options, found.as_mut(), Some(&moved), &trees) {
             Ok(out) => {
                 if let (Some(anchors), Some(found)) = (anchors, found) {
                     *anchors = found;
@@ -233,8 +233,8 @@ pub(super) fn par_map<T: Send>(ranges: &[std::ops::Range<usize>], work: impl Fn(
 }
 
 /// The keys of the pieces of `source`; hashing is quick, so only the text of a large bundle is shared out.
-fn piece_keys(source: &str, ranges: &[std::ops::Range<usize>], options: &Options) -> Vec<PieceKey> {
-    par_map(ranges, |_| source.len() >= 1 << 20, |i| piece_key(&source[ranges[i].clone()], options))
+fn piece_keys<'a>(ranges: &[std::ops::Range<usize>], len: usize, options: &Options, text_of: impl Fn(usize) -> &'a str + Sync) -> Vec<PieceKey> {
+    par_map(ranges, |_| len >= 1 << 20, |i| piece_key(text_of(i), options))
 }
 
 /// One piece, parsed and analyzed.
@@ -500,8 +500,7 @@ fn private_names<'a>(summaries: &[&'a Summary<'a>], layout: &Layout, source: &st
         .collect()
 }
 
-fn analyze<'s>(source: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options, tree: Option<parser::Parsed>) -> Result<Unit<'s>, String> {
-    let text = &source[range.clone()];
+fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options, tree: Option<parser::Parsed>) -> Result<Unit<'s>, String> {
     let mut parsed = match tree {
         Some(parsed) => parsed,
         None => parser::parse(text, super::relocate::PIECE).map_err(|e| format!("cannot minify: {e}"))?,
@@ -653,7 +652,7 @@ fn second_look_in_parts(out: String, cuts: &[(usize, Part)], options: &Options, 
     whole
 }
 
-/// `moved`: how `source` was made from the text the anchors are to lead to, when that is another. `trees`: the pieces that were parsed already.
+/// `ranges`: where the pieces are in `source`. `moved`: the text of those that functions were moved from or to. `trees`: the pieces that were parsed already.
 #[allow(clippy::too_many_arguments)]
 fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], options: &Options, mut anchors: Option<&mut Anchors>, moved: Option<&super::relocate::Moved>, trees: &[Mutex<Option<parser::Parsed>>]) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
@@ -668,9 +667,11 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let options = Options { keep_top_level: false, ..*options };
     let compact = options.whitespace || options.syntax;
 
+    let text_of = |i: usize| moved.map_or(&source[ranges[i].clone()], |m| m.text(i, source, &ranges[i]));
+
     // 0. Pieces kept from the last build: the same text under the same options.
     let keep = KEEP_PIECES.load(Ordering::Relaxed) && anchors.is_none();
-    let keys: Vec<PieceKey> = if keep { piece_keys(source, ranges, &options) } else { Vec::new() };
+    let keys: Vec<PieceKey> = if keep { piece_keys(ranges, source.len(), &options, text_of) } else { Vec::new() };
     let before: Vec<Option<std::sync::Arc<Kept>>> = if keep {
         let kept = KEPT.lock().expect("kept pieces");
         keys.iter().map(|k| kept.as_ref().and_then(|m| m.get(k).map(|(_, e)| e.clone()))).collect()
@@ -679,7 +680,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     };
 
     // 1. Parse and analyze every piece that was not kept.
-    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
+    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
     let units: Vec<Option<Unit>> = analyzed.into_iter().collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.scope_at(&ranges[i])).collect();
@@ -710,7 +711,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i], &settled[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
-    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
+    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
     let again: Vec<Option<Unit>> = again.into_iter().collect::<Result<_, _>>()?;
     let written: Vec<(String, Vec<Anchor>)> = par_map(ranges, |i| !reused[i], |i| {
         if reused[i] {
@@ -745,8 +746,8 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         };
         // Where a token stood in the whole text; where it goes there is known when the pieces before have been written.
         for a in found.iter_mut().flatten() {
-            let at = ranges[i].start + a.inp as usize;
-            a.inp = moved.map_or(at, |m| m.old_offset(at)) as u32;
+            let at = a.inp as usize;
+            a.inp = moved.map_or(ranges[i].start + at, |m| m.old_offset(i, at, &ranges[i])) as u32;
         }
         (out, found.unwrap_or_default())
     });
