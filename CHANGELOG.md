@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Looking for unused CommonJS exports goes straight to the uses of `require` and finds what is around them close by, where it made a table of a whole module: 1.8 to 0.6 ms on react.
 - On 64-bit Linux `rkp` has an allocator of its own for small blocks (`src/alloc.rs`), made for a program that is over in milliseconds: the threads of a build cut them from one region, whose pages are asked for 128 KB at a time. Builds of ten of eleven benchmark programs are 2 to 12% faster and take up to 2.5 MB more memory at their peak.
 - One big JavaScript file is parsed, its names are looked up, its statements are scanned and what the minifier does with a very long function is decided on several threads, with the same result as before. A build of the TypeScript compiler (9 MB in one file) takes about a third less time.
 - A bundle from 48 KB is minified in pieces side by side, where only one from 96 KB was: small projects build up to 20% faster. A piece now knows which names of the other pieces never change, so it writes a value where it is read as often as one pass over the whole text does, which also makes the output of big bundles a little smaller.

@@ -62,23 +62,47 @@ struct Facts {
     candidates: Vec<Candidate>,
 }
 
+/// Finds the parent of a node. The parser makes a node after its children, and for a small expression right after: most are found by looking at the
+/// next few. Only when that fails is the table of all parents made, which takes longer in a very long module than all the rest here.
 struct Tree<'a> {
     ast: &'a Ast,
-    parent: Vec<Option<NodeId>>,
+    parent: std::cell::OnceCell<Vec<Option<NodeId>>>,
 }
+
+/// How many nodes after a node are looked at.
+const NEAR: usize = 24;
 
 impl<'a> Tree<'a> {
     fn new(ast: &'a Ast) -> Tree<'a> {
-        let mut parent = vec![None; ast.node_count() + 2];
-        for i in 1..=ast.node_count() {
-            let n = ast.node_id(i);
-            ast.for_each_child(n, |c| parent[c.index()] = Some(n));
-        }
-        Tree { ast, parent }
+        Tree { ast, parent: std::cell::OnceCell::new() }
+    }
+
+    fn table(&self) -> &[Option<NodeId>] {
+        self.parent.get_or_init(|| {
+            let ast = self.ast;
+            let mut parent = vec![None; ast.node_count() + 2];
+            for i in 1..=ast.node_count() {
+                let n = ast.node_id(i);
+                ast.for_each_child(n, |c| parent[c.index()] = Some(n));
+            }
+            parent
+        })
+    }
+
+    fn near(&self, n: NodeId) -> Option<NodeId> {
+        let last = (n.index() + NEAR).min(self.ast.node_count());
+        (n.index() + 1..=last).map(|i| self.ast.node_id(i)).find(|&p| {
+            let mut found = false;
+            self.ast.for_each_child(p, |c| found |= c == n);
+            found
+        })
     }
 
     fn up(&self, n: NodeId) -> Option<NodeId> {
-        self.parent[n.index()]
+        match self.parent.get() {
+            Some(table) => table[n.index()],
+            None => self.near(n).or_else(|| self.table()[n.index()]),
+        }
     }
 }
 
@@ -183,8 +207,7 @@ fn facts(module: &Module) -> Facts {
     if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 {
         return facts;
     }
-    // Most modules are decided without it.
-    let tree = std::cell::LazyCell::new(|| Tree::new(ast));
+    let tree = Tree::new(ast);
     let mut asked = 0;
     let body = match ast[ast.root].kind {
         NodeKind::Program(l) => ast.list(l).to_vec(),
@@ -383,7 +406,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     }
     let tree = Tree::new(ast);
     // The references to the names the module binds, found once.
-    let refs = Refs::new(ast, sem);
+    let refs = std::cell::LazyCell::new(|| Refs::new(ast, sem));
     let in_cut = |n: NodeId| cut(ast[n].span.start);
     // `import`s.
     for entry in &record.imports {
@@ -399,17 +422,13 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     // `require("x")`.
     let mut by_request: HashMap<usize, ()> = HashMap::default();
     let mut escapes = false;
-    for i in 1..=ast.node_count() {
-        let n = ast.node_id(i);
-        match ast[n].kind {
-            NodeKind::Ident(a) if ast.atom(a) == "require" && sem.symbol_of(n).is_none() => {
-                // Only `require("x")` is understood.
-                let call = tree.up(n).filter(|&p| matches!(ast[p].kind, NodeKind::Call { callee, .. } if callee == n) && require_call(ast, sem, p).is_some());
-                if call.is_none() {
-                    escapes = true;
-                }
-            }
-            NodeKind::Call { .. } => {
+    let mut requires: Vec<NodeId> = sem.unresolved().iter().copied().filter(|&n| is_global(ast, sem, n, "require")).collect();
+    requires.sort_unstable_by_key(|n| n.index());
+    for name in requires {
+        // Only `require("x")` is understood.
+        match tree.up(name).filter(|&p| matches!(ast[p].kind, NodeKind::Call { callee, .. } if callee == name) && require_call(ast, sem, p).is_some()) {
+            None => escapes = true,
+            Some(n) => {
                 let Some(spec) = require_call(ast, sem, n) else { continue };
                 let Some(request) = record.request_index(spec, RequestKind::Require) else { continue };
                 by_request.insert(request, ());
@@ -448,7 +467,6 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
                     _ => all(&mut out, request),
                 }
             }
-            _ => {}
         }
     }
     if escapes {
@@ -611,6 +629,37 @@ mod tests {
             }
         }
         assert!(found >= 6, "{found} found");
+    }
+
+    /// In every file of the fixtures: a parent found close by is the one the table has.
+    #[test]
+    fn parents_found_close_by_are_the_ones_of_the_table() {
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))];
+        let (mut near, mut all) = (0, 0);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if !path.extension().is_some_and(|e| e == "js" || e == "mjs" || e == "cjs") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let Ok(parsed) = parse(&text, ParseOptions::new(true)).or_else(|_| parse(&text, ParseOptions::new(false))) else { continue };
+                let tree = Tree::new(&parsed.ast);
+                for i in 1..=parsed.ast.node_count() {
+                    let n = parsed.ast.node_id(i);
+                    all += 1;
+                    if let Some(p) = tree.near(n) {
+                        assert_eq!(Some(p), tree.table()[i], "{}: {:?}", path.display(), parsed.ast[n]);
+                        near += 1;
+                    }
+                }
+            }
+        }
+        assert!(near > 1000 && near * 10 > all * 8, "{near} of {all}");
     }
 
     #[test]
