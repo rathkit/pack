@@ -49,7 +49,13 @@ pub struct Layout {
 }
 
 /// Bundles smaller than this are not worth cutting.
-const MIN_BYTES: usize = 96 * 1024;
+const MIN_BYTES: usize = 48 * 1024;
+
+/// The least size of a piece, outside watch mode.
+const PIECE_BYTES: usize = 24 * 1024;
+
+/// Below this a bundle is a small one (see `relocate`).
+const SMALL_BUNDLE: usize = 96 * 1024;
 
 /// In watch mode, bundles from this size are cut, into pieces of at least `WATCH_PIECE_BYTES`.
 const WATCH_MIN_BYTES: usize = 16 * 1024;
@@ -65,7 +71,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     // What `run` finds in a text that is not made in pieces.
     let in_one = |anchors: Option<&mut Anchors>, barriers: &[u32]| {
         let mut found = anchors.is_some().then(Vec::new);
-        let out = run(source, options, found.as_mut(), barriers, None, false)?;
+        let out = run(source, options, found.as_mut(), barriers, None, false, None)?;
         if let (Some(anchors), Some(found)) = (anchors, found) {
             *anchors = found.into();
         }
@@ -80,11 +86,11 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
         // A bundle that is not cut is one text, whose top level nothing else reads: the second look is the whole of it, as for a piece.
         let second = options.syntax && options.identifiers && std::env::var_os("RATHKIT_SECOND_ROUND").is_none_or(|v| v != "off");
         let mut first = anchors.is_some().then(Vec::new);
-        let mut out = run(source, options, first.as_mut(), &[], None, false)?;
+        let mut out = run(source, options, first.as_mut(), &[], None, false, None)?;
         if second {
             let again = Options { identifiers: false, ..*options };
             let mut places = first.is_some().then(Vec::new);
-            if let Ok(next) = super::run_text(&out, &again, places.as_mut(), false, false) {
+            if let Ok(next) = super::run_text(&out, &again, places.as_mut(), None, false) {
                 if next.len() < out.len() {
                     if let (Some(list), Some(mut places)) = (first.as_mut(), places) {
                         super::compose_anchors(list, &mut places);
@@ -107,7 +113,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
     let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(source, &ranges, options) } else { Vec::new() };
     let mut known: Vec<super::relocate::Known> = ranges.iter().map(|_| Default::default()).collect();
-    let moved = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, &mut known);
+    let moved = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, source.len() < SMALL_BUNDLE, &mut known);
     let mut trees: Vec<Mutex<Option<parser::Parsed>>> = known.into_iter().map(|k| Mutex::new(k.tree)).collect();
     if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Anchors::default);
@@ -158,8 +164,8 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     let forced = std::env::var("RATHKIT_FRAGMENT_BYTES").ok().and_then(|v| v.parse::<usize>().ok());
     // A build that stays up to rebuild (watch mode) cuts smaller bundles too, so that a change minifies the one piece it is in and keeps the rest: the
     // second look at a whole small bundle is most of what a minified rebuild costs. The text is up to one percent larger than a build that is run
-    // once makes of the same files, which is never cut under 96 KB.
-    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, 24 * 1024) };
+    // once makes of the same files, which is never cut under 48 KB.
+    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, PIECE_BYTES) };
     if forced.is_none() && size < least {
         return Vec::new();
     }
@@ -235,6 +241,11 @@ struct Summary<'a> {
     kept: Vec<Cow<'a, str>>,
     /// Identifiers nothing in the piece declares, with how often each stands.
     unresolved: Vec<(Cow<'a, str>, u32)>,
+    /// Those of them that the piece assigns to.
+    assigned: Vec<Cow<'a, str>>,
+    /// The top-level names whose value nothing in the piece changes once they have it; whether that is from the start (a function), or
+    /// from where they are declared.
+    steady: Vec<(Cow<'a, str>, bool)>,
     /// Whether the first and the last statement of the piece are `var` declarations.
     first_var: bool,
     last_var: bool,
@@ -258,6 +269,12 @@ impl<'a> Summary<'a> {
             summary.kept = prep.kept.iter().map(|&a| Cow::Borrowed(ast.atom(a))).collect();
         }
         summary.unresolved = unit.unresolved.iter().map(|&(a, n)| (Cow::Borrowed(ast.atom(a)), n)).collect();
+        for &n in sem.unresolved() {
+            if let NodeKind::Ident(a) = ast[n].kind && ast[n].has(flags::ASSIGNED) {
+                summary.assigned.push(Cow::Borrowed(ast.atom(a)));
+            }
+        }
+        summary.steady = steady_names(ast, sem);
         let var_at = |first: bool| -> bool {
             let NodeKind::Program(list) = ast[ast.root].kind else { return false };
             let statements = ast.list(list);
@@ -276,10 +293,61 @@ impl<'a> Summary<'a> {
             inferred_outer: self.inferred_outer.iter().map(|n| Cow::Owned(n.to_string())).collect(),
             kept: self.kept.iter().map(|n| Cow::Owned(n.to_string())).collect(),
             unresolved: self.unresolved.iter().map(|(n, c)| (Cow::Owned(n.to_string()), *c)).collect(),
+            assigned: self.assigned.iter().map(|n| Cow::Owned(n.to_string())).collect(),
+            steady: self.steady.iter().map(|(n, s)| (Cow::Owned(n.to_string()), *s)).collect(),
             first_var: self.first_var,
             last_var: self.last_var,
         }
     }
+}
+
+/// The names a piece declares at its top level and gives a value once (see `Summary::steady`).
+fn steady_names<'a>(ast: &'a Ast, sem: &Semantic) -> Vec<(Cow<'a, str>, bool)> {
+    use crate::semantic::symbol_flags::DYNAMIC;
+    let mut out = Vec::new();
+    for &sym in sem.scope(sem.root_scope()).symbols() {
+        let symbol = sem.symbol(sym);
+        if matches!(symbol.kind, SymbolKind::Function | SymbolKind::LexicalFunction | SymbolKind::Import) && symbol.writes == 0 && symbol.flags & DYNAMIC == 0 {
+            out.push((Cow::Borrowed(ast.atom(symbol.name)), true));
+        }
+    }
+    let NodeKind::Program(list) = ast[ast.root].kind else { return out };
+    for &statement in ast.list(list) {
+        let NodeKind::VarDecl { decls, .. } = ast[statement].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init: Some(_) } = ast[d].kind else { continue };
+            let NodeKind::BindingIdent(name) = ast[target].kind else { continue };
+            let once = sem.symbol_of(target).map(|sym| sem.symbol(sym)).is_some_and(|symbol| symbol.writes == 1 && symbol.decl == Some(target) && symbol.flags & DYNAMIC == 0);
+            if once {
+                out.push((Cow::Borrowed(ast.atom(name)), false));
+            }
+        }
+    }
+    out
+}
+
+/// For each piece, the names it reads from other pieces that have their value before anything in it runs, and keep it: a function, or a
+/// variable declared in a piece before it, that is declared once and that nothing assigns to. None when a piece has a direct `eval`.
+fn settled_names<'a>(summaries: &[&'a Summary<'a>], groups: &[usize], layout: &Layout, source: &str) -> Vec<Vec<&'a str>> {
+    if summaries.iter().any(|s| s.eval) {
+        return vec![Vec::new(); summaries.len()];
+    }
+    // Where each name is declared, and whether it has its value from the start; `None` for one that is declared twice or can change.
+    let mut steady: HashMap<&str, Option<(usize, bool)>> = HashMap::default();
+    for (i, s) in summaries.iter().enumerate() {
+        let own: HashMap<&str, bool> = s.steady.iter().map(|(name, from_start)| (name.as_ref(), *from_start)).collect();
+        for (name, _, _) in &s.roots {
+            steady.entry(name.as_ref()).and_modify(|e| *e = None).or_insert_with(|| own.get(name.as_ref()).map(|&from_start| (i, from_start)));
+        }
+    }
+    let kept = layout.names.iter().map(|(range, _, _)| &source[range.clone()]);
+    for name in summaries.iter().flat_map(|s| s.assigned.iter().map(|n| n.as_ref())).chain(kept) {
+        if let Some(e) = steady.get_mut(name) {
+            *e = None;
+        }
+    }
+    let settled = |i: usize, name: &str| matches!(steady.get(name), Some(&Some((at, from_start))) if (groups[at] == 0 || groups[at] == groups[i]) && (from_start || at < i));
+    summaries.iter().enumerate().map(|(i, s)| s.unresolved.iter().map(|(name, _)| name.as_ref()).filter(|name| settled(i, name)).collect()).collect()
 }
 
 /// A piece kept from the last build: what it was (its summary), and what it wrote when the names it reads and the names no new name may
@@ -334,13 +402,15 @@ fn piece_key(text: &str, options: &Options) -> PieceKey {
 }
 
 /// What one piece wrote depends on: for each name it declares at the top level or reads from another piece, the name chosen for it, and
-/// the names no new name may be (the same for every piece), whether more text follows it, and which of its constants no other piece reads.
-fn deps_of(summary: &Summary, names: &HashMap<&str, String>, avoid: u64, follows: bool, private: &[&str]) -> u64 {
+/// the names no new name may be (the same for every piece), whether more text follows it, which of its constants no other piece reads, and
+/// which names of other pieces never change.
+fn deps_of(summary: &Summary, names: &HashMap<&str, String>, avoid: u64, follows: bool, private: &[&str], settled: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = crate::fxhash::FxHasher::default();
     avoid.hash(&mut h);
     follows.hash(&mut h);
     private.hash(&mut h);
+    settled.hash(&mut h);
     for name in summary.roots.iter().map(|r| r.0.as_ref()).chain(summary.unresolved.iter().map(|u| u.0.as_ref())) {
         name.hash(&mut h);
         names.get(name).hash(&mut h);
@@ -433,13 +503,13 @@ fn second_round(options: &Options) -> bool {
 
 /// What one set of rewrites leaves to do (a constant now written in place, a name now unused, a sum of two numbers) shows only in the text
 /// they made. One more look at the written piece, with the names as they are and the top level left alone (other pieces read it), finds those.
-fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool) -> String {
+fn second_look(out: String, options: &Options, found: Option<&mut Vec<Anchor>>, follows: bool, shared: &crate::compress::Outside) -> String {
     if !second_round(options) {
         return out;
     }
     let again = Options { identifiers: false, keep_top_level: true, ..*options };
     let mut places = found.is_some().then(Vec::new);
-    match super::run_text(&out, &again, places.as_mut(), true, follows) {
+    match super::run_text(&out, &again, places.as_mut(), Some(shared), follows) {
         Ok(next) if next.len() <= out.len() => {
             if let (Some(list), Some(mut places)) = (found, places) {
                 super::compose_anchors(list, &mut places);
@@ -513,7 +583,8 @@ fn second_look_in_stretches(out: String, cuts: &[usize], options: &Options, foun
         let text = &out[cuts[i]..cuts[i + 1]];
         let more_follows = out.as_bytes().get(cuts[i + 1]).map_or(follows, |&next| next != b'}');
         let mut places = found.is_some().then(Vec::new);
-        match super::run_text(text, &again, places.as_mut(), true, more_follows) {
+        // A name nothing in the part declares may be one of the function's own, so nothing is said of any.
+        match super::run_text(text, &again, places.as_mut(), Some(&Default::default()), more_follows) {
             Ok(next) if next.len() <= text.len() => Some((next, places)),
             _ => None,
         }
@@ -594,9 +665,11 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     // read, as one pass does (another piece would need the name).
     let private: Vec<Vec<&str>> = if options.syntax { private_names(&summaries, layout, source) } else { vec![Vec::new(); ranges.len()] };
 
+    let settled: Vec<Vec<&str>> = if options.syntax { settled_names(&summaries, &groups, layout, source) } else { vec![Vec::new(); ranges.len()] };
+
     // 3. Name everything inside the pieces and write them: all but those kept whose names came out the same.
     let avoid = shared.as_ref().filter(|_| keep).map_or(0, |top| avoid_digest(&top.avoid));
-    let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i]))).collect() } else { Vec::new() };
+    let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i], &settled[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
     let again: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
@@ -606,8 +679,8 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }
         let unit = units[i].as_ref().or(again[i].as_ref()).expect("a piece that is not reused was parsed");
-        let own: crate::fxhash::FastSet<String> = private[i].iter().map(|n| n.to_string()).collect();
-        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&own), &unit.gone, options.unnames_classes(), options.strict, options.identifiers));
+        let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect() };
+        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&known), &unit.gone, options.unnames_classes(), options.strict, options.identifiers));
         let tokens = &unit.parsed.tokens;
         let mut renames = Renames::new(tokens.len());
         if let (Some(prep), Some(top)) = (&unit.prep, &shared) {
@@ -621,7 +694,12 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], marks.as_mut());
         let out = match marks.map(|m| stretches(&out, &m.places, stretch_bytes().unwrap_or(64 << 10))).filter(|cuts| cuts.len() > 3) {
             Some(cuts) => second_look_in_stretches(out, &cuts, &options, found.as_mut(), follows[i]),
-            None => second_look(out, &options, found.as_mut(), follows[i]),
+            None => {
+                // The names of other pieces as they were written.
+                let names = shared.as_ref().map(|top| &top.names[unit.group]);
+                let settled = settled[i].iter().map(|&n| names.and_then(|names| names.get(n)).map_or_else(|| n.to_string(), |new| new.clone())).collect();
+                second_look(out, &options, found.as_mut(), follows[i], &crate::compress::Outside { own: Default::default(), settled })
+            }
         };
         // Where a token stood in the whole text; where it goes there is known when the pieces before have been written.
         for a in found.iter_mut().flatten() {
@@ -1171,7 +1249,7 @@ export { counter as total, bump };
         }
         assert!(ranges.len() > 2);
         let barriers: Vec<u32> = ranges[1..].iter().map(|r| r.start as u32).collect();
-        let whole = run(source, &options, None, &barriers, None, false).unwrap();
+        let whole = run(source, &options, None, &barriers, None, false, None).unwrap();
         let mut found = Anchors::default();
         let pieces = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None, &[]).unwrap();
         let found: Vec<Anchor> = found.iter().collect();
@@ -1186,11 +1264,12 @@ export { counter as total, bump };
     }
 
     #[test]
-    fn a_bundle_of_a_hundred_kilobytes_is_cut_and_a_small_one_is_not() {
+    fn a_bundle_of_sixty_kilobytes_is_cut_and_a_small_one_is_not() {
         // Lines of 1 KB, each a statement.
         let layout = |len: usize| Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
         assert!(pieces(120 * 1024, &layout(120 * 1024)).len() > 1);
-        assert!(pieces(60 * 1024, &layout(60 * 1024)).is_empty());
+        assert!(pieces(60 * 1024, &layout(60 * 1024)).len() > 1);
+        assert!(pieces(40 * 1024, &layout(40 * 1024)).is_empty());
     }
 
     #[test]
@@ -1267,7 +1346,7 @@ export { counter as total, bump };
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
         let ranges = vec![0..c[0], c[0]..c[1], c[1]..c[2], c[2]..source.len()];
         let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
-        assert_eq!(out, run(source, &options, None, &[], None, false).unwrap());
+        assert_eq!(out, run(source, &options, None, &[], None, false, None).unwrap());
         assert!(out.contains("loose=function") && out.contains("other=()=>loose()"), "{out}");
     }
 

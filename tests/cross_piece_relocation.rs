@@ -1,4 +1,4 @@
-//! A function that only another piece of the bundle calls is moved into that piece (`minify/relocate.rs`). The program must print what it
+//! A function that only another piece of the bundle calls, or a constant only it reads, is moved into that piece (`minify/relocate.rs`). The program must print what it
 //! printed before, whatever the names the function uses mean where it is called.
 
 use std::process::Command;
@@ -81,4 +81,45 @@ fn a_small_function_only_a_moved_function_calls_moves_after_it() {
     let main = format!("import {{ outer, pad1, pad2 }} from './lib.js';\nconsole.log(pad1(1) + pad2(2));\n{}console.log(outer(4, 5));\n", "console.log('v'.repeat(40));\n".repeat(8));
     let (off, on) = both("chain", &[("main.js", &main), ("lib.js", &lib)]);
     assert!(on.len() < off.len(), "{} !< {}", on.len(), off.len());
+}
+
+#[test]
+fn a_constant_read_once_in_a_later_piece_is_written_there() {
+    let lib = format!("export const table = {{ one: 'first', two: 'second' }};\n{}", padding(12));
+    let main = format!("import {{ table, pad1, pad2 }} from './lib.js';\nconsole.log(pad1(1) + pad2(2));\n{}const all = {{ table, get: () => 3 }};\nconsole.log(all, all.get());\n", "console.log('u'.repeat(40));\n".repeat(8));
+    let (off, on) = both("constant", &[("main.js", &main), ("lib.js", &lib)]);
+    assert!(on.len() < off.len(), "{} !< {}", on.len(), off.len());
+}
+
+#[test]
+fn a_constant_that_a_function_reads_before_its_own_piece_runs_stays() {
+    // `look` stands in the last piece and is called from the first ones: the constant has to have its value by then.
+    let filler = "console.log('t'.repeat(40));\n".repeat(12);
+    let main = format!("const table = {{ one: 'first' }};\n{filler}console.log(look('one'), look('two'));\n{filler}function look(k) {{ if (k in table) {{ console.log(k); }} return k; }}\nconsole.log(look('three'));\n");
+    both("hoisted", &[("main.js", &main)]);
+}
+
+#[test]
+fn a_value_is_not_moved_past_a_name_that_another_piece_changes() {
+    // `change()` gives `apply` another function: `apply` must be read after it.
+    let lib = format!("export let apply = (x) => x + 1;\nexport function change() {{ apply = (x) => x * 10; console.log('changed'); return 4; }}\n{}", padding(12));
+    let main = format!("import {{ apply, change, pad1 }} from './lib.js';\nconsole.log(pad1(1), apply(1));\n{}function go() {{ const v = change(); return apply(v); }}\nconsole.log(go(), go());\n", "console.log('s'.repeat(40));\n".repeat(8));
+    both("changed", &[("main.js", &main), ("lib.js", &lib)]);
+}
+
+#[test]
+fn a_value_is_not_moved_past_a_name_that_is_declared_later() {
+    // `late` has no value yet at the first call, which must still print before it throws.
+    let filler = "console.log('r'.repeat(40));\n".repeat(12);
+    let main = format!("function first() {{ console.log('ran'); return 2; }}\nfunction go() {{ const v = first(); return late(v); }}\ntry {{ go(); }} catch (e) {{ console.log(e.name); }}\n{filler}const late = globalThis.process ? (x) => x + 1 : null;\nconsole.log(go(), late(1), first());\n");
+    both("later", &[("main.js", &main)]);
+}
+
+#[test]
+fn a_value_is_written_in_the_call_of_a_function_of_another_piece() {
+    // Nothing changes `join2` or `prefix`, so the values between go where they are read, as in one text.
+    let lib = format!("export const prefix = globalThis.process ? 'p' : 'q';\nexport function join2(a, b) {{ console.log(a); return a + b; }}\n{}", padding(12));
+    let main = format!("import {{ prefix, join2, pad1 }} from './lib.js';\nconsole.log(pad1(1), join2(prefix, 'x'));\n{}function go(o) {{ const v = o.m(); return join2(prefix, v); }}\nconsole.log(go({{ m() {{ console.log('m'); return 1; }} }}), go({{ m() {{ return 2; }} }}));\n", "console.log('q'.repeat(40));\n".repeat(8));
+    let (_, on) = both("settled", &[("main.js", &main), ("lib.js", &lib)]);
+    assert!(on.contains(".m())"), "{on}");
 }

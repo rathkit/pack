@@ -10,6 +10,7 @@
 //! scans of the pieces that did not change, joins them (cheap), and only the pieces whose text the join changed are minified again.
 
 use super::*;
+use crate::ast::{PropKind, VarKind};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -17,11 +18,22 @@ use std::sync::{Arc, Mutex};
 struct Statement {
     /// Its span in the piece's text.
     span: Range<usize>,
-    /// The function it declares, when that can be moved: a place in `Scan::names`.
-    function: Option<u32>,
+    /// The function or the plain constant it declares, when that can be moved: a place in `Scan::names`.
+    declares: Option<(u32, Declares)>,
+    /// What it holds runs no earlier than the statement is reached: a function declaration can be called before it.
+    in_order: bool,
+    /// It is a declaration of variables.
+    variables: bool,
 }
 
-/// How a statement uses a name: one that nothing in the piece declares, or a function of the piece that can be moved.
+#[derive(Clone, Copy, PartialEq)]
+enum Declares {
+    Function,
+    /// `const x = ...` of a value that nothing can tell where it was made (`plain`).
+    Constant,
+}
+
+/// How a statement uses a name: one that nothing in the piece declares, or one of the piece that can be moved.
 struct Use {
     statement: u32,
     name: u32,
@@ -47,6 +59,19 @@ pub(super) struct Known {
 /// How a piece is read, here and to be written (`analyze`): the two share the tree.
 pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().as_fragment();
 
+/// Whether an expression makes the same value wherever it stands and does nothing else: it reads no name before it is used.
+fn plain(ast: &Ast, n: NodeId) -> bool {
+    match ast[n].kind {
+        NodeKind::Function { .. } | NodeKind::Regex | NodeKind::Null | NodeKind::Bool(_) | NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::BigInt(_) => true,
+        NodeKind::Array(items) => ast.list(items).iter().all(|&i| plain(ast, i)),
+        NodeKind::Object(items) => ast.list(items).iter().all(|&i| match ast[i].kind {
+            NodeKind::Property { value, kind: PropKind::Init, .. } => !ast[i].has(flags::COMPUTED) && plain(ast, value),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
     let parsed = parser::parse(text, PIECE).ok()?;
     let (ast, sem) = (&parsed.ast, &parsed.semantic);
@@ -54,26 +79,39 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
     let NodeKind::Program(list) = ast[ast.root].kind else { return None };
     let mut names: Vec<String> = Vec::new();
     let mut statements = Vec::new();
-    // The functions that can be moved, with how many of their uses were met; one that has more (or is declared twice) stays.
-    let mut functions: crate::fxhash::FastMap<crate::semantic::SymbolId, (u32, u32, usize)> = Default::default();
+    // The names that can be moved, with how many of their uses were met; one that has more (or is declared twice) stays.
+    let mut movable: crate::fxhash::FastMap<crate::semantic::SymbolId, (u32, u32, usize)> = Default::default();
     for &s in ast.list(list) {
         let span = ast[s].span.start as usize..ast[s].span.end as usize;
-        let function = (|| {
-            let NodeKind::Function { name: Some(name), .. } = ast[s].kind else { return None };
+        let declares = (|| {
+            let (name, what) = match ast[s].kind {
+                NodeKind::Function { name: Some(name), .. } => (name, Declares::Function),
+                NodeKind::VarDecl { kind: VarKind::Const, decls } => {
+                    let &[one] = ast.list(decls) else { return None };
+                    let NodeKind::VarDeclarator { target, init: Some(init) } = ast[one].kind else { return None };
+                    if !plain(ast, init) {
+                        return None;
+                    }
+                    (target, Declares::Constant)
+                }
+                _ => return None,
+            };
+            let (NodeKind::BindingIdent(atom) | NodeKind::Ident(atom)) = ast[name].kind else { return None };
             let sym = sem.symbol_of(name)?;
             if sem.symbol(sym).flags & (crate::semantic::symbol_flags::DYNAMIC | crate::semantic::symbol_flags::EXPORTED) != 0 {
                 return None;
             }
-            let (NodeKind::BindingIdent(atom) | NodeKind::Ident(atom)) = ast[name].kind else { return None };
-            if let Some(twice) = functions.get_mut(&sym) {
+            if let Some(twice) = movable.get_mut(&sym) {
                 twice.1 = u32::MAX;
                 return None;
             }
             names.push(ast.atom(atom).to_string());
-            functions.insert(sym, (names.len() as u32 - 1, 0, statements.len()));
-            Some(names.len() as u32 - 1)
+            movable.insert(sym, (names.len() as u32 - 1, 0, statements.len()));
+            Some((names.len() as u32 - 1, what))
         })();
-        statements.push(Statement { span, function });
+        let variables = matches!(ast[s].kind, NodeKind::VarDecl { .. });
+        let in_order = variables || matches!(ast[s].kind, NodeKind::ExprStmt(_));
+        statements.push(Statement { span, declares, in_order, variables });
     }
     let mut outer: crate::fxhash::FastMap<crate::ast::Atom, u32> = Default::default();
     let mut uses: Vec<Use> = Vec::new();
@@ -83,7 +121,7 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
         let NodeKind::Ident(atom) = ast[n].kind else { continue };
         let name = match sem.symbol_of(n) {
             Some(sym) => {
-                let Some((name, met, _)) = functions.get_mut(&sym) else { continue };
+                let Some((name, met, _)) = movable.get_mut(&sym) else { continue };
                 *met = met.saturating_add(1);
                 *name
             }
@@ -103,10 +141,12 @@ fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
         last[name as usize] = uses.len();
         uses.push(Use { statement, name, call, count: 1 });
     }
-    for (sym, (_, met, statement)) in functions {
+    for (sym, (_, met, statement)) in movable {
         let symbol = sem.symbol(sym);
-        if symbol.reads.saturating_add(symbol.writes) != met {
-            statements[statement].function = None;
+        // The value of a constant is a write.
+        let own = u32::from(statements[statement].declares.is_some_and(|(_, what)| what == Declares::Constant));
+        if symbol.reads.saturating_add(symbol.writes) != met.saturating_add(own) {
+            statements[statement].declares = None;
         }
     }
     let found = Scan { names, statements, uses };
@@ -151,11 +191,17 @@ enum Part {
 /// The most bytes a function may have to be moved in the second round (see `relocate`).
 const SMALL: usize = 300;
 
+/// The same in a small bundle, where a function on its own resembles little.
+const SMALL_IN_SMALL: usize = 600;
+
 /// Moves functions in two rounds. One that was moved may hold the only use of another, which can follow it then; in the second round only
 /// small ones do: a big function taken away from the code it resembles costs more in the compressed size than the call it saves. Which statement
 /// uses what is known from the scans, so the second round reads no text again.
+/// In a `small` bundle a constant of a plain value that is read once goes to where it is read too, as one pass would write it there. In a big one
+/// that costs more than it saves: the values stand beside others like them.
 /// `known` is what is known of each piece of `source`, and after a move of each piece of the text it gives.
-pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, known: &mut [Known]) -> Option<Moved> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, small: bool, known: &mut [Known]) -> Option<Moved> {
     if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || !layout.bodies.is_empty() || !layout.fixed.is_empty() || ranges.len() < 2 {
         return None;
     }
@@ -197,13 +243,17 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     // Every statement of the bundle, by number, with the piece it is in; and per name of the bundle, who uses it.
     struct Placed {
         piece: usize,
+        /// The piece it was in at first.
+        home: usize,
+        variables: bool,
         span: Range<usize>,
     }
     let mut placed: Vec<Placed> = Vec::with_capacity(scans.iter().map(|s| s.statements.len()).sum());
     let mut numbers: crate::fxhash::FastMap<&str, usize> = Default::default();
     // Per name: the uses, as (statement, how many, whether the first is a call).
     let mut uses: Vec<Vec<(usize, u32, bool)>> = Vec::new();
-    let mut functions: Vec<Option<(usize, &str)>> = Vec::new();
+    let mut declared: Vec<Option<(usize, &str, Declares)>> = Vec::new();
+    let mut in_order: Vec<bool> = Vec::new();
     let mut parts: Vec<Vec<Part>> = Vec::with_capacity(ranges.len());
     for (i, (scan, range)) in scans.iter().zip(ranges).enumerate() {
         let first = placed.len();
@@ -230,30 +280,45 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
             list.push(Part::Gap(at, span.start));
             list.push(Part::Statement(placed.len()));
             at = span.end;
-            functions.push(s.function.map(|f| (local[f as usize], scan.names[f as usize].as_str())));
-            placed.push(Placed { piece: i, span });
+            declared.push(s.declares.map(|(f, what)| (local[f as usize], scan.names[f as usize].as_str(), what)));
+            in_order.push(s.in_order);
+            placed.push(Placed { piece: i, home: i, variables: s.variables, span });
         }
         list.push(Part::Gap(at, range.end));
         parts.push(list);
     }
     let mut touched = vec![false; ranges.len()];
     let mut moved = 0usize;
-    for max_bytes in [usize::MAX, SMALL] {
+    for max_bytes in [usize::MAX, if small { SMALL_IN_SMALL } else { SMALL }] {
         // The functions to move, in the order they stand in, each with the statement it goes in front of.
         let mut moves: Vec<(usize, usize)> = Vec::new();
         for (from, list) in parts.iter().enumerate() {
             for part in list {
                 let Part::Statement(f) = *part else { continue };
-                let Some((name, text)) = functions[f] else { continue };
-                // One use in the whole bundle, a call in another piece.
-                let &[(user, 1, true)] = uses[name].as_slice() else { continue };
+                let Some((name, text, what)) = declared[f] else { continue };
+                // One use in the whole bundle, in another piece.
+                let &[(user, 1, call)] = uses[name].as_slice() else { continue };
+                // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
+                let fits = match what {
+                    Declares::Function => call,
+                    Declares::Constant => small && in_order[user] && placed[user].piece > from,
+                };
+                if !fits {
+                    continue;
+                }
                 if placed[user].piece == from || placed[f].span.len() > max_bytes || word_in(&outside, text) {
                     continue;
                 }
                 if std::env::var_os("RATHKIT_RELOCATE_LOG").is_some() {
                     eprintln!("relocate {text} ({} bytes) piece {from} -> {}", placed[f].span.len(), placed[user].piece);
                 }
-                moves.push((f, user));
+                // In front of the declarations right before its reader: those may be written in the reader too, for which they must stay next to it.
+                let mut at = user;
+                let stays = |s: usize| placed[s].piece == placed[s].home;
+                while what == Declares::Constant && at > 0 && stays(at) && stays(at - 1) && placed[at - 1].piece == placed[at].piece && placed[at - 1].variables {
+                    at -= 1;
+                }
+                moves.push((f, at));
             }
         }
         if moves.is_empty() {
@@ -366,13 +431,13 @@ mod tests {
         }
         let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), ..Layout::default() };
         let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
-        let moved = relocate(&source, &ranges, &layout, &[], false, 0, &mut known).expect("a function is moved");
+        let moved = relocate(&source, &ranges, &layout, &[], false, 0, false, &mut known).expect("a function is moved");
         assert!(moved.text[moved.ranges[1].clone()].contains("function moved"), "{}", moved.text);
         // The two pieces of the move are to be read again; the other is as it was.
         assert_eq!(known.iter().map(|k| k.tree.is_some()).collect::<Vec<_>>(), [false, false, true]);
         assert!(known.iter().all(|k| k.tree.is_some() == k.scan.is_some()));
         // The next round moves nothing, and leaves a tree of each piece that is the one of its text.
-        assert!(relocate(&moved.text, &moved.ranges, &moved.layout, &[], false, 0, &mut known).is_none());
+        assert!(relocate(&moved.text, &moved.ranges, &moved.layout, &[], false, 0, false, &mut known).is_none());
         for (known, range) in known.iter().zip(&moved.ranges) {
             let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&moved.text[range.clone()], PIECE).expect("parses"));
             let spans = |p: &parser::Parsed| p.tokens.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();

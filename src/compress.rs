@@ -182,6 +182,15 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
     single.then_some(init)
 }
 
+/// What a text that is a piece of a bundle is told of the bundle's top level.
+#[derive(Default)]
+pub(crate) struct Outside {
+    /// The top-level names of the piece that nothing else declares or reads.
+    pub own: crate::fxhash::FastSet<String>,
+    /// Names declared outside the piece that have their value before anything in it runs, and keep it.
+    pub settled: crate::fxhash::FastSet<String>,
+}
+
 /// `let a = f(); g(a);` is `g(f());`: declarations of a name inside a function that is read once, first thing in the statement that follows.
 /// The declarator (the last of its declaration) by the node that reads the name; the value is written there and the declarator is left out.
 ///
@@ -193,7 +202,7 @@ pub(crate) fn inline_returned(ast: &Ast, sem: &Semantic, decl: NodeId, ret: Node
 ///
 /// `gone`: declarators and statements that are not written for other reasons. `shared_top`: as for `single_use_values`, the top-level
 /// names that only this text reads.
-pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, NodeId> {
+pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &crate::define::Defines, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&Outside>) -> crate::fxhash::FastMap<NodeId, NodeId> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let root = sem.root_scope();
     let module = sem.scope(root).kind == ScopeKind::Module;
@@ -210,11 +219,11 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
         let Some(sym) = sem.symbol_of(target) else { return };
         let symbol = sem.symbol(sym);
         // A top-level name of a script is a property of the global object; one that another piece reads is not this text's to remove.
-        let kept = symbol.scope == root && (!module || shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))));
+        let kept = symbol.scope == root && (!module || shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name))));
         if kept || symbol.reads != 1 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             return;
         }
-        let search = Search { ast, sem, tree, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init, captured: &captured };
+        let search = Search { ast, sem, tree, shared_top, with_arguments: &with_arguments, sym, before: ast[declaration].span.start, init, captured: &captured };
         if let Reached::Use(usage) = search.visit(first, 0) {
             out.insert(d, usage);
         }
@@ -307,6 +316,7 @@ struct Search<'a> {
     ast: &'a Ast,
     sem: &'a Semantic,
     tree: &'a Walk,
+    shared_top: Option<&'a Outside>,
     with_arguments: &'a crate::fxhash::FastSet<crate::semantic::ScopeId>,
     sym: crate::semantic::SymbolId,
     /// Where the declaration that is to be moved starts.
@@ -320,7 +330,9 @@ impl Search<'_> {
     /// Whether reading `n` cannot throw and gives the same before the moved value is evaluated as after.
     fn stable(&self, n: NodeId) -> bool {
         use crate::semantic::{SymbolKind, symbol_flags};
-        let Some(s) = self.sem.symbol_of(n) else { return false };
+        let Some(s) = self.sem.symbol_of(n) else {
+            return self.shared_top.is_some_and(|top| matches!(self.ast[n].kind, NodeKind::Ident(name) if top.settled.contains(self.ast.atom(name))));
+        };
         let symbol = self.sem.symbol(s);
         if symbol.flags & symbol_flags::DYNAMIC != 0 {
             return false;
@@ -542,7 +554,7 @@ const LARGE_CLASS: u32 = 2048;
 ///
 /// Creating the class must run nothing, so it extends nothing and has no computed key, static field or static block. A large one stays: it
 /// compresses against the code around it, and moved away it costs more gzip bytes than its name did.
-pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId)> {
+pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>) -> Vec<(NodeId, NodeId)> {
     use crate::semantic::{ScopeKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -560,7 +572,7 @@ pub(crate) fn single_use_classes(ast: &Ast, sem: &Semantic, tree: &Walk, shared_
         let Some(sym) = sem.symbol_of(name) else { continue };
         let symbol = sem.symbol(sym);
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
-        let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+        let elsewhere = symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name)));
         if ast[n].span.end - ast[n].span.start > LARGE_CLASS {
             continue;
         }
@@ -634,7 +646,7 @@ pub(crate) fn unread_names(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<(NodeI
 ///
 /// The value is made once either way: no function, loop or block stands between the declaration and the read, and the read
 /// comes after it. Making it runs nothing, and what it reads at once keeps its value. A function stays where it is called.
-pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Vec<(NodeId, NodeId, NodeId)> {
+pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>) -> Vec<(NodeId, NodeId, NodeId)> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let parent = &tree.parent;
     let root = sem.root_scope();
@@ -666,7 +678,7 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         let symbol = sem.symbol(sym);
         let written = if value == n { 0 } else { 1 };
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
-        let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+        let elsewhere = symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name)));
         if symbol.reads != 1 || symbol.writes != written || global || elsewhere || symbol.kind == SymbolKind::Import || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 {
             continue;
         }
@@ -1098,7 +1110,7 @@ pub(crate) fn idle_items(ast: &Ast, sem: &Semantic, defines: &crate::define::Def
 ///
 /// `shared_top`: the text is a piece of a bundle, so what it declares at its top level may be read by the other pieces, and the one read
 /// this text holds is not all of them. Such names are left alone, except those it lists: names no other piece declares or reads.
-pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>) -> crate::fxhash::FastMap<NodeId, Vec<NodeId>> {
+pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>) -> crate::fxhash::FastMap<NodeId, Vec<NodeId>> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -1124,7 +1136,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
         }
         let Some(sym) = sem.symbol_of(target) else { continue };
         let symbol = sem.symbol(sym);
-        if symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) {
+        if symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name))) {
             continue;
         }
         let global = symbol.scope == root && sem.scope(root).kind != ScopeKind::Module;
@@ -1201,7 +1213,7 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
 /// Declarations `let n = t;` of a name that is read more than once and never assigned, where `t` is a name that is never assigned either (a
 /// parameter, or a `let` or `const` that is set where it is declared and comes before): the declarator by the nodes that read `n` and the
 /// symbol of `t`. Every read is the name `t`, and the declarator is left out; the names are tied so that both are written alike.
-pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&crate::fxhash::FastSet<String>>, strict: bool) -> crate::fxhash::FastMap<NodeId, (Vec<NodeId>, crate::semantic::SymbolId)> {
+pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_top: Option<&Outside>, strict: bool) -> crate::fxhash::FastMap<NodeId, (Vec<NodeId>, crate::semantic::SymbolId)> {
     use crate::semantic::{ScopeKind, SymbolKind, scope_flags, symbol_flags};
     let (parent, order) = (&tree.parent, &tree.order);
     let root = sem.root_scope();
@@ -1228,7 +1240,7 @@ pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         }
         let (symbol, source) = (sem.symbol(sym), sem.symbol(src));
         // The alias: set once, here, read more than once, and nothing else can see it.
-        if symbol.scope == root && (shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name))) || sem.scope(root).kind != ScopeKind::Module) {
+        if symbol.scope == root && (shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name))) || sem.scope(root).kind != ScopeKind::Module) {
             continue;
         }
         if symbol.reads == 0 || symbol.writes != 1 || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || (symbol.flags | source.flags) & (symbol_flags::EXPORTED | symbol_flags::DYNAMIC) != 0 {
@@ -1531,7 +1543,7 @@ pub(crate) fn unused_items(source: &str, ast: &Ast, sem: &Semantic, tree: &Walk)
 }
 
 /// Which of `items` go, when the reads in `gone` (a name read by code the minifier leaves out) are not counted.
-pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&crate::fxhash::FastSet<String>>) -> Unused {
+pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crate::fxhash::FastSet<NodeId>, shared_top: Option<&Outside>) -> Unused {
     use crate::semantic::{SymbolId, scope_flags, symbol_flags};
     let root = sem.root_scope();
     let mut items: Vec<Item> = items.to_vec();
@@ -1556,7 +1568,7 @@ pub(crate) fn unused_from(items: &[Item], ast: &Ast, sem: &Semantic, gone: &crat
             let symbol = sem.symbol(items[k].sym);
             let left = reads.get(&items[k].sym).copied().unwrap_or_else(|| symbol.reads.saturating_sub(gone_reads.get(&items[k].sym).copied().unwrap_or(0)));
             // A top-level name that another piece reads is not this text's to remove.
-            let elsewhere = symbol.scope == root && shared_top.is_some_and(|own| !own.contains(ast.atom(symbol.name)));
+            let elsewhere = symbol.scope == root && shared_top.is_some_and(|top| !top.own.contains(ast.atom(symbol.name)));
             // At the top level only what was read and no longer is: what nothing ever read is tree shaking's to judge.
             // A script's top level is the global object: what it declares can be read by anything that runs after it.
             let global = symbol.scope == root && sem.scope(root).kind != crate::semantic::ScopeKind::Module;
@@ -1615,13 +1627,13 @@ pub(crate) fn bare_block_scoped(ast: &Ast, statements: &[NodeId]) -> bool {
     })
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
     plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, None, None)
 }
 
 /// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
     let _filler = handoff.map(Filler);
     let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
@@ -1692,7 +1704,7 @@ struct Shared<'a> {
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
-fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&crate::fxhash::FastSet<String>>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
+fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
     let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: block_index(tokens, source.len(), |t, edge| t.start < edge), tok_end_at: block_index(tokens, source.len(), |t, edge| t.end <= edge), barriers, parent: shared.tree.parent.clone(), actions: vec![Action::Keep; tokens.len()], locked: vec![false; tokens.len()], dead: Vec::new(), gone: Vec::new(), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: vec![false; tokens.len()], bangs: vec![false; tokens.len()], aliased: Default::default(), landings: Default::default(), bodies: vec![u32::MAX; tokens.len()], listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
@@ -1828,7 +1840,7 @@ struct Ctx<'a> {
     tok_end_at: Vec<u32>,
     barriers: &'a [u32],
     /// The text is a piece of a bundle: its top-level names may be read by other pieces (see `inlinable_constants`).
-    shared_top: Option<&'a crate::fxhash::FastSet<String>>,
+    shared_top: Option<&'a Outside>,
     parent: Vec<Option<NodeId>>,
     actions: Vec<Action>,
     /// Tokens a rewrite has decided on, which later rules (visiting the children) must not change.

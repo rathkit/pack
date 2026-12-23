@@ -65,13 +65,13 @@ impl Options {
 /// Minifies `source`, an ES module. An error means the text could not be parsed, which would
 /// be a bug in whatever produced it.
 pub fn minify(source: &str, options: &Options) -> Result<String, String> {
-    run(source, options, None, &[], None, false)
+    run(source, options, None, &[], None, false, None)
 }
 
 /// As `minify`, also saying which names declared inside functions the syntax rewrites left out (for `verify`).
 fn minify_report(source: &str, options: &Options) -> Result<(String, crate::compress::Unused), String> {
     let mut unused = crate::compress::Unused::default();
-    let out = run(source, options, None, &[], Some(&mut unused), false)?;
+    let out = run(source, options, None, &[], Some(&mut unused), false, None)?;
     Ok((out, unused))
 }
 
@@ -143,15 +143,15 @@ impl Anchor {
 /// text comes back unchanged.
 pub fn minify_with_anchors(source: &str, options: &Options) -> Result<(String, Vec<Anchor>), String> {
     let mut anchors = Vec::new();
-    let out = run(source, options, Some(&mut anchors), &[], None, false)?;
+    let out = run(source, options, Some(&mut anchors), &[], None, false, None)?;
     Ok((out, anchors))
 }
 
 /// One run on a text, for what is written again. The top level is shared with other texts when `shared` is set: nothing declared there is dropped
 /// or written in place.
-pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: bool, more_follows: bool) -> Result<String, String> {
+pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, shared: Option<&crate::compress::Outside>, more_follows: bool) -> Result<String, String> {
     // A barrier no token is at: the top level is then not private to this text (other pieces read it).
-    run(source, options, anchors, if shared { &[u32::MAX] } else { &[] }, None, more_follows)
+    run(source, options, anchors, if shared.is_some() { &[u32::MAX] } else { &[] }, None, more_follows, shared)
 }
 
 /// The places of a text made from the one `first` describes: `second` says where its tokens came from in that text, and `first` where
@@ -184,7 +184,7 @@ pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {
 }
 
 /// `barriers`: see `compress::plan`.
-fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>, more_follows: bool) -> Result<String, String> {
+fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barriers: &[u32], unused_out: Option<&mut crate::compress::Unused>, more_follows: bool, shared: Option<&crate::compress::Outside>) -> Result<String, String> {
     let timing = std::env::var_os("RATHKIT_TIMING").is_some();
     let mut clock = std::time::Instant::now();
     let mut lap = |what: &str| {
@@ -212,7 +212,9 @@ fn run(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>, barri
     // are made side by side.
     let called: crate::compress::Handoff<Vec<(NodeId, NodeId)>> = crate::compress::Handoff::new();
     let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
-    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, (!barriers.is_empty()).then(Default::default).as_ref(), &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed)));
+    let nothing_known = crate::compress::Outside::default();
+    let shared = shared.or((!barriers.is_empty()).then_some(&nothing_known));
+    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, shared, &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed)));
     let mut names = || {
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
