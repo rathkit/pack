@@ -1219,8 +1219,9 @@ impl<'a> Bundler<'a> {
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
             raws.into_iter().enumerate().map(|(c, raw)| finish(c, raw)).collect()
         } else {
+            let sizes: Vec<usize> = raws.iter().map(|(raw, _)| raw.len()).collect();
             let raws: Vec<_> = raws.into_iter().map(|raw| std::sync::Mutex::new(Some(raw))).collect();
-            crate::par::map(raws.len(), |c| finish(c, raws[c].lock().expect("a chunk").take().expect("each chunk is finished once")))
+            crate::par::map_big_first(raws.len(), |c| sizes[c], |c| finish(c, raws[c].lock().expect("a chunk").take().expect("each chunk is finished once")))
         };
         let mut files = Vec::new();
         for result in results {
@@ -3133,7 +3134,7 @@ impl<'a> Bundler<'a> {
     /// other. A scan that made an error is made again here, so the errors keep their order.
     fn scan_in_parallel(&mut self, included: &[ModuleId]) {
         let this = &*self;
-        let scanned = crate::par::map(included.len(), |i| {
+        let scanned = crate::par::map_big_first(included.len(), |i| this.graph.module(included[i]).source.len(), |i| {
             let mut fork = this.scan_fork();
             fork.journal = Some(Vec::new());
             fork.scan(included[i]);

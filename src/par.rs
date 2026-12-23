@@ -27,6 +27,17 @@ pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     map_on(workers(), n, f)
 }
 
+/// `map` for items of uneven size: the biggest are taken first, so that no thread starts a long one when the others are nearly done.
+pub fn map_big_first<T: Send>(n: usize, size: impl Fn(usize) -> usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(size(i)));
+    let mut made: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (&i, result) in order.iter().zip(map(n, |k| f(order[k]))) {
+        made[i] = Some(result);
+    }
+    made.into_iter().map(|r| r.expect("every item ran")).collect()
+}
+
 /// `map` on no more than `threads` threads.
 pub fn map_on<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = threads.min(n);
@@ -210,6 +221,24 @@ pub fn memory_note() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_biggest_go_first_and_the_results_keep_their_order() {
+        let sizes = [3usize, 90, 7, 0, 90, 12, 41];
+        let turn = AtomicUsize::new(0);
+        let taken: Vec<AtomicUsize> = sizes.iter().map(|_| AtomicUsize::new(0)).collect();
+        let made = map_big_first(sizes.len(), |i| sizes[i], |i| {
+            taken[i].store(turn.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+            i * 10
+        });
+        assert_eq!(made, [0, 10, 20, 30, 40, 50, 60]);
+        assert_eq!(turn.load(Ordering::SeqCst), sizes.len(), "each ran once");
+        if workers() < 2 {
+            let order: Vec<usize> = taken.iter().map(|t| t.load(Ordering::SeqCst)).collect();
+            assert_eq!(order, [5, 0, 4, 6, 1, 3, 2]);
+        }
+        assert!(map_big_first(0, |_| 0, |i| i).is_empty());
+    }
 
     #[test]
     fn results_come_back_in_order() {

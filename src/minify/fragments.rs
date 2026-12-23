@@ -200,17 +200,18 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Runs `f` for `0..n`, results in order: on several threads where `work` says there is something to do, and on this one for the rest. In a
-/// rebuild most pieces are kept, and starting threads for them takes longer than what is left to do.
-pub(super) fn par_map<T: Send>(n: usize, work: impl Fn(usize) -> bool, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// rebuild most pieces are kept, and starting threads for them takes longer than what is left to do. The biggest of `ranges` go first.
+pub(super) fn par_map<T: Send>(ranges: &[std::ops::Range<usize>], work: impl Fn(usize) -> bool, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let n = ranges.len();
     let busy: Vec<usize> = (0..n).filter(|&i| work(i)).collect();
-    let mut made = crate::par::map(busy.len(), |k| f(busy[k])).into_iter();
+    let mut made = crate::par::map_big_first(busy.len(), |k| ranges[busy[k]].len(), |k| f(busy[k])).into_iter();
     let mut next = busy.iter().peekable();
     (0..n).map(|i| if next.next_if_eq(&&i).is_some() { made.next().expect("one for each piece with work") } else { f(i) }).collect()
 }
 
 /// The keys of the pieces of `source`; hashing is quick, so only the text of a large bundle is shared out.
 fn piece_keys(source: &str, ranges: &[std::ops::Range<usize>], options: &Options) -> Vec<PieceKey> {
-    par_map(ranges.len(), |_| source.len() >= 1 << 20, |i| piece_key(&source[ranges[i].clone()], options))
+    par_map(ranges, |_| source.len() >= 1 << 20, |i| piece_key(&source[ranges[i].clone()], options))
 }
 
 /// One piece, parsed and analyzed.
@@ -578,7 +579,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     };
 
     // 1. Parse and analyze every piece that was not kept.
-    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
+    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
     let units: Vec<Option<Unit>> = analyzed.into_iter().collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.bodies.iter().position(|b| b.start <= ranges[i].start && ranges[i].end <= b.end).map_or(0, |k| k + 1)).collect();
@@ -607,9 +608,9 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
-    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges.len(), |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
+    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(source, &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
     let again: Vec<Option<Unit>> = again.into_iter().collect::<Result<_, _>>()?;
-    let written: Vec<(String, Vec<Anchor>)> = par_map(ranges.len(), |i| !reused[i], |i| {
+    let written: Vec<(String, Vec<Anchor>)> = par_map(ranges, |i| !reused[i], |i| {
         if reused[i] {
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }

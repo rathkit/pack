@@ -146,7 +146,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     };
     // One that was not touched since the last round is known.
     let wanted = |i: usize| cached[i].is_none() && known[i].scan.is_none();
-    let fresh = super::fragments::par_map(ranges.len(), wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
+    let fresh = super::fragments::par_map(ranges, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
     for (known, fresh) in known.iter_mut().zip(fresh) {
         if let Some((scan, tree)) = fresh {
             *known = Known { scan: Some(Arc::new(scan)), tree: Some(tree) };

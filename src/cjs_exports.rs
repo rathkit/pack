@@ -492,7 +492,7 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
         (m, false) => Found::Reads(m.id.index(), reads(m, &|_| false)),
     };
     let bytes = work.iter().map(|(m, _)| m.source.len()).sum();
-    let found: Vec<Found> = if crate::par::worth_it(work.len(), bytes) { crate::par::map(work.len(), one) } else { (0..work.len()).map(one).collect() };
+    let found: Vec<Found> = if crate::par::worth_it(work.len(), bytes) { crate::par::map_big_first(work.len(), |k| work[k].0.source.len(), one) } else { (0..work.len()).map(one).collect() };
     let mut facts_of: Vec<Option<Facts>> = (0..n).map(|_| None).collect();
     let mut reads_of: Vec<Option<HashMap<usize, Read>>> = (0..n).map(|_| None).collect();
     for f in found {

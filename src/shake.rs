@@ -122,7 +122,7 @@ pub fn keep_everything(graph: &Graph) -> Shaken {
     };
     let n = graph.modules.len();
     let unsplit = graph.modules.iter().filter(|m| !graph.keeps_modules || m.memo.parts.get().is_none()).map(|m| m.source.len()).sum();
-    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, unsplit) { crate::par::map(n, parts) } else { (0..n).map(parts).collect() };
+    let mut modules: Vec<ModuleShake> = if crate::par::worth_it(n, unsplit) { crate::par::map_big_first(n, |i| graph.modules[i].source.len(), parts) } else { (0..n).map(parts).collect() };
     for module in &mut modules {
         module.included = true;
         module.live = vec![true; module.parts.len()];
@@ -177,7 +177,7 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     };
     let count = missing.len();
     let bytes = missing.iter().map(|&i| graph.modules[i].source.len()).sum();
-    let made: Vec<Tables> = if crate::par::worth_it(count, bytes) { crate::par::map(count, build) } else { (0..count).map(build).collect() };
+    let made: Vec<Tables> = if crate::par::worth_it(count, bytes) { crate::par::map_big_first(count, |k| graph.modules[missing[k]].source.len(), build) } else { (0..count).map(build).collect() };
     if graph.keeps_modules {
         if let Some(modules) = kept_answer(graph, linked, entry_exports, &kept, &missing, &made) {
             return Shaken { modules, enums, frozen_folded: true };

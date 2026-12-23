@@ -278,7 +278,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     };
     let split = side_by_side(modules.iter().map(|m| m.source.len()).sum(), modules.len());
-    let decls: Vec<_> = if split { crate::par::map(modules.len(), declared) } else { (0..modules.len()).map(declared).collect() };
+    let decls: Vec<_> = if split { crate::par::map_big_first(modules.len(), |i| modules[i].source.len(), declared) } else { (0..modules.len()).map(declared).collect() };
     for (module, decls) in modules.iter().zip(decls) {
         for decl in decls.iter() {
             by_symbol.insert((module.id, decl.symbol), candidates.len());
@@ -432,7 +432,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
     };
     let split = side_by_side(naming.iter().map(|m| m.source.len()).sum(), naming.len());
-    let found: Vec<_> = if split { crate::par::map(naming.len(), walked) } else { (0..naming.len()).map(walked).collect() };
+    let found: Vec<_> = if split { crate::par::map_big_first(naming.len(), |i| naming[i].source.len(), walked) } else { (0..naming.len()).map(walked).collect() };
     let walks: Vec<(ModuleId, std::sync::Arc<Walk>)> = naming.iter().map(|m| m.id).zip(found).collect();
     let mut sites: Vec<Site> = Vec::new();
     for (module, walk) in &walks {
