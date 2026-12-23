@@ -74,10 +74,14 @@ pub struct ToldStatement {
 }
 
 /// Bundles smaller than this are not worth cutting.
-const MIN_BYTES: usize = 24 * 1024;
+const MIN_BYTES: usize = 16 * 1024;
 
 /// The least size of a piece, outside watch mode.
 const PIECE_BYTES: usize = 8 * 1024;
+
+/// The same for a bundle under `FEW_PIECES_BYTES`. In pieces of 8 KB it is two or three, of which one is most of the work.
+const SMALL_PIECE_BYTES: usize = 4 * 1024;
+const FEW_PIECES_BYTES: usize = 24 * 1024;
 
 /// Below this a bundle is a small one (see `relocate`).
 const SMALL_BUNDLE: usize = 96 * 1024;
@@ -192,7 +196,7 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     // A build that stays up to rebuild (watch mode) cuts smaller bundles too, so that a change minifies the one piece it is in and keeps the rest: the
     // second look at a whole small bundle is most of what a minified rebuild costs. The text is up to one percent larger than a build that is run
     // once makes of the same files.
-    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, PIECE_BYTES) };
+    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, if size < FEW_PIECES_BYTES { SMALL_PIECE_BYTES } else { PIECE_BYTES }) };
     if forced.is_none() && size < least {
         return Vec::new();
     }
@@ -1411,12 +1415,14 @@ export { counter as total, bump };
     }
 
     #[test]
-    fn a_bundle_of_thirty_kilobytes_is_cut_and_a_small_one_is_not() {
+    fn a_bundle_of_twenty_kilobytes_is_cut_and_a_small_one_is_not() {
         // Lines of 1 KB, each a statement.
         let layout = |len: usize| Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
         assert!(pieces(120 * 1024, &layout(120 * 1024)).len() > 1);
         assert!(pieces(30 * 1024, &layout(30 * 1024)).len() > 1);
-        assert!(pieces(20 * 1024, &layout(20 * 1024)).is_empty());
+        // Small pieces, or two threads would have all the work.
+        assert!(pieces(20 * 1024, &layout(20 * 1024)).len() >= 4);
+        assert!(pieces(12 * 1024, &layout(12 * 1024)).is_empty());
     }
 
     #[test]

@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A bundle of 16 to 24 KB is minified in pieces on several threads, as bigger ones are. A small Preact app builds 20% faster, at the same gzip size.
 - A big file is parsed on several threads from its first statement on, and the threads that parsed its segments put them in place, which one did alone; one of 2 MB or more is read and checked on several threads too. TypeScript's compiler, react and d3 build 4 to 6% faster.
 - A minified build of 1 MB of source or more drops the syntax trees of the modules before the minifier makes its own: TypeScript's compiler needs 127 MB where it needed 171, three.js 29 MB where it needed 35 (and 1 ms more).
 - The minifier drops the syntax tree of each piece of a bundle as soon as the piece is written, on the thread that wrote it, where all were dropped at the end by one: TypeScript's compiler builds 2 to 3% faster.
