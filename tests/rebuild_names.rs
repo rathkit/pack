@@ -52,8 +52,8 @@ fn sweep(minified: bool) {
     let dir = std::env::temp_dir().join(format!("rkp-rebuild-names-{}-{minified}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // The names are looked at after links are followed.
-    let dir = std::fs::canonicalize(&dir).unwrap();
+    // The names are looked at after links are followed, and written as the graph writes them (on Windows without `\\?\`).
+    let dir = rathkit_pack::resolve::without_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
     std::fs::write(dir.join("main.js"), "import { b } from './b.js';\nimport { a } from './a.js';\nconsole.log(a(1), b);\n").unwrap();
     std::fs::write(dir.join("b.js"), "const one = globalThis.r;\nconst two = globalThis.s;\nconst four = globalThis.t;\nexport const b = [one, two, four, () => one];\n").unwrap();
     std::fs::write(dir.join("a.js"), A).unwrap();
@@ -94,7 +94,7 @@ fn sweep_links(minified: bool) {
     let dir = std::env::temp_dir().join(format!("rkp-rebuild-links-{}-{minified}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = std::fs::canonicalize(&dir).unwrap();
+    let dir = rathkit_pack::resolve::without_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
     std::fs::write(dir.join("main.js"), "import z, { a, e } from './a.js';\nimport * as ns from './a.js';\nconsole.log(a, e, z, ns.f);\n").unwrap();
     std::fs::write(dir.join("c.js"), "export const c = globalThis.c1;\nexport const d = globalThis.d1;\nexport const f = globalThis.f1;\n").unwrap();
     std::fs::write(dir.join("a.js"), LINK_EDITS[0].1.replace("[c, 1]", "[c, 0]")).unwrap();
@@ -140,7 +140,7 @@ fn sweep_shake(minified: bool) {
     let dir = std::env::temp_dir().join(format!("rkp-rebuild-shake-{}-{minified}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = std::fs::canonicalize(&dir).unwrap();
+    let dir = rathkit_pack::resolve::without_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
     std::fs::write(dir.join("main.js"), "import { a } from './a.js';\nconsole.log(a(globalThis.n));\n").unwrap();
     std::fs::write(dir.join("c.js"), "export function p(x) { return [x, 'p']; }\nexport function q(x) { return [x, 'q']; }\nexport function r(x) { return [x, 'r']; }\nexport function s(x) { return [x, 's']; }\n").unwrap();
     std::fs::write(dir.join("a.js"), SHAKE_EDITS[0].1.replace("p(x) + 1", "p(x) + 0")).unwrap();
