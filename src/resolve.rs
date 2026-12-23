@@ -400,10 +400,15 @@ pub struct Package {
     /// `"type": "module"`.
     pub is_module: bool,
     pub side_effects: SideEffects,
-    json: Json,
+    json: Arc<Json>,
 }
 
 impl Package {
+    /// The same package reached by another path (a link to its folder).
+    fn at(&self, dir: &Path) -> Package {
+        Package { dir: dir.to_path_buf(), name: self.name.clone(), version: self.version.clone(), is_module: self.is_module, side_effects: self.side_effects.clone(), json: self.json.clone() }
+    }
+
     /// Whether a file of this package may have side effects. `path` must lie under `dir`.
     pub fn file_has_side_effects(&self, path: &Path) -> bool {
         match &self.side_effects {
@@ -683,18 +688,31 @@ impl Resolver {
             return cached.clone();
         }
         let file = dir.join("package.json");
-        let package = if self.fs.is_file(&file) {
+        let package = if !self.fs.is_file(&file) {
+            Ok(None)
+        } else if let Some(package) = self.linked_package(dir) {
+            Ok(Some(Arc::new(package)))
+        } else {
             let bad = |message: String| ResolveError::BadPackageJson { path: file.clone(), message };
             self.fs
                 .read_to_string(&file)
                 .map_err(|e| bad(e.to_string()))
                 .and_then(|text| Json::parse(&text).map_err(|e| bad(e.to_string())))
                 .map(|json| Some(Arc::new(Package::from_json(dir, json))))
-        } else {
-            Ok(None)
         };
         self.memo.packages.lock().unwrap().insert(dir.to_path_buf(), package.clone());
         package
+    }
+
+    /// The package of a folder that is a link, taken from the folder it leads to: pnpm links a package into the `node_modules` of each package
+    /// that asks for it, and its `package.json` was read and parsed once for each. `None` when `dir` is no link, or there is something to say
+    /// about the file, which is said with the path that was asked for.
+    fn linked_package(&self, dir: &Path) -> Option<Package> {
+        if !self.fs.may_be_link(dir) {
+            return None;
+        }
+        let real = self.fs.canonicalize(dir).ok().filter(|real| real != dir)?;
+        self.read_package(&real).ok().flatten().map(|package| package.at(dir))
     }
 
     // ---- files and directories -----------------------------------------------------------
@@ -988,7 +1006,7 @@ impl Package {
             version: json.get("version").and_then(Json::as_str).map(String::from),
             is_module: json.get("type").and_then(Json::as_str) == Some("module"),
             side_effects,
-            json,
+            json: Arc::new(json),
         }
     }
 }
