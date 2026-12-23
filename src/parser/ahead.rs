@@ -218,8 +218,6 @@ fn parse_in_segments(src: &str, options: ParseOptions, size: usize, finish: impl
         ahead.over.store(true, Ordering::Relaxed);
         *result.lock().expect("result") = Some(parsed);
     });
-    // The segments came from the memory of the helpers and were freed by this thread.
-    crate::watch::return_freed_memory();
     result.into_inner().expect("result").expect("the first parser ran")
 }
 
