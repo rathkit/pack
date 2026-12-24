@@ -256,7 +256,6 @@ struct Unit<'s> {
     parsed: parser::Parsed,
     facts: Facts,
     prep: Option<Prep>,
-    asi: Vec<bool>,
     /// The text of the `else` branches taken out of the tree (see `drop_silent_else`).
     gone: Vec<(u32, u32)>,
     /// Identifiers nothing in the piece declares, with how often each stands (an `export { a }`
@@ -521,12 +520,6 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
     parsed.tokens.shrink_to_fit();
     parsed.semantic.shrink();
     let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
-    let tokens = &parsed.tokens;
-    let mut asi = vec![false; tokens.len() + 1];
-    for &i in &parsed.asi {
-        asi[i] = true;
-    }
-    asi[tokens.len()] = parsed.eof_asi;
     let mut facts = Facts::default();
     facts.collect(&parsed.ast, &parsed.semantic, text);
     facts.occurrences.shrink_to_fit();
@@ -545,7 +538,7 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
     }
     let unresolved = counts.into_iter().collect();
     let group = layout.scope_at(range);
-    Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
+    Ok(Unit { source: text, group, parsed, facts, prep, gone, unresolved })
 }
 
 fn second_round(options: &Options) -> bool {
@@ -754,12 +747,18 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         crate::par::between();
         let mut notes = second_round(&options).then(|| super::leftover::Notes::with_capacity(tokens.len()));
         let mut found = anchors.is_some().then(Vec::new);
-        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], notes.as_mut());
+        // One for each token: made here, where only the pieces being written have theirs.
+        let mut asi = vec![false; tokens.len() + 1];
+        for &i in &unit.parsed.asi {
+            asi[i] = true;
+        }
+        asi[tokens.len()] = unit.parsed.eof_asi;
+        let out = emit(unit.source, tokens, &renames, &asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], notes.as_mut());
         if let Some(notes) = &mut notes {
             notes.whole = super::leftover::seen_by_name(&unit.parsed.semantic);
         }
         let group = unit.group;
-        drop((plan, renames));
+        drop((plan, renames, asi));
         drop(unit);
         crate::par::between();
         let out = match notes {

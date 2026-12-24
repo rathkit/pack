@@ -688,9 +688,9 @@ impl Ast {
 
     /// The names of `other` as this tree calls them, by their number there, each made here in the order it was made there.
     pub(crate) fn adopt_names(&mut self, other: &Ast) -> Vec<Atom> {
-        let mut atoms = Vec::with_capacity(other.atoms.ends.len());
+        let mut atoms = Vec::with_capacity(other.atoms.named.ends.len());
         atoms.push(known::YIELD);
-        atoms.extend((1..other.atoms.ends.len()).map(|id| self.atoms.intern_hashed(other.atoms.slice(id), other.atoms.hashes[id])));
+        atoms.extend((1..other.atoms.named.ends.len()).map(|id| self.atoms.intern_hashed(other.atoms.slice(id), other.atoms.hashes[id])));
         atoms
     }
 
@@ -1289,31 +1289,39 @@ pub mod known {
 /// interning a new name allocates nothing in the common case, and the lookup table holds
 /// only `u32` ids (with a stored hash to skip most string comparisons).
 struct Interner {
-    text: String,
-    /// `ends[i]` is where atom `i` stops in `text`; it starts where atom `i - 1` stops.
-    /// Index 0 is a placeholder so `Atom` can be non-zero.
-    ends: Vec<u32>,
+    /// Shared with `Names`; while it is, no name is added (that copies it first).
+    named: std::sync::Arc<NameText>,
     hashes: Vec<u32>,
     /// Open addressing with linear probing; 0 means empty. Length is a power of two.
     table: Vec<u32>,
 }
 
-/// The names of a tree, for who needs them when the tree is gone.
-pub(crate) struct Names {
+#[derive(Clone)]
+struct NameText {
     text: String,
+    /// `ends[i]` is where atom `i` stops in `text`; it starts where atom `i - 1` stops.
+    /// Index 0 is a placeholder so `Atom` can be non-zero.
     ends: Vec<u32>,
 }
 
+impl NameText {
+    fn slice(&self, id: usize) -> &str {
+        &self.text[self.ends[id - 1] as usize..self.ends[id] as usize]
+    }
+}
+
+/// The names of a tree, for who needs them when the tree is gone.
+pub(crate) struct Names(std::sync::Arc<NameText>);
+
 impl Names {
     pub(crate) fn of(&self, atom: Atom) -> &str {
-        let i = atom.index();
-        &self.text[self.ends[i - 1] as usize..self.ends[i] as usize]
+        self.0.slice(atom.index())
     }
 }
 
 impl Ast {
     pub(crate) fn names(&self) -> Names {
-        Names { text: self.atoms.text.clone(), ends: self.atoms.ends.clone() }
+        Names(self.atoms.named.clone())
     }
 }
 
@@ -1345,8 +1353,7 @@ impl Interner {
         let mut hashes = Vec::with_capacity(names);
         hashes.push(0);
         let mut interner = Interner {
-            text: String::with_capacity(source_len / 10 + 64),
-            ends,
+            named: std::sync::Arc::new(NameText { text: String::with_capacity(source_len / 10 + 64), ends }),
             hashes,
             table: vec![0; (names * 2).next_power_of_two()],
         };
@@ -1373,14 +1380,15 @@ impl Interner {
             }
             slot = (slot + 1) & mask;
         }
-        let id = self.ends.len() as u32;
-        assert!(self.text.len() + text.len() < u32::MAX as usize, "atom text overflow");
-        self.text.push_str(text);
-        self.ends.push(self.text.len() as u32);
+        let named = std::sync::Arc::make_mut(&mut self.named);
+        let id = named.ends.len() as u32;
+        assert!(named.text.len() + text.len() < u32::MAX as usize, "atom text overflow");
+        named.text.push_str(text);
+        named.ends.push(named.text.len() as u32);
         self.hashes.push(hash);
         self.table[slot] = id;
         // Keep the table at most half full.
-        if self.ends.len() * 2 > self.table.len() {
+        if self.named.ends.len() * 2 > self.table.len() {
             self.grow();
         }
         Atom(NonZeroU32::new(id).unwrap())
@@ -1405,7 +1413,7 @@ impl Interner {
     fn grow(&mut self) {
         let mut table = vec![0u32; self.table.len() * 2];
         let mask = table.len() - 1;
-        for id in 1..self.ends.len() {
+        for id in 1..self.named.ends.len() {
             let mut slot = self.hashes[id] as usize & mask;
             while table[slot] != 0 {
                 slot = (slot + 1) & mask;
@@ -1416,15 +1424,16 @@ impl Interner {
     }
 
     fn shrink_to_fit(&mut self) {
-        self.text.shrink_to_fit();
-        self.ends.shrink_to_fit();
+        let named = std::sync::Arc::make_mut(&mut self.named);
+        named.text.shrink_to_fit();
+        named.ends.shrink_to_fit();
         self.hashes.shrink_to_fit();
         // The table is not needed to read atoms back, only to intern new ones, and a finished
         // tree rarely interns more (the bundler's renamer does). Keep it; it is small.
     }
 
     fn slice(&self, id: usize) -> &str {
-        &self.text[self.ends[id - 1] as usize..self.ends[id] as usize]
+        self.named.slice(id)
     }
 
     fn get(&self, atom: Atom) -> &str {
