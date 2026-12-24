@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use crate::fxhash::HashedPath;
 use crate::json::Json;
 use crate::loader::{Asset, Loader};
-use crate::module::{JsxOptions, ModuleRecord, Request, RequestKind};
+use crate::module::{ExportSource, ImportName, JsxOptions, ModuleRecord, Request, RequestKind};
 use crate::parser::{ParseError, ParseOptions, Parsed, parse};
 use crate::resolve::{FileSystem, Package, RealFs, ResolveKind, ResolveOptions, Resolver, normalize};
 
@@ -45,6 +45,8 @@ pub enum Edge {
     External(String),
     /// Could not be resolved; a diagnostic says why.
     Unresolved,
+    /// Only passed on (`export { a } from "x"`), and nothing asks for the names: the module was not read (see `GraphOptions::skip_unasked`).
+    Unasked,
 }
 
 pub struct Module {
@@ -61,6 +63,8 @@ pub struct Module {
     pub record: ModuleRecord,
     /// One per entry of `record.requests`.
     pub edges: Vec<Edge>,
+    /// The requests that are only followed when a name of theirs is asked for (see `Context::unasked`).
+    pub passes: Vec<usize>,
     pub package: Option<Arc<Package>>,
     /// Whether the file may have effects when imported but unused (`sideEffects` in its
     /// `package.json`).
@@ -298,6 +302,7 @@ impl Graph {
                         Edge::Module(to) => (0u8, to.index()).hash(&mut h),
                         Edge::External(spec) => (1u8, spec).hash(&mut h),
                         Edge::Unresolved => 2u8.hash(&mut h),
+                        Edge::Unasked => 3u8.hash(&mut h),
                     }
                 }
                 h.finish()
@@ -422,6 +427,10 @@ pub struct GraphOptions {
     pub cache: Option<Arc<ModuleCache>>,
     /// Module federation: remotes and shared packages are not bundled in the usual way.
     pub federation: Option<Arc<crate::federation::Federation>>,
+    /// For a page in development: modules that a file without side effects only passes on are read when a name of theirs is asked for. What the
+    /// entries export is asked for by no one, and `import { a } from "icons"` does not read a thousand icons. Not with plugins, which are told
+    /// of every module.
+    pub skip_unasked: bool,
     /// Builds a script on its own as an ES module (for `new Worker(new URL(...))` and `?worker`).
     pub worker_builder: Option<Arc<WorkerBuilder>>,
 }
@@ -431,7 +440,7 @@ pub type WorkerBuilder = dyn Fn(&Path) -> Result<Vec<u8>, String> + Send + Sync;
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, threads: 0, cache: None, federation: None, worker_builder: None }
+        GraphOptions { plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, threads: 0, cache: None, federation: None, skip_unasked: false, worker_builder: None }
     }
 }
 
@@ -472,7 +481,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
@@ -545,6 +554,17 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     state.0.lock().unwrap().spawned = 1;
     let caller = std::thread::current().id();
     crate::par::help(0, &|team| context.work(team, std::thread::current().id() == caller));
+    // What was held back and is asked for after all is read, which may ask for more.
+    loop {
+        {
+            let mut shared = state.0.lock().unwrap();
+            if shared.held.is_empty() || !ask_held(&mut shared) {
+                break;
+            }
+            (shared.spawned, shared.sleeping) = (1, 0);
+        }
+        crate::par::help(0, &|team| context.work(team, std::thread::current().id() == caller));
+    }
     let shared = state.0.into_inner().unwrap();
     let mut graph = finish(shared, &entry_slots);
     graph.jsx = options.jsx.clone();
@@ -618,6 +638,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
                 (Target::Path(p), Edge::Module(id)) => graph.modules[id.index()].path == *p,
                 (Target::External(a), Edge::External(b)) => a == b,
                 (Target::Unresolved, Edge::Unresolved) => true,
+                (Target::Path(_), Edge::Unasked) => true,
                 _ => false,
             };
             if !same {
@@ -631,6 +652,10 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
     }
     // Reading a module may have found folders to watch (`import.meta.glob`): that is for the walk, which collects them.
     if !state.0.lock().unwrap().watch_dirs.is_empty() {
+        return None;
+    }
+    // Other names asked for may be of modules that were not read.
+    if options.skip_unasked && slots.iter().zip(&fresh).any(|(&at, module)| !links_alike(&graph.modules[at], module)) {
         return None;
     }
     for (at, module) in slots.into_iter().zip(fresh) {
@@ -704,6 +729,8 @@ struct Shared {
     entry_paths: std::collections::HashSet<PathBuf>,
     diagnostics: Vec<Diagnostic>,
     watch_dirs: Vec<PathBuf>,
+    /// By the slot of a module: its requests that were not followed, and where they lead (see `unasked`).
+    held: crate::fxhash::FastMap<usize, Vec<(usize, HashedPath)>>,
 }
 
 impl Shared {
@@ -833,12 +860,17 @@ impl<'a> Context<'a> {
                 let (mut module, targets) = (Box::new(p.module), p.targets);
                 // A module the next build may take from the cache keeps where its imports went, unless looking them up said something.
                 module.targets = (self.options.cache.is_some() && module.stamp.is_some() && p.diagnostics.is_empty()).then(|| targets.clone());
+                let mut held = Vec::new();
                 // An edge to a module is put right below, when the module has its number.
                 let mut found = Vec::with_capacity(targets.len());
                 module.edges = targets
                     .into_iter()
                     .enumerate()
                     .map(|(at, t)| match t {
+                        Target::Path(p) if module.passes.contains(&at) => {
+                            held.push((at, HashedPath::new(p)));
+                            Edge::Unasked
+                        }
                         Target::Path(p) => {
                             found.push((at, HashedPath::new(p), false));
                             Edge::Unresolved
@@ -851,11 +883,14 @@ impl<'a> Context<'a> {
                         Target::Unresolved => Edge::Unresolved,
                     })
                     .collect();
-                (module, found, p.diagnostics)
+                (module, found, held, p.diagnostics)
             });
             let mut shared = crate::par::lock(lock);
             match processed {
-                Ok((mut module, found, diagnostics)) => {
+                Ok((mut module, found, held, diagnostics)) => {
+                    if !held.is_empty() {
+                        shared.held.insert(slot, held);
+                    }
                     for (at, path, asset) in found {
                         if asset {
                             shared.as_assets.insert(path.path.clone());
@@ -871,6 +906,53 @@ impl<'a> Context<'a> {
             shared.pending -= 1;
             self.hand_out(shared, team, 0);
         }
+    }
+
+    /// The requests of a module that are not followed until a name of theirs is asked for: those that it only passes on, when neither it nor
+    /// the file they lead to does anything by being there.
+    fn unasked(&self, module: &Module, targets: &[Target]) -> Vec<usize> {
+        let record = &module.record;
+        if !self.options.skip_unasked || self.options.plugins.is_some() || self.options.federation.is_some() || module.side_effects || module.kind != ModuleKind::Esm || module.asset.is_some() || module.css.is_some() {
+            return Vec::new();
+        }
+        let Some(parsed) = &module.parsed else { return Vec::new() };
+        let mut passed_on = vec![false; targets.len()];
+        for export in &record.exports {
+            if let ExportSource::Indirect { request, .. } = export.source {
+                passed_on[request] = true;
+            }
+        }
+        for &request in &record.star_exports {
+            passed_on[request] = true;
+        }
+        if !passed_on.contains(&true) {
+            return Vec::new();
+        }
+        for import in &record.imports {
+            passed_on[import.request] = false;
+        }
+        if let Some(request) = record.jsx_runtime {
+            passed_on[request] = false;
+        }
+        let crate::ast::NodeKind::Program(body) = parsed.ast[parsed.ast.root].kind else { return Vec::new() };
+        // `import "x"` and `import {} from "x"` leave nothing in `imports`.
+        let bare: Vec<&str> = parsed
+            .ast
+            .list(body)
+            .iter()
+            .filter_map(|&stmt| match parsed.ast[stmt].kind {
+                crate::ast::NodeKind::Import(import) if parsed.ast.list(parsed.ast.import(import).specifiers).is_empty() => Some(parsed.ast.atom(parsed.ast.import(import).source)),
+                _ => None,
+            })
+            .collect();
+        let harmless = |path: &Path| {
+            let script = path.extension().is_some_and(|e| ["js", "mjs", "jsx", "ts", "mts", "tsx"].iter().any(|s| e == *s));
+            script && self.loader_for(path).is_none() && self.resolver.package_for_file(path).ok().flatten().is_some_and(|p| !p.file_has_side_effects(path))
+        };
+        (0..targets.len())
+            .filter(|&i| passed_on[i] && record.requests[i].kind == RequestKind::Static && !bare.contains(&record.requests[i].specifier.as_str()))
+            .filter(|&i| matches!(&targets[i], Target::Path(path) if harmless(path)))
+            .collect()
     }
 
     /// Wakes or starts workers for the files that no one is about to take. `away`: how many of the busy workers will not be back soon.
@@ -914,6 +996,8 @@ impl<'a> Context<'a> {
             diagnostics.push(Diagnostic { severity: Severity::Warning, message: format!("{e}"), file: None, pos: None });
             None
         });
+        // What a file without side effects asks for may not be read at all (see `unasked`).
+        let ahead = ahead.filter(|_| !self.options.skip_unasked || package.as_ref().is_none_or(|p| p.file_has_side_effects(path)));
         // Without plugins a module is a function of its file: one that has not changed is taken from the last build.
         let stamp = if self.options.plugins.is_none() && self.options.cache.is_some() && query.is_empty() { self.options.cache.as_ref().and_then(|c| c.trusted_stamp(path)).or_else(|| file_stamp(path)) } else { None };
         if let (Some(cache), Some(stamp)) = (&self.options.cache, stamp) {
@@ -1295,7 +1379,8 @@ impl<'a> Context<'a> {
             None => package.as_ref().is_none_or(|p| p.file_has_side_effects(path)),
         });
         let stamp = if used_glob { None } else { stamp };
-        let module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
+        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
+        module.passes = self.unasked(&module, &targets);
         Ok(Processed { module, targets, diagnostics })
     }
 
@@ -1600,6 +1685,90 @@ fn parse_file(source: &str, mode: Mode, syntax: ParseOptions) -> Result<(Parsed,
 
 /// Turns the discovery result into the final graph: modules renumbered in depth-first order
 /// from the entries, so the numbering does not depend on thread timing.
+/// Queues the modules that were held back (see `Context::unasked`) and have a name that is asked for. False when there are none.
+///
+/// A module asks for what it imports, whether it uses it or not. What it passes on it asks for when someone asks for that name of it.
+fn ask_held(shared: &mut Shared) -> bool {
+    /// `None`: every name (`import * as a`, `require`, `import()`).
+    type Asked = (usize, Option<String>);
+    let mut list: Vec<Asked> = Vec::new();
+    let slot_of = |edge: &Edge| if let Edge::Module(id) = edge { Some(id.index()) } else { None };
+    for module in shared.modules.iter().flatten() {
+        let record = &module.record;
+        let mut named = vec![false; module.edges.len()];
+        for import in &record.imports {
+            named[import.request] = true;
+            if let Some(slot) = slot_of(&module.edges[import.request]) {
+                list.push((
+                    slot,
+                    match &import.name {
+                        ImportName::Default => Some("default".to_string()),
+                        ImportName::Named(name) => Some(name.clone()),
+                        ImportName::Namespace => None,
+                    },
+                ));
+            }
+        }
+        for export in &record.exports {
+            if let ExportSource::Indirect { request, .. } = export.source {
+                named[request] = true;
+            }
+        }
+        for &request in &record.star_exports {
+            named[request] = true;
+        }
+        list.extend(module.edges.iter().zip(&named).filter(|(_, named)| !**named).filter_map(|(edge, _)| Some((slot_of(edge)?, None))));
+    }
+    let mut seen: crate::fxhash::FastSet<Asked> = list.iter().cloned().collect();
+    let mut found = false;
+    while let Some((slot, name)) = list.pop() {
+        let Some(module) = shared.modules[slot].as_ref() else { continue };
+        let record = &module.record;
+        // The requests to follow, each with the name to ask for there.
+        let mut follow: Vec<(usize, Option<String>)> = Vec::new();
+        let mut own = false;
+        for export in record.exports.iter().filter(|e| name.as_ref().is_none_or(|n| *n == e.exported)) {
+            own = true;
+            if let ExportSource::Indirect { request, name } = &export.source {
+                follow.push((
+                    *request,
+                    match name {
+                        ImportName::Default => Some("default".to_string()),
+                        ImportName::Named(name) => Some(name.clone()),
+                        ImportName::Namespace => None,
+                    },
+                ));
+            }
+        }
+        if name.is_none() || !own && name.as_deref() != Some("default") {
+            follow.extend(record.star_exports.iter().map(|&request| (request, name.clone())));
+        }
+        for (request, name) in follow {
+            if module_edge_is_held(shared, slot, request) {
+                let held = shared.held.get_mut(&slot).expect("held");
+                let at = held.iter().position(|(r, _)| *r == request).expect("held");
+                let (_, path) = held.swap_remove(at);
+                if held.is_empty() {
+                    shared.held.remove(&slot);
+                }
+                let target = shared.register(path);
+                shared.modules[slot].as_mut().expect("a module").edges[request] = Edge::Module(ModuleId(target as u32));
+                found = true;
+            }
+            let Some(target) = slot_of(&shared.modules[slot].as_ref().expect("a module").edges[request]) else { continue };
+            let asked = (target, name);
+            if seen.insert(asked.clone()) {
+                list.push(asked);
+            }
+        }
+    }
+    found
+}
+
+fn module_edge_is_held(shared: &Shared, slot: usize, request: usize) -> bool {
+    shared.modules[slot].as_ref().is_some_and(|m| m.edges[request] == Edge::Unasked)
+}
+
 fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     let Shared { mut modules, paths, mut diagnostics, mut watch_dirs, .. } = shared;
     let mut visited = vec![false; modules.len()];

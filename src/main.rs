@@ -542,6 +542,7 @@ fn graph(args: &[String]) -> ExitCode {
                     Edge::Module(id) => format!("-> {}", show(&graph.module(*id).path)),
                     Edge::External(name) => format!("-> external {name}"),
                     Edge::Unresolved => "-> UNRESOLVED".to_string(),
+                    Edge::Unasked => "-> not read: nothing asks for it".to_string(),
                 };
                 println!("        {:?} {} {target}", request.kind, request.specifier);
             }
@@ -1427,6 +1428,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         bundle_options.hmr = true;
         treeshake = false;
+        options.skip_unasked = true;
         // React Fast Refresh needs the runtime of the project's own `react-refresh`.
         let runtime = cwd.ancestors().map(|d| d.join("node_modules").join("react-refresh").join("cjs").join("react-refresh-runtime.development.js")).find(|f| f.is_file());
         let has_react = cwd.ancestors().any(|d| d.join("node_modules").join("react").join("package.json").is_file());
@@ -2055,6 +2057,7 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
     std::sync::Arc::new(move |entry: &std::path::Path| {
         let mut inner = options.clone();
         inner.cache = None;
+        inner.skip_unasked = false;
         inner.federation = None;
         inner.worker_builder = (depth < 3).then(|| worker_builder(cwd.clone(), options.clone(), bundle_options.clone(), treeshake, log.clone(), depth + 1));
         let graph = rathkit_pack::graph::build(&cwd, &[entry.to_string_lossy().into_owned()], &inner);
@@ -2681,6 +2684,9 @@ fn write_ready(file: &std::path::Path, listening: Option<&(String, u16)>, watchi
     std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, file)).map_err(|e| format!("{name}: {e}"))
 }
 
+/// The port of the server that is starting again, and with `--https` the one behind the proxy. Zero when there was none.
+static LAST_PORTS: std::sync::Mutex<(u16, u16)> = std::sync::Mutex::new((0, 0));
+
 /// Builds, then builds again whenever a file the build read changes, until interrupted. A change to
 /// the config file starts the whole command again, since the plugins come from there.
 fn watch_loop(job: std::sync::Arc<Job>) -> Done {
@@ -2695,6 +2701,10 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     let mut _proxy = None;
     // Where the server is, once it is listening: the address of the page and its port.
     let mut listening: Option<(String, u16)> = None;
+    let mut opening = None;
+    // A server that starts again is where it was, for the pages that are open, also when any port would do.
+    let (before, upstream_before) = *LAST_PORTS.lock().unwrap();
+    let port = if job.bind.1 == 0 { before } else { job.bind.1 };
     // A file left by an earlier run must not be taken for this one's.
     if let Some(file) = &job.ready_file {
         let _ = std::fs::remove_file(job.cwd.join(file));
@@ -2703,26 +2713,43 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         // Before the server listens: a page asked for from its first moment on is answered with the build, not with the sources.
         state.hold_files();
         match &job.https {
-            None => match rathkit_pack::serve::start(state.clone(), &job.bind.0, job.bind.1) {
+            // Opening the port takes the system a millisecond or two, which a small build does not take: the build does not wait for it (below).
+            // Plugins do: they are told of the server before the first build.
+            None if job.host.is_none() => {
+                let (state, bind) = (state.clone(), (job.bind.0.clone(), port));
+                opening = Some(std::thread::spawn(move || match rathkit_pack::serve::start(state, &bind.0, bind.1) {
+                    Ok(port) => {
+                        println!("rkp serving at http://{}:{port}/", bind.0);
+                        (format!("http://{}:{port}/", bind.0), port)
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot listen on {}:{}: {e}", bind.0, bind.1);
+                        // Nobody could see the build: it is not waited for.
+                        std::process::exit(1);
+                    }
+                }));
+            }
+            None => match rathkit_pack::serve::start(state.clone(), &job.bind.0, port) {
                 Ok(port) => {
                     println!("rkp serving at http://{}:{port}/", job.bind.0);
                     listening = Some((format!("http://{}:{port}/", job.bind.0), port));
                 }
                 Err(e) => {
-                    eprintln!("error: cannot listen on {}:{}: {e}", job.bind.0, job.bind.1);
+                    eprintln!("error: cannot listen on {}:{port}: {e}", job.bind.0);
                     return Done::Exit(ExitCode::FAILURE);
                 }
             },
             Some((cert, key)) => {
-                let upstream = match rathkit_pack::serve::start_behind_proxy(state.clone(), &job.bind.0) {
+                let upstream = match rathkit_pack::serve::start_behind_proxy(state.clone(), &job.bind.0, upstream_before) {
                     Ok(port) => port,
                     Err(e) => {
                         eprintln!("error: cannot listen: {e}");
                         return Done::Exit(ExitCode::FAILURE);
                     }
                 };
-                match rathkit_pack::serve::start_https(&job.bind.0, job.bind.1, upstream, cert.as_deref(), key.as_deref(), &job.cwd) {
+                match rathkit_pack::serve::start_https(&job.bind.0, port, upstream, cert.as_deref(), key.as_deref(), &job.cwd) {
                     Ok((proxy, port)) => {
+                        LAST_PORTS.lock().unwrap().1 = upstream;
                         rathkit_pack::serve::configure(state, port, &job.bind.0);
                         println!("rkp serving at https://{}:{port}/", job.bind.0);
                         listening = Some((format!("https://{}:{port}/", job.bind.0), port));
@@ -2743,6 +2770,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             state.set_error(message);
         }
         state.open_gate();
+    }
+    if let Some(thread) = opening {
+        listening = thread.join().ok();
     }
     let mut stamps: std::collections::HashMap<std::path::PathBuf, Stamp> = std::collections::HashMap::new();
     // A file seen for the first time is stamped as it was when the build began; if it changed after that, the next look rebuilds.
@@ -2977,6 +3007,10 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         let _ = host.close_watcher();
         let _ = host.close_bundle();
         host.shutdown();
+    }
+    if let (true, Some(state)) = (restart, &job.serve) {
+        LAST_PORTS.lock().unwrap().0 = listening.as_ref().map_or(0, |(_, port)| *port);
+        state.stop();
     }
     if restart { Done::Restart } else { Done::Exit(if outcome.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }) }
 }

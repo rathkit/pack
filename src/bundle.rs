@@ -1653,7 +1653,7 @@ impl<'a> Bundler<'a> {
                     let target = match edge {
                         Edge::Module(t) => self.plan.root_chunk.get(t).map(|&d| self.plan.chunks[d].file.clone()),
                         Edge::External(spec) => Some(spec.clone()),
-                        Edge::Unresolved => None,
+                        Edge::Unresolved | Edge::Unasked => None,
                     };
                     if let Some(t) = target {
                         if !info.dynamic_imports.contains(&t) {
@@ -3509,6 +3509,7 @@ impl<'a> Bundler<'a> {
                 Edge::Module(id) => (0u8, id.index()).hash(&mut h),
                 Edge::External(spec) => (1u8, spec).hash(&mut h),
                 Edge::Unresolved => 2u8.hash(&mut h),
+                Edge::Unasked => 3u8.hash(&mut h),
             }
         }
         let shake = &self.shaken.modules[module.id.index()];
@@ -6678,7 +6679,7 @@ impl Scanner<'_, '_> {
                     let binding = Binding::External { specifier: specifier.clone(), name: ImportName::Named(name.to_string()) };
                     return self.bundler.binding_pieces(Some(module.id), &binding);
                 }
-                Edge::Unresolved => {}
+                Edge::Unresolved | Edge::Unasked => {}
             }
         }
         vec![Piece::Text(name.to_string())]

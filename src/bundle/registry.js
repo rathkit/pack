@@ -15,6 +15,8 @@ const __r = (() => {
   const disposers = Object.create(null);
   const declined = Object.create(null);
   const refreshable = Object.create(null);
+  // `export * from`: the exports of a module, to those it passes on. They are gone through again when one of these gets more names.
+  const stars = new Map();
   const tag = typeof Symbol === 'function' ? Symbol.toStringTag : '@@toStringTag';
   const client = (id) => globalThis.__rathkit_hot && globalThis.__rathkit_hot(id);
 
@@ -39,6 +41,7 @@ const __r = (() => {
     // The exports object of an ES module is the same one every time it runs, so what imported it keeps seeing the new bindings.
     const exports = esm ? (holders[id] ||= namespace()) : {};
     if (esm) for (const key of Reflect.ownKeys(exports)) if (key !== tag) delete exports[key];
+    stars.delete(exports);
     const module = { id, exports, loaded: false };
     cache[id] = module;
     delete accepts[id];
@@ -295,6 +298,8 @@ const __r = (() => {
       for (const key in getters) Object.defineProperty(exports, key, { enumerable: true, configurable: true, get: getters[key] });
     },
     s(exports, source) {
+      if (!stars.has(exports)) stars.set(exports, new Set());
+      stars.get(exports).add(source);
       for (const key of Object.keys(source)) {
         if (key !== 'default' && !(key in exports)) Object.defineProperty(exports, key, { enumerable: true, configurable: true, get: () => source[key] });
       }
@@ -312,17 +317,21 @@ const __r = (() => {
     // A message from the server: the modules that changed (their new text, imports and the specifiers they use), and the ones gone.
     update(message) {
       const changed = [];
+      const more = [];
       for (const id of Object.keys(message.modules || {})) {
         const m = message.modules[id];
         let fn;
         try {
+          // The module only passes on more names of others than it did: they are added to the one that is there.
+          if (m.more && cache[id]) more.push([cache[id].exports, (0, eval)('(' + m.more + '\n)')]);
           fn = (0, eval)('(' + m.code + '\n)\n//# sourceURL=rkp-module:' + encodeURI(id));
         } catch (error) {
           console.error('[rkp] cannot read the new ' + id, error);
           return false;
         }
         api.def(id, m.kind, fn, m.deps, m.specs, m.refresh);
-        changed.push(id);
+        // One that is new here has nothing to replace. (What is added below may run it.)
+        if (cache[id] && !m.more) changed.push(id);
       }
       for (const id of message.removed || []) {
         delete defs[id];
@@ -332,6 +341,21 @@ const __r = (() => {
         delete cache[id];
       }
       link();
+      try {
+        for (const [exports, add] of more) add(exports, api);
+        // What one of them has more now, those that pass it on have too, and so on until there are no more names.
+        for (let names = -1, now = more.length ? 0 : names; names !== now; ) {
+          names = now;
+          now = 0;
+          for (const [exports, sources] of [...stars]) {
+            for (const source of sources) api.s(exports, source);
+            now += Object.keys(exports).length;
+          }
+        }
+      } catch (error) {
+        console.error('[rkp] hot update failed; reloading', error);
+        return false;
+      }
       return propagate(changed);
     },
   };

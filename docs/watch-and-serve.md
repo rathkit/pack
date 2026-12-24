@@ -52,6 +52,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
   also exports something that is not a component is replaced with the modules that import it. Top-level await works (a module that awaits, and the ones that import it, run as async functions, and an update
   of one is applied when it has run), as do decorators, enums and namespaces. `--hmr` does not work with module federation (it
   says so), and keeps CommonJS packages as they are, so a package's own code is not replaced when it changes.
+  A module that a package without side effects (`sideEffects` in its package.json) only passes on (`export { map } from "./map.js"`) is not read until
+  something asks for a name of it, so an error in one that nothing uses is not reported. This is off with plugins.
+- When its configuration file changes, the server starts again at the address it had: requests made meanwhile wait for it, and open pages reload.
 - Plugins in the JS API: `build({ plugins: [...] })` and `serve({ plugins: [...] })` take plugin objects (Rollup's hooks,
   and Vite's `config`, `configResolved`, `transformIndexHtml`, `handleHotUpdate`), which stay in your process: the plugin host
   calls their hooks across a local socket, so what goes in and out is JSON (bytes as `Buffer`), a plugin keeps its own state as

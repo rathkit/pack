@@ -26,6 +26,9 @@ pub struct HmrModule {
     pub shape: String,
     /// The graph counts it as an ES module (which decides how the modules that import it ask for it).
     pub esm: bool,
+    /// The part of `code` that passes on the names of other modules that were asked for. More of them are asked for as the program is
+    /// edited: the page then runs this part alone, and the module, with all that imports it, stays as it is.
+    pub passes: Option<String>,
 }
 
 fn shape(module: &Module) -> String {
@@ -88,11 +91,17 @@ impl Scanner<'_, '_> {
 impl Bundler<'_> {
     /// The lines that stand for a module's imports and exports: getters for what it exports (defined before anything runs, so a cycle sees
     /// them), then each import. An import of a module that waits (top-level await) is waited for.
-    fn registry_header(&self, module: &Module, asyncs: &HashSet<ModuleId>) -> String {
+    /// The start of an ES module's function: what it exports, and the modules it needs. `passes`: only those that it passes on and that are read
+    /// when they are asked for; else all but those.
+    fn registry_header(&self, module: &Module, asyncs: &HashSet<ModuleId>, passes: bool) -> String {
         let graph = self.graph;
         let mut header = String::new();
         let mut getters = Vec::new();
         for export in &module.record.exports {
+            let passed_on = matches!(export.source, ExportSource::Indirect { request, .. } if module.passes.contains(&request));
+            if passed_on != passes || matches!(export.source, ExportSource::Indirect { request, .. } if module.edges[request] == Edge::Unasked) {
+                continue;
+            }
             let value = match &export.source {
                 ExportSource::Local(sym) => match module.record.imports.iter().find(|i| i.local == *sym) {
                     Some(import) => format!("__rki{}{}", import.request, member(&import.name)),
@@ -111,7 +120,7 @@ impl Bundler<'_> {
             let _ = write!(header, "__r.e(exports, {{ {} }});\n", getters.join(", "));
         }
         for (index, request) in module.record.requests.iter().enumerate() {
-            if request.kind != RequestKind::Static {
+            if request.kind != RequestKind::Static || module.passes.contains(&index) != passes {
                 continue;
             }
             match &module.edges[index] {
@@ -129,11 +138,11 @@ impl Bundler<'_> {
                     let n = self.registry_externals.iter().position(|s| s == spec).expect("numbered before the modules are written");
                     let _ = write!(header, "var __rki{index} = __rkx{n};\n");
                 }
-                Edge::Unresolved => {}
+                Edge::Unresolved | Edge::Unasked => {}
             }
         }
         for &index in &module.record.star_exports {
-            if !matches!(module.edges[index], Edge::Unresolved) {
+            if module.passes.contains(&index) == passes && !matches!(module.edges[index], Edge::Unresolved | Edge::Unasked) {
                 let _ = write!(header, "__r.s(exports, __rki{index});\n");
             }
         }
@@ -187,7 +196,9 @@ impl Bundler<'_> {
         }
         let path = module.path.to_string_lossy().into_owned();
         let mut is_refreshable = false;
-        let header = if matches!(self.code.get(&module.id), Some(Code::Registry(..))) { self.registry_header(module, &asyncs) } else { String::new() };
+        let is_table = matches!(self.code.get(&module.id), Some(Code::Registry(..)));
+        let passed_on = if is_table { self.registry_header(module, asyncs, true) } else { String::new() };
+        let header = if is_table { self.registry_header(module, asyncs, false) + &passed_on } else { String::new() };
         let code = self.code.get(&module.id)?;
         // The temporaries of the module's rewrites for the target, declared where they are used.
         let temps: Vec<&str> = self.temps.iter().filter(|(m, _)| *m == module.id).map(|(_, n)| n.as_str()).collect();
@@ -232,7 +243,7 @@ impl Bundler<'_> {
         let list = deps.iter().map(|d| json_string(d)).collect::<Vec<_>>().join(", ");
         let table = specs.iter().map(|(s, t)| format!("{}: {}", json_string(s), json_string(t))).collect::<Vec<_>>().join(", ");
         let definition = format!("__r.def({}, {}, {text}, [{list}], {{ {table} }}{});\n", json_string(&path), json_string(kind), if is_refreshable { ", true" } else { "" });
-        Some((definition, HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm }))
+        Some((definition, HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm, passes: (!module.passes.is_empty() && !passed_on.contains("= await ")).then_some(passed_on) }))
     }
 
     /// The build as a table of modules. Returns the text of the one script, and the modules as a hot update sends them.
