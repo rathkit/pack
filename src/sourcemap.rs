@@ -84,36 +84,121 @@ impl Encoder {
     }
 }
 
-impl Encoder {
-    /// The state after `n` more segments, read from the last back: only the last few say where they leave off. `segment` is the line, the
-    /// column and the origin of one, or `None` for one that is left out. The same as `add` for each in order.
-    pub fn after(self, n: usize, segment: impl Fn(usize) -> Option<(u32, u32, Option<Origin>)>) -> Encoder {
-        let mut end = self;
-        let mut back = (0..n).rev().filter_map(&segment).peekable();
-        let Some(&(line, _, last)) = back.peek() else { return end };
-        end.mapped = last.is_some();
-        if line > self.line {
-            (end.line, end.last_column, end.started) = (line, 0, false);
+/// The segments of one stretch of the generated file, written before it is known where the stretch before leaves off, and which numbers its
+/// sources and names have in the map: here they have numbers of their own. What depends on those is put in at the end.
+#[derive(Default)]
+pub struct Stretch {
+    /// The segments up to the first with an origin, not written yet: after that one, all but the numbers depends on this stretch alone.
+    first: Vec<(u32, u32, Option<Origin>)>,
+    text: String,
+    /// The numbers left out of `text`, in order.
+    gaps: Vec<Gap>,
+    /// Where the segments so far leave off, with this stretch's own number of the source.
+    encoder: Encoder,
+    /// This stretch's own number of the last name.
+    last_name: Option<u32>,
+}
+
+/// A number that belongs at `at` in the text of a `Stretch`.
+struct Gap {
+    at: u32,
+    is_name: bool,
+    number: u32,
+}
+
+impl Stretch {
+    /// `segments`: about how many are to come.
+    pub fn with_capacity(segments: usize) -> Stretch {
+        Stretch { text: String::with_capacity(segments * 6), gaps: Vec::with_capacity(segments / 4), ..Stretch::default() }
+    }
+
+    /// Records one segment, like [`Encoder::add`].
+    pub fn add(&mut self, line: u32, column: u32, origin: Option<Origin>) {
+        let state = &mut self.encoder;
+        // Every stretch starts out without an origin.
+        if self.first.last().is_none_or(|(_, _, origin)| origin.is_none()) {
+            self.first.push((line, column, origin));
+            if let Some(o) = origin {
+                *state = Encoder { line, last_column: column, last_source: o.source as i64, last_origin_line: o.line as i64, last_origin_column: o.column as i64, last_name: 0, started: true, mapped: true };
+                self.last_name = o.name;
+            }
+            return;
         }
-        let (mut column, mut origin, mut name) = (false, false, false);
-        while let Some((at, col, from)) = back.next() {
-            // Text with no origin is a segment only after text that has one.
-            if !column && at == end.line && (from.is_some() || back.peek().map_or(self.mapped, |(_, _, before)| before.is_some())) {
-                (end.last_column, end.started, column) = (col, true, true);
+        while state.line < line {
+            self.text.push(';');
+            state.line += 1;
+            state.last_column = 0;
+            state.started = false;
+        }
+        if origin.is_none() && !state.mapped {
+            return;
+        }
+        let mut segment = [0u8; 1 + 5 * MOST_DIGITS];
+        let mut end = 0;
+        if state.started {
+            segment[0] = b',';
+            end = 1;
+        }
+        state.started = true;
+        end = digits(&mut segment, end, column as i64 - state.last_column as i64);
+        state.last_column = column;
+        state.mapped = origin.is_some();
+        let mut name = None;
+        if let Some(o) = origin {
+            if o.source as i64 == state.last_source {
+                end = digits(&mut segment, end, 0);
+            } else {
+                self.gaps.push(Gap { at: (self.text.len() + end) as u32, is_name: false, number: o.source });
+                state.last_source = o.source as i64;
             }
-            if let Some(o) = from {
-                if !origin {
-                    (end.last_source, end.last_origin_line, end.last_origin_column, origin) = (o.source as i64, o.line as i64, o.column as i64, true);
-                }
-                if let (false, Some(n)) = (name, o.name) {
-                    (end.last_name, name) = (n as i64, true);
-                }
-            }
-            if origin && name && (column || at < end.line) {
-                break;
-            }
+            end = digits(&mut segment, end, o.line as i64 - state.last_origin_line);
+            end = digits(&mut segment, end, o.column as i64 - state.last_origin_column);
+            state.last_origin_line = o.line as i64;
+            state.last_origin_column = o.column as i64;
+            name = o.name;
+        }
+        // SAFETY: base64 digits and a comma.
+        self.text.push_str(unsafe { std::str::from_utf8_unchecked(&segment[..end]) });
+        if let Some(number) = name {
+            self.gaps.push(Gap { at: self.text.len() as u32, is_name: true, number });
+            self.last_name = name;
+        }
+    }
+
+    /// Where the segments leave off, after what left off at `start`. `sources` and `names`: the numbers in the map of those this stretch uses.
+    pub fn end(&self, start: Encoder, sources: &[u32], names: &[u32]) -> Encoder {
+        let last_name = self.last_name.map_or(start.last_name, |n| names[n as usize] as i64);
+        if self.first.last().is_some_and(|(_, _, origin)| origin.is_some()) {
+            return Encoder { last_source: sources[self.encoder.last_source as usize] as i64, last_name, ..self.encoder };
+        }
+        let mut end = start;
+        for &(line, column, _) in &self.first {
+            end.add::<false>(&mut String::new(), line, column, None);
         }
         end
+    }
+
+    /// The segments as they stand in the map. The arguments are those of `end`.
+    pub fn write(self, start: Encoder, sources: &[u32], names: &[u32]) -> String {
+        let mut out = String::with_capacity(self.text.len() + self.gaps.len() * 3 + 64);
+        let mut state = start;
+        for (line, column, origin) in self.first {
+            let origin = origin.map(|o| Origin { source: sources[o.source as usize], name: o.name.map(|n| names[n as usize]), ..o });
+            state.add::<true>(&mut out, line, column, origin);
+        }
+        let mut from = 0;
+        for Gap { at, is_name, number } in self.gaps {
+            out.push_str(&self.text[from..at as usize]);
+            from = at as usize;
+            let (number, last) = if is_name { (names[number as usize], &mut state.last_name) } else { (sources[number as usize], &mut state.last_source) };
+            let mut written = [0u8; 1 + 5 * MOST_DIGITS];
+            let end = digits(&mut written, 0, number as i64 - *last);
+            *last = number as i64;
+            // SAFETY: base64 digits.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&written[..end]) });
+        }
+        out.push_str(&self.text[from..]);
+        out
     }
 }
 
@@ -989,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn the_state_read_from_the_end_is_the_one_walking_leaves() {
+    fn a_stretch_written_on_its_own_is_the_text_and_state_walking_makes() {
         // A small generator: lines that go up now and then, segments with and without an origin or a name, and some left out.
         let mut seed = 7u32;
         let mut next = move |n: u32| {
@@ -1018,7 +1103,21 @@ mod tests {
                 for (line, column, origin) in segments.iter().flatten() {
                     walked.add::<true>(&mut text, *line, *column, *origin);
                 }
-                assert_eq!(start.after(segments.len(), |i| segments[i]), walked, "round {round}: {segments:?} from {start:?}");
+                // The stretch has numbers of its own for the sources and names, in the order it uses them.
+                let (mut sources, mut names) = (Vec::new(), Vec::new());
+                let own = |list: &mut Vec<u32>, n: u32| {
+                    list.iter().position(|&m| m == n).unwrap_or_else(|| {
+                        list.push(n);
+                        list.len() - 1
+                    }) as u32
+                };
+                let mut stretch = Stretch::with_capacity(count);
+                for (line, column, origin) in segments.iter().flatten() {
+                    let origin = origin.map(|o| Origin { source: own(&mut sources, o.source), name: o.name.map(|n| own(&mut names, n)), ..o });
+                    stretch.add(*line, *column, origin);
+                }
+                assert_eq!(stretch.end(start, &sources, &names), walked, "round {round}: {segments:?} from {start:?}");
+                assert_eq!(stretch.write(start, &sources, &names), text, "round {round}: {segments:?} from {start:?}");
                 start = walked;
             }
         }

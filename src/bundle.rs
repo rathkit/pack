@@ -767,30 +767,7 @@ struct Span {
     replacement: bool,
 }
 
-/// One segment of a map before sources and names are numbered: `source` and `name` count in
-/// the `Traced` it is in.
-struct Entry {
-    line: u32,
-    column: u32,
-    /// The span a replacement belongs to: only its first segment is kept.
-    replacement: u32,
-    /// `u32::MAX`: no origin.
-    source: u32,
-    origin_line: u32,
-    origin_column: u32,
-    /// `u32::MAX`: no name.
-    name: u32,
-}
-
 const NONE: u32 = u32::MAX;
-
-impl Entry {
-    /// Where the entry leads, given where the sources and names of its range sit in the map.
-    fn origin(&self, source_at: &[u32], name_at: &[u32]) -> Option<crate::sourcemap::Origin> {
-        let name = (self.name != NONE).then(|| name_at[self.name as usize]);
-        (self.source != NONE).then(|| crate::sourcemap::Origin { source: source_at[self.source as usize], line: self.origin_line, column: self.origin_column, name })
-    }
-}
 
 /// What the segments of a map need to say about a source.
 enum SourceText {
@@ -963,15 +940,15 @@ fn shown_path(module: &Module, options: &Options) -> String {
 /// The segments of one range of anchors with the sources and names they used.
 #[derive(Default)]
 struct Traced<'m> {
-    entries: Vec<Entry>,
+    segments: crate::sourcemap::Stretch,
     /// (module, slot in that module's own input map or `u32::MAX` for the module itself, whose path is known without tracing)
     keys: crate::fxhash::FastMap<(u32, u32), u32>,
     sources: Vec<((u32, u32), String, SourceText)>,
     name_keys: crate::fxhash::FastMap<&'m str, u32>,
     names: Vec<&'m str>,
-    /// The first entry that a replacement wrote.
-    first_replacement: Option<usize>,
-    /// The replacement that wrote the last such entry, or `NONE`.
+    /// The replacement that wrote the first segment that one wrote, or `NONE`.
+    first_replacement: u32,
+    /// And the last such segment.
     last_replacement: u32,
 }
 
@@ -992,40 +969,6 @@ struct Start {
     encoder: crate::sourcemap::Encoder,
     sources: Vec<u32>,
     names: Vec<u32>,
-}
-
-impl Traced<'_> {
-    /// The segments as they stand in the map.
-    fn write(&self, start: Start) -> String {
-        let Start { mut encoder, sources, names } = start;
-        let mut text = String::with_capacity(self.entries.len() * 6);
-        for entry in self.entries.iter().filter(|e| e.line != NONE) {
-            encoder.add::<true>(&mut text, entry.line, entry.column, entry.origin(&sources, &names));
-        }
-        text
-    }
-
-    /// Lists the sources and names again in the order the entries that are left use them, after one was left out.
-    fn list_what_is_used(&mut self) {
-        let take = |i: &mut u32, to: &mut Vec<u32>, order: &mut Vec<usize>| {
-            if to[*i as usize] == NONE {
-                to[*i as usize] = order.len() as u32;
-                order.push(*i as usize);
-            }
-            *i = to[*i as usize];
-        };
-        let (mut source_to, mut name_to) = (vec![NONE; self.sources.len()], vec![NONE; self.names.len()]);
-        let (mut sources, mut names) = (Vec::new(), Vec::new());
-        for entry in self.entries.iter_mut().filter(|e| e.line != NONE && e.source != NONE) {
-            take(&mut entry.source, &mut source_to, &mut sources);
-            if entry.name != NONE {
-                take(&mut entry.name, &mut name_to, &mut names);
-            }
-        }
-        let mut old: Vec<Option<_>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
-        self.sources = sources.into_iter().map(|i| old[i].take().expect("listed once")).collect();
-        self.names = names.into_iter().map(|i| self.names[i]).collect();
-    }
 }
 
 /// The name each key is written as.
@@ -2247,6 +2190,7 @@ impl<'a> Bundler<'a> {
         let size = anchors.len().div_ceil(parts).max(1);
         let ranges = anchors.ranges(size);
         let lines = (&prep.lines, &prep.inputs);
+        let trace = |range: &[(u32, &[crate::minify::Anchor])], written: u32| self.trace(range, written, code, spans, marks, options, generated.clone(), lines);
         let room = anchors.len() * 12 + (64 << 10);
         let (builder, source_index, ahead) = match prep.written.take() {
             Some(Ahead { keys, builder, json }) => (builder, keys.into_iter().zip(0..).collect(), Some(json)),
@@ -2269,25 +2213,30 @@ impl<'a> Bundler<'a> {
         let ((mut json, in_file), written): ((String, Option<crate::sourcemap::Builder>), Vec<String>) = if ranges.len() <= 1 {
             let mut numbering = numbering;
             let written = ranges.iter().map(|r| {
-                let mut part = self.trace(r, code, spans, marks, options, generated.clone(), lines);
+                let mut part = trace(r, NONE);
                 let start = self.number(&mut part, &mut numbering);
-                part.write(start)
+                part.segments.write(start.encoder, &start.sources, &start.names)
             });
             let written = written.collect();
             (head(numbering, ahead, file, room), written)
         } else {
             let mut numbering = numbering;
-            let traced = crate::par::map(ranges.len(), |i| self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines));
+            let traced = crate::par::map(ranges.len(), |i| trace(&ranges[i], NONE));
             let starts: Vec<_> = traced
                 .into_iter()
-                .map(|mut part| {
+                .zip(&ranges)
+                .map(|(mut part, range)| {
+                    // Everything a replacement wrote answers to where the replaced text began; once is enough.
+                    if part.first_replacement != NONE && part.first_replacement == numbering.last_replacement {
+                        part = trace(range, numbering.last_replacement);
+                    }
                     let start = self.number(&mut part, &mut numbering);
                     std::sync::Mutex::new(Some((part, start)))
                 })
                 .collect();
             let write = |i: usize| {
                 let (part, start) = starts[i].lock().expect("a range").take().expect("each range is written once");
-                part.write(start)
+                part.segments.write(start.encoder, &start.sources, &start.names)
             };
             let (head, written) = crate::par::join(move || head(numbering, ahead, file, room), || crate::par::map(starts.len(), write));
             (head, written)
@@ -2314,15 +2263,10 @@ impl<'a> Bundler<'a> {
         json
     }
 
-    /// Gives the sources and names of a range their places in the map, and leaves out the repeat of a replacement that the range before wrote.
+    /// Gives the sources and names of a range their places in the map.
     /// A range lists them in the order it first uses them, so the lists are numbered and the segments are not looked at one by one.
     /// Returns what the segments of the range are written with.
     fn number<'m>(&'m self, part: &mut Traced<'m>, all: &mut Numbering<'m, '_>) -> Start {
-        // Everything a replacement wrote answers to where the replaced text began; once is enough. A range has left out its own repeats.
-        if let Some(first) = part.first_replacement.filter(|&i| part.entries[i].replacement == all.last_replacement) {
-            part.entries[first].line = NONE;
-            part.list_what_is_used();
-        }
         if part.last_replacement != NONE {
             all.last_replacement = part.last_replacement;
         }
@@ -2344,10 +2288,7 @@ impl<'a> Bundler<'a> {
         });
         let sources: Vec<u32> = sources.collect();
         let names: Vec<u32> = std::mem::take(&mut part.names).into_iter().map(|n| builder.add_name(n)).collect();
-        let end = encoder.after(part.entries.len(), |i| {
-            let entry = &part.entries[i];
-            (entry.line != NONE).then(|| (entry.line, entry.column, entry.origin(&sources, &names)))
-        });
+        let end = part.segments.end(*encoder, &sources, &names);
         Start { encoder: std::mem::replace(encoder, end), sources, names }
     }
 
@@ -2541,8 +2482,9 @@ impl<'a> Bundler<'a> {
         Ahead { keys, builder, json }
     }
 
-    /// Where each anchor of one range came from, without numbering anything yet.
-    fn trace<'m>(&'m self, anchors: &[(u32, &[crate::minify::Anchor])], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&'m crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &'m crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced<'m> {
+    /// Where each anchor of one range came from, without numbering anything yet. `written`: the replacement that has its segment already, or `NONE`.
+    #[allow(clippy::too_many_arguments)]
+    fn trace<'m>(&'m self, anchors: &[(u32, &[crate::minify::Anchor])], written: u32, code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&'m crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &'m crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced<'m> {
         let (lines, inputs) = prep;
         // What is known about each module once it has been met.
         struct Known<'m> {
@@ -2552,12 +2494,13 @@ impl<'a> Bundler<'a> {
             slot: Option<u32>,
         }
         let mut known: Vec<Option<Known>> = (0..self.graph.modules.len()).map(|_| None).collect();
-        let mut out = Traced { entries: Vec::with_capacity(anchors.iter().map(|(_, list)| list.len()).sum()), last_replacement: NONE, ..Traced::default() };
+        let segments = crate::sourcemap::Stretch::with_capacity(anchors.iter().map(|(_, list)| list.len()).sum());
+        let mut out = Traced { segments, first_replacement: NONE, last_replacement: NONE, ..Traced::default() };
         let Some(first) = anchors.first().and_then(|(_, list)| list.first()) else {
             return out;
         };
         let mut at = spans.partition_point(|s| s.end <= first.inp);
-        let mut last_replacement: Option<usize> = None;
+        let mut last_replacement = written;
         // A map that came with a module may list anything as a name.
         let mut odd = false;
         for anchor in anchors.iter().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by))) {
@@ -2571,21 +2514,24 @@ impl<'a> Bundler<'a> {
             let span = spans.get(at).filter(|s| s.start <= anchor.inp);
             let (line, column) = generated.at(anchor.out);
             let Some(span) = span else {
-                out.entries.push(Entry { line, column, replacement: NONE, source: NONE, origin_line: 0, origin_column: 0, name: NONE });
+                out.segments.add(line, column, None);
                 continue;
             };
             let mark = marks[span.mark];
             let module = self.graph.module(mark.module);
             let offset = if span.replacement {
-                if last_replacement == Some(at) {
+                if last_replacement == at as u32 {
                     continue;
                 }
-                last_replacement = Some(at);
+                last_replacement = at as u32;
+                out.last_replacement = last_replacement;
+                if out.first_replacement == NONE {
+                    out.first_replacement = last_replacement;
+                }
                 mark.start
             } else {
                 mark.start + (anchor.inp - span.start)
             };
-            let replacement = if span.replacement { at as u32 } else { NONE };
             let state = known[mark.module.index()].get_or_insert_with(|| Known {
                 positions: match lines.get(&(mark.module.index() as u32)) {
                     Some(shared) => crate::sourcemap::Positions::with_lines(&module.source, shared.clone()),
@@ -2611,7 +2557,7 @@ impl<'a> Bundler<'a> {
             let (source, line_in, column_in) = match state.input {
                 Some(input) => {
                     let Some(hit) = input.lookup(origin_line, origin_column).filter(|h| h.source != u32::MAX) else {
-                        out.entries.push(Entry { line, column, replacement, source: NONE, origin_line: 0, origin_column: 0, name: NONE });
+                        out.segments.add(line, column, None);
                         continue;
                     };
                     if let Some(n) = hit.name {
@@ -2641,21 +2587,15 @@ impl<'a> Bundler<'a> {
                     (slot, origin_line, origin_column)
                 }
             };
-            let name = match name {
-                Some(n) => match listed.or_else(|| out.name_keys.get(n).copied()) {
-                    Some(i) => i,
-                    None => {
-                        out.names.push(n);
-                        out.name_keys.insert(n, out.names.len() as u32 - 1);
-                        out.names.len() as u32 - 1
-                    }
-                },
-                None => NONE,
-            };
-            out.entries.push(Entry { line, column, replacement, source, origin_line: line_in, origin_column: column_in, name });
+            let name = name.map(|n| {
+                listed.or_else(|| out.name_keys.get(n).copied()).unwrap_or_else(|| {
+                    out.names.push(n);
+                    out.name_keys.insert(n, out.names.len() as u32 - 1);
+                    out.names.len() as u32 - 1
+                })
+            });
+            out.segments.add(line, column, Some(crate::sourcemap::Origin { source, line: line_in, column: column_in, name }));
         }
-        out.first_replacement = out.entries.iter().position(|e| e.replacement != NONE);
-        out.last_replacement = out.entries.iter().rev().map(|e| e.replacement).find(|&r| r != NONE).unwrap_or(NONE);
         out
     }
 
