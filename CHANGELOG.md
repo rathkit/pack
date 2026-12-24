@@ -26,6 +26,7 @@ about stability.
 - The text of big CommonJS modules is written by several threads: TypeScript builds 2% faster with a map.
 - Minified style sheets are smaller: zero lengths of single sides without a unit, `grid-area` and `grid-template` from their longhands, prefixed spellings and `@-webkit-keyframes` left out where the plain one follows, neighboring blocks with one condition joined, shorter selectors (`:first-child`, `:hover` for `*:hover`), times, `flex` and `transform-origin`, a `calc()` of plain numbers worked out, four sides made one shorthand with other declarations between them, `inset` and the like inside `@layer`, and no line breaks between sheets or at the end.
 - Large style sheets build faster: the time no longer grows with the square of the number of parentheses in a sheet.
+- The Alpine (musl) build takes about half the time or less it did on several processors: threads no longer wait for one lock to get memory.
 - A source map lists its sources in the order the modules have in the bundle. (Before, the order in which the minified code first used them.)
 - Threads that write modules for a bundle with a source map no longer wait for each other at every piece: zod, lodash and d3 build 2% faster with a map.
 - The text of the ES modules of a bundle is written by several threads: lodash builds 3% faster, zod 2%, d3 and three.js 1%.
