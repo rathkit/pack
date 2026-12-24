@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- The positions of a source map take about an eighth less work: zod builds 2% faster with a map.
 - Source maps cost less: the memory for the texts of the sources is asked for in one go, and maps that came with many modules are read on several threads, and the positions of a small bundle are traced on several too. With a map, rxjs builds 6% faster and three.js 4%.
 - Threads that read many small files wait much less for each other: lodash builds 9% faster, date-fns and rxjs 7%.
 - A thread without work waits up to a millisecond for the next step before it sleeps, and offers its processor to others while it does: zod, d3, date-fns and react build 3% faster, solid, three.js and lodash 2%, and four builds at once 5 to 12%.

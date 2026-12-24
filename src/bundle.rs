@@ -2481,6 +2481,8 @@ impl<'a> Bundler<'a> {
         };
         let mut at = spans.partition_point(|s| s.end <= first.inp);
         let mut last_replacement: Option<usize> = None;
+        // A map that came with a module may list anything as a name.
+        let mut odd = false;
         for anchor in anchors.iter().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by))) {
             // Code that is written elsewhere than it stood (a value at the read of its name) goes back in the text.
             if at > 0 && spans[at - 1].end > anchor.inp {
@@ -2521,7 +2523,8 @@ impl<'a> Bundler<'a> {
             let was = if span.replacement { module.source.get(mark.start as usize..mark.end as usize) } else { module.source.get(offset as usize..(offset + anchor.in_len) as usize) };
             let now = &code[anchor.out as usize..(anchor.out + anchor.out_len) as usize];
             let mut name = match was {
-                Some(was) if was != now && is_identifier_name(was) && is_identifier_name(now) => Some(was),
+                // (A name that is listed was looked at when it was.)
+                Some(was) if was != now && is_identifier_name(now) && (!odd && out.name_keys.contains_key(was) || is_identifier_name(was)) => Some(was),
                 _ => None,
             };
             let (source, line_in, column_in) = match state.input {
@@ -2533,6 +2536,7 @@ impl<'a> Bundler<'a> {
                     if let Some(n) = hit.name {
                         let written = input.names.get(n as usize).map_or("", |n| n.as_str());
                         name = (written != now).then_some(written);
+                    odd |= !is_identifier_name(written);
                     }
                     let key = (mark.module.index() as u32, hit.source);
                     let slot = *out.keys.entry(key).or_insert_with(|| {

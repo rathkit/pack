@@ -46,12 +46,15 @@ impl Encoder {
         if origin.is_none() && !self.mapped {
             return;
         }
+        let mut segment = [0u8; 1 + 5 * MOST_DIGITS];
+        let mut end = 0;
         if WRITE && self.started {
-            out.push(',');
+            segment[0] = b',';
+            end = 1;
         }
         self.started = true;
         if WRITE {
-            vlq(out, column as i64 - self.last_column as i64);
+            end = digits(&mut segment, end, column as i64 - self.last_column as i64);
         }
         self.last_column = column;
         match origin {
@@ -59,20 +62,24 @@ impl Encoder {
             Some(o) => {
                 self.mapped = true;
                 if WRITE {
-                    vlq(out, o.source as i64 - self.last_source);
-                    vlq(out, o.line as i64 - self.last_origin_line);
-                    vlq(out, o.column as i64 - self.last_origin_column);
+                    end = digits(&mut segment, end, o.source as i64 - self.last_source);
+                    end = digits(&mut segment, end, o.line as i64 - self.last_origin_line);
+                    end = digits(&mut segment, end, o.column as i64 - self.last_origin_column);
                 }
                 self.last_source = o.source as i64;
                 self.last_origin_line = o.line as i64;
                 self.last_origin_column = o.column as i64;
-                if let Some(n) = o.name {
+                if let Some(name) = o.name {
                     if WRITE {
-                        vlq(out, n as i64 - self.last_name);
+                        end = digits(&mut segment, end, name as i64 - self.last_name);
                     }
-                    self.last_name = n as i64;
+                    self.last_name = name as i64;
                 }
             }
+        }
+        if WRITE {
+            // SAFETY: base64 digits and a comma.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&segment[..end]) });
         }
     }
 }
@@ -268,19 +275,27 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 /// Appends `value` as a base64 variable-length quantity: five bits per digit, the lowest bit
 /// of the first digit the sign, and the sixth bit of each digit saying more follow.
+#[cfg(test)]
 pub fn vlq(out: &mut String, value: i64) {
-    let mut rest = if value < 0 { ((-value) as u64) << 1 | 1 } else { (value as u64) << 1 };
-    loop {
-        let mut digit = (rest & 31) as usize;
+    let mut text = [0; 1 + 5 * MOST_DIGITS];
+    let end = digits(&mut text, 0, value);
+    out.push_str(std::str::from_utf8(&text[..end]).expect("digits"));
+}
+
+/// The digits of the difference of two `u32`: 33 bits and the sign.
+const MOST_DIGITS: usize = 7;
+
+/// `vlq` written to `text` at `at`. Says where it ends.
+#[inline]
+fn digits(text: &mut [u8; 1 + 5 * MOST_DIGITS], mut at: usize, value: i64) -> usize {
+    let mut rest = value.unsigned_abs() << 1 | u64::from(value < 0);
+    while rest > 31 {
+        text[at] = BASE64[(rest & 31 | 32) as usize];
+        at += 1;
         rest >>= 5;
-        if rest > 0 {
-            digit |= 32;
-        }
-        out.push(BASE64[digit] as char);
-        if rest == 0 {
-            break;
-        }
     }
+    text[at] = BASE64[rest as usize];
+    at + 1
 }
 
 /// Reads one quantity written by `vlq`, for tests.
@@ -647,12 +662,16 @@ pub struct Positions<'a> {
     cache: (u32, usize, u32),
     /// The line the last offset was on.
     hint: usize,
+    /// A part of the text, around the last offset for which one was looked for, that is all ASCII.
+    clear: (u32, u32),
 }
 
 /// Where the lines of one text begin: what many [`Positions`] over the same text can share.
 pub struct Lines {
     ascii: bool,
     starts: Vec<u32>,
+    /// In a text that is not all ASCII: which eights of its bytes have some that are not, in order.
+    wide: Vec<u32>,
 }
 
 /// Where the lines that begin inside `from..to` of `bytes` begin.
@@ -711,7 +730,9 @@ impl Lines {
                 line_starts.extend(part);
             }
         }
-        Lines { ascii: text.is_ascii(), starts: line_starts }
+        let ascii = text.is_ascii();
+        let wide = if ascii { Vec::new() } else { bytes.chunks(8).enumerate().filter(|(_, eight)| !eight.is_ascii()).map(|(i, _)| i as u32).collect() };
+        Lines { ascii, starts: line_starts, wide }
     }
 }
 
@@ -722,7 +743,7 @@ impl<'a> Positions<'a> {
 
     /// Positions in `text` given where its lines begin (from [`Lines::new`] of the same text).
     pub fn with_lines(text: &'a str, lines: std::sync::Arc<Lines>) -> Self {
-        Positions { text, lines, cache: (0, 0, 0), hint: 0 }
+        Positions { text, lines, cache: (0, 0, 0), hint: 0, clear: (0, 0) }
     }
 
     /// (line, column) of `offset`, which must sit on a character boundary.
@@ -743,7 +764,14 @@ impl<'a> Positions<'a> {
         };
         self.hint = line;
         let start = self.lines.starts[line];
-        if self.lines.ascii {
+        if self.lines.ascii || self.clear.0 <= start && offset <= self.clear.1 {
+            return (line as u32, offset - start);
+        }
+        // Few characters of most texts that have some are not ASCII: a place with none between it and the start of its line needs no counting.
+        let wide = &self.lines.wide;
+        let next = wide.partition_point(|&eight| eight * 8 + 8 <= start);
+        self.clear = (if next == 0 { 0 } else { wide[next - 1] * 8 + 8 }, wide.get(next).map_or(u32::MAX, |&eight| eight * 8));
+        if offset <= self.clear.1 {
             return (line as u32, offset - start);
         }
         let (cached_offset, cached_line, cached_column) = self.cache;
@@ -835,6 +863,31 @@ mod tests {
             }
         }
         starts
+    }
+
+    #[test]
+    fn columns_count_utf16_units_whatever_stands_before_them() {
+        let parts = ["plain words ", "x", "\n", "\r\n", "\u{e9}", "\u{20ac}", "\u{1f600}", "a longer run of plain text without anything else in it", "\u{2028}"];
+        let mut seed = 11u32;
+        for length in 0..300 {
+            let mut text = String::new();
+            while text.len() < length {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            let starts = lines_slowly(&text);
+            let mut offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
+            // In order, and then jumping about.
+            let mut jumps = offsets.clone();
+            jumps.sort_by_key(|&at| (at * 7919) % 101);
+            offsets.extend(jumps);
+            let mut positions = Positions::new(&text);
+            for at in offsets {
+                let line = starts.partition_point(|&s| s as usize <= at) - 1;
+                let column = text[starts[line] as usize..at].encode_utf16().count() as u32;
+                assert_eq!(positions.at(at as u32), (line as u32, column), "{at} of {text:?}");
+            }
+        }
     }
 
     #[test]
