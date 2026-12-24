@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Source maps cost less: the memory for the texts of the sources is asked for in one go, and maps that came with many modules are read on several threads. With a map, three.js builds 5% faster and rxjs 2%.
 - Threads that read many small files wait much less for each other: lodash builds 9% faster, date-fns and rxjs 7%.
 - A thread without work waits up to a millisecond for the next step before it sleeps, and offers its processor to others while it does: zod, d3, date-fns and react build 3% faster, solid, three.js and lodash 2%, and four builds at once 5 to 12%.
 - The memory a file is read into is touched before the read, so that a reader does not wait for threads that are being started: zod builds 2% faster, preact 1%.

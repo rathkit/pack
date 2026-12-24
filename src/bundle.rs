@@ -2412,17 +2412,29 @@ impl<'a> Bundler<'a> {
         ids.dedup();
         let one = |k: usize| {
             let module = &self.graph.modules[ids[k] as usize];
-            (std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source)), crate::sourcemap::Input::find(&module.path, &module.source).map(std::sync::Arc::new), shown_path(module, options))
+            (std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source)), shown_path(module, options))
         };
         let bytes: usize = ids.iter().map(|&i| self.graph.modules[i as usize].source.len()).sum();
         let made: Vec<_> = if alone && crate::par::worth_it(ids.len(), bytes) { crate::par::map(ids.len(), one) } else { (0..ids.len()).map(one).collect() };
         let mut lines = crate::fxhash::FastMap::default();
         let mut inputs = crate::fxhash::FastMap::default();
         let mut shown = crate::fxhash::FastMap::default();
-        for (&i, (l, input, path)) in ids.iter().zip(made) {
+        for (&i, (l, path)) in ids.iter().zip(made) {
             lines.insert(i, l);
-            inputs.insert(i, input);
             shown.insert(i, path);
+        }
+        // Most modules have no map of their own. One that has costs many times what the rest here does: the map is another file, to be read and parsed.
+        // Where a whole package has them that is more than the minifier does, so it is shared out.
+        let input = |i: u32| {
+            let module = &self.graph.modules[i as usize];
+            crate::sourcemap::Input::find(&module.path, &module.source).map(std::sync::Arc::new)
+        };
+        let mapped: Vec<u32> = ids.iter().copied().filter(|&i| crate::sourcemap::Input::is_named(&self.graph.modules[i as usize].source)).collect();
+        inputs.extend(ids.iter().map(|&i| (i, None)));
+        if mapped.len() < 8 {
+            inputs.extend(mapped.iter().map(|&i| (i, input(i))));
+        } else {
+            inputs.extend(mapped.iter().copied().zip(crate::par::map(mapped.len(), |k| input(mapped[k]))));
         }
         (lines, inputs, shown)
     }
