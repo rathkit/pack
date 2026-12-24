@@ -277,8 +277,7 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
             }
             b'(' => {
                 parens += 1;
-                let before = text[..i].to_ascii_lowercase();
-                if before.ends_with("image-set") && image_set.is_none() {
+                if after_word(text, i, "image-set") && image_set.is_none() {
                     image_set = Some(parens);
                 }
                 i += 1;
@@ -806,7 +805,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                                 }
                                 if b[k] == b'"' || b[k] == b'\'' {
                                     quote = Some(b[k]);
-                                } else if b[k] == b'(' && k >= 3 && chunk[..k].to_ascii_lowercase().ends_with("url") && !matches!(b.get(k + 1), Some(b'"' | b'\'')) {
+                                } else if b[k] == b'(' && k >= 3 && after_word(chunk, k, "url") && !matches!(b.get(k + 1), Some(b'"' | b'\'')) {
                                     in_url = true;
                                 }
                             }
@@ -960,7 +959,7 @@ fn shorten_values(css: &str, support: crate::css_fold::Support) -> String {
                 i += 1;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => i = css[i + 2..].find("*/").map_or(bytes.len(), |p| i + 2 + p + 2),
-            b'(' if css[..i].to_ascii_lowercase().ends_with("url") => {
+            b'(' if after_word(css, i, "url") => {
                 i = url_end(css, i);
             }
             b'{' => {
@@ -1087,6 +1086,11 @@ fn url_end(text: &str, open: usize) -> usize {
     text[i.min(b.len())..].find(')').map_or(b.len(), |p| i + p + 1)
 }
 
+/// Whether `word`, in any case, stands right before `at`. (Asked at every parenthesis of a sheet, so it looks at nothing else.)
+fn after_word(text: &str, at: usize, word: &str) -> bool {
+    at >= word.len() && text.as_bytes()[at - word.len()..at].eq_ignore_ascii_case(word.as_bytes())
+}
+
 /// The end of the text that starts at `from` and is closed by `stop` (a byte that is not in a string, a comment or `url()`), or the end of `text`.
 pub(crate) fn skip_to(text: &str, from: usize, stops: &[u8]) -> usize {
     let b = text.as_bytes();
@@ -1101,7 +1105,7 @@ pub(crate) fn skip_to(text: &str, from: usize, stops: &[u8]) -> usize {
                 }
                 i += 1;
             }
-            b'(' if text[..i].to_ascii_lowercase().ends_with("url") => i = url_end(text, i),
+            b'(' if after_word(text, i, "url") => i = url_end(text, i),
             _ => i += 1,
         }
     }
@@ -1366,7 +1370,7 @@ fn scan_value(decl: &str, colon: usize) -> String {
     while i < b.len() {
         let c = b[i];
         match c {
-            b'"' | b'\'' | b'(' if c != b'(' || value[..i].to_ascii_lowercase().ends_with("url") => {
+            b'"' | b'\'' | b'(' if c != b'(' || after_word(value, i, "url") => {
                 let end = if c == b'(' {
                     url_end(value, i)
                 } else {
@@ -1619,7 +1623,7 @@ fn trim_numbers(value: &str) -> String {
             let j = (j + 1).min(b.len());
             out.push_str(&value[i..j]);
             i = j;
-        } else if c == b'(' && value[..i].to_ascii_lowercase().ends_with("url") {
+        } else if c == b'(' && after_word(value, i, "url") {
             let j = url_end(value, i);
             out.push_str(&value[i..j]);
             i = j;
@@ -2131,7 +2135,7 @@ fn transparent_as_hex(value: &str) -> String {
             let end = (skip_to(value, i + 1, &[c]) + 1).min(b.len());
             out.push_str(&value[i..end]);
             i = end;
-        } else if c == b'(' && value[..i].to_ascii_lowercase().ends_with("url") {
+        } else if c == b'(' && after_word(value, i, "url") {
             let end = url_end(value, i);
             out.push_str(&value[i..end]);
             i = end;
@@ -2203,7 +2207,7 @@ fn shortest_colors(value: &str) -> String {
             let end = (skip_to(value, i + 1, &[c]) + 1).min(b.len());
             out.push_str(&value[i..end]);
             i = end;
-        } else if c == b'(' && value[..i].to_ascii_lowercase().ends_with("url") {
+        } else if c == b'(' && after_word(value, i, "url") {
             let end = url_end(value, i);
             out.push_str(&value[i..end]);
             i = end;
