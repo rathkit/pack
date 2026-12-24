@@ -1140,11 +1140,12 @@ fn selector_is_plain(sel: &str) -> bool {
 /// `@layer a;@layer b;` is `@layer a,b;` (the order the layers are named in is the same), and a block of a layer that was written before
 /// goes into that block when it names no layer of its own: which rules win between layers is told by the order the layers were first
 /// named in, and the rules of one layer keep the order they were written in, so where a block stands does not matter for the cascade.
-fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)> {
+fn merge_layers(items: Vec<(String, Option<String>)>, support: crate::css_fold::Support) -> Vec<(String, Option<String>)> {
     let layer_names = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
     // The blocks first: a block goes into the first block of its layer, or takes the place of the statement that named the layer alone.
     let mut out: Vec<(String, Option<String>)> = Vec::with_capacity(items.len());
     let mut at: HashMap<String, usize> = HashMap::new();
+    let mut joined = std::collections::BTreeSet::new();
     for (text, body) in items {
         if body.is_none() && text.starts_with("@layer ") && text.ends_with('}') {
             if let Some(open) = text.find('{') {
@@ -1161,6 +1162,7 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
                             }
                             first.push_str(&inner);
                             first.push('}');
+                            joined.insert(k);
                             continue;
                         }
                         Some(_) => {}
@@ -1184,6 +1186,12 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
         }
         out.push((text, body));
     }
+    // What was apart stands next to each other now.
+    for k in joined {
+        let text = &mut out[k].0;
+        let open = text.find('{').expect("a block") + 1;
+        *text = format!("{}{}}}", &text[..open], merge_rules(&text[open..text.len() - 1], support));
+    }
     // Then the statements that follow each other: `@layer a;@layer b;` is `@layer a,b;` (the last one of a block has no `;`).
     let statement = |t: &str| t.starts_with("@layer ") && !t.contains('{') && !t.contains('}');
     let mut merged: Vec<(String, Option<String>)> = Vec::with_capacity(out.len());
@@ -1205,9 +1213,14 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
 
 fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
     let mut items: Vec<(String, Option<String>)> = Vec::new(); // (header or whole text, body of a plain rule)
+    // The last item when it is a block with a condition: its header, and what is in it as it came.
+    let mut block: Option<(&str, String)> = None;
     let mut i = 0;
     while i < css.len() {
         let start = i;
+        if !css[i..].starts_with('@') {
+            block = None;
+        }
         if css[i..].starts_with("/*") {
             i = css[i + 2..].find("*/").map_or(css.len(), |p| i + 2 + p + 2);
             items.push((css[start..i].to_string(), None));
@@ -1244,7 +1257,20 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         let inner = &css[stop + 1..j.min(css.len())];
         if header.starts_with('@') {
             let name: String = header[1..].chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-').collect();
-            let text = if matches!(name.as_str(), "media" | "supports" | "layer" | "container") { format!("{header}{{{}}}", merge_rules(inner, support)) } else { css[start..end].to_string() };
+            // Blocks with one condition, one after the other, are one block.
+            if matches!(name.as_str(), "media" | "supports" | "container") {
+                let mut all = String::new();
+                if let Some((_, before)) = block.take().filter(|(h, before)| *h == header && before.ends_with('}')) {
+                    items.pop();
+                    all = before;
+                }
+                all.push_str(inner);
+                items.push((format!("{header}{{{}}}", merge_rules(&all, support)), None));
+                block = Some((header, all));
+                i = end;
+                continue;
+            }
+            let text = if name == "layer" { format!("{header}{{{}}}", merge_rules(inner, support)) } else { css[start..end].to_string() };
             items.push((text, None));
         } else if inner.contains('{') || header.is_empty() {
             items.push((css[start..end].to_string(), None));
@@ -1273,7 +1299,18 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         }
         out.push((header, body));
     }
-    let out = merge_layers(out);
+    let mut out = merge_layers(out, support);
+    // `@-webkit-keyframes x` before `@keyframes x`: of the two the later one counts, for every browser that reads both.
+    let named = |text: &str, rule: &str| text.strip_prefix(rule).and_then(|rest| rest.split_once('{')).map(|(name, _)| name.trim().to_string());
+    let own: HashMap<String, usize> = out.iter().enumerate().filter_map(|(k, (text, _))| Some((named(text, "@keyframes ")?, k))).collect();
+    if !own.is_empty() {
+        let mut k = 0;
+        out.retain(|(text, _)| {
+            k += 1;
+            let prefixed = ["@-webkit-keyframes ", "@-moz-keyframes ", "@-o-keyframes "].iter().find_map(|rule| named(text, rule));
+            prefixed.and_then(|name| own.get(&name)).is_none_or(|&at| at < k)
+        });
+    }
     // A rule written again, header and body alike, later in the same list: the later copy decides everything the earlier one did.
     let mut last: HashMap<(&str, &str), usize> = HashMap::new();
     for (k, (header, body)) in out.iter().enumerate() {
@@ -1376,7 +1413,23 @@ fn scan_value(decl: &str, colon: usize) -> String {
     out
 }
 
-/// Selector spelling: `a ~ b` and `a + b` lose their spaces, `::before` (and `::after`, `::first-line`, `::first-letter`) is the old `:before`,
+/// Places among siblings that have a shorter spelling with the same meaning and the same weight.
+const NTH: [(&str, &str); 12] = [
+    (":nth-child(1)", ":first-child"),
+    (":nth-last-child(1)", ":last-child"),
+    (":nth-of-type(1)", ":first-of-type"),
+    (":nth-last-of-type(1)", ":last-of-type"),
+    (":nth-child(even)", ":nth-child(2n)"),
+    (":nth-last-child(even)", ":nth-last-child(2n)"),
+    (":nth-of-type(even)", ":nth-of-type(2n)"),
+    (":nth-last-of-type(even)", ":nth-last-of-type(2n)"),
+    (":nth-child(2n+1)", ":nth-child(odd)"),
+    (":nth-last-child(2n+1)", ":nth-last-child(odd)"),
+    (":nth-of-type(2n+1)", ":nth-of-type(odd)"),
+    (":nth-last-of-type(2n+1)", ":nth-last-of-type(odd)"),
+];
+
+/// Selector spelling: `*:hover` is `:hover`, `:nth-child(1)` is `:first-child`, `a ~ b` and `a + b` lose their spaces, `::before` (and `::after`, `::first-line`, `::first-letter`) is the old `:before`,
 /// and `[a="b"]` is `[a=b]` when `b` is an identifier. Strings are not touched.
 fn tighten_combinators(prelude: &str) -> String {
     let b = prelude.as_bytes();
@@ -1404,6 +1457,14 @@ fn tighten_combinators(prelude: &str) -> String {
                     out.push_str(&prelude[i..j]);
                 }
                 i = j;
+            }
+            // `*:hover` is `:hover`. (With a `|` the star may be a namespace, or an element of one.)
+            b'*' if matches!(b.get(i + 1), Some(b':' | b'.' | b'[' | b'#')) && i.checked_sub(1).is_none_or(|p| matches!(b[p], b' ' | b',' | b'>' | b'+' | b'~' | b'(' | b'}' | b';')) && !prelude.contains('|') => i += 1,
+            b':' if prelude[i..].starts_with(":nth-") => {
+                let found = NTH.iter().find(|(long, _)| prelude[i..].starts_with(long));
+                let (long, short) = found.copied().unwrap_or((":", ":"));
+                out.push_str(short);
+                i += long.len();
             }
             b' ' if matches!(b.get(i + 1), Some(b'~' | b'+')) && b.get(i + 2) == Some(&b' ') => {
                 out.push(b[i + 1] as char);
@@ -1461,7 +1522,7 @@ fn refine_value(property: &str, value: &str) -> String {
         body = drop_default_ease(&body);
     }
     if base.starts_with("transition") || base.starts_with("animation") {
-        body = seconds_for_milliseconds(&body);
+        body = milliseconds_for_seconds(&seconds_for_milliseconds(&body));
     }
     if matches!(base, "border" | "border-top" | "border-right" | "border-bottom" | "border-left") {
         body = drop_current_color(&body);
@@ -1475,8 +1536,11 @@ fn refine_value(property: &str, value: &str) -> String {
             body = x.to_string();
         }
     }
-    if property == "transform-origin" && body == "center center" {
-        body = "50%".into();
+    if base == "transform-origin" {
+        body = shorter_origin(&body);
+    }
+    if property == "grid-template-areas" {
+        body = tight_areas(&body);
     }
     if matches!(base, "transform") && (body.contains("translateX(") || body.contains(",0)") || body.contains(",0px)")) {
         body = shorter_translate(&body);
@@ -1499,7 +1563,9 @@ fn refine_value(property: &str, value: &str) -> String {
         body = unquote_fonts(&body);
     }
     let boxed = matches!(property, "margin" | "padding" | "border-width" | "border-style" | "border-color" | "inset" | "scroll-margin" | "scroll-padding");
-    let zeroed = boxed || matches!(property, "top" | "right" | "bottom" | "left" | "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-offset" | "text-indent");
+    let zeroed = boxed || matches!(property, "top" | "right" | "bottom" | "left" | "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-offset" | "text-indent" | "letter-spacing" | "word-spacing" | "flex-basis" | "grid-gap")
+        || ["margin-", "padding-", "scroll-margin-", "scroll-padding-", "inset-"].iter().any(|p| property.starts_with(p))
+        || property.starts_with("border-") && (property.ends_with("-width") || property.ends_with("-radius"));
     if zeroed && !body.contains(['(', '"', '\'']) {
         body = body.split(' ').map(|t| if is_zero_length(t) { "0" } else { t }).collect::<Vec<_>>().join(" ");
     }
@@ -1668,14 +1734,20 @@ fn parse_rgb(args: &str) -> Option<[u8; 4]> {
     Some([channel(chan[0])?, channel(chan[1])?, channel(chan[2])?, a])
 }
 
-/// `flex: 1 1 auto` is `auto`, `0 0 auto` is `none`, and a shrink factor of 1 is the default and goes (`0 1 auto` is `0 auto`).
+/// `flex: 1 1 auto` is `auto`, `0 0 auto` is `none`, and a shrink factor of 1 is the default and goes (`0 1 auto` is `0 auto`, `1 1` is `1`).
 fn shorter_flex(value: &str) -> String {
     let p: Vec<&str> = value.split(' ').collect();
     let number = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit() || c == b'.') && t.bytes().any(|c| c.is_ascii_digit());
+    if p.len() == 2 && number(p[0]) && p[1] == "1" {
+        return p[0].to_string();
+    }
     if p.len() != 3 || !number(p[0]) || !number(p[1]) {
         return value.to_string();
     }
-    let basis = p[2];
+    let basis = if is_zero_length(p[2]) && p[1] != "1" { "0" } else { p[2] };
+    if basis == "0" && p[2] != "0" {
+        return format!("{} {} 0", p[0], p[1]);
+    }
     // A basis that is not a number: a keyword, a length with a unit or a percentage (a bare number would be read as a factor).
     let is_basis = !basis.is_empty() && (basis.ends_with('%') || basis.bytes().any(|c| c.is_ascii_alphabetic())) && !basis.contains(['!', '\\', '"', '\'']) && !basis.to_ascii_lowercase().contains("var(");
     if !is_basis {
@@ -1939,6 +2011,82 @@ fn shortest_colors(value: &str) -> String {
             out.push(ch);
             i += ch.len_utf8();
         }
+    }
+    out
+}
+
+/// `.001s` is `1ms` and `.015s` is `15ms`: a time of less than a tenth of a second, where that is shorter.
+fn milliseconds_for_seconds(value: &str) -> String {
+    if !value.contains(".0") || value.contains(['"', '\'', '\\']) {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find(".0") {
+        let digits = rest[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        let after = &rest[at + 1 + digits..];
+        let alone = rest[..at].bytes().next_back().is_none_or(|c| matches!(c, b' ' | b',' | b'-')) && (at > 0 || out.is_empty());
+        if digits == 3 && alone && after.strip_prefix('s').is_some_and(|a| a.is_empty() || a.starts_with([' ', ','])) {
+            let number = rest[at + 1..at + 4].trim_start_matches('0');
+            out.push_str(&rest[..at]);
+            out.push_str(if number.is_empty() { "0" } else { number });
+            out.push_str(if number.is_empty() { "s" } else { "ms" });
+            rest = &after[1..];
+        } else {
+            out.push_str(&rest[..at + 1 + digits]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `transform-origin` in its shorter spelling: `center bottom` is `bottom`, `center` is `50%`, `left` is `0`. One value alone has `center` for the
+/// other direction.
+fn shorter_origin(value: &str) -> String {
+    let p: Vec<&str> = value.split(' ').collect();
+    let one = |t: &str| match t {
+        "center" | "50%" => "50%".to_string(),
+        "left" => "0".to_string(),
+        "right" => "100%".to_string(),
+        t => t.to_string(),
+    };
+    match p[..] {
+        [a] => one(a),
+        ["center", b @ ("top" | "bottom" | "left" | "right" | "center" | "50%")] | ["50%", b @ ("top" | "bottom" | "center" | "50%")] => one(b),
+        // (`top 50%` and `50% left` are not values: beside a percentage the first is the horizontal one.)
+        [a @ ("top" | "bottom" | "left" | "right"), "center"] | [a @ ("left" | "right"), "50%"] => one(a),
+        ["left", "top"] | ["top", "left"] => "0 0".to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// The strings of `grid-template-areas` with one space between names, none beside the `.` of an empty cell, and nothing between the strings.
+fn tight_areas(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut inside = None;
+    let mut space = false;
+    for c in value.chars() {
+        match inside {
+            None if matches!(c, '"' | '\'') => inside = Some(c),
+            // Not a list of strings (`none`, a variable).
+            None if c != ' ' => return value.to_string(),
+            None => continue,
+            Some(q) if c == q => inside = None,
+            Some(_) if c == '\\' => return value.to_string(),
+            Some(_) if c == ' ' => {
+                space = true;
+                continue;
+            }
+            Some(q) => {
+                let last = out.chars().next_back().unwrap_or(q);
+                if space && last != q && (last == '.') == (c == '.') {
+                    out.push(' ');
+                }
+            }
+        }
+        space = false;
+        out.push(c);
     }
     out
 }
@@ -2213,6 +2361,51 @@ mod tests {
         assert_eq!(minify_text("a { margin: 0.5em -0.25em 10.5px 0; w: calc(1 + 0.5) ; x: a0.5 }"), "a{margin:.5em -.25em 10.5px 0;w:calc(1 + .5);x:a0.5}");
         // Selectors, strings, urls, filters and ids are not values.
         assert_eq!(minify_text("#ffffff, a:not(#aabbcc) { content: \"#ffffff 0.5\"; b: url(#ffffff0.5); filter: progid:X(c=#FFFFFF) }"), "#ffffff,a:not(#aabbcc){content:\"#ffffff 0.5\";b:url(#ffffff0.5);filter:progid:X(c=#FFFFFF)}");
+    }
+
+    #[test]
+    fn selectors_get_their_short_spelling() {
+        assert_eq!(minify_text("a>*:hover,*.b,*::before,:not(*[c]){x:y}"), "a>:hover,.b,:before,:not([c]){x:y}");
+        assert_eq!(minify_text("a{x:y}*:focus{y:z}"), "a{x:y}:focus{y:z}");
+        assert_eq!(minify_text("a:nth-child(1),b:nth-last-of-type(1),c:nth-child(2n+1),d:nth-child(even){x:y}"), "a:first-child,b:last-of-type,c:nth-child(odd),d:nth-child(2n){x:y}");
+        for same in ["*{x:y}", "a *{x:y}", "*|a:hover{x:y}", "svg|*:hover{x:y}", "a:nth-child(12){x:y}", "a:nth-child(1 of .b){x:y}", "[a=\"b *:c\"]{x:y}"] {
+            assert_eq!(minify_text(same), same);
+        }
+    }
+
+    #[test]
+    fn more_values_get_their_short_spelling() {
+        assert_eq!(minify_text("a{margin-left:0px;padding-inline-end:0em;border-top-width:0px;border-top-left-radius:0px 0px;letter-spacing:0px}"), "a{margin-left:0;padding-inline-end:0;border-top-width:0;border-top-left-radius:0 0;letter-spacing:0}");
+        assert_eq!(minify_text("a{flex:1 1;b:c}d{flex:1 0 0px}e{flex:0 1}"), "a{flex:1;b:c}d{flex:1 0 0}e{flex:0}");
+        // `flex:1` has a basis of 0%, which is not 0px in a column.
+        assert_eq!(minify_text("a{flex:1 1 0px}b{flex:1 0}c{flex:2 1 0px}"), "a{flex:0px}b{flex:1 0}c{flex:2 0px}");
+        assert_eq!(minify_text("a{transition-delay:.001s,0.015s,.05s,1.005s,-.002s,.0015s}"), "a{transition-delay:1ms,15ms,.05s,1.005s,-2ms,.0015s}");
+        assert_eq!(minify_text("a{transform-origin:center bottom}b{transform-origin:center}c{transform-origin:left center}d{transform-origin:top left}"), "a{transform-origin:bottom}b{transform-origin:50%}c{transform-origin:0}d{transform-origin:0 0}");
+        for same in ["a{transform-origin:10px top}", "a{transform-origin:top 50%}", "a{transform-origin:50% left}", "a{transform-origin:50% 10px}", "a{transform-origin:center bottom 2px}", "a{--m:0px;width:calc(0px + 1px)}"] {
+            assert_eq!(minify_text(same), same);
+        }
+        assert_eq!(minify_text("a{grid-template-areas:\"b  c\"\n \". d\" \". .\" \"e .\"}"), "a{grid-template-areas:\"b c\"\".d\"\". .\"\"e.\"}");
+    }
+
+    #[test]
+    fn blocks_with_one_condition_in_a_row_are_one() {
+        assert_eq!(minify_text("@media print{a{x:y}}@media print{a{z:w}b{x:y}}"), "@media print{a{x:y;z:w}b{x:y}}");
+        for same in ["@media print{a{x:y}}@media screen{a{x:y}}", "@media print{a{x:y}}b{x:y}@media print{c{x:y}}", "@layer{a{x:y}}@layer{b{x:y}}"] {
+            assert_eq!(minify_text(same), same);
+        }
+    }
+
+    #[test]
+    fn what_a_joined_layer_brings_together_is_one() {
+        assert_eq!(minify_text("@layer a{@media print{b{x:y}}}c{x:y}@layer a{@media print{d{x:y}}}"), "@layer a{@media print{b,d{x:y}}}c{x:y}");
+    }
+
+    #[test]
+    fn prefixed_keyframes_before_the_plain_ones_go() {
+        assert_eq!(minify_text("@-webkit-keyframes a{0%{x:y}}@-moz-keyframes a{0%{x:y}}@keyframes a{0%{x:z}}"), "@keyframes a{0%{x:z}}");
+        for same in ["@-webkit-keyframes a{0%{x:y}}@keyframes b{0%{x:y}}", "@keyframes a{0%{x:y}}@-webkit-keyframes a{0%{x:z}}", "@-webkit-keyframes a{0%{x:y}}@media print{@keyframes a{0%{x:y}}}"] {
+            assert_eq!(minify_text(same), same);
+        }
     }
 
     #[test]

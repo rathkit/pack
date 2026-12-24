@@ -191,13 +191,21 @@ pub fn fold(body: &str, support: Support) -> String {
     let sides = body.contains("-top") || body.contains("-right") || body.contains("-bottom") || body.contains("-left") || (support.inset && (body.contains("top:") || body.contains("left:") || body.contains("right:") || body.contains("bottom:")));
     let pairs = support.any() && (body.contains("-start") || body.contains("-end") || body.contains("gap") || body.contains("overflow"));
     let flow = body.contains("flex-direction") && body.contains("flex-wrap");
-    if !body.contains(':') || (!sides && !pairs && !flow) {
+    let grid = body.contains("grid-row:") && body.contains("grid-column:") || body.contains("grid-template-areas:");
+    let prefixed = body.contains("-webkit-") || body.contains("-moz-") || body.contains("-o-");
+    if !body.contains(':') || (!sides && !pairs && !flow && !grid && !prefixed) {
         return body.to_string();
     }
     let Some(mut decls) = split(body) else { return body.to_string() };
     let mut changed = false;
     if flow {
         changed |= fold_flow(&mut decls);
+    }
+    if prefixed {
+        changed |= drop_prefixed(&mut decls);
+    }
+    if grid {
+        changed |= fold_grid(&mut decls);
     }
     for fam in FAMILIES {
         if fam.short == "inset" && !support.inset {
@@ -314,6 +322,117 @@ fn fold_flow(decls: &mut Vec<Decl>) -> bool {
                 changed = true;
             }
         }
+        i += 1;
+    }
+    changed
+}
+
+/// The properties that browsers have had without a prefix since long before those that read `#0000`, which every build writes.
+const UNPREFIXED: &[&str] = &["border-radius", "box-shadow", "box-sizing", "transform", "transition", "animation"];
+
+/// `-webkit-border-radius:0;border-radius:0` is `border-radius:0`: prefixed spellings right before the property itself, all with its value.
+fn drop_prefixed(decls: &mut Vec<Decl>) -> bool {
+    let before = decls.len();
+    let mut i = decls.len();
+    while i > 0 {
+        i -= 1;
+        if !UNPREFIXED.contains(&decls[i].name.as_str()) {
+            continue;
+        }
+        while i > 0 {
+            let (d, own) = (&decls[i - 1], &decls[i]);
+            let bare = ["-webkit-", "-moz-", "-o-"].iter().find_map(|prefix| d.name.strip_prefix(prefix));
+            if bare != Some(own.name.as_str()) || d.value != own.value || d.important != own.important {
+                break;
+            }
+            decls.remove(i - 1);
+            i -= 1;
+        }
+    }
+    decls.len() != before
+}
+
+/// A side of a grid area, `3` or `3/span 2`: its start, and its end when it is given. `None` for what may not stand in `grid-area`.
+fn grid_line(value: &str) -> Option<(&str, Option<&str>)> {
+    let plain = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b' ' | b'_')) && !t.starts_with("--") && parts(t).is_some();
+    let (start, end) = match value.split_once('/') {
+        Some((start, end)) => (start.trim(), Some(end.trim())),
+        None => (value, None),
+    };
+    (plain(start) && end.is_none_or(plain)).then_some((start, end))
+}
+
+/// The sizes of the tracks of a grid when each stands for one track, with nothing else (`repeat()`, a name for a line, `none`, `subgrid`).
+fn tracks(value: &str) -> Option<Vec<&str>> {
+    let p = parts(value)?;
+    let size = |t: &&str| {
+        let t = t.to_ascii_lowercase();
+        let number = t.starts_with(|c: char| c.is_ascii_digit() || c == '.');
+        number || matches!(t.as_str(), "auto" | "min-content" | "max-content") || t.starts_with("minmax(") || t.starts_with("fit-content(")
+    };
+    p.iter().all(size).then_some(p)
+}
+
+/// The strings of `grid-template-areas`, with their quotes.
+fn area_rows(value: &str) -> Option<Vec<&str>> {
+    let mut rows = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let end = 1 + rest[1..].find(quote)?;
+        if rest[..end].contains('\\') {
+            return None;
+        }
+        rows.push(&rest[..=end]);
+        rest = rest[end + 1..].trim_start();
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// `grid-row` and `grid-column` next to each other are `grid-area`, and `grid-template-areas`, `-rows` and `-columns` next to each other are
+/// `grid-template`. Each shorthand sets those longhands and nothing else, and came to browsers with them.
+fn fold_grid(decls: &mut Vec<Decl>) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i + 1 < decls.len() {
+        let important = decls[i].important;
+        let find = |name: &str, n: usize| decls[i..(i + n).min(decls.len())].iter().find(|d| d.name == name && d.important == important).map(|d| d.value.as_str());
+        let area = || {
+            let ((row, row_end), (column, column_end)) = (grid_line(find("grid-row", 2)?)?, grid_line(find("grid-column", 2)?)?);
+            // An end that is left out is `auto`, or the name the start is: the same in all three properties.
+            match (row_end, column_end) {
+                (None, None) => Some(format!("{row}/{column}")),
+                (Some(re), None) => Some(format!("{row}/{column}/{re}")),
+                (Some(re), Some(ce)) => Some(format!("{row}/{column}/{re}/{ce}")),
+                (None, Some(ce)) => row.bytes().all(|c| c.is_ascii_digit() || c == b'-').then(|| format!("{row}/{column}/auto/{ce}")),
+            }
+        };
+        let template = || {
+            let areas = area_rows(find("grid-template-areas", 3)?)?;
+            let (rows, columns) = (tracks(find("grid-template-rows", 3)?)?, tracks(find("grid-template-columns", 3)?)?);
+            if areas.len() != rows.len() {
+                return None;
+            }
+            let mut out = String::new();
+            for (area, size) in areas.iter().zip(rows) {
+                out.push_str(area);
+                // A row without a size is `auto`.
+                if !size.eq_ignore_ascii_case("auto") {
+                    out.push_str(size);
+                }
+            }
+            Some(format!("{out}/{}", columns.join(" ")))
+        };
+        let (name, value, n) = match (area(), template()) {
+            (Some(value), _) => ("grid-area", value, 2),
+            (_, Some(value)) => ("grid-template", value, 3),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        decls.splice(i..i + n, [Decl { name: name.to_string(), value, important }]);
+        changed = true;
         i += 1;
     }
     changed
@@ -449,6 +568,34 @@ mod tests {
         ] {
             assert_eq!(fold(body), body);
         }
+    }
+
+    #[test]
+    fn a_prefixed_spelling_before_the_property_itself_goes() {
+        assert_eq!(fold("-moz-border-radius:0;-webkit-border-radius:0;border-radius:0;color:red"), "border-radius:0;color:red");
+        // Another value, another place, a property that is still needed with its prefix, or nothing without it.
+        for body in ["-webkit-border-radius:1px;border-radius:0", "border-radius:0;-webkit-border-radius:0", "-webkit-box-shadow:none;color:red;box-shadow:none", "-webkit-user-select:none;user-select:none", "-moz-box-sizing:border-box", "-webkit-transform:none!important;transform:none"] {
+            assert_eq!(fold(body), body);
+        }
+    }
+
+    #[test]
+    fn grid_longhands_become_their_shorthand() {
+        assert_eq!(fold("grid-row:3;grid-column:1"), "grid-area:3/1");
+        assert_eq!(fold("a:b;grid-column:1/3;grid-row:2/span 2;c:d"), "a:b;grid-area:2/1/span 2/3;c:d");
+        assert_eq!(fold("grid-row:1/-1;grid-column:main"), "grid-area:1/main/-1");
+        assert_eq!(fold("grid-row:2;grid-column:1/3"), "grid-area:2/1/auto/3");
+        assert_eq!(fold("grid-template-areas:\"a b\"\"c d\";grid-template-rows:1fr auto;grid-template-columns:auto minmax(0,1fr)"), "grid-template:\"a b\"1fr\"c d\"/auto minmax(0,1fr)");
+        // A named row with an end for the column only; a variable; a keyword; one of them important; something between them.
+        for body in ["grid-row:x;grid-column:1/3", "grid-row:var(--r);grid-column:1", "grid-row:inherit;grid-column:1", "grid-row:1!important;grid-column:1", "grid-row:1;color:red;grid-column:1"] {
+            assert_eq!(fold(body), body);
+        }
+        // Other numbers of rows, tracks the shorthand cannot say, and one longhand missing.
+        for (rows, columns) in [("1fr", "auto"), ("repeat(2,1fr)", "auto"), ("1fr 1fr", "repeat(2,1fr)"), ("1fr 1fr", "none"), ("[x] 1fr 1fr", "auto"), ("1fr 1fr", "var(--c)")] {
+            let body = format!("grid-template-areas:\"a\"\"b\";grid-template-rows:{rows};grid-template-columns:{columns}");
+            assert_eq!(fold(&body), body);
+        }
+        assert_eq!(fold("grid-template-areas:\"a\";grid-template-rows:1fr"), "grid-template-areas:\"a\";grid-template-rows:1fr");
     }
 
     #[test]
