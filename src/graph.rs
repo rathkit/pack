@@ -542,7 +542,8 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
-    crate::par::help(0, &|team| context.work(team));
+    let caller = std::thread::current().id();
+    crate::par::help(0, &|team| context.work(team, std::thread::current().id() == caller));
     let shared = state.0.into_inner().unwrap();
     let mut graph = finish(shared, &entry_slots);
     graph.jsx = options.jsx.clone();
@@ -692,9 +693,9 @@ struct Shared {
     queue: std::collections::VecDeque<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
-    /// Workers waiting for something to be queued.
+    /// 1 while the thread that asked for the graph waits for something to be queued. The other workers go when they find nothing.
     sleeping: usize,
-    /// Workers started so far.
+    /// The workers there are, and those that were asked for.
     spawned: usize,
     /// Files met as `new URL("./x", import.meta.url)`: copied files whatever their extension.
     as_assets: std::collections::HashSet<PathBuf>,
@@ -754,7 +755,9 @@ pub enum Target {
 }
 
 impl<'a> Context<'a> {
-    fn work(&self, team: &crate::par::Team) {
+    /// Reads files for as long as there are any. The one that asked for the graph (`stays`) waits for the last; another goes back to the threads that
+    /// wait for any work, or it could not be called to a part of a big file (see `parser::ahead`), and is asked for again when there are more files.
+    fn work(&self, team: &crate::par::Team, stays: bool) {
         let (lock, wake) = self.state;
         loop {
             let (slot, path) = {
@@ -768,11 +771,16 @@ impl<'a> Context<'a> {
                     if shared.pending == 0 {
                         return;
                     }
+                    if !stays {
+                        shared.spawned -= 1;
+                        return;
+                    }
                     // It counts as busy meanwhile: a file that is queued is left to it (see `hand_out`).
                     if !looked {
                         looked = true;
                         drop(shared);
-                        crate::par::soon(|| self.ready.load(std::sync::atomic::Ordering::Relaxed) > 0);
+                        crate::par::soon(|| self.ready.load(std::sync::atomic::Ordering::Relaxed) > 0 || crate::par::called_from_inside());
+                        crate::par::between();
                         shared = lock.lock().unwrap();
                         continue;
                     }

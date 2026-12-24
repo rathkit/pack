@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A thread that finds no more files to read helps to parse a big one: react builds 3% faster, d3 and zod 1 to 2%.
 - The files a package index names with `export ... from` are read while the index itself is still being parsed: lodash and date-fns build 1% faster.
 - A minified build without a source map gives back the text of its modules before the chunks are minified: 9 MB less for TypeScript's compiler.
 - A bundle of more than 4 MB is minified in more and smaller pieces. TypeScript's compiler builds 5% faster, with 8 MB less memory and at a slightly smaller gzip size.

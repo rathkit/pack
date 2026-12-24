@@ -193,6 +193,11 @@ pub fn between() {
     }
 }
 
+/// Whether someone waits for the help that `between` gives.
+pub(crate) fn called_from_inside() -> bool {
+    INNER.load(Ordering::Relaxed) > 0
+}
+
 /// Looks whether `ready` comes true within a fifth of a millisecond. The steps of a build follow each other faster than that, and there are a dozen or
 /// more in ten milliseconds: a thread that sleeps between two of them has to be woken, which takes about as long as a small step does.
 /// It is only a hint: what is waited for is looked at under its lock after it.
