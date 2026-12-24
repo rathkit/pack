@@ -395,7 +395,7 @@ macro_rules! borrow_again {
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
         emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
-        module_groups, plan, single_name, single_given, mapping, marks, markable, cuts, nesting, keep_scans, scan_salt, reach,
+        module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
     };
@@ -546,13 +546,30 @@ fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options
             timed("functions used once", started);
             found
         };
+        // For a source map: where the lines of each module begin. The minifier, beside which the rest of the map is made ready, has use for every
+        // thread; the analyses have not.
+        let lines = || -> crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>> {
+            let started = std::time::Instant::now();
+            let of: Vec<&Module> = graph.modules.iter().filter(|m| shaken.modules[m.id.index()].included).collect();
+            let found = crate::par::map(of.len(), |i| (of[i].id.index() as u32, std::sync::Arc::new(crate::sourcemap::Lines::new(&of[i].source))));
+            timed("lines of the sources", started);
+            found.into_iter().collect()
+        };
         // Each reads the whole program and none what another found.
         let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
         let (params, tops, cjs, once) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
             // Two of them ask for all that these modules export. Listed by the first to ask, the other would wait for each.
             let exposed: Vec<ModuleId> = graph.modules.iter().zip(crate::paramconst::exposed_modules(graph)).filter(|(_, exposed)| *exposed).map(|(m, _)| m.id).collect();
             crate::par::map(exposed.len(), |i| linked.exports(graph, exposed[i]).len());
-            let ((params, once), (tops, cjs)) = crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            let analyses = || crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            let mapping = !matches!(options.sourcemap, SourceMapMode::None);
+            let ((params, once), (tops, cjs)) = if mapping {
+                let (found, lines) = crate::par::join(analyses, lines);
+                b.lines = std::sync::Arc::new(lines);
+                found
+            } else {
+                analyses()
+            };
             (params, tops, cjs, once)
         } else {
             (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts), once())
@@ -727,6 +744,8 @@ struct Bundler<'a> {
     mapping: bool,
     /// The sources the tags in the text refer to.
     marks: Marks,
+    /// Where the lines of the modules begin, by module number, for those that was found out about early.
+    lines: std::sync::Arc<crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>>,
     /// Modules whose text can be tagged: it holds none of the tag characters.
     markable: Vec<bool>,
     /// Per module, the comments written output leaves out, as `(start, end, what stands in their place)`, in order; see `comment_cuts`.
@@ -1166,6 +1185,7 @@ impl<'a> Bundler<'a> {
             single_given: false,
             mapping: false,
             marks: Marks::default(),
+            lines: Default::default(),
             markable: Vec::new(),
             cuts: Vec::new(),
             nesting: false,
@@ -2429,7 +2449,7 @@ impl<'a> Bundler<'a> {
         ids.dedup();
         let one = |k: usize| {
             let module = &self.graph.modules[ids[k] as usize];
-            (std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source)), shown_path(module, options))
+            (self.lines.get(&ids[k]).cloned().unwrap_or_else(|| std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source))), shown_path(module, options))
         };
         let bytes: usize = ids.iter().map(|&i| self.graph.modules[i as usize].source.len()).sum();
         let made: Vec<_> = if alone && crate::par::worth_it(ids.len(), bytes) { crate::par::map(ids.len(), one) } else { (0..ids.len()).map(one).collect() };
