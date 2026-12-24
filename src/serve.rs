@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::plugins::PluginHost;
@@ -26,9 +26,7 @@ pub struct ServeState {
     /// Entry file (as written on the command line, relative to the project) and the output file that holds it.
     entries: Mutex<Vec<(PathBuf, String)>>,
     clients: Mutex<Vec<TcpStream>>,
-    /// The threads that take connections, each with the address it does so at; they end when `stopped` is set.
-    listening: Mutex<Vec<(std::net::SocketAddr, std::thread::JoinHandle<()>)>>,
-    stopped: std::sync::atomic::AtomicBool,
+    stopped: AtomicBool,
     /// The connections that are open, by number.
     open: Mutex<HashMap<u64, TcpStream>>,
     middlewares: Mutex<bool>,
@@ -115,7 +113,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), listening: Mutex::new(Vec::new()), stopped: Default::default(), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -379,10 +377,10 @@ pub fn start(state: Arc<ServeState>, host: &str, port: u16) -> std::io::Result<u
     Ok(port)
 }
 
-/// Serves on the loopback, on a port of its own, for the HTTPS proxy to pass requests to; `public_host` is the address people reach the
+/// Serves on the loopback, on a port of its own (0 for any), for the HTTPS proxy to pass requests to; `public_host` is the address people reach the
 /// proxy at, which decides what is served (beyond this machine, only `public/`) and which host names are accepted.
-pub fn start_behind_proxy(state: Arc<ServeState>, public_host: &str) -> std::io::Result<u16> {
-    bind_and_serve(state, "127.0.0.1", public_host, 0)
+pub fn start_behind_proxy(state: Arc<ServeState>, public_host: &str, port: u16) -> std::io::Result<u16> {
+    bind_and_serve(state, "127.0.0.1", public_host, port)
 }
 
 /// Lets plugins set up the server (`configureServer`) and send messages to pages.
@@ -420,62 +418,73 @@ fn bind_listeners(host: &str, port: u16) -> std::io::Result<Vec<TcpListener>> {
     Ok(listeners)
 }
 
+/// An address this process listens at. It stays open when the server there is stopped, for the one that starts at the same address next: who
+/// connects in between waits for that one instead of being refused.
+struct Port {
+    host: String,
+    local: std::net::SocketAddr,
+    /// The server that answers here now.
+    server: Mutex<Arc<ServeState>>,
+    changed: std::sync::Condvar,
+}
+
+static PORTS: Mutex<Vec<Arc<Port>>> = Mutex::new(Vec::new());
+
 fn bind_and_serve(state: Arc<ServeState>, bind_host: &str, public_host: &str, port: u16) -> std::io::Result<u16> {
-    // A server that starts again (its configuration changed) with any port is where it was, for the pages that are open.
-    let before = LAST_PORT.swap(0, Ordering::SeqCst);
-    let again = if port == 0 && before != 0 { bind_listeners(bind_host, before).ok() } else { None };
-    let listeners = match again {
-        Some(listeners) => listeners,
-        None => bind_listeners(bind_host, port)?,
+    let serve_at = |local: std::net::SocketAddr| {
+        *state.exposed.lock().unwrap() = if bind_host == public_host { !local.ip().is_loopback() } else { !is_loopback_host(public_host) };
+        *state.bound_host.lock().unwrap() = public_host.to_string();
+        local.port()
     };
+    let mut ports = PORTS.lock().unwrap();
+    for open in ports.iter().filter(|p| p.local.port() == port && p.host == bind_host) {
+        let mut server = open.server.lock().unwrap();
+        if server.stopped.load(Ordering::SeqCst) {
+            let port = serve_at(open.local);
+            *server = state.clone();
+            open.changed.notify_all();
+            return Ok(port);
+        }
+    }
+    let listeners = bind_listeners(bind_host, port)?;
     let local = listeners[0].local_addr()?;
-    let port = local.port();
-    *state.exposed.lock().unwrap() = if bind_host == public_host { !local.ip().is_loopback() } else { !is_loopback_host(public_host) };
-    *state.bound_host.lock().unwrap() = public_host.to_string();
+    let port = serve_at(local);
+    let open = Arc::new(Port { host: bind_host.to_string(), local, server: Mutex::new(state.clone()), changed: std::sync::Condvar::new() });
+    ports.push(open.clone());
     for listener in listeners {
-        let address = listener.local_addr()?;
-        let taking = state.clone();
-        let thread = std::thread::spawn(move || {
-            for (number, stream) in listener.incoming().enumerate() {
-                if taking.stopped.load(Ordering::SeqCst) {
-                    break;
+        let open = open.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut server = open.server.lock().unwrap();
+                while server.stopped.load(Ordering::SeqCst) {
+                    server = open.changed.wait(server).unwrap();
                 }
-                let Ok(stream) = stream else { continue };
-                // Both listeners of `localhost` count from zero.
-                let number = (number as u64) << 1 | u64::from(address.is_ipv6());
-                if let Ok(other) = stream.try_clone() {
-                    taking.open.lock().unwrap().insert(number, other);
-                }
-                let state = taking.clone();
+                let state = server.clone();
+                drop(server);
                 std::thread::spawn(move || {
-                    let _ = answer_all(stream, &state);
+                    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(other) = stream.try_clone() {
+                        state.open.lock().unwrap().insert(number, other);
+                    }
+                    // A server that is stopped closes what is in `open`; this may have come too late for that.
+                    if !state.stopped.load(Ordering::SeqCst) {
+                        let _ = answer_all(stream, &state);
+                    }
                     state.open.lock().unwrap().remove(&number);
                 });
             }
         });
-        state.listening.lock().unwrap().push((address, thread));
     }
     Ok(port)
 }
 
-/// The port of the server that was stopped last, until the next one starts.
-static LAST_PORT: AtomicU16 = AtomicU16::new(0);
+static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 impl ServeState {
-    /// Stops listening and closes every connection, so another server can start at the same address. Pages connect again to that one.
+    /// Closes every connection, and answers no more. The next server at the same address takes over there (see `Port`), and pages connect again
+    /// to that one.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        for (address, thread) in std::mem::take(&mut *self.listening.lock().unwrap()) {
-            LAST_PORT.store(address.port(), Ordering::SeqCst);
-            // The thread waits for a connection: this is one. A server at every address is not reached by that name everywhere.
-            let mut to = address;
-            if to.ip().is_unspecified() {
-                to.set_ip(if to.is_ipv6() { std::net::Ipv6Addr::LOCALHOST.into() } else { std::net::Ipv4Addr::LOCALHOST.into() });
-            }
-            if TcpStream::connect_timeout(&to, std::time::Duration::from_secs(1)).is_ok() {
-                let _ = thread.join();
-            }
-        }
         let open = std::mem::take(&mut *self.open.lock().unwrap());
         let clients = std::mem::take(&mut *self.clients.lock().unwrap());
         for stream in open.into_values().chain(clients) {

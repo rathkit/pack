@@ -132,11 +132,16 @@ fn a_stopped_server_leaves_its_address_to_the_next() {
     state.stop();
     assert!(idle.is_closed(), "an open connection is closed");
     assert!(page.is_closed(), "and a page that listens is told so");
-    let again = ServeState::new(dir.clone(), None);
-    assert_eq!(rathkit_pack::serve::start(again.clone(), "127.0.0.1", port).unwrap(), port);
+    // Who asks before the next server is there gets its answer.
     let mut client = Client::new(port);
     client.send("GET /a.txt HTTP/1.1\r\nhost: localhost\r\n\r\n");
-    assert_eq!(client.read(true).2, "first");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(dir.join("public/a.txt"), "second").unwrap();
+    let again = ServeState::new(dir.clone(), None);
+    assert_eq!(rathkit_pack::serve::start(again.clone(), "127.0.0.1", port).unwrap(), port);
+    // A server that is running is not taken over.
+    assert!(rathkit_pack::serve::start(ServeState::new(dir.clone(), None), "127.0.0.1", port).is_err());
+    assert_eq!(client.read(true).2, "second");
     again.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
