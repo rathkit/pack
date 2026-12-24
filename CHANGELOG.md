@@ -83,6 +83,7 @@ about stability.
 - Package `exports` and `imports` now match the `production` condition in a build and `development` in `rkp serve`, or whichever `--mode` says, as webpack and Vite do. A package with a `development` file for the dev server is now loaded from it, and one with a `production` file (`esm-env`) leaves its development warnings out of a build. `--condition production` or `--condition development` overrides this.
 - `rkp serve --hmr` builds a large program on several threads (the scan, the module table and the parts tree shaking would cut), as a bundle does. The served script and source map are unchanged.
 - `rkp serve --hmr`: a change inside a module is sent to the page as soon as that module is built, before the rest of the build.
+- `rkp serve --hmr` starts faster: a module that a package without side effects only passes on is read when something asks for a name of it (a page that takes one function of lodash-es starts in half the time), connections stay open between requests, and the first build does not wait for the port to open.
   A change to what the module imports or exports, a style sheet, a program that uses top-level await or a build with plugins
   waits for the build, as before.
 - A watch rebuild that shakes the tree keeps what it worked out for a large module while everything it can reach is unchanged, instead of splitting it into statements and checking them for effects again.
@@ -108,6 +109,7 @@ about stability.
 - Minified: `catch (e) { var e = 1; use(e) }` keeps the assignment, which sets the parameter `e`.
 - `--watch` and the dev server: a file removed right after the first build that read it is noticed. The import it had taken (`./a` finding a new `a.ts` before `a.js`) kept its text in the output until another file was added or removed.
 - `rkp serve`: a page asked for in the moment between the server starting to listen and its first build starting was answered from the source files. It waits for the build now.
+- `rkp serve` ended with "Address already in use" when its configuration file changed. It starts again at the address it had, and open pages reload.
 - A call of a function that a direct `eval` in its module can replace is no longer left out: the output threw a `ReferenceError` or lost what the replacement did.
 - A module with a direct `eval` keeps the declarations and imports that only the evaluated code refers to (the output threw a `ReferenceError`), and its names are no longer the ones changed when another module declares the same name (the `eval` read the other module's value). The README says what `eval` still cannot find in a bundle.
 
