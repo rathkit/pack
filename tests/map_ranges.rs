@@ -70,8 +70,8 @@ fn a_map_written_in_ranges_is_the_one_written_in_one_go() {
     let dir = folder("many");
     write_modules(&dir);
     let said = same_in_every_range(&dir);
-    // The module with a map of its own is shown as the file it was made from, which is not what was written ahead.
-    assert!(said.contains("source texts: copied in another order"), "{said}");
+    // The module with a map of its own is shown as the file it was made from, which tracing finds.
+    assert!(said.contains("source texts: written last"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -82,6 +82,70 @@ fn source_texts_written_ahead_are_the_ones_the_map_needs() {
     let main = std::fs::read_to_string(dir.join("main.js")).expect("main").replace("import { made } from './made.js';", "const made = (value) => value * 3;");
     std::fs::write(dir.join("main.js"), main).expect("main");
     let said = same_in_every_range(&dir);
-    assert!(said.contains("source texts: in the order written"), "{said}");
+    assert!(said.contains("source texts: written beside the minifier"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs `rkp bundle main.js` with `args` in `dir`. Whether it succeeded, and what it said.
+fn bundle(dir: &Path, args: &[&str]) -> (bool, String) {
+    let done = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(dir).args(["bundle", "main.js", "--no-config"]).args(args).env("RATHKIT_CACHE", "off").output().expect("rkp");
+    (done.status.success(), String::from_utf8_lossy(&done.stderr).into_owned())
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).expect("folder").map(|e| e.expect("entry").file_name().into_string().expect("name")).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_map_written_to_its_file_early_is_the_one_made_in_memory() {
+    // With a map that came with a module, and without: the first is made in memory after all.
+    for own in [true, false] {
+        let dir = folder(if own { "early-own" } else { "early" });
+        write_modules(&dir);
+        if !own {
+            let main = std::fs::read_to_string(dir.join("main.js")).expect("main").replace("import { made } from './made.js';", "const made = (value) => value * 3;");
+            std::fs::write(dir.join("main.js"), main).expect("main");
+        }
+        for kind in ["--sourcemap", "--sourcemap=external"] {
+            for minify in [&["--minify"][..], &[]] {
+                let _ = std::fs::remove_dir_all(dir.join("one"));
+                let _ = std::fs::remove_dir_all(dir.join("two"));
+                // The map of a build that is described in a metafile is made in memory. Twice to the file: the second time there is one to replace.
+                for to in [&["--outfile", "two/main.js", "--metafile", "meta.json"][..], &["--outfile", "one/main.js"], &["--outfile", "one/main.js"]] {
+                    let (ok, said) = bundle(&dir, &[&[kind][..], minify, to].concat());
+                    assert!(ok, "{said}");
+                }
+                for name in ["main.js", "main.js.map"] {
+                    let read = |folder: &str| std::fs::read_to_string(dir.join(folder).join(name)).expect(name);
+                    assert_eq!(read("one"), read("two"), "{name}, {kind}, {minify:?}, own {own}");
+                }
+                assert_eq!(names(&dir.join("one")), ["main.js", "main.js.map"]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_build_that_stops_leaves_the_old_map_and_no_other_file() {
+    let dir = folder("stops");
+    std::fs::write(dir.join("main.js"), "export const kept = 1;\n").expect("main");
+    std::fs::write(dir.join("main.js.map"), "the old map").expect("map");
+    let before = names(&dir);
+    // It would write over its own input.
+    let (ok, said) = bundle(&dir, &["--sourcemap", "--outfile", "main.js"]);
+    assert!(!ok && said.contains("refusing to overwrite"), "{said}");
+    assert_eq!((names(&dir), std::fs::read_to_string(dir.join("main.js.map")).expect("map")), (before.clone(), "the old map".to_string()));
+    // The code cannot be written: there is a folder of that name.
+    std::fs::create_dir_all(dir.join("out/taken.js")).expect("folder");
+    let (ok, said) = bundle(&dir, &["--sourcemap", "--outfile", "out/taken.js"]);
+    assert!(!ok, "{said}");
+    assert_eq!(names(&dir.join("out")), ["taken.js"]);
+    // The map is in the code.
+    let (ok, said) = bundle(&dir, &["--sourcemap=inline", "--outfile", "out/inline.js"]);
+    assert!(ok, "{said}");
+    assert_eq!(names(&dir.join("out")), ["inline.js", "taken.js"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

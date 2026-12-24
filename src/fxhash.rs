@@ -29,10 +29,14 @@ impl Hasher for FxHasher {
         }
         let rest = chunks.remainder();
         if !rest.is_empty() {
-            let mut word = 0u64;
-            for (i, &b) in rest.iter().enumerate() {
-                word |= (b as u64) << (8 * i);
-            }
+            // The bytes that are left as one number, the first the lowest: most names are shorter than eight bytes, so this is most of the work.
+            let n = rest.len();
+            let word = if n >= 4 {
+                let four = |at: usize| u64::from(u32::from_le_bytes(rest[at..at + 4].try_into().expect("4 bytes")));
+                four(0) | four(n - 4) << (8 * (n - 4))
+            } else {
+                u64::from(rest[0]) | u64::from(rest[n / 2]) << (8 * (n / 2)) | u64::from(rest[n - 1]) << (8 * (n - 1))
+            };
             self.add(word);
         }
     }
@@ -97,5 +101,24 @@ impl Eq for HashedPath {}
 impl Hash for HashedPath {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(self.hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bytes_left_over_count_as_one_number() {
+        for n in 0..24usize {
+            let bytes: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect();
+            let mut slow = FxHasher::default();
+            for eight in bytes.chunks(8) {
+                slow.add(eight.iter().rev().fold(0, |word, &b| word << 8 | u64::from(b)));
+            }
+            let mut fast = FxHasher::default();
+            fast.write(&bytes);
+            assert_eq!(fast.hash, slow.hash, "{n}");
+        }
     }
 }

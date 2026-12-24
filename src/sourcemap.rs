@@ -46,12 +46,15 @@ impl Encoder {
         if origin.is_none() && !self.mapped {
             return;
         }
+        let mut segment = [0u8; 1 + 5 * MOST_DIGITS];
+        let mut end = 0;
         if WRITE && self.started {
-            out.push(',');
+            segment[0] = b',';
+            end = 1;
         }
         self.started = true;
         if WRITE {
-            vlq(out, column as i64 - self.last_column as i64);
+            end = digits(&mut segment, end, column as i64 - self.last_column as i64);
         }
         self.last_column = column;
         match origin {
@@ -59,54 +62,143 @@ impl Encoder {
             Some(o) => {
                 self.mapped = true;
                 if WRITE {
-                    vlq(out, o.source as i64 - self.last_source);
-                    vlq(out, o.line as i64 - self.last_origin_line);
-                    vlq(out, o.column as i64 - self.last_origin_column);
+                    end = digits(&mut segment, end, o.source as i64 - self.last_source);
+                    end = digits(&mut segment, end, o.line as i64 - self.last_origin_line);
+                    end = digits(&mut segment, end, o.column as i64 - self.last_origin_column);
                 }
                 self.last_source = o.source as i64;
                 self.last_origin_line = o.line as i64;
                 self.last_origin_column = o.column as i64;
-                if let Some(n) = o.name {
+                if let Some(name) = o.name {
                     if WRITE {
-                        vlq(out, n as i64 - self.last_name);
+                        end = digits(&mut segment, end, name as i64 - self.last_name);
                     }
-                    self.last_name = n as i64;
+                    self.last_name = name as i64;
                 }
             }
+        }
+        if WRITE {
+            // SAFETY: base64 digits and a comma.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&segment[..end]) });
         }
     }
 }
 
-impl Encoder {
-    /// The state after `n` more segments, read from the last back: only the last few say where they leave off. `segment` is the line, the
-    /// column and the origin of one, or `None` for one that is left out. The same as `add` for each in order.
-    pub fn after(self, n: usize, segment: impl Fn(usize) -> Option<(u32, u32, Option<Origin>)>) -> Encoder {
-        let mut end = self;
-        let mut back = (0..n).rev().filter_map(&segment).peekable();
-        let Some(&(line, _, last)) = back.peek() else { return end };
-        end.mapped = last.is_some();
-        if line > self.line {
-            (end.line, end.last_column, end.started) = (line, 0, false);
+/// The segments of one stretch of the generated file, written before it is known where the stretch before leaves off, and which numbers its
+/// sources and names have in the map: here they have numbers of their own. What depends on those is put in at the end.
+#[derive(Default)]
+pub struct Stretch {
+    /// The segments up to the first with an origin, not written yet: after that one, all but the numbers depends on this stretch alone.
+    first: Vec<(u32, u32, Option<Origin>)>,
+    text: String,
+    /// The numbers left out of `text`, in order.
+    gaps: Vec<Gap>,
+    /// Where the segments so far leave off, with this stretch's own number of the source.
+    encoder: Encoder,
+    /// This stretch's own number of the last name.
+    last_name: Option<u32>,
+}
+
+/// A number that belongs at `at` in the text of a `Stretch`.
+struct Gap {
+    at: u32,
+    is_name: bool,
+    number: u32,
+}
+
+impl Stretch {
+    /// `segments`: about how many are to come.
+    pub fn with_capacity(segments: usize) -> Stretch {
+        Stretch { text: String::with_capacity(segments * 6), gaps: Vec::with_capacity(segments / 4), ..Stretch::default() }
+    }
+
+    /// Records one segment, like [`Encoder::add`].
+    pub fn add(&mut self, line: u32, column: u32, origin: Option<Origin>) {
+        let state = &mut self.encoder;
+        // Every stretch starts out without an origin.
+        if self.first.last().is_none_or(|(_, _, origin)| origin.is_none()) {
+            self.first.push((line, column, origin));
+            if let Some(o) = origin {
+                *state = Encoder { line, last_column: column, last_source: o.source as i64, last_origin_line: o.line as i64, last_origin_column: o.column as i64, last_name: 0, started: true, mapped: true };
+                self.last_name = o.name;
+            }
+            return;
         }
-        let (mut column, mut origin, mut name) = (false, false, false);
-        while let Some((at, col, from)) = back.next() {
-            // Text with no origin is a segment only after text that has one.
-            if !column && at == end.line && (from.is_some() || back.peek().map_or(self.mapped, |(_, _, before)| before.is_some())) {
-                (end.last_column, end.started, column) = (col, true, true);
+        while state.line < line {
+            self.text.push(';');
+            state.line += 1;
+            state.last_column = 0;
+            state.started = false;
+        }
+        if origin.is_none() && !state.mapped {
+            return;
+        }
+        let mut segment = [0u8; 1 + 5 * MOST_DIGITS];
+        let mut end = 0;
+        if state.started {
+            segment[0] = b',';
+            end = 1;
+        }
+        state.started = true;
+        end = digits(&mut segment, end, column as i64 - state.last_column as i64);
+        state.last_column = column;
+        state.mapped = origin.is_some();
+        let mut name = None;
+        if let Some(o) = origin {
+            if o.source as i64 == state.last_source {
+                end = digits(&mut segment, end, 0);
+            } else {
+                self.gaps.push(Gap { at: (self.text.len() + end) as u32, is_name: false, number: o.source });
+                state.last_source = o.source as i64;
             }
-            if let Some(o) = from {
-                if !origin {
-                    (end.last_source, end.last_origin_line, end.last_origin_column, origin) = (o.source as i64, o.line as i64, o.column as i64, true);
-                }
-                if let (false, Some(n)) = (name, o.name) {
-                    (end.last_name, name) = (n as i64, true);
-                }
-            }
-            if origin && name && (column || at < end.line) {
-                break;
-            }
+            end = digits(&mut segment, end, o.line as i64 - state.last_origin_line);
+            end = digits(&mut segment, end, o.column as i64 - state.last_origin_column);
+            state.last_origin_line = o.line as i64;
+            state.last_origin_column = o.column as i64;
+            name = o.name;
+        }
+        // SAFETY: base64 digits and a comma.
+        self.text.push_str(unsafe { std::str::from_utf8_unchecked(&segment[..end]) });
+        if let Some(number) = name {
+            self.gaps.push(Gap { at: self.text.len() as u32, is_name: true, number });
+            self.last_name = name;
+        }
+    }
+
+    /// Where the segments leave off, after what left off at `start`. `sources` and `names`: the numbers in the map of those this stretch uses.
+    pub fn end(&self, start: Encoder, sources: &[u32], names: &[u32]) -> Encoder {
+        let last_name = self.last_name.map_or(start.last_name, |n| names[n as usize] as i64);
+        if self.first.last().is_some_and(|(_, _, origin)| origin.is_some()) {
+            return Encoder { last_source: sources[self.encoder.last_source as usize] as i64, last_name, ..self.encoder };
+        }
+        let mut end = start;
+        for &(line, column, _) in &self.first {
+            end.add::<false>(&mut String::new(), line, column, None);
         }
         end
+    }
+
+    /// The segments as they stand in the map. The arguments are those of `end`.
+    pub fn write(self, start: Encoder, sources: &[u32], names: &[u32]) -> String {
+        let mut out = String::with_capacity(self.text.len() + self.gaps.len() * 3 + 64);
+        let mut state = start;
+        for (line, column, origin) in self.first {
+            let origin = origin.map(|o| Origin { source: sources[o.source as usize], name: o.name.map(|n| names[n as usize]), ..o });
+            state.add::<true>(&mut out, line, column, origin);
+        }
+        let mut from = 0;
+        for Gap { at, is_name, number } in self.gaps {
+            out.push_str(&self.text[from..at as usize]);
+            from = at as usize;
+            let (number, last) = if is_name { (names[number as usize], &mut state.last_name) } else { (sources[number as usize], &mut state.last_source) };
+            let mut written = [0u8; 1 + 5 * MOST_DIGITS];
+            let end = digits(&mut written, 0, number as i64 - *last);
+            *last = number as i64;
+            // SAFETY: base64 digits.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&written[..end]) });
+        }
+        out.push_str(&self.text[from..]);
+        out
     }
 }
 
@@ -181,15 +273,13 @@ impl<'a> Builder<'a> {
     /// The map as JSON up to its mappings, which the caller appends (`mappings` is about how long they are) with a closing `"}`: it takes
     /// what the sources and names are, and can be written while the mappings are.
     pub fn head(&self, file: &str, mappings: usize) -> String {
-        let mut out = self.sources_part(file, mappings, |_| None).0;
+        let mut out = self.sources_part(file, mappings);
         self.names_part(&mut out);
         out
     }
 
-    /// The first part of `head`: the sources and their texts, which is most of a map, and where in it each text stands (with its quotes).
-    /// `room` is about how much is to follow. `made` gives the texts that were escaped before.
-    pub fn sources_part<'t>(&self, file: &str, room: usize, made: impl Fn(usize) -> Option<&'t str>) -> (String, Vec<std::ops::Range<usize>>) {
-        let mut places = Vec::with_capacity(self.sources.len());
+    /// The first part of `head`: the sources and their texts, which is most of a map. `room` is about how much is to follow.
+    pub fn sources_part(&self, file: &str, room: usize) -> String {
         let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + room + 4096;
         let mut out = String::with_capacity(size);
         // Most of the time this takes is the system's, for memory that is written to for the first time.
@@ -218,13 +308,11 @@ impl<'a> Builder<'a> {
                     if i > 0 {
                         out.push(',');
                     }
-                    let start = out.len();
-                    match (made(i).or(self.ready[i].as_deref()), text) {
+                    match (self.ready[i].as_deref(), text) {
                         (Some(ready), _) => out.push_str(ready),
                         (None, Some(text)) => escape_into(&mut out, text),
                         (None, None) => out.push_str("null"),
                     }
-                    places.push(start..out.len());
                 }
             } else {
                 let escaped = escape_all(&texts);
@@ -239,7 +327,52 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        (out, places)
+        out
+    }
+
+    /// The same bytes as `sources_part`, given to `write` in parts of about `FULL` bytes that all use one buffer: it stays in the processor's cache,
+    /// where megabytes in one text are memory the program has never touched.
+    pub fn stream_sources<E>(&self, file: &str, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        const FULL: usize = 128 << 10;
+        const PART: usize = 32 << 10;
+        let mut out = String::with_capacity(FULL + 3 * PART);
+        out.push_str("{\"version\":3,\"file\":");
+        out.push_str(&json_string(file));
+        out.push_str(",\"sources\":[");
+        for (i, s) in self.sources.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            escape_into(&mut out, s);
+        }
+        if self.contents.iter().any(Option::is_some) {
+            out.push_str("],\"sourcesContent\":[");
+            for (i, text) in self.contents.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let Some(text) = text else {
+                    out.push_str("null");
+                    continue;
+                };
+                out.push('"');
+                let mut rest: &str = text;
+                while !rest.is_empty() {
+                    let mut to = rest.len().min(PART);
+                    while !rest.is_char_boundary(to) {
+                        to += 1;
+                    }
+                    escape_text(&mut out, &rest[..to]);
+                    rest = &rest[to..];
+                    if out.len() >= FULL {
+                        write(out.as_bytes())?;
+                        out.clear();
+                    }
+                }
+                out.push('"');
+            }
+        }
+        write(out.as_bytes())
     }
 
     /// The rest of `head`, after `sources_part` of the same sources.
@@ -268,29 +401,51 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 /// Appends `value` as a base64 variable-length quantity: five bits per digit, the lowest bit
 /// of the first digit the sign, and the sixth bit of each digit saying more follow.
+#[cfg(test)]
 pub fn vlq(out: &mut String, value: i64) {
-    let mut rest = if value < 0 { ((-value) as u64) << 1 | 1 } else { (value as u64) << 1 };
-    loop {
-        let mut digit = (rest & 31) as usize;
-        rest >>= 5;
-        if rest > 0 {
-            digit |= 32;
-        }
-        out.push(BASE64[digit] as char);
-        if rest == 0 {
-            break;
-        }
-    }
+    let mut text = [0; 1 + 5 * MOST_DIGITS];
+    let end = digits(&mut text, 0, value);
+    out.push_str(std::str::from_utf8(&text[..end]).expect("digits"));
 }
 
-/// Reads one quantity written by `vlq`, for tests.
+/// The digits of the difference of two `u32`: 33 bits and the sign.
+const MOST_DIGITS: usize = 7;
+
+/// `vlq` written to `text` at `at`. Says where it ends.
+#[inline]
+fn digits(text: &mut [u8; 1 + 5 * MOST_DIGITS], mut at: usize, value: i64) -> usize {
+    let mut rest = value.unsigned_abs() << 1 | u64::from(value < 0);
+    while rest > 31 {
+        text[at] = BASE64[(rest & 31 | 32) as usize];
+        at += 1;
+        rest >>= 5;
+    }
+    text[at] = BASE64[rest as usize];
+    at + 1
+}
+
+/// What each byte stands for in base64, or 0xFF.
+const VALUES: [u8; 256] = {
+    let mut values = [0xFF; 256];
+    let mut i = 0;
+    while i < 64 {
+        values[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    values
+};
+
+/// Reads one quantity written by `vlq`. `None`: that is not one, or one too big for any map.
 pub fn read_vlq(text: &[u8], at: &mut usize) -> Option<i64> {
     let mut result = 0u64;
     let mut shift = 0;
     loop {
         let c = *text.get(*at)?;
         *at += 1;
-        let digit = BASE64.iter().position(|&b| b == c)? as u64;
+        let digit = VALUES[c as usize] as u64;
+        if digit > 63 || shift > 55 {
+            return None;
+        }
         result |= (digit & 31) << shift;
         shift += 5;
         if digit & 32 == 0 {
@@ -402,8 +557,14 @@ unsafe fn copy_step(from: *const u8, to: *mut u8) -> usize {
 
 /// `text` as a JSON string (with its quotes), appended to `out`.
 fn escape_into(out: &mut String, text: &str) {
-    out.reserve(text.len() + text.len() / 16 + 2);
     out.push('"');
+    escape_text(out, text);
+    out.push('"');
+}
+
+/// What is between the quotes of `text` as a JSON string, appended to `out`.
+fn escape_text(out: &mut String, text: &str) {
+    out.reserve(text.len() + text.len() / 16 + 2);
     let bytes = text.as_bytes();
     // SAFETY: what is appended is `text`, whole, with some of its characters replaced by ASCII.
     let out = unsafe { out.as_mut_vec() };
@@ -428,7 +589,6 @@ fn escape_into(out: &mut String, text: &str) {
     while i < bytes.len() {
         i += escape_one(out, bytes, i);
     }
-    out.push(b'"');
 }
 
 /// Appends what stands for the character at `at` in a JSON string, and says how many bytes that character has. (One of a character that stands for
@@ -454,7 +614,9 @@ fn escape_one(out: &mut Vec<u8>, bytes: &[u8], at: usize) -> usize {
 /// A source map that came with a file, read so that positions in that file can be traced
 /// further back to what it was made from.
 pub struct Input {
-    lines: Vec<Vec<InputSegment>>,
+    segments: Vec<InputSegment>,
+    /// Where the segments of each line end; a line begins where the one before ends.
+    ends: Vec<u32>,
     /// Absolute-ish path and text (when the map or the disk has it) of each original file.
     pub sources: Vec<(String, Option<String>)>,
     pub names: Vec<String>,
@@ -507,9 +669,10 @@ impl Input {
         let names = map.get("names").and_then(|n| n.as_array()).map(|n| n.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
         let mappings = map.get("mappings")?.as_str()?;
         let (mut source, mut line, mut column, mut name) = (0i64, 0i64, 0i64, 0i64);
-        let mut lines = Vec::new();
+        // Most segments are about six characters with their comma.
+        let mut segments = Vec::with_capacity(mappings.len() / 5);
+        let mut ends = Vec::new();
         for group in mappings.split(';') {
-            let mut segments = Vec::new();
             let mut generated = 0i64;
             for segment in group.split(',').filter(|g| !g.is_empty()) {
                 let bytes = segment.as_bytes();
@@ -536,14 +699,16 @@ impl Input {
                 };
                 segments.push(InputSegment { column: generated as u32, source: source as u32, line: line as u32, origin_column: column as u32, name: named });
             }
-            lines.push(segments);
+            ends.push(segments.len() as u32);
         }
-        Some(Input { lines, sources, names })
+        Some(Input { segments, ends, sources, names })
     }
 
     /// The segment that starts at or before (`line`, `column`) on its line.
     pub fn lookup(&self, line: u32, column: u32) -> Option<InputSegment> {
-        let segments = self.lines.get(line as usize)?;
+        let end = *self.ends.get(line as usize)? as usize;
+        let start = if line == 0 { 0 } else { self.ends[line as usize - 1] as usize };
+        let segments = &self.segments[start..end];
         let i = segments.partition_point(|s| s.column <= column);
         segments.get(i.checked_sub(1)?).copied()
     }
@@ -570,7 +735,10 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
         if b == b'=' || b.is_ascii_whitespace() {
             continue;
         }
-        let d = BASE64.iter().position(|&x| x == b)? as u32;
+        let d = VALUES[b as usize] as u32;
+        if d > 63 {
+            return None;
+        }
         acc = acc << 6 | d;
         bits += 6;
         if bits >= 8 {
@@ -647,12 +815,16 @@ pub struct Positions<'a> {
     cache: (u32, usize, u32),
     /// The line the last offset was on.
     hint: usize,
+    /// A part of the text, around the last offset for which one was looked for, that is all ASCII.
+    clear: (u32, u32),
 }
 
 /// Where the lines of one text begin: what many [`Positions`] over the same text can share.
 pub struct Lines {
     ascii: bool,
     starts: Vec<u32>,
+    /// In a text that is not all ASCII: which eights of its bytes have some that are not, in order.
+    wide: Vec<u32>,
 }
 
 /// Where the lines that begin inside `from..to` of `bytes` begin.
@@ -711,7 +883,9 @@ impl Lines {
                 line_starts.extend(part);
             }
         }
-        Lines { ascii: text.is_ascii(), starts: line_starts }
+        let ascii = text.is_ascii();
+        let wide = if ascii { Vec::new() } else { bytes.chunks(8).enumerate().filter(|(_, eight)| !eight.is_ascii()).map(|(i, _)| i as u32).collect() };
+        Lines { ascii, starts: line_starts, wide }
     }
 }
 
@@ -722,7 +896,7 @@ impl<'a> Positions<'a> {
 
     /// Positions in `text` given where its lines begin (from [`Lines::new`] of the same text).
     pub fn with_lines(text: &'a str, lines: std::sync::Arc<Lines>) -> Self {
-        Positions { text, lines, cache: (0, 0, 0), hint: 0 }
+        Positions { text, lines, cache: (0, 0, 0), hint: 0, clear: (0, 0) }
     }
 
     /// (line, column) of `offset`, which must sit on a character boundary.
@@ -743,7 +917,14 @@ impl<'a> Positions<'a> {
         };
         self.hint = line;
         let start = self.lines.starts[line];
-        if self.lines.ascii {
+        if self.lines.ascii || self.clear.0 <= start && offset <= self.clear.1 {
+            return (line as u32, offset - start);
+        }
+        // Few characters of most texts that have some are not ASCII: a place with none between it and the start of its line needs no counting.
+        let wide = &self.lines.wide;
+        let next = wide.partition_point(|&eight| eight * 8 + 8 <= start);
+        self.clear = (if next == 0 { 0 } else { wide[next - 1] * 8 + 8 }, wide.get(next).map_or(u32::MAX, |&eight| eight * 8));
+        if offset <= self.clear.1 {
             return (line as u32, offset - start);
         }
         let (cached_offset, cached_line, cached_column) = self.cache;
@@ -838,6 +1019,47 @@ mod tests {
     }
 
     #[test]
+    fn columns_count_utf16_units_whatever_stands_before_them() {
+        let parts = ["plain words ", "x", "\n", "\r\n", "\u{e9}", "\u{20ac}", "\u{1f600}", "a longer run of plain text without anything else in it", "\u{2028}"];
+        let mut seed = 11u32;
+        for length in 0..300 {
+            let mut text = String::new();
+            while text.len() < length {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            let starts = lines_slowly(&text);
+            let mut offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
+            // In order, and then jumping about.
+            let mut jumps = offsets.clone();
+            jumps.sort_by_key(|&at| (at * 7919) % 101);
+            offsets.extend(jumps);
+            let mut positions = Positions::new(&text);
+            for at in offsets {
+                let line = starts.partition_point(|&s| s as usize <= at) - 1;
+                let column = text[starts[line] as usize..at].encode_utf16().count() as u32;
+                assert_eq!(positions.at(at as u32), (line as u32, column), "{at} of {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_map_written_in_parts_is_the_same_map() {
+        // Long enough for several parts, with characters of two to four bytes on the edges.
+        let long: String = (0..60_000).map(|i| ["a", "\u{e9}", "\n", "\u{1f600}", "\"", "\u{20ac}", "word "][i * 31 % 7]).collect();
+        for texts in [vec![], vec![Some(long.clone())], vec![Some(String::new()), None, Some(long.clone()), Some(long[..7].to_string())], vec![None, None]] {
+            let mut builder = Builder::default();
+            for (i, text) in texts.iter().enumerate() {
+                builder.add_source(format!("src/{i}.js"), text.as_deref().map(std::borrow::Cow::Borrowed));
+            }
+            let mut parts = Vec::new();
+            builder.stream_sources("out.js", |part| { parts.push(part.to_vec()); Ok::<_, ()>(()) }).unwrap();
+            assert_eq!(String::from_utf8(parts.concat()).unwrap(), builder.sources_part("out.js", 0));
+            assert!(parts.len() > 1 || texts.iter().flatten().all(|t| t.len() < 1000));
+        }
+    }
+
+    #[test]
     fn texts_of_every_kind_are_escaped_and_their_lines_found() {
         let parts = ["a", "word", "\n", "\r", "\r\n", "\t\t", "\"", "\\", "\u{1}", "\u{1f}", " ", "\u{7f}", "\u{2028}", "\u{2029}", "\u{2027}", "\u{e2}", "\u{20ac}", "\u{1f600}", "a longer run of plain text"];
         let mut seed = 7u32;
@@ -874,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn the_state_read_from_the_end_is_the_one_walking_leaves() {
+    fn a_stretch_written_on_its_own_is_the_text_and_state_walking_makes() {
         // A small generator: lines that go up now and then, segments with and without an origin or a name, and some left out.
         let mut seed = 7u32;
         let mut next = move |n: u32| {
@@ -903,7 +1125,21 @@ mod tests {
                 for (line, column, origin) in segments.iter().flatten() {
                     walked.add::<true>(&mut text, *line, *column, *origin);
                 }
-                assert_eq!(start.after(segments.len(), |i| segments[i]), walked, "round {round}: {segments:?} from {start:?}");
+                // The stretch has numbers of its own for the sources and names, in the order it uses them.
+                let (mut sources, mut names) = (Vec::new(), Vec::new());
+                let own = |list: &mut Vec<u32>, n: u32| {
+                    list.iter().position(|&m| m == n).unwrap_or_else(|| {
+                        list.push(n);
+                        list.len() - 1
+                    }) as u32
+                };
+                let mut stretch = Stretch::with_capacity(count);
+                for (line, column, origin) in segments.iter().flatten() {
+                    let origin = origin.map(|o| Origin { source: own(&mut sources, o.source), name: o.name.map(|n| own(&mut names, n)), ..o });
+                    stretch.add(*line, *column, origin);
+                }
+                assert_eq!(stretch.end(start, &sources, &names), walked, "round {round}: {segments:?} from {start:?}");
+                assert_eq!(stretch.write(start, &sources, &names), text, "round {round}: {segments:?} from {start:?}");
                 start = walked;
             }
         }

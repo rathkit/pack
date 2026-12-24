@@ -275,6 +275,9 @@ pub struct Options {
     pub sources_content: bool,
     /// The directory the output goes to, which the map's `sources` are relative to.
     pub map_base: Option<std::path::PathBuf>,
+    /// Where the map of the one output file goes, when nothing but that file needs it: it is written there while the code is minified, and the output
+    /// has no map (`MapFile::keep` puts it in place). When it cannot be, the output has the map as ever.
+    pub map_file: Option<std::sync::Arc<crate::mapfile::MapFile>>,
     /// The name of the one output file without splitting, which a linked map is named after.
     pub file_name: Option<String>,
     /// Serve mode: `import.meta.hot` is the page's hot API (`globalThis.__rathkit_hot`) instead of nothing.
@@ -380,7 +383,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, on_files: None, sourcemap: SourceMapMode::None, sources_content: true, map_base: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, on_files: None, sourcemap: SourceMapMode::None, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -392,7 +395,7 @@ macro_rules! borrow_again {
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
         emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
-        module_groups, plan, single_name, single_given, mapping, marks, markable, cuts, nesting, keep_scans, scan_salt, reach,
+        module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
     };
@@ -543,13 +546,30 @@ fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options
             timed("functions used once", started);
             found
         };
+        // For a source map: where the lines of each module begin. The minifier, beside which the rest of the map is made ready, has use for every
+        // thread; the analyses have not.
+        let lines = || -> crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>> {
+            let started = std::time::Instant::now();
+            let of: Vec<&Module> = graph.modules.iter().filter(|m| shaken.modules[m.id.index()].included).collect();
+            let found = crate::par::map(of.len(), |i| (of[i].id.index() as u32, std::sync::Arc::new(crate::sourcemap::Lines::new(&of[i].source))));
+            timed("lines of the sources", started);
+            found.into_iter().collect()
+        };
         // Each reads the whole program and none what another found.
         let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
         let (params, tops, cjs, once) = if bytes >= SCAN_PARALLEL_BYTES && crate::par::workers() > 1 {
             // Two of them ask for all that these modules export. Listed by the first to ask, the other would wait for each.
             let exposed: Vec<ModuleId> = graph.modules.iter().zip(crate::paramconst::exposed_modules(graph)).filter(|(_, exposed)| *exposed).map(|(m, _)| m.id).collect();
             crate::par::map(exposed.len(), |i| linked.exports(graph, exposed[i]).len());
-            let ((params, once), (tops, cjs)) = crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            let analyses = || crate::par::join(|| crate::par::join(param_consts, once), || crate::par::join(|| tops.then(top_consts), || cjs.then(cjs_cuts)));
+            let mapping = !matches!(options.sourcemap, SourceMapMode::None);
+            let ((params, once), (tops, cjs)) = if mapping {
+                let (found, lines) = crate::par::join(analyses, lines);
+                b.lines = std::sync::Arc::new(lines);
+                found
+            } else {
+                analyses()
+            };
             (params, tops, cjs, once)
         } else {
             (param_consts(), tops.then(top_consts), cjs.then(cjs_cuts), once())
@@ -724,6 +744,8 @@ struct Bundler<'a> {
     mapping: bool,
     /// The sources the tags in the text refer to.
     marks: Marks,
+    /// Where the lines of the modules begin, by module number, for those that was found out about early.
+    lines: std::sync::Arc<crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>>,
     /// Modules whose text can be tagged: it holds none of the tag characters.
     markable: Vec<bool>,
     /// Per module, the comments written output leaves out, as `(start, end, what stands in their place)`, in order; see `comment_cuts`.
@@ -764,36 +786,13 @@ struct Span {
     replacement: bool,
 }
 
-/// One segment of a map before sources and names are numbered: `source` and `name` count in
-/// the `Traced` it is in.
-struct Entry {
-    line: u32,
-    column: u32,
-    /// The span a replacement belongs to: only its first segment is kept.
-    replacement: u32,
-    /// `u32::MAX`: no origin.
-    source: u32,
-    origin_line: u32,
-    origin_column: u32,
-    /// `u32::MAX`: no name.
-    name: u32,
-}
-
 const NONE: u32 = u32::MAX;
 
-impl Entry {
-    /// Where the entry leads, given where the sources and names of its range sit in the map.
-    fn origin(&self, source_at: &[u32], name_at: &[u32]) -> Option<crate::sourcemap::Origin> {
-        let name = (self.name != NONE).then(|| name_at[self.name as usize]);
-        (self.source != NONE).then(|| crate::sourcemap::Origin { source: source_at[self.source as usize], line: self.origin_line, column: self.origin_column, name })
-    }
-}
-
 /// What the segments of a map need to say about a source.
-enum SourceText {
+enum SourceText<'m> {
     None,
     Module(ModuleId),
-    Given(Option<String>),
+    Given(Option<&'m str>),
 }
 
 /// Where the body of a CommonJS module is cut: the source offsets of the text kept before it, the boundaries between its pieces (the
@@ -878,34 +877,34 @@ struct BodyStatement {
 /// What is made about the sources of a chunk while its text is minified: their JSON-escaped texts for the
 /// map, and where their lines begin. Both are by module number.
 #[derive(Default)]
-struct SourcePrep {
+struct SourcePrep<'a> {
     escaped: crate::fxhash::FastMap<u32, String>,
     lines: crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>,
     /// The maps that came with the modules (`//# sourceMappingURL=`), for those that have one.
     inputs: crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>,
-    /// The first part of the map with the texts of the sources, which are most of a map, and the sources in it. They are in the order of the
-    /// modules in the chunk, which is nearly always the order the map needs; when the tracing finds another one the texts are copied from here.
-    written: Option<Ahead>,
+    /// The first part of the map with the texts of the sources, which are most of a map, when it was written beside the minifier. The map has the
+    /// sources in that order.
+    written: Option<Ahead<'a>>,
     /// The path the map shows for each module.
     shown: crate::fxhash::FastMap<u32, String>,
 }
 
-/// The first part of a map, written before its positions are traced.
-struct Ahead {
+/// The first part of a map, written before its positions are traced: the sources are the modules of the chunk in the order they come.
+struct Ahead<'a> {
     /// The sources in it, as `Traced::sources` says it.
     keys: Vec<(u32, u32)>,
-    json: String,
-    /// Where in `json` the text of each source stands.
-    places: Vec<std::ops::Range<usize>>,
+    builder: crate::sourcemap::Builder<'a>,
+    /// `None`: it is in the file of `Options::map_file`.
+    json: Option<String>,
 }
 
 /// What a chunk's map is made from, kept when the map is made after the chunk is written.
-struct DeferredMap {
+struct DeferredMap<'a> {
     file: String,
     code: String,
     anchors: crate::minify::Anchors,
     spans: Vec<Span>,
-    prep: SourcePrep,
+    prep: SourcePrep<'a>,
     options: Options,
 }
 
@@ -960,15 +959,15 @@ fn shown_path(module: &Module, options: &Options) -> String {
 /// The segments of one range of anchors with the sources and names they used.
 #[derive(Default)]
 struct Traced<'m> {
-    entries: Vec<Entry>,
+    segments: crate::sourcemap::Stretch,
     /// (module, slot in that module's own input map or `u32::MAX` for the module itself, whose path is known without tracing)
     keys: crate::fxhash::FastMap<(u32, u32), u32>,
-    sources: Vec<((u32, u32), String, SourceText)>,
+    sources: Vec<((u32, u32), String, SourceText<'m>)>,
     name_keys: crate::fxhash::FastMap<&'m str, u32>,
     names: Vec<&'m str>,
-    /// The first entry that a replacement wrote.
-    first_replacement: Option<usize>,
-    /// The replacement that wrote the last such entry, or `NONE`.
+    /// The replacement that wrote the first segment that one wrote, or `NONE`.
+    first_replacement: u32,
+    /// And the last such segment.
     last_replacement: u32,
 }
 
@@ -989,40 +988,6 @@ struct Start {
     encoder: crate::sourcemap::Encoder,
     sources: Vec<u32>,
     names: Vec<u32>,
-}
-
-impl Traced<'_> {
-    /// The segments as they stand in the map.
-    fn write(&self, start: Start) -> String {
-        let Start { mut encoder, sources, names } = start;
-        let mut text = String::with_capacity(self.entries.len() * 6);
-        for entry in self.entries.iter().filter(|e| e.line != NONE) {
-            encoder.add::<true>(&mut text, entry.line, entry.column, entry.origin(&sources, &names));
-        }
-        text
-    }
-
-    /// Lists the sources and names again in the order the entries that are left use them, after one was left out.
-    fn list_what_is_used(&mut self) {
-        let take = |i: &mut u32, to: &mut Vec<u32>, order: &mut Vec<usize>| {
-            if to[*i as usize] == NONE {
-                to[*i as usize] = order.len() as u32;
-                order.push(*i as usize);
-            }
-            *i = to[*i as usize];
-        };
-        let (mut source_to, mut name_to) = (vec![NONE; self.sources.len()], vec![NONE; self.names.len()]);
-        let (mut sources, mut names) = (Vec::new(), Vec::new());
-        for entry in self.entries.iter_mut().filter(|e| e.line != NONE && e.source != NONE) {
-            take(&mut entry.source, &mut source_to, &mut sources);
-            if entry.name != NONE {
-                take(&mut entry.name, &mut name_to, &mut names);
-            }
-        }
-        let mut old: Vec<Option<_>> = std::mem::take(&mut self.sources).into_iter().map(Some).collect();
-        self.sources = sources.into_iter().map(|i| old[i].take().expect("listed once")).collect();
-        self.names = names.into_iter().map(|i| self.names[i]).collect();
-    }
 }
 
 /// The name each key is written as.
@@ -1051,41 +1016,97 @@ struct Mark {
     end: u32,
 }
 
-/// The marks of a build, numbered in the order they are made. Modules are written side by side, so a mark goes into one of several lists
-/// (by its number) where one lock would have the threads wait for each other.
+/// Statements written side by side: the text of each part, and where in it each statement ends (after its line break).
+struct Rendered {
+    parts: Vec<(String, Vec<usize>)>,
+    /// The part and the statement in it that come next.
+    part: usize,
+    next: usize,
+}
+
+impl Rendered {
+    /// Appends the next `count` statements to `out`, with a cut after each.
+    fn write(&mut self, mut count: usize, out: &mut String, cuts: &mut Vec<usize>) {
+        while count > 0 {
+            let (text, ends) = &self.parts[self.part];
+            let last = (self.next + count).min(ends.len());
+            let from = if self.next == 0 { 0 } else { ends[self.next - 1] };
+            let base = out.len();
+            out.push_str(&text[from..ends[last - 1]]);
+            cuts.extend(ends[self.next..last].iter().map(|&end| base + end - from));
+            count -= last - self.next;
+            self.next = last;
+            if last == ends.len() {
+                (self.part, self.next) = (self.part + 1, 0);
+            }
+        }
+    }
+}
+
+/// The least source in bytes that one thread takes of the statements of a chunk to write (`RATHKIT_RENDER_BYTES`: another, for checking small programs).
+fn render_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("RATHKIT_RENDER_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(16 << 10).max(1))
+}
+
+/// The marks of a build, by number. Modules are written side by side and each has many marks, so a thread takes a block of numbers at a time and
+/// keeps its marks in a lane of its own: with one counter and shared lists, most of the time a mark took was waiting for other threads.
 struct Marks {
     next: std::sync::atomic::AtomicUsize,
-    shards: Vec<std::sync::Mutex<Vec<(usize, Mark)>>>,
+    lanes: Vec<Lane>,
 }
+
+/// The blocks a thread has taken: the first number of each, and its marks. (With more threads than lanes, some share one.) Lanes do not share a
+/// cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct Lane(std::sync::Mutex<Vec<(usize, Vec<Mark>)>>);
+
+/// How many numbers a thread takes at a time.
+const MARK_BLOCK: usize = 64;
 
 impl Default for Marks {
     fn default() -> Marks {
-        Marks { next: std::sync::atomic::AtomicUsize::new(0), shards: (0..64).map(|_| std::sync::Mutex::new(Vec::new())).collect() }
+        Marks { next: std::sync::atomic::AtomicUsize::new(0), lanes: (0..32).map(|_| Lane::default()).collect() }
     }
 }
 
 impl Marks {
     fn add(&self, mark: Mark) -> usize {
-        let number = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.shards[number % self.shards.len()].lock().expect("marks").push((number, mark));
-        number
+        static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local! {
+            static LANE: usize = THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut blocks = self.lanes[LANE.with(|lane| *lane) % self.lanes.len()].0.lock().expect("marks");
+        if let Some((first, marks)) = blocks.last_mut().filter(|(_, marks)| marks.len() < MARK_BLOCK) {
+            marks.push(mark);
+            return *first + marks.len() - 1;
+        }
+        let first = self.next.fetch_add(MARK_BLOCK, std::sync::atomic::Ordering::Relaxed);
+        let mut marks = Vec::with_capacity(MARK_BLOCK);
+        marks.push(mark);
+        blocks.push((first, marks));
+        first
     }
 
     fn get(&self, number: usize) -> Mark {
-        let shard = self.shards[number % self.shards.len()].lock().expect("marks");
-        shard.iter().rev().find(|(n, _)| *n == number).map(|(_, m)| *m).expect("a mark that was made")
+        let first = number - number % MARK_BLOCK;
+        let find = |lane: &Lane| lane.0.lock().expect("marks").iter().rev().find(|(at, _)| *at == first).map(|(_, marks)| marks[number - first]);
+        self.lanes.iter().find_map(find).expect("a mark that was made")
     }
 
-    /// All the marks, by number; the next ones are numbered from the start again.
+    /// All the marks, by number; the next ones are numbered from the start again. A number that a thread took and did not use has the mark before it
+    /// in its block: no text has that number, and who asks which modules have marks hears of none that has not.
     fn take(&self) -> Vec<Mark> {
         let count = self.next.swap(0, std::sync::atomic::Ordering::Relaxed);
-        let mut all: Vec<Option<Mark>> = vec![None; count];
-        for shard in &self.shards {
-            for (number, mark) in std::mem::take(&mut *shard.lock().expect("marks")) {
-                all[number] = Some(mark);
-            }
+        let mut blocks: Vec<(usize, Vec<Mark>)> = self.lanes.iter().flat_map(|lane| std::mem::take(&mut *lane.0.lock().expect("marks"))).collect();
+        blocks.sort_unstable_by_key(|(first, _)| *first);
+        let mut all = Vec::with_capacity(count);
+        for (_, marks) in blocks {
+            all.extend_from_slice(&marks);
+            all.extend(std::iter::repeat_n(marks[marks.len() - 1], MARK_BLOCK - marks.len()));
         }
-        all.into_iter().map(|m| m.expect("every number has its mark")).collect()
+        all
     }
 }
 
@@ -1164,6 +1185,7 @@ impl<'a> Bundler<'a> {
             single_given: false,
             mapping: false,
             marks: Marks::default(),
+            lines: Default::default(),
             markable: Vec::new(),
             cuts: Vec::new(),
             nesting: false,
@@ -1935,7 +1957,7 @@ impl<'a> Bundler<'a> {
     /// `finish_chunk`; with `defer`, a linked source map is not built yet: the file comes back without it, and what the map needs comes
     /// with it, to be made by `complete_map` (the development server answers the first page while it is made).
     #[allow(clippy::too_many_arguments)]
-    fn finish_chunk_with(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark], defer: bool) -> Result<(OutputFile, Option<DeferredMap>), Vec<Diagnostic>> {
+    fn finish_chunk_with(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark], defer: bool) -> Result<(OutputFile, Option<DeferredMap<'a>>), Vec<Diagnostic>> {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
@@ -1968,7 +1990,8 @@ impl<'a> Bundler<'a> {
         let preparing = std::time::Instant::now();
         // About how long the segments of a map are: they are made later.
         let room = text.len();
-        let much = options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
+        let to_file = options.map_file.as_ref().filter(|to| self.plan.chunks.len() == 1 && !defer && matches!(options.sourcemap, SourceMapMode::Linked | SourceMapMode::External) && options.sources_content && options.banner_js.is_none() && to.begin());
+        let much = to_file.is_none() && options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
         let escape = || {
             let started = std::time::Instant::now();
             let escaped = if much { self.escape_sources(marks) } else { Default::default() };
@@ -1980,7 +2003,12 @@ impl<'a> Bundler<'a> {
         let index = || {
             let started = std::time::Instant::now();
             let index = self.index_sources(marks, options, !settings.any());
-            let written = (options.sources_content && !much).then(|| self.sources_in_order(&file, &spans, marks, options, room));
+            // Modules that came with maps of their own are not sources of this map: what those maps lead to is, and that is found by tracing.
+            let own = index.1.values().all(Option::is_none);
+            if let (Some(to), false) = (to_file, own) {
+                to.discard();
+            }
+            let written = (options.sources_content && !much && own).then(|| self.sources_in_order(&file, &spans, marks, options, room, to_file.map(|to| &**to)));
             if timing {
                 eprintln!("  index and write sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
             }
@@ -2024,12 +2052,14 @@ impl<'a> Bundler<'a> {
             }
             _ => map_file = Some(map),
         }
+        // An empty one is on the disk.
+        let map_file = map_file.filter(|map| !map.is_empty());
         Ok((OutputFile { name: file, code, map: map_file, data: None, original: None }, pending))
     }
 
     /// The map of a chunk: where its tokens went, with the lines moved down by a banner.
     #[allow(clippy::too_many_arguments)]
-    fn map_of(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn map_of(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep<'a>) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let mapping = std::time::Instant::now();
         let mut map = self.build_map(file, code, anchors, spans, marks, options, prep);
@@ -2044,7 +2074,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// The map that `finish_chunk_with` left for later.
-    fn complete_map(&self, pending: DeferredMap, marks: &[Mark]) -> String {
+    fn complete_map(&self, pending: DeferredMap<'a>, marks: &[Mark]) -> String {
         let DeferredMap { file, code, anchors, spans, mut prep, options } = pending;
         self.map_of(&file, &code, &anchors, &spans, marks, &options, &mut prep)
     }
@@ -2169,7 +2199,7 @@ impl<'a> Bundler<'a> {
     /// The map for one output file, from where its tokens went and which pieces of its text
     /// came from which source. Ranges of anchors are traced side by side; numbering sources and
     /// names and writing the segments (which depend on what came before) is one pass after.
-    fn build_map(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn build_map(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep<'a>) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let tracing = std::time::Instant::now();
         let generated = crate::sourcemap::Positions::new(code);
@@ -2180,73 +2210,83 @@ impl<'a> Bundler<'a> {
         let size = anchors.len().div_ceil(parts).max(1);
         let ranges = anchors.ranges(size);
         let lines = (&prep.lines, &prep.inputs);
+        let trace = |range: &[(u32, &[crate::minify::Anchor])], written: u32| self.trace(range, written, code, spans, marks, options, generated.clone(), lines);
         let room = anchors.len() * 12 + (64 << 10);
-        let guess = prep.written.take();
-        let numbering = Numbering { escaped: &mut prep.escaped, shown: &prep.shown, builder: Default::default(), source_index: Default::default(), last_replacement: NONE, encoder: Default::default() };
-        let head = |mut done: Numbering| {
-            let mut found: Vec<((u32, u32), u32)> = done.source_index.drain().collect();
-            found.sort_unstable_by_key(|&(_, at)| at);
-            let Some(ahead) = guess else { return done.builder.head(file, room) };
-            let same = ahead.keys.iter().eq(found.iter().map(|(key, _)| key));
-            if timing {
-                eprintln!("  source texts: {}", if same { "in the order written" } else { "copied in another order" });
-            }
-            let mut text = if same {
-                ahead.json
-            } else {
-                let place: crate::fxhash::FastMap<(u32, u32), usize> = ahead.keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
-                done.builder.sources_part(file, room, |i| place.get(&found[i].0).map(|&at| &ahead.json[ahead.places[at].clone()])).0
-            };
-            done.builder.names_part(&mut text);
-            text
+        let (builder, source_index, ahead) = match prep.written.take() {
+            Some(Ahead { keys, builder, json }) => (builder, keys.into_iter().zip(0..).collect(), Some(json)),
+            None => Default::default(),
         };
+        let numbering = Numbering { escaped: &mut prep.escaped, shown: &prep.shown, builder, source_index, last_replacement: NONE, encoder: Default::default() };
+        // Up to the segments: what is to be written, and the sources when they are in the file already.
+        fn head<'m>(done: Numbering<'m, '_>, ahead: Option<Option<String>>, file: &str, room: usize) -> (String, Option<crate::sourcemap::Builder<'m>>) {
+            if std::env::var_os("RATHKIT_TIMING").is_some() {
+                eprintln!("  source texts: {}", if ahead.is_some() { "written beside the minifier" } else { "written last" });
+            }
+            let Some(ahead) = ahead else { return (done.builder.head(file, room), None) };
+            let in_file = ahead.is_none();
+            let mut text = ahead.unwrap_or_default();
+            done.builder.names_part(&mut text);
+            (text, in_file.then_some(done.builder))
+        }
         // The ranges are traced side by side. What the segments of each are written relative to (the numbers of the sources and names, and where the
         // range before leaves off) takes them in order, but little time; then all of them are written side by side.
-        let (mut json, written): (String, Vec<String>) = if ranges.len() <= 1 {
+        let ((mut json, in_file), written): ((String, Option<crate::sourcemap::Builder>), Vec<String>) = if ranges.len() <= 1 {
             let mut numbering = numbering;
             let written = ranges.iter().map(|r| {
-                let mut part = self.trace(r, code, spans, marks, options, generated.clone(), lines);
+                let mut part = trace(r, NONE);
                 let start = self.number(&mut part, &mut numbering);
-                part.write(start)
+                part.segments.write(start.encoder, &start.sources, &start.names)
             });
             let written = written.collect();
-            (head(numbering), written)
+            (head(numbering, ahead, file, room), written)
         } else {
             let mut numbering = numbering;
-            let traced = crate::par::map(ranges.len(), |i| self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines));
+            let traced = crate::par::map(ranges.len(), |i| trace(&ranges[i], NONE));
             let starts: Vec<_> = traced
                 .into_iter()
-                .map(|mut part| {
+                .zip(&ranges)
+                .map(|(mut part, range)| {
+                    // Everything a replacement wrote answers to where the replaced text began; once is enough.
+                    if part.first_replacement != NONE && part.first_replacement == numbering.last_replacement {
+                        part = trace(range, numbering.last_replacement);
+                    }
                     let start = self.number(&mut part, &mut numbering);
                     std::sync::Mutex::new(Some((part, start)))
                 })
                 .collect();
             let write = |i: usize| {
                 let (part, start) = starts[i].lock().expect("a range").take().expect("each range is written once");
-                part.write(start)
+                part.segments.write(start.encoder, &start.sources, &start.names)
             };
-            let (head, written) = crate::par::join(move || head(numbering), || crate::par::map(starts.len(), write));
+            let (head, written) = crate::par::join(move || head(numbering, ahead, file, room), || crate::par::map(starts.len(), write));
             (head, written)
         };
-        for text in written {
-            json.push_str(&text);
+        // Each part goes to the file as it is: to put them together first takes as much memory again.
+        let to = options.map_file.as_ref().filter(|_| in_file.is_some());
+        let all = || std::iter::once(json.as_str()).chain(written.iter().map(String::as_str)).chain(std::iter::once("\"}"));
+        if to.is_some_and(|to| all().all(|part| to.write(part.as_bytes()).is_ok())) {
+            to.expect("a map file").done();
+            json = String::new();
+        } else {
+            if let Some(builder) = in_file {
+                // The disk is full, or the like: whoever writes the map says so.
+                json.insert_str(0, &builder.sources_part(file, 0));
+            }
+            for text in written {
+                json.push_str(&text);
+            }
+            json.push_str("\"}");
         }
-        json.push_str("\"}");
         if timing {
             eprintln!("  trace and write segments: {:.1} ms", tracing.elapsed().as_secs_f64() * 1000.0);
         }
         json
     }
 
-    /// Gives the sources and names of a range their places in the map, and leaves out the repeat of a replacement that the range before wrote.
+    /// Gives the sources and names of a range their places in the map.
     /// A range lists them in the order it first uses them, so the lists are numbered and the segments are not looked at one by one.
     /// Returns what the segments of the range are written with.
     fn number<'m>(&'m self, part: &mut Traced<'m>, all: &mut Numbering<'m, '_>) -> Start {
-        // Everything a replacement wrote answers to where the replaced text began; once is enough. A range has left out its own repeats.
-        if let Some(first) = part.first_replacement.filter(|&i| part.entries[i].replacement == all.last_replacement) {
-            part.entries[first].line = NONE;
-            part.list_what_is_used();
-        }
         if part.last_replacement != NONE {
             all.last_replacement = part.last_replacement;
         }
@@ -2261,17 +2301,14 @@ impl<'a> Bundler<'a> {
                         Some(ready) => return builder.add_source_escaped(shown, ready),
                         None => Some(std::borrow::Cow::Borrowed(self.graph.module(id).source.as_str())),
                     },
-                    SourceText::Given(text) => text.map(std::borrow::Cow::Owned),
+                    SourceText::Given(text) => text.map(std::borrow::Cow::Borrowed),
                 };
                 builder.add_source(shown, content)
             })
         });
         let sources: Vec<u32> = sources.collect();
         let names: Vec<u32> = std::mem::take(&mut part.names).into_iter().map(|n| builder.add_name(n)).collect();
-        let end = encoder.after(part.entries.len(), |i| {
-            let entry = &part.entries[i];
-            (entry.line != NONE).then(|| (entry.line, entry.column, entry.origin(&sources, &names)))
-        });
+        let end = part.segments.end(*encoder, &sources, &names);
         Start { encoder: std::mem::replace(encoder, end), sources, names }
     }
 
@@ -2412,7 +2449,7 @@ impl<'a> Bundler<'a> {
         ids.dedup();
         let one = |k: usize| {
             let module = &self.graph.modules[ids[k] as usize];
-            (std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source)), shown_path(module, options))
+            (self.lines.get(&ids[k]).cloned().unwrap_or_else(|| std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source))), shown_path(module, options))
         };
         let bytes: usize = ids.iter().map(|&i| self.graph.modules[i as usize].source.len()).sum();
         let made: Vec<_> = if alone && crate::par::worth_it(ids.len(), bytes) { crate::par::map(ids.len(), one) } else { (0..ids.len()).map(one).collect() };
@@ -2449,7 +2486,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// The first part of a map whose sources are the modules of `spans` in the order they come, and which those are (as `Traced::sources` says it).
-    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize) -> Ahead {
+    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize, to_file: Option<&crate::mapfile::MapFile>) -> Ahead<'a> {
         let mut builder = crate::sourcemap::Builder::default();
         let (mut keys, mut met) = (Vec::new(), vec![false; self.graph.modules.len()]);
         for span in spans {
@@ -2460,12 +2497,14 @@ impl<'a> Bundler<'a> {
                 keys.push((id.index() as u32, u32::MAX));
             }
         }
-        let (json, places) = builder.sources_part(file, room, |_| None);
-        Ahead { keys, json, places }
+        let in_file = to_file.is_some_and(|to| builder.stream_sources(file, |part| to.write(part)).is_ok());
+        let json = (!in_file).then(|| builder.sources_part(file, room));
+        Ahead { keys, builder, json }
     }
 
-    /// Where each anchor of one range came from, without numbering anything yet.
-    fn trace<'m>(&'m self, anchors: &[(u32, &[crate::minify::Anchor])], code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&'m crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &'m crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced<'m> {
+    /// Where each anchor of one range came from, without numbering anything yet. `written`: the replacement that has its segment already, or `NONE`.
+    #[allow(clippy::too_many_arguments)]
+    fn trace<'m>(&'m self, anchors: &[(u32, &[crate::minify::Anchor])], written: u32, code: &str, spans: &[Span], marks: &[Mark], options: &Options, mut generated: crate::sourcemap::Positions, prep: (&'m crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, &'m crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>)) -> Traced<'m> {
         let (lines, inputs) = prep;
         // What is known about each module once it has been met.
         struct Known<'m> {
@@ -2475,12 +2514,15 @@ impl<'a> Bundler<'a> {
             slot: Option<u32>,
         }
         let mut known: Vec<Option<Known>> = (0..self.graph.modules.len()).map(|_| None).collect();
-        let mut out = Traced { entries: Vec::with_capacity(anchors.iter().map(|(_, list)| list.len()).sum()), last_replacement: NONE, ..Traced::default() };
+        let segments = crate::sourcemap::Stretch::with_capacity(anchors.iter().map(|(_, list)| list.len()).sum());
+        let mut out = Traced { segments, first_replacement: NONE, last_replacement: NONE, ..Traced::default() };
         let Some(first) = anchors.first().and_then(|(_, list)| list.first()) else {
             return out;
         };
         let mut at = spans.partition_point(|s| s.end <= first.inp);
-        let mut last_replacement: Option<usize> = None;
+        let mut last_replacement = written;
+        // A map that came with a module may list anything as a name.
+        let mut odd = false;
         for anchor in anchors.iter().flat_map(|&(by, list)| list.iter().map(move |a| a.moved(by))) {
             // Code that is written elsewhere than it stood (a value at the read of its name) goes back in the text.
             if at > 0 && spans[at - 1].end > anchor.inp {
@@ -2492,21 +2534,24 @@ impl<'a> Bundler<'a> {
             let span = spans.get(at).filter(|s| s.start <= anchor.inp);
             let (line, column) = generated.at(anchor.out);
             let Some(span) = span else {
-                out.entries.push(Entry { line, column, replacement: NONE, source: NONE, origin_line: 0, origin_column: 0, name: NONE });
+                out.segments.add(line, column, None);
                 continue;
             };
             let mark = marks[span.mark];
             let module = self.graph.module(mark.module);
             let offset = if span.replacement {
-                if last_replacement == Some(at) {
+                if last_replacement == at as u32 {
                     continue;
                 }
-                last_replacement = Some(at);
+                last_replacement = at as u32;
+                out.last_replacement = last_replacement;
+                if out.first_replacement == NONE {
+                    out.first_replacement = last_replacement;
+                }
                 mark.start
             } else {
                 mark.start + (anchor.inp - span.start)
             };
-            let replacement = if span.replacement { at as u32 } else { NONE };
             let state = known[mark.module.index()].get_or_insert_with(|| Known {
                 positions: match lines.get(&(mark.module.index() as u32)) {
                     Some(shared) => crate::sourcemap::Positions::with_lines(&module.source, shared.clone()),
@@ -2520,26 +2565,33 @@ impl<'a> Bundler<'a> {
             // A name is worth recording when an identifier is written differently than in the source.
             let was = if span.replacement { module.source.get(mark.start as usize..mark.end as usize) } else { module.source.get(offset as usize..(offset + anchor.in_len) as usize) };
             let now = &code[anchor.out as usize..(anchor.out + anchor.out_len) as usize];
+            // Its place among the names, when it is listed already: a listed name was looked at when it was, so one search tells both.
+            let mut listed = None;
             let mut name = match was {
-                Some(was) if was != now && is_identifier_name(was) && is_identifier_name(now) => Some(was),
+                Some(was) if was != now && is_identifier_name(now) => {
+                    listed = out.name_keys.get(was).copied();
+                    (!odd && listed.is_some() || is_identifier_name(was)).then_some(was)
+                }
                 _ => None,
             };
             let (source, line_in, column_in) = match state.input {
                 Some(input) => {
                     let Some(hit) = input.lookup(origin_line, origin_column).filter(|h| h.source != u32::MAX) else {
-                        out.entries.push(Entry { line, column, replacement, source: NONE, origin_line: 0, origin_column: 0, name: NONE });
+                        out.segments.add(line, column, None);
                         continue;
                     };
                     if let Some(n) = hit.name {
                         let written = input.names.get(n as usize).map_or("", |n| n.as_str());
                         name = (written != now).then_some(written);
+                        listed = None;
+                    odd |= !is_identifier_name(written);
                     }
                     let key = (mark.module.index() as u32, hit.source);
                     let slot = *out.keys.entry(key).or_insert_with(|| {
-                        let (path, content) = input.sources.get(hit.source as usize).cloned().unwrap_or_default();
+                        let (path, content) = input.sources.get(hit.source as usize).map_or(("", None), |(path, content)| (path.as_str(), content.as_deref()));
                         let shown = match &options.map_base {
-                            Some(base) => crate::sourcemap::relative(base, std::path::Path::new(&path)),
-                            None => path,
+                            Some(base) => crate::sourcemap::relative(base, std::path::Path::new(path)),
+                            None => path.to_string(),
                         };
                         out.sources.push((key, shown, SourceText::Given(content.filter(|_| options.sources_content))));
                         out.sources.len() as u32 - 1
@@ -2555,21 +2607,15 @@ impl<'a> Bundler<'a> {
                     (slot, origin_line, origin_column)
                 }
             };
-            let name = match name {
-                Some(n) => match out.name_keys.get(n) {
-                    Some(&i) => i,
-                    None => {
-                        out.names.push(n);
-                        out.name_keys.insert(n, out.names.len() as u32 - 1);
-                        out.names.len() as u32 - 1
-                    }
-                },
-                None => NONE,
-            };
-            out.entries.push(Entry { line, column, replacement, source, origin_line: line_in, origin_column: column_in, name });
+            let name = name.map(|n| {
+                listed.or_else(|| out.name_keys.get(n).copied()).unwrap_or_else(|| {
+                    out.names.push(n);
+                    out.name_keys.insert(n, out.names.len() as u32 - 1);
+                    out.names.len() as u32 - 1
+                })
+            });
+            out.segments.add(line, column, Some(crate::sourcemap::Origin { source, line: line_in, column: column_in, name }));
         }
-        out.first_replacement = out.entries.iter().position(|e| e.replacement != NONE);
-        out.last_replacement = out.entries.iter().rev().map(|e| e.replacement).find(|&r| r != NONE).unwrap_or(NONE);
         out
     }
 
@@ -5407,8 +5453,41 @@ impl Bundler<'_> {
 
     /// Writes the statements of a cut body that lie between `at`, with a cut after each. Those that no edit touches are written together, which is
     /// one copy (and in a rebuild a text that is there already).
+    /// A long body is written by several threads.
     #[allow(clippy::too_many_arguments)]
     fn render_statements(&self, module: &Module, at: &[u32], lone: &[bool], edits: &[Edit], names: &Names, out: &mut String, cuts: &mut Vec<usize>, held: &mut Vec<BodyStatement>) {
+        let total = (at[lone.len()] - at[0]) as usize;
+        let least = render_bytes();
+        if self.keep_scans || total < 4 * least || lone.len() < 2 || crate::par::workers() < 2 {
+            return self.render_these_statements(module, at, lone, edits, names, out, cuts, held);
+        }
+        let most = least.max(total / (4 * crate::par::workers())) as u32;
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut from = 0;
+        for i in 0..lone.len() {
+            if at[i + 1] - at[from] >= most || i + 1 == lone.len() {
+                parts.push(from..i + 1);
+                from = i + 1;
+            }
+        }
+        let made = crate::par::map(parts.len(), |k| {
+            let part = parts[k].clone();
+            let (mut text, mut ends, mut inside) = (String::with_capacity((at[part.end] - at[part.start]) as usize + 32 * part.len()), Vec::with_capacity(part.len()), Vec::new());
+            self.render_these_statements(module, &at[part.start..=part.end], &lone[part], edits, names, &mut text, &mut ends, &mut inside);
+            (text, ends, inside)
+        });
+        out.reserve(made.iter().map(|(text, ..)| text.len()).sum());
+        for (text, ends, inside) in made {
+            let (base, first) = (out.len(), cuts.len());
+            out.push_str(&text);
+            cuts.extend(ends.into_iter().map(|end| base + end));
+            held.extend(inside.into_iter().map(|s| BodyStatement { cut: first + s.cut, ..s }));
+        }
+    }
+
+    /// `render_statements` on the thread that calls it.
+    #[allow(clippy::too_many_arguments)]
+    fn render_these_statements(&self, module: &Module, at: &[u32], lone: &[bool], edits: &[Edit], names: &Names, out: &mut String, cuts: &mut Vec<usize>, held: &mut Vec<BodyStatement>) {
         // The parts that an edit touches, on their edges too.
         let mut touched = vec![self.mapping; lone.len()];
         for e in edits {
@@ -5442,6 +5521,50 @@ impl Bundler<'_> {
             }
             k = end;
         }
+    }
+
+    /// The statements of the ES modules that run in `chunk`, written by several threads, when that is worth it. Not for a build that keeps the text
+    /// of its modules for the next one.
+    fn render_side_by_side(&self, chunk: usize, order: &[Item], names: &Names) -> Option<Rendered> {
+        if self.keep_scans {
+            return None;
+        }
+        let mut all: Vec<(ModuleId, &Stmt)> = Vec::new();
+        for item in order {
+            let Item::Run(id) = item else { continue };
+            if let (true, Some(Code::Esm(code))) = (self.in_chunk(*id, chunk), self.code.get(id)) {
+                all.extend(code.stmts.iter().map(|stmt| (*id, stmt)));
+            }
+        }
+        let size = |i: usize| (all[i].1.end - all[i].1.start) as usize;
+        let total: usize = (0..all.len()).map(size).sum();
+        let least = render_bytes();
+        if total < 4 * least || crate::par::workers() < 2 {
+            return None;
+        }
+        // Parts of about one size, a few for each thread: statements differ in what they take.
+        let most = least.max(total / (4 * crate::par::workers()));
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut from, mut held) = (0, 0);
+        for i in 0..all.len() {
+            held += size(i);
+            if held >= most || i + 1 == all.len() {
+                parts.push(from..i + 1);
+                (from, held) = (i + 1, 0);
+            }
+        }
+        let parts = crate::par::map(parts.len(), |k| {
+            let list = &all[parts[k].clone()];
+            let mut text = String::with_capacity(parts[k].clone().map(size).sum::<usize>() + 32 * list.len());
+            let mut ends = Vec::with_capacity(list.len());
+            for (id, stmt) in list {
+                text.push_str(&self.render_stmt(*id, stmt, names));
+                text.push('\n');
+                ends.push(text.len());
+            }
+            (text, ends)
+        });
+        Some(Rendered { parts, part: 0, next: 0 })
     }
 
     /// What is known of the statements of one CommonJS module that is cut: the functions among them that are used once, and where. That is all that
@@ -6037,6 +6160,10 @@ impl Bundler<'_> {
             let _ = writeln!(out, "await {}();", self.text_of(pieces, names));
             cuts.push(out.len());
         }
+        let mut made = self.render_side_by_side(chunk, order, names);
+        if let Some(made) = &made {
+            out.reserve(made.parts.iter().map(|(text, _)| text.len()).sum::<usize>() + 4096);
+        }
         for item in order {
             let (Item::Run(m) | Item::RunLazy(m) | Item::RunCommonJs(m)) = item;
             if !self.in_chunk(*m, chunk) {
@@ -6073,6 +6200,10 @@ impl Bundler<'_> {
                     }
                     let first = cuts.len();
                     ran.push((*id, first));
+                    if let Some(made) = &mut made {
+                        made.write(code.stmts.len(), &mut out, &mut cuts);
+                        continue;
+                    }
                     for stmt in &code.stmts {
                         out.push_str(&self.render_stmt(*id, stmt, names));
                         out.push('\n');

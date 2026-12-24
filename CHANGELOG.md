@@ -20,6 +20,14 @@ about stability.
 
 ### Changed
 
+- The texts of the sources of a source map are written to disk while the bundle is minified, in a build with `--outfile` that no plugin, metafile or banner needs the map of. They go to a file beside the map, which takes the place of the old one when the build has succeeded.
+- The segments of a source map are written while they are traced, without a second pass over them, and where the lines of the sources begin is found before the minifier starts: three.js builds 3% faster with a map.
+- Source maps that come with modules are read in fewer steps: rxjs builds 2% faster with a map.
+- The text of big CommonJS modules is written by several threads: TypeScript builds 2% faster with a map.
+- A source map lists its sources in the order the modules have in the bundle. (Before, the order in which the minified code first used them.)
+- Threads that write modules for a bundle with a source map no longer wait for each other at every piece: zod, lodash and d3 build 2% faster with a map.
+- The text of the ES modules of a bundle is written by several threads: lodash builds 3% faster, zod 2%, d3 and three.js 1%.
+- The positions of a source map take about an eighth less work: zod builds 2% faster with a map.
 - Source maps cost less: the memory for the texts of the sources is asked for in one go, and maps that came with many modules are read on several threads, and the positions of a small bundle are traced on several too. With a map, rxjs builds 6% faster and three.js 4%.
 - Threads that read many small files wait much less for each other: lodash builds 9% faster, date-fns and rxjs 7%.
 - A thread without work waits up to a millisecond for the next step before it sleeps, and offers its processor to others while it does: zod, d3, date-fns and react build 3% faster, solid, three.js and lodash 2%, and four builds at once 5 to 12%.

@@ -2397,6 +2397,12 @@ fn run_build(job: &Job) -> Outcome {
             }));
         }
     }
+    // The map of a build that writes one file, and that nothing else reads, goes to the disk while the code is minified.
+    let map_file = match (outfile, outdir) {
+        (Some(file), None) if plugin_host.is_none() && job.serve.is_none() && !job.watch && job.metafile.is_none() && options.federation.is_none() => Some(std::sync::Arc::new(rathkit_pack::mapfile::MapFile::new(format!("{file}.map").into()))),
+        _ => None,
+    };
+    bundle_options.map_file = map_file.clone();
     let mut result = rathkit_pack::bundle::bundle_once(&mut graph, &linked, &shaken, &bundle_options);
     if let Ok(output) = &mut result {
         // What the workers copy goes beside the rest.
@@ -2531,7 +2537,7 @@ fn run_build(job: &Job) -> Outcome {
             ExitCode::SUCCESS
         }
         Ok(output) => match outfile {
-            Some(path) => match write_outfile(&output, path) {
+            Some(path) => match write_outfile(&output, path, map_file.as_deref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{path}: {e}");
@@ -2550,6 +2556,10 @@ fn run_build(job: &Job) -> Outcome {
             ExitCode::FAILURE
         }
     };
+    if let Some(map) = &map_file {
+        // It is in place, or the build failed.
+        map.discard();
+    }
     if status == ExitCode::SUCCESS {
         if let Some((folder, ts_config, bundle)) = &job.dts {
             let base = match (outdir, outfile) {
@@ -3068,7 +3078,7 @@ fn ts_verdicts(files: &[String]) -> ExitCode {
 
 /// Writes one output file (text or bytes) under `dir`, making the folders its name asks for.
 /// `--outfile`: the first file of the output is the one named; style sheets and copied files go next to it.
-fn write_outfile(output: &rathkit_pack::bundle::Output, path: &str) -> std::io::Result<()> {
+fn write_outfile(output: &rathkit_pack::bundle::Output, path: &str, map_file: Option<&rathkit_pack::mapfile::MapFile>) -> std::io::Result<()> {
     use rathkit_pack::written::{Kind, kind_of, record};
     let target = std::path::Path::new(path);
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -3080,6 +3090,8 @@ fn write_outfile(output: &rathkit_pack::bundle::Output, path: &str) -> std::io::
     if let Some(map) = first.and_then(|f| f.map.as_ref()) {
         std::fs::write(format!("{path}.map"), map)?;
         record(std::path::Path::new(&format!("{path}.map")), Kind::Map, map.len() as u64);
+    } else if let Some(len) = map_file.map_or(Ok(None), |map| map.keep())? {
+        record(std::path::Path::new(&format!("{path}.map")), Kind::Map, len);
     }
     let dir = target.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     for f in output.files.iter().skip(1) {
