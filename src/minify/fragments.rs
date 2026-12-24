@@ -517,6 +517,9 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
         Some(parsed) => parsed,
         None => parser::parse(text, super::relocate::piece(options.sloppy)).map_err(|e| format!("cannot minify: {e}"))?,
     };
+    // All pieces are held at once, and there is room for more than twice the tokens they have: what follows goes there.
+    parsed.tokens.shrink_to_fit();
+    parsed.semantic.shrink();
     let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
     let mut asi = vec![false; tokens.len() + 1];
@@ -526,6 +529,7 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
     asi[tokens.len()] = parsed.eof_asi;
     let mut facts = Facts::default();
     facts.collect(&parsed.ast, &parsed.semantic, text);
+    facts.occurrences.shrink_to_fit();
     let prep = options.identifiers.then(|| facts.prepare(&parsed.ast, &parsed.semantic, options));
     let mut counts: HashMap<Atom, u32> = HashMap::default();
     for &(node, _) in &facts.unresolved {

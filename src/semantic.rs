@@ -184,6 +184,12 @@ pub struct Semantic {
 }
 
 impl Semantic {
+    /// Gives back the room for more scopes and symbols.
+    pub(crate) fn shrink(&mut self) {
+        self.scopes.shrink_to_fit();
+        self.symbols.shrink_to_fit();
+    }
+
     pub fn root_scope(&self) -> ScopeId {
         ScopeId(0)
     }
