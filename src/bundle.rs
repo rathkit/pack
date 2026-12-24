@@ -5486,8 +5486,41 @@ impl Bundler<'_> {
 
     /// Writes the statements of a cut body that lie between `at`, with a cut after each. Those that no edit touches are written together, which is
     /// one copy (and in a rebuild a text that is there already).
+    /// A long body is written by several threads.
     #[allow(clippy::too_many_arguments)]
     fn render_statements(&self, module: &Module, at: &[u32], lone: &[bool], edits: &[Edit], names: &Names, out: &mut String, cuts: &mut Vec<usize>, held: &mut Vec<BodyStatement>) {
+        let total = (at[lone.len()] - at[0]) as usize;
+        let least = render_bytes();
+        if self.keep_scans || total < 4 * least || lone.len() < 2 || crate::par::workers() < 2 {
+            return self.render_these_statements(module, at, lone, edits, names, out, cuts, held);
+        }
+        let most = least.max(total / (4 * crate::par::workers())) as u32;
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut from = 0;
+        for i in 0..lone.len() {
+            if at[i + 1] - at[from] >= most || i + 1 == lone.len() {
+                parts.push(from..i + 1);
+                from = i + 1;
+            }
+        }
+        let made = crate::par::map(parts.len(), |k| {
+            let part = parts[k].clone();
+            let (mut text, mut ends, mut inside) = (String::with_capacity((at[part.end] - at[part.start]) as usize + 32 * part.len()), Vec::with_capacity(part.len()), Vec::new());
+            self.render_these_statements(module, &at[part.start..=part.end], &lone[part], edits, names, &mut text, &mut ends, &mut inside);
+            (text, ends, inside)
+        });
+        out.reserve(made.iter().map(|(text, ..)| text.len()).sum());
+        for (text, ends, inside) in made {
+            let (base, first) = (out.len(), cuts.len());
+            out.push_str(&text);
+            cuts.extend(ends.into_iter().map(|end| base + end));
+            held.extend(inside.into_iter().map(|s| BodyStatement { cut: first + s.cut, ..s }));
+        }
+    }
+
+    /// `render_statements` on the thread that calls it.
+    #[allow(clippy::too_many_arguments)]
+    fn render_these_statements(&self, module: &Module, at: &[u32], lone: &[bool], edits: &[Edit], names: &Names, out: &mut String, cuts: &mut Vec<usize>, held: &mut Vec<BodyStatement>) {
         // The parts that an edit touches, on their edges too.
         let mut touched = vec![self.mapping; lone.len()];
         for e in edits {
