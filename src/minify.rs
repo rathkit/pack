@@ -50,6 +50,8 @@ pub struct Options {
     pub legacy: bool,
     /// The whole output is strict code (a module, or a file that begins with `'use strict'`): the directive in a function is not written.
     pub strict: bool,
+    /// The output is a file without that directive, which runs as sloppy code: see `ParseOptions::sloppy`.
+    pub sloppy: bool,
 }
 
 impl Options {
@@ -202,7 +204,7 @@ fn run_noting(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>
     };
     // A file that is not strict as a whole (a bundle with a sloppy CommonJS module in it) is read as a script when it is not a module.
     // Statements of a larger text may hold a `return` of the function they were taken from.
-    let module = ParseOptions::new(true).with_recorded_tokens().with_line_ends();
+    let module = ParseOptions::new(true).as_sloppy(options.sloppy).with_recorded_tokens().with_line_ends();
     let mut parsed = match parser::parse(source, if shared.is_some() { module.as_fragment() } else { module }) {
         Ok(parsed) => parsed,
         Err(module_error) if !options.strict => parser::parse(source, ParseOptions::new(false).with_recorded_tokens().with_line_ends()).map_err(|_| format!("cannot minify: {module_error}"))?,
@@ -2221,8 +2223,8 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
 pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let (minified, unused) = minify_report(source, options)?;
     let syntax = options.syntax;
-    let mut a = parser::parse(source, ParseOptions::new(true)).map_err(|e| format!("original: {e}"))?;
-    let b = parser::parse(&minified, ParseOptions::new(true)).map_err(|e| format!("minified: {e}"))?;
+    let mut a = parser::parse(source, ParseOptions::new(true).as_sloppy(options.sloppy)).map_err(|e| format!("original: {e}"))?;
+    let b = parser::parse(&minified, ParseOptions::new(true).as_sloppy(options.sloppy)).map_err(|e| format!("minified: {e}"))?;
     let constants: Vec<(NodeId, Vec<NodeId>)> = if syntax { crate::compress::inlinable_constants(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None).into_iter().filter(|(d, _)| unused.constants.contains(d)).collect() } else { Vec::new() };
     let aliases: Vec<(NodeId, (Vec<NodeId>, crate::semantic::SymbolId))> = if syntax { crate::compress::inlinable_aliases(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), None, false).into_iter().filter(|(d, _)| unused.constants.contains(d)).collect() } else { Vec::new() };
     let inlined: HashMap<NodeId, NodeId> = constants.iter().map(|(d, uses)| (*d, uses[0])).chain(aliases.iter().map(|(d, (uses, _))| (*d, uses[0]))).collect();
@@ -2943,8 +2945,8 @@ mod tests {
         }
     }
 
-    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
-    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
 
     fn min(source: &str) -> String {
         verify(source, &ALL).unwrap_or_else(|e| panic!("{e}\n{source}"));

@@ -1354,7 +1354,7 @@ pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
         }
         // The source: never assigned after it is set. A parameter of a function that is not strict is its `arguments` too.
         let fixed = match source.kind {
-            SymbolKind::Param => source.writes == 0 && (strict || sem.scope(root).kind == ScopeKind::Module || sem.scope(source.scope).flags & scope_flags::ARROW != 0),
+            SymbolKind::Param => source.writes == 0 && (strict || (sem.scope(root).kind == ScopeKind::Module && sem.scope(root).flags & scope_flags::SLOPPY == 0) || sem.scope(source.scope).flags & scope_flags::ARROW != 0),
             SymbolKind::Const | SymbolKind::Let => {
                 // Read here and somewhere else: a name read only here is written where it is read (see `movable_values`), and its declaration is not there.
                 source.reads >= 2 && source.writes == 1 && !(source.scope == root && sem.scope(root).kind != ScopeKind::Module) && source.decl.is_some_and(|d| ast[d].span.end <= ast[n].span.start)

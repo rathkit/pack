@@ -30,6 +30,9 @@ pub struct ParseOptions {
     /// `import`/`export` are allowed. Otherwise parse as a script (CommonJS-style: sloppy
     /// unless a directive says otherwise, top-level `return` allowed).
     pub module: bool,
+    /// With `module`: the text is that of a bundle that runs as sloppy code, since a CommonJS module in it is. A function in a block is also a
+    /// `var` there, unless a directive or a class around it says otherwise.
+    pub sloppy: bool,
     /// Accept TypeScript syntax. Types are skipped, not represented: their text is recorded
     /// as erased spans for the bundler to drop.
     pub ts: bool,
@@ -57,8 +60,14 @@ pub struct ParseOptions {
 }
 
 impl ParseOptions {
+    /// As code that does not run as strict code, when `sloppy`: see `ParseOptions::sloppy`.
+    pub const fn as_sloppy(mut self, sloppy: bool) -> ParseOptions {
+        self.sloppy = sloppy;
+        self
+    }
+
     pub const fn new(module: bool) -> ParseOptions {
-        ParseOptions { module, ts: false, jsx: false, decorator_metadata: false, strict_null_checks: false, ambient: false, record_tokens: false, line_ends: false, fragment: false, comments: false }
+        ParseOptions { module, sloppy: false, ts: false, jsx: false, decorator_metadata: false, strict_null_checks: false, ambient: false, record_tokens: false, line_ends: false, fragment: false, comments: false }
     }
 
     /// See `line_ends`.
@@ -335,7 +344,7 @@ impl<'a> Parser<'a> {
             ast: Ast::new(size),
             scratch: Vec::with_capacity(256),
             module: options.module,
-            strict: options.module,
+            strict: options.module && !options.sloppy,
             // A script is treated as a CommonJS body, which is itself a function.
             cx: FnContext { new_target: !options.module, ..FnContext::default() },
             no_in: false,
@@ -346,6 +355,9 @@ impl<'a> Parser<'a> {
             last_body_strict: false,
             sb: {
                 let mut sb = ScopeBuilder::new(options.module, size);
+                if options.sloppy {
+                    sb.mark_sloppy();
+                }
                 if options.ts {
                     sb.allow_function_merging();
                 }

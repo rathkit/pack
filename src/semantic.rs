@@ -123,6 +123,10 @@ pub mod scope_flags {
     pub const HAS_EVAL: u8 = 1 << 0;
     /// A function scope belonging to an arrow function (which has no `arguments`).
     pub const ARROW: u8 = 1 << 1;
+    /// The outermost scope of a text that is written like a module and does not run as strict code (see `ParseOptions::sloppy`).
+    pub const SLOPPY: u8 = 1 << 2;
+    /// The outermost scope of a text with a function in a block of sloppy code.
+    pub const BLOCK_FUNCTIONS: u8 = 1 << 3;
 }
 
 #[derive(Clone, Debug)]
@@ -313,6 +317,10 @@ impl ScopeBuilder {
         }
     }
 
+    pub fn mark_sloppy(&mut self) {
+        self.scopes[0].flags |= scope_flags::SLOPPY;
+    }
+
     pub fn allow_unbound_exports(&mut self) {
         self.unbound_exports = true;
     }
@@ -480,34 +488,50 @@ impl ScopeBuilder {
     /// leaving a mark in) every scope between here and there.
     pub fn declare_var(&mut self, name: Atom, kind: SymbolKind, node: NodeId) -> Result<SymbolId, Redeclared> {
         let mut scope_id = self.current;
+        let mut caught = false;
         loop {
             let scope = &self.scopes[scope_id.index()];
             let is_var_scope = scope.kind.is_var_scope();
             if let Some(existing) = self.find(scope_id, name) {
                 match self.symbols[existing.index()].kind {
                     // A simple `catch (e)` parameter does not stop `var e` (Annex B).
-                    SymbolKind::CatchParam => {}
+                    SymbolKind::CatchParam => caught = true,
                     SymbolKind::CatchPatternParam => return Err(Redeclared { name, node }),
                     SymbolKind::FunctionName if is_var_scope => {
                         // Shadows the function's own name.
-                        return Ok(self.add_symbol(scope_id, name, kind, Some(node)));
+                        let sym = self.add_symbol(scope_id, name, kind, Some(node));
+                        self.note_caught(sym, caught);
+                        return Ok(sym);
                     }
                     k if k.is_lexical() => return Err(Redeclared { name, node }),
                     _ if is_var_scope => {
                         self.map_ident(node, existing);
+                        self.note_caught(existing, caught);
                         return Ok(existing);
                     }
                     _ => {}
                 }
             }
             if is_var_scope {
-                return Ok(self.add_symbol(scope_id, name, kind, Some(node)));
+                let sym = self.add_symbol(scope_id, name, kind, Some(node));
+                self.note_caught(sym, caught);
+                return Ok(sym);
             }
             let scope = &mut self.scopes[scope_id.index()];
             if !scope.hoisted.contains(&name) {
                 scope.hoisted.push(name);
             }
             scope_id = scope.parent.expect("every scope chain ends in a var scope");
+        }
+    }
+
+    /// `catch (e) { var e = 1 }` gives the parameter the value, not the `var`. That counts as a read and a write of the `var`, so that nothing
+    /// takes it for one that is not read, or that has the value it is declared with.
+    fn note_caught(&mut self, sym: SymbolId, caught: bool) {
+        if caught {
+            let symbol = &mut self.symbols[sym.index()];
+            symbol.reads += 1;
+            symbol.writes += 1;
         }
     }
 
@@ -592,14 +616,18 @@ impl ScopeBuilder {
     }
 
     fn hoist_block_function(&mut self, block: ScopeId, block_symbol: SymbolId, node: NodeId) {
+        self.scopes[0].flags |= scope_flags::BLOCK_FUNCTIONS;
         let name = self.symbols[block_symbol.index()].name;
         let mut scope_id = self.scopes[block.index()].parent;
         while let Some(id) = scope_id {
             let scope = &self.scopes[id.index()];
             if let Some(existing) = self.find(id, name) {
                 match self.symbols[existing.index()].kind {
-                    SymbolKind::CatchParam | SymbolKind::FunctionName => {}
+                    // Nor does a function of a block around it, in the engines there are.
+                    SymbolKind::CatchParam | SymbolKind::FunctionName | SymbolKind::BlockFunction => {}
                     SymbolKind::Var | SymbolKind::Function | SymbolKind::Arguments if scope.kind.is_var_scope() => {
+                        // The declaration sets it, where it stands.
+                        self.symbols[existing.index()].writes += 1;
                         self.symbols[block_symbol.index()].alias = Some(existing);
                         return;
                     }
@@ -610,6 +638,7 @@ impl ScopeBuilder {
             if scope.kind.is_var_scope() {
                 let var = self.add_symbol(id, name, SymbolKind::Var, None);
                 self.symbols[var.index()].decl = Some(node);
+                self.symbols[var.index()].writes += 1;
                 self.symbols[block_symbol.index()].alias = Some(var);
                 return;
             }
@@ -668,6 +697,10 @@ impl ScopeBuilder {
                         id
                     }
                 };
+                // What its declarations said of it (`note_caught`).
+                let symbol = &mut self.symbols[id.index()];
+                symbol.reads += s.reads;
+                symbol.writes += s.writes;
                 ids.push(id);
             } else {
                 ids.push(SymbolId(NonZeroU32::new(self.symbols.len() as u32 + 1).expect("symbol table overflow")));
@@ -741,6 +774,13 @@ impl ScopeBuilder {
         for node in std::mem::take(&mut self.initial_writes) {
             if let Some(sym) = ident_symbols[node.index()] {
                 self.symbols[sym.index()].writes += 1;
+            }
+        }
+        // What reads the `var` a function in a block is hoisted to reads the function.
+        let hoisted = if self.scopes[0].flags & scope_flags::BLOCK_FUNCTIONS != 0 { self.symbols.len() } else { 0 };
+        for i in 0..hoisted {
+            if self.symbols[i].alias.is_some_and(|var| self.symbols[var.index()].reads > 0) {
+                self.symbols[i].reads += 1;
             }
         }
         self.mark_exported_declarations(ast, &ident_symbols);
