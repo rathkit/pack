@@ -36,6 +36,7 @@ pub mod module;
 pub mod par;
 pub mod parser;
 pub mod plugins;
+pub mod pow;
 pub mod purity;
 pub mod reads;
 pub mod resolve;
