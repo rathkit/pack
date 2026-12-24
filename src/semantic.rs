@@ -697,6 +697,10 @@ impl ScopeBuilder {
                         id
                     }
                 };
+                // What its declarations said of it (`note_caught`).
+                let symbol = &mut self.symbols[id.index()];
+                symbol.reads += s.reads;
+                symbol.writes += s.writes;
                 ids.push(id);
             } else {
                 ids.push(SymbolId(NonZeroU32::new(self.symbols.len() as u32 + 1).expect("symbol table overflow")));

@@ -55,3 +55,11 @@ fn a_module_that_says_it_is_strict_is_read_as_strict() {
     same_in(&["cjs", "iife", "esm"], "strict", "'use strict';\nglobalThis.k = () => 'global';\nfunction t(a) { if (a) { function k() { return 'inner' } console.log(k()) } return k() }\nconsole.log(t(1), t(0));\n");
     same_in(&["cjs", "iife", "esm"], "strict-function", "globalThis.k = () => 'global';\nfunction t(a) { 'use strict'; if (a) { function k() { return 'inner' } console.log(k()) } return k() }\nconsole.log(t(1), t(0));\n");
 }
+
+/// Files from 64 KB on are read by several threads, a stretch of statements each.
+#[test]
+fn a_big_file_that_is_read_in_parts_is_read_the_same() {
+    let filler: String = (0..3000).map(|i| format!("exports.a{i} = function (x) {{ return x + {i} }};\n")).collect();
+    let source = format!("{filler}try {{ throw Error('q') }} catch (e) {{ var e = 1; console.log(e) }}\n{filler}if (exports.a1) {{ function k() {{ return 'k' }} }}\n{filler}console.log(k());\n");
+    same_in(&["cjs", "esm"], "big", &source);
+}
