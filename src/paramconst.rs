@@ -447,6 +447,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             candidates[c].used_whole[i] = true;
         }
     }
+    // What a function that is left out would be told is not asked for by anything below.
+    sites.retain(|site| !candidates[site.candidate].bad);
     // Joined over the calls until nothing changes (each value moves up a lattice of three levels, so this ends).
     for _ in 0..64 {
         let mut changed = false;
@@ -455,7 +457,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             let (ast, sem) = (&parsed.ast, &parsed.semantic);
             let count = candidates[site.candidate].params.len();
             for i in 0..count {
-                if candidates[site.candidate].params[i].is_none() {
+                // `Many` is the top: no call changes it any more.
+                if candidates[site.candidate].params[i].is_none() || matches!(candidates[site.candidate].state[i], Lat::Many) {
                     continue;
                 }
                 let value = match site.args.get(i) {
@@ -504,7 +507,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             let defines = Defines::default();
             for site in &sites {
                 let candidate = &candidates[site.candidate];
-                if candidate.bad || candidate.rest {
+                if candidate.rest {
                     continue;
                 }
                 let Some(parsed) = graph.module(site.module).parsed.as_ref() else { continue };
@@ -589,6 +592,10 @@ fn has_eval(sem: &Semantic, any_param: Option<SymbolId>) -> bool {
 
 /// Whether the function body mentions `arguments` (other than as a name it declares).
 fn reads_arguments(ast: &Ast, sem: &Semantic, body: NodeId) -> bool {
+    // Few files do, and one that does not has no such name.
+    if ast.find_atom("arguments").is_none() {
+        return false;
+    }
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         if let NodeKind::Ident(name) = ast[n].kind {
