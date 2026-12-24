@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::plugins::PluginHost;
@@ -25,6 +26,11 @@ pub struct ServeState {
     /// Entry file (as written on the command line, relative to the project) and the output file that holds it.
     entries: Mutex<Vec<(PathBuf, String)>>,
     clients: Mutex<Vec<TcpStream>>,
+    /// The threads that take connections, each with the address it does so at; they end when `stopped` is set.
+    listening: Mutex<Vec<(std::net::SocketAddr, std::thread::JoinHandle<()>)>>,
+    stopped: std::sync::atomic::AtomicBool,
+    /// The connections that are open, by number.
+    open: Mutex<HashMap<u64, TcpStream>>,
     middlewares: Mutex<bool>,
     last_error: Mutex<Option<String>>,
     /// Listening beyond this machine: only `public/` is served from disk, and host names must be addresses.
@@ -109,7 +115,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), listening: Mutex::new(Vec::new()), stopped: Default::default(), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -415,31 +421,83 @@ fn bind_listeners(host: &str, port: u16) -> std::io::Result<Vec<TcpListener>> {
 }
 
 fn bind_and_serve(state: Arc<ServeState>, bind_host: &str, public_host: &str, port: u16) -> std::io::Result<u16> {
-    let listeners = bind_listeners(bind_host, port)?;
+    // A server that starts again (its configuration changed) with any port is where it was, for the pages that are open.
+    let before = LAST_PORT.swap(0, Ordering::SeqCst);
+    let again = if port == 0 && before != 0 { bind_listeners(bind_host, before).ok() } else { None };
+    let listeners = match again {
+        Some(listeners) => listeners,
+        None => bind_listeners(bind_host, port)?,
+    };
     let local = listeners[0].local_addr()?;
     let port = local.port();
     *state.exposed.lock().unwrap() = if bind_host == public_host { !local.ip().is_loopback() } else { !is_loopback_host(public_host) };
     *state.bound_host.lock().unwrap() = public_host.to_string();
     for listener in listeners {
-        let state = state.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let state = state.clone();
+        let address = listener.local_addr()?;
+        let taking = state.clone();
+        let thread = std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().enumerate() {
+                if taking.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                // Both listeners of `localhost` count from zero.
+                let number = (number as u64) << 1 | u64::from(address.is_ipv6());
+                if let Ok(other) = stream.try_clone() {
+                    taking.open.lock().unwrap().insert(number, other);
+                }
+                let state = taking.clone();
                 std::thread::spawn(move || {
-                    let _ = handle(stream, &state);
+                    let _ = answer_all(stream, &state);
+                    state.open.lock().unwrap().remove(&number);
                 });
             }
         });
+        state.listening.lock().unwrap().push((address, thread));
     }
     Ok(port)
 }
 
+/// The port of the server that was stopped last, until the next one starts.
+static LAST_PORT: AtomicU16 = AtomicU16::new(0);
+
+impl ServeState {
+    /// Stops listening and closes every connection, so another server can start at the same address. Pages connect again to that one.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        for (address, thread) in std::mem::take(&mut *self.listening.lock().unwrap()) {
+            LAST_PORT.store(address.port(), Ordering::SeqCst);
+            // The thread waits for a connection: this is one. A server at every address is not reached by that name everywhere.
+            let mut to = address;
+            if to.ip().is_unspecified() {
+                to.set_ip(if to.is_ipv6() { std::net::Ipv6Addr::LOCALHOST.into() } else { std::net::Ipv4Addr::LOCALHOST.into() });
+            }
+            if TcpStream::connect_timeout(&to, std::time::Duration::from_secs(1)).is_ok() {
+                let _ = thread.join();
+            }
+        }
+        let open = std::mem::take(&mut *self.open.lock().unwrap());
+        let clients = std::mem::take(&mut *self.clients.lock().unwrap());
+        for stream in open.into_values().chain(clients) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 const HTTPS: &str = include_str!("serve/https.mjs");
 
-/// The process that speaks TLS for the dev server (see `serve/https.mjs`). Dropping it closes its standard input, which ends it.
+/// The process that speaks TLS for the dev server (see `serve/https.mjs`). It ends when its standard input is closed, so it does not outlive this
+/// program; dropping it ends it now, and waits for that, since another may start at the same address.
 pub struct HttpsProxy {
-    _child: std::process::Child,
+    child: std::process::Child,
     _stdin: std::process::ChildStdin,
+}
+
+impl Drop for HttpsProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Starts the proxy on `host:port` (port 0 for any), passing requests to the dev server on the loopback at `upstream`. Returns it and
@@ -492,7 +550,7 @@ pub fn start_https(host: &str, port: u16, upstream: u16, cert: Option<&str>, key
         return Err("the HTTPS proxy did not start (is the certificate readable?)".to_string());
     }
     match line.trim().strip_prefix("listening ").and_then(|p| p.parse::<u16>().ok()) {
-        Some(public) => Ok((HttpsProxy { _child: child, _stdin: stdin }, public)),
+        Some(public) => Ok((HttpsProxy { child, _stdin: stdin }, public)),
         None => {
             let _ = child.kill();
             Err(format!("the HTTPS proxy said: {}", line.trim()))
@@ -507,8 +565,23 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+/// One client's connection. Requests are answered one after the other for as long as `keep` stays true.
+struct Connection {
+    reader: BufReader<TcpStream>,
+    stream: TcpStream,
+    /// The next request can be read after this one: false when the client closes, or when it is not certain where this request ends.
+    keep: bool,
+    /// The request is a `HEAD`: the answer has the headers of one with a body, and no body.
+    head: bool,
+}
+
+/// How long a connection stays open with nothing asked, in seconds. Clients are told less, so they do not ask on one that is being closed.
+const IDLE: u64 = 75;
+const IDLE_TOLD: u64 = 60;
+const LARGEST_BODY: usize = 16 << 20;
+
+fn read_request(connection: &mut Connection) -> std::io::Result<Option<Request>> {
+    let reader = &mut connection.reader;
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -516,27 +589,44 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return Ok(None) };
     let (method, target) = (method.to_string(), target.to_string());
-    let mut headers = Vec::new();
+    let mut keep = parts.next() == Some("HTTP/1.1") && parts.next().is_none();
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
+            keep = false;
             break;
         }
         let trimmed = line.trim_end();
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        match trimmed.split_once(':') {
+            Some((k, v)) => {
+                keep &= !k.is_empty() && !k.contains(|c: char| c.is_ascii_whitespace());
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+            None => keep = false,
         }
     }
-    let length = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(0).min(16 << 20);
+    let mut lengths = headers.iter().filter(|(k, _)| k == "content-length").map(|(_, v)| v);
+    let length = match (lengths.next(), lengths.next()) {
+        (None, _) => 0,
+        (Some(v), other) => {
+            let asked = if v.bytes().all(|b| b.is_ascii_digit()) { v.parse::<usize>().ok() } else { None };
+            keep &= other.is_none() && asked.is_some_and(|n| n <= LARGEST_BODY);
+            asked.unwrap_or(0).min(LARGEST_BODY)
+        }
+    };
+    keep &= !headers.iter().any(|(k, v)| k == "transfer-encoding" || k == "upgrade" || (k == "connection" && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
+    connection.keep = keep;
+    connection.head = method == "HEAD";
     Ok(Some(Request { method, target, headers, body }))
 }
 
-fn respond(stream: &mut TcpStream, status: u16, headers: &[(String, String)], body: &[u8]) -> std::io::Result<()> {
+fn respond(connection: &mut Connection, status: u16, headers: &[(String, String)], body: &[u8]) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -549,16 +639,29 @@ fn respond(stream: &mut TcpStream, status: u16, headers: &[(String, String)], bo
         500 => "Internal Server Error",
         _ => "OK",
     };
-    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+    // These have no body, whatever a plugin gives, and a client does not look for one.
+    let bodiless = status < 200 || status == 204 || status == 304;
+    connection.keep &= status >= 200;
+    let mut answer = format!("HTTP/1.1 {status} {reason}\r\n");
     for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("transfer-encoding") && !k.eq_ignore_ascii_case("connection") {
-            head.push_str(&format!("{k}: {v}\r\n"));
+        if !["content-length", "transfer-encoding", "connection", "keep-alive"].iter().any(|own| k.eq_ignore_ascii_case(own)) {
+            answer.push_str(&format!("{k}: {v}\r\n"));
         }
     }
-    head.push_str(&format!("content-length: {}\r\nconnection: close\r\n\r\n", body.len()));
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    if !bodiless {
+        answer.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    match connection.keep {
+        true => answer.push_str(&format!("connection: keep-alive\r\nkeep-alive: timeout={IDLE_TOLD}\r\n\r\n")),
+        false => answer.push_str("connection: close\r\n\r\n"),
+    }
+    let mut answer = answer.into_bytes();
+    let body = if bodiless || connection.head { &[][..] } else { body };
+    // What is small goes out in one piece.
+    let (with, after) = if body.len() <= 64 << 10 { (body, &[][..]) } else { (&[][..], body) };
+    answer.extend_from_slice(with);
+    connection.stream.write_all(&answer)?;
+    connection.stream.write_all(after)
 }
 
 fn content_type(name: &str) -> &'static str {
@@ -651,13 +754,28 @@ fn check_origin(request: &Request, state: &ServeState) -> Result<(), &'static st
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()> {
-    let Some(request) = read_request(&mut stream)? else { return Ok(()) };
-    if let Err(reason) = check_origin(&request, state) {
-        return respond(&mut stream, 403, &[], reason.as_bytes());
+/// Answers the requests of a connection until one of the two sides has had enough.
+fn answer_all(stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()> {
+    // An answer is written whole: there is nothing to wait for before sending it.
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(IDLE)))?;
+    let mut connection = Connection { reader: BufReader::new(stream.try_clone()?), stream, keep: false, head: false };
+    while let Some(request) = read_request(&mut connection)? {
+        answer(&request, &mut connection, state)?;
+        if !connection.keep || state.stopped.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState>) -> std::io::Result<()> {
+    if let Err(reason) = check_origin(request, state) {
+        connection.keep = false;
+        return respond(connection, 403, &[], reason.as_bytes());
     }
     let (path, _query) = request.target.split_once('?').map_or((request.target.as_str(), ""), |(p, q)| (p, q));
-    let cors = state.cors_origin(&request);
+    let cors = state.cors_origin(request);
     let with_cors = |mut headers: Vec<(String, String)>| {
         if let Some(origin) = &cors {
             headers.push(("access-control-allow-origin".into(), origin.clone()));
@@ -666,15 +784,18 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
         headers
     };
     if request.method == "OPTIONS" && cors.is_some() {
-        return respond(&mut stream, 204, &with_cors(vec![("access-control-allow-methods".into(), "GET, HEAD, OPTIONS".into()), ("access-control-allow-headers".into(), "*".into()), ("access-control-max-age".into(), "600".into())]), b"");
+        return respond(connection, 204, &with_cors(vec![("access-control-allow-methods".into(), "GET, HEAD, OPTIONS".into()), ("access-control-allow-headers".into(), "*".into()), ("access-control-max-age".into(), "600".into())]), b"");
     }
     match path {
         "/__rathkit/react-refresh.js" if state.refresh_runtime.lock().unwrap().is_some() => {
             let script = state.refresh_runtime.lock().unwrap().clone().unwrap_or_default();
-            return respond(&mut stream, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], script.as_bytes());
+            return respond(connection, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], script.as_bytes());
         }
-        "/__rathkit/client.js" => return respond(&mut stream, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], CLIENT.as_bytes()),
+        "/__rathkit/client.js" => return respond(connection, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], CLIENT.as_bytes()),
         "/__rathkit/events" => {
+            // The connection is the page's from here on, for what is sent to all of them.
+            connection.keep = false;
+            let mut stream = connection.stream.try_clone()?;
             // A page that stops reading must not hold up every broadcast.
             stream.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
             let allow = match &cors {
@@ -695,7 +816,7 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
             if let Some(host) = &state.host {
                 let _ = host.page_message(&String::from_utf8_lossy(&request.body));
             }
-            return respond(&mut stream, 204, &[], b"");
+            return respond(connection, 204, &[], b"");
         }
         _ => {}
     }
@@ -703,12 +824,12 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
     if *state.middlewares.lock().unwrap() {
         if let Some(host) = &state.host {
             if let Ok(Some((status, headers, body))) = host.serve_request(&request.method, &request.target, &request.headers, &request.body) {
-                return respond(&mut stream, status, &headers, &body);
+                return respond(connection, status, &headers, &body);
             }
         }
     }
     if request.method != "GET" && request.method != "HEAD" {
-        return respond(&mut stream, 404, &[], b"Not found");
+        return respond(connection, 404, &[], b"Not found");
     }
     let name = path.trim_start_matches('/');
     // An output file.
@@ -720,7 +841,7 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
         other => other,
     };
     if let Some(bytes) = found {
-        return respond(&mut stream, 200, &with_cors(vec![("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())]), &bytes);
+        return respond(connection, 200, &with_cors(vec![("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())]), &bytes);
     }
     // A page: the project's own, or one made for the entries.
     let is_page = name.is_empty() || name.ends_with('/') || name.ends_with(".html");
@@ -729,14 +850,14 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
         let html = match safe_join(&state.cwd, &file).and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(text) => text,
             None if name.is_empty() => default_page(state),
-            None => return respond(&mut stream, 404, &[], b"Not found"),
+            None => return respond(connection, 404, &[], b"Not found"),
         };
         let html = match &state.host {
             Some(host) => host.transform_index_html(&html, path).unwrap_or(html),
             None => html,
         };
         let page = prepare_page(&html, state);
-        return respond(&mut stream, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes());
+        return respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes());
     }
     // Files from `public/`, then from the project.
     let exposed = *state.exposed.lock().unwrap();
@@ -749,12 +870,12 @@ fn handle(mut stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
             let private = relative.split('/').any(|part| part == "node_modules") || relative.starts_with("rathkit.config.") || relative == "package.json" || relative == "Cargo.toml";
             if file.is_file() && !private {
                 if let Ok(bytes) = std::fs::read(&file) {
-                    return respond(&mut stream, 200, &[("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())], &bytes);
+                    return respond(connection, 200, &[("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())], &bytes);
                 }
             }
         }
     }
-    respond(&mut stream, 404, &[], b"Not found")
+    respond(connection, 404, &[], b"Not found")
 }
 
 /// A page for entries that come with none: their script, their style sheets and the reload client.

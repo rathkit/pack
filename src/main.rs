@@ -2981,6 +2981,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         let _ = host.close_bundle();
         host.shutdown();
     }
+    if let (true, Some(state)) = (restart, &job.serve) {
+        state.stop();
+    }
     if restart { Done::Restart } else { Done::Exit(if outcome.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }) }
 }
 
