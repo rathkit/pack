@@ -1145,7 +1145,6 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
     // The blocks first: a block goes into the first block of its layer, or takes the place of the statement that named the layer alone.
     let mut out: Vec<(String, Option<String>)> = Vec::with_capacity(items.len());
     let mut at: HashMap<String, usize> = HashMap::new();
-    let mut joined = std::collections::BTreeSet::new();
     for (text, body) in items {
         if body.is_none() && text.starts_with("@layer ") && text.ends_with('}') {
             if let Some(open) = text.find('{') {
@@ -1162,7 +1161,6 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
                             }
                             first.push_str(&inner);
                             first.push('}');
-                            joined.insert(k);
                             continue;
                         }
                         Some(_) => {}
@@ -1186,12 +1184,6 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
         }
         out.push((text, body));
     }
-    // What was apart stands next to each other now.
-    for k in joined {
-        let text = &mut out[k].0;
-        let open = text.find('{').expect("a block") + 1;
-        *text = format!("{}{}}}", &text[..open], merge_rules(&text[open..text.len() - 1], crate::css_fold::Support::all()));
-    }
     // Then the statements that follow each other: `@layer a;@layer b;` is `@layer a,b;` (the last one of a block has no `;`).
     let statement = |t: &str| t.starts_with("@layer ") && !t.contains('{') && !t.contains('}');
     let mut merged: Vec<(String, Option<String>)> = Vec::with_capacity(out.len());
@@ -1213,8 +1205,8 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
 
 fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
     let mut items: Vec<(String, Option<String>)> = Vec::new(); // (header or whole text, body of a plain rule)
-    // The last item when it is a block with a condition: its header, and what is in it as it came.
-    let mut block: Option<(&str, String)> = None;
+    // The header of the last item when that is a block with a condition.
+    let mut block: Option<&str> = None;
     let mut i = 0;
     while i < css.len() {
         let start = i;
@@ -1258,21 +1250,24 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         if header.starts_with('@') {
             let name: String = header[1..].chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-').collect();
             // Blocks with one condition, one after the other, are one block.
-            if matches!(name.as_str(), "media" | "supports" | "container") {
-                let mut all = String::new();
-                if let Some((_, before)) = block.take().filter(|(h, before)| *h == header && before.ends_with('}')) {
-                    items.pop();
-                    all = before;
+            if matches!(name.as_str(), "media" | "supports" | "container") && css[start..end].ends_with('}') {
+                if let (true, Some((all, None))) = (block == Some(header), items.last_mut()) {
+                    if all.ends_with("}}") {
+                        all.pop();
+                        all.push_str(inner);
+                        all.push('}');
+                        i = end;
+                        continue;
+                    }
                 }
-                all.push_str(inner);
-                let support = if name == "container" { crate::css_fold::Support::all() } else { support };
-                items.push((format!("{header}{{{}}}", merge_rules(&all, support)), None));
-                block = Some((header, all));
+                block = Some(header);
+                items.push((css[start..end].to_string(), None));
                 i = end;
                 continue;
             }
-            let text = if name == "layer" { format!("{header}{{{}}}", merge_rules(inner, crate::css_fold::Support::all())) } else { css[start..end].to_string() };
-            items.push((text, None));
+            block = None;
+            // (What is in a block is merged below, once, when all that belongs in it is there.)
+            items.push((css[start..end].to_string(), None));
         } else if inner.contains('{') || header.is_empty() {
             items.push((css[start..end].to_string(), None));
         } else {
@@ -1301,6 +1296,19 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         out.push((header, body));
     }
     let mut out = merge_layers(out);
+    for (text, body) in &mut out {
+        if body.is_some() || !text.starts_with('@') || !text.ends_with('}') {
+            continue;
+        }
+        let name = &text[1..1 + text[1..].bytes().take_while(|c| c.is_ascii_alphabetic() || *c == b'-').count()];
+        let support = match name {
+            "layer" | "container" => crate::css_fold::Support::all(),
+            "media" | "supports" => support,
+            _ => continue,
+        };
+        let open = skip_to(text, 0, &[b'{']) + 1;
+        *text = format!("{}{}}}", &text[..open], merge_rules(&text[open..text.len() - 1], support));
+    }
     // `@-webkit-keyframes x` before `@keyframes x`: of the two the later one counts, for every browser that reads both.
     let named = |text: &str, rule: &str| text.strip_prefix(rule).and_then(|rest| rest.split_once('{')).map(|(name, _)| name.trim().to_string());
     let own: HashMap<String, usize> = out.iter().enumerate().filter_map(|(k, (text, _))| Some((named(text, "@keyframes ")?, k))).collect();

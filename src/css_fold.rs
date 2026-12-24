@@ -219,6 +219,10 @@ fn gather(fam: &Family, decls: &mut Vec<Decl>) -> bool {
 
 /// The rewritten body; the text itself when nothing applies or the body is not a plain list of declarations.
 pub fn fold(body: &str, support: Support) -> String {
+    // One declaration alone has nothing to go with.
+    if !body.contains(';') {
+        return body.to_string();
+    }
     let sides = body.contains("-top") || body.contains("-right") || body.contains("-bottom") || body.contains("-left") || (support.inset && (body.contains("top:") || body.contains("left:") || body.contains("right:") || body.contains("bottom:")));
     let pairs = support.any() && (body.contains("-start") || body.contains("-end") || body.contains("gap") || body.contains("overflow"));
     let flow = body.contains("flex-direction") && body.contains("flex-wrap");
@@ -240,6 +244,9 @@ pub fn fold(body: &str, support: Support) -> String {
     }
     for fam in FAMILIES {
         if fam.short == "inset" && !support.inset {
+            continue;
+        }
+        if !decls.iter().any(|d| fam.short.eq_ignore_ascii_case(&d.name) || fam.longs.iter().any(|l| l.eq_ignore_ascii_case(&d.name))) {
             continue;
         }
         changed |= gather(fam, &mut decls);
