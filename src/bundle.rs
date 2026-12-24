@@ -471,6 +471,7 @@ const TREES_WORTH_DROPPING: usize = 1 << 20;
 
 /// As `bundle`, for a graph that no other build is made from: the syntax trees of a big program are dropped once the text of the chunks is made.
 /// The minifier makes its own, which came on top of them: a third of the memory of a big build.
+/// So is the text of the modules, when no source map needs it.
 pub fn bundle_once(graph: &mut Graph, linked: &Linked, shaken: &Shaken, options: &Options) -> Result<Output, Vec<Diagnostic>> {
     let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
     if options.keep_scans || graph.keeps_modules || !options.minify.any() || bytes < TREES_WORTH_DROPPING {
@@ -485,6 +486,13 @@ pub fn bundle_once(graph: &mut Graph, linked: &Linked, shaken: &Shaken, options:
             if let Some(mut parsed) = module.parsed.take() {
                 module.legal = std::mem::take(&mut parsed.legal);
                 trees.push(parsed);
+                if options.sourcemap == SourceMapMode::None {
+                    // The text of the chunks holds all that is written of it but the legal comments.
+                    let kept = module.legal.iter().map(|&(_, end)| end as usize).max().unwrap_or(0);
+                    module.cut_off = module.source.len() - kept;
+                    module.source.truncate(kept);
+                    module.source.shrink_to_fit();
+                }
             }
         }
         std::thread::spawn(move || drop(trees));

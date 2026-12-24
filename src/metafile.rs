@@ -113,7 +113,7 @@ pub fn build(graph: &Graph, output: &Output, cwd: &Path, dir: Option<&Path>) -> 
             }
             imports.push(object(fields));
         }
-        let mut fields = vec![("bytes", number(module.source.len())), ("imports", Json::Array(imports))];
+        let mut fields = vec![("bytes", number(module.source.len() + module.cut_off)), ("imports", Json::Array(imports))];
         match module.kind {
             ModuleKind::Esm => fields.push(("format", Json::String("esm".into()))),
             ModuleKind::CommonJs => fields.push(("format", Json::String("cjs".into()))),

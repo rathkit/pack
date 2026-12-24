@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A minified build without a source map gives back the text of its modules before the chunks are minified: 9 MB less for TypeScript's compiler.
 - A bundle of more than 4 MB is minified in more and smaller pieces. TypeScript's compiler builds 5% faster, with 8 MB less memory and at a slightly smaller gzip size.
 - The biggest pieces of a bundle are minified first, by the size they have after functions are moved between them: d3 builds 7% faster, react 4%.
 - A bundle of 16 to 24 KB is minified in pieces on several threads, as bigger ones are. A small Preact app builds 20% faster, at the same gzip size.
