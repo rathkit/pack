@@ -95,6 +95,10 @@ const WATCH_PIECE_BYTES: usize = 8 * 1024;
 /// machine of one core and on one of sixty-four. 32 is what a machine of eight threads cut into (`threads * 4`), the machine of the published runs.
 const PIECES: usize = 32;
 
+/// The size a piece gets at most, so a bundle of more than 4 MB is cut into more of them. In 32 pieces TypeScript's compiler had some that take
+/// 15 ms, and the threads that found none left waited 6 ms for the last.
+const MOST_PIECE_BYTES: usize = 128 * 1024;
+
 /// As `minify`, for a bundle whose layout is known, saying where every token went when asked.
 pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
     // What `run` finds in a text that is not made in pieces.
@@ -200,7 +204,7 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     if forced.is_none() && size < least {
         return Vec::new();
     }
-    let target = forced.unwrap_or_else(|| (size / PIECES).clamp(floor, 2 * 1024 * 1024));
+    let target = forced.unwrap_or_else(|| (size / PIECES).clamp(floor, MOST_PIECE_BYTES));
     let mut out = Vec::new();
     for region in regions {
         let first = out.len();
@@ -1439,6 +1443,13 @@ export { counter as total, bump };
         let n = pieces(len, &layout).len();
         assert!((28..=36).contains(&n), "{n} pieces");
         assert_eq!(pieces(len, &layout), pieces(len, &layout));
+    }
+
+    #[test]
+    fn a_huge_bundle_has_no_huge_pieces() {
+        let len = 9 * 1024 * 1024;
+        let layout = Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
+        assert!(pieces(len, &layout).iter().all(|p| p.len() <= MOST_PIECE_BYTES + 1024));
     }
 
     #[test]
