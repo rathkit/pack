@@ -30,6 +30,9 @@ const until = async (condition, ms = 20000) => {
   return null;
 };
 
+// What the package's module is called, for a module of one: its path in `node_modules`, with `/` on every system.
+const inPackage = (id) => id.replaceAll('\\', '/').split('/node_modules/')[1];
+
 // Serves `files` (a name to its text), runs the page here, then makes each edit of `main.js` and applies the update as the page's client would.
 // `visit(step, result)` sees after each: what the page put in `globalThis.got`, and the names of the package's modules it has.
 let pages = 0;
@@ -72,7 +75,7 @@ const session = async (files, mains, visit) => {
       writeFileSync(page, text);
       globalThis.got = undefined;
       await import(pathToFileURL(page).href);
-      return new Set([...text.matchAll(/__r\.def\("[^"]*\/node_modules\/([^"]+)"/g)].map((m) => m[1]));
+      return new Set([...text.matchAll(/__r\.def\(("(?:[^"\\]|\\.)*")/g)].map((m) => inPackage(JSON.parse(m[1]))).filter(Boolean));
     };
     globalThis.location = { reload() {} };
     let has = await load();
@@ -84,8 +87,8 @@ const session = async (files, mains, visit) => {
       const message = await until(() => messages.slice(from).find((m) => ['hmr', 'full-reload', 'error'].includes(m.type)));
       if (message?.type === 'hmr' && (await globalThis.__rathkit_hmr.update(message)) === true) {
         has = new Set(has);
-        for (const id of Object.keys(message.modules)) if (id.includes('/node_modules/')) has.add(id.split('/node_modules/')[1]);
-        for (const id of message.removed) has.delete(id.split('/node_modules/')[1]);
+        for (const id of Object.keys(message.modules)) if (inPackage(id)) has.add(inPackage(id));
+        for (const id of message.removed) has.delete(inPackage(id));
         await visit(step, { got: globalThis.got, has, message, log });
       } else {
         await visit(step, { got: undefined, has, message, log });
