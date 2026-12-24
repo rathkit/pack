@@ -88,7 +88,9 @@ jobs:
           cargo build --release -p rathkit-check
           node tools/diff-check.mjs --check target/release/rkp-check --ts "$TS_MODULE" --seeds tests --mutants 20
       # A step that runs out of time ends with its log kept (a job that runs out of time loses it), and cargo names a test that runs over 60 seconds.
-      - run: cargo test --release
+      # The two legs that also run the other browsers take 25 to 30 minutes, 9 of them to link the test files, so theirs are built as on macOS.
+      # The other legs test what the release profile makes.
+      - run: cargo test ${{ matrix.other-browsers && '--profile release-test' || '--release' }}
         timeout-minutes: 20
       - run: node tools/run-fixtures.mjs
       - run: node tools/run-defines.mjs

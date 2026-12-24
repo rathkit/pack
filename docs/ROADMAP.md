@@ -89,7 +89,7 @@ Performance bars met: time, size and memory at or beyond the other benchmarked t
 - [x] [3.8](https://github.com/rathkit/pack/issues/22) Size: a stronger minifier and frequency-ordered name mangling `P0`
 - [ ] [3.9](https://github.com/rathkit/pack/issues/23) Size: CSS minification (shorthand and rule merging) `P1`
 - [x] [3.10](https://github.com/rathkit/pack/issues/24) Time: parallel code generation and per-chunk minify `P1`
-- [ ] [3.11](https://github.com/rathkit/pack/issues/25) Time: cheaper source maps `P1`
+- [x] [3.11](https://github.com/rathkit/pack/issues/25) Time: cheaper source maps `P1`
 - [x] [3.2](https://github.com/rathkit/pack/issues/26) Persistent cache and a faster dev server start `P0`
 - [x] [3.4](https://github.com/rathkit/pack/issues/27) Memory: free per-module data after emit; worst-case inputs `P0`
 - [ ] [3.12](https://github.com/rathkit/pack/issues/28) Every workload where another tool wins is listed, with a reason and an issue `P1`
@@ -99,7 +99,7 @@ Performance bars met: time, size and memory at or beyond the other benchmarked t
 
 Best on every measure the site shows: Pack is first on every workload of every chart (build time, build memory, output size, compressed size, rebuilds, dev server start, hot update), from one published benchmark run. The measures where it is not first today each have an item with the workloads behind and by how much.
 
-- [ ] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
+- [x] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
 - [x] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
 - [ ] [3.19](https://github.com/rathkit/pack/issues/223) Size: first on every workload, minified and gzip `P0`
 - [ ] [3.20](https://github.com/rathkit/pack/issues/224) Size: a statement optimizer (inline single-use functions, track variable values, conditional forms) `P0`
