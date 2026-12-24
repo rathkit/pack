@@ -225,7 +225,7 @@ mod tests {
         s
     }
 
-    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
+    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
 
     #[test]
     fn a_hit_is_what_a_cold_run_makes() {

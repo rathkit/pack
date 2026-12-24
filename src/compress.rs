@@ -119,6 +119,15 @@ impl<T: Default> Drop for Filler<'_, T> {
     }
 }
 
+/// Syntax the target of the output does not have.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Lacks {
+    /// `||=`, `&&=`, `??=`.
+    pub assign: bool,
+    /// `?.` and `??`.
+    pub null: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Moves {
     /// By the token that is written as the value: the value's tokens and whether it goes in parentheses.
@@ -2171,13 +2180,13 @@ pub(crate) fn bare_block_scoped(ast: &Ast, statements: &[NodeId]) -> bool {
     })
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, old_assign: bool) -> Plan {
-    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, old_assign, None, None)
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, lacks: Lacks) -> Plan {
+    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, lacks, None, None)
 }
 
 /// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, old_assign: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, lacks: Lacks, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
     let _filler = handoff.map(Filler);
     let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
@@ -2214,7 +2223,7 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
         ((single(), values()), ((items(), constants()), ((aliases(), lets()), (unread(), calls()))))
     };
     let (starts, ends) = (block_index(tokens, source.len(), |t, edge| t.start < edge).into(), block_index(tokens, source.len(), |t, edge| t.end <= edge).into());
-    let shared = Shared { starts, ends, classes: &classes, tree: &tree, values: &values, items: &items, uses: &uses, constants: &constants, aliases: &aliases, unread: &unread, calls: &calls, locals: &locals, lets: &lets, collapse, renames, old_assign };
+    let shared = Shared { starts, ends, classes: &classes, tree: &tree, values: &values, items: &items, uses: &uses, constants: &constants, aliases: &aliases, unread: &unread, calls: &calls, locals: &locals, lets: &lets, collapse, renames, lacks };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
@@ -2258,14 +2267,14 @@ struct Shared<'a> {
     /// Where the names of collapsed calls go as soon as they are known.
     collapse: Option<&'a Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>,
     /// Names are chosen afterward: a parameter can take the name of its argument.
-    old_assign: bool,
+    lacks: Lacks,
     renames: bool,
 }
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), old_assign: shared.old_assign, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), null_forms: Vec::new(), lacks: shared.lacks, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -2346,6 +2355,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     ctx.called_bodies(shared.uses, &mut moves);
     ctx.texts_before_typeof();
     ctx.own_assignments();
+    ctx.null_checks(&moves);
     // The reads the plan leaves out or writes as something else, of the names that could go.
     let late = (extra.declarators.is_empty() && extra.statements.is_empty() && !shared.items.is_empty()).then(|| {
         // A declaration that became the `return` of its value is used: the read that went is the one it was written for.
@@ -2537,7 +2547,9 @@ struct Ctx<'a> {
     typeofs: Vec<(usize, usize)>,
     /// The `a || (a = b)` to write as `a ||= b`.
     own_assigns: Vec<NodeId>,
-    old_assign: bool,
+    /// See `null_checks`.
+    null_forms: Vec<NodeId>,
+    lacks: Lacks,
     /// `if` statements already turned into expressions, as the `else` of another.
     done: crate::fxhash::FastSet<NodeId>,
     /// `if` statements whose rewrites have been decided (a body that wants to know whether an `if` inside it is an expression decides it first).
@@ -2621,7 +2633,8 @@ impl<'a> Ctx<'a> {
             kept_semi: Vec::new(),
             typeofs: Vec::new(),
             own_assigns: Vec::new(),
-            old_assign: self.old_assign,
+            null_forms: Vec::new(),
+            lacks: self.lacks,
             done: self.done.clone(),
             visited: self.visited.clone(),
             as_expr: self.as_expr.clone(),
@@ -3482,6 +3495,7 @@ impl Ctx<'_> {
             self.kept_semi.extend(part.kept_semi);
             self.typeofs.extend(part.typeofs);
             self.own_assigns.extend(part.own_assigns);
+            self.null_forms.extend(part.null_forms);
             self.dropped.extend(part.dropped);
             self.anchor_at.extend(part.anchor_at);
             self.swaps.extend(part.swaps);
@@ -3673,6 +3687,9 @@ impl Ctx<'_> {
                     self.dead_conditional(n, value, test, cons, alt);
                 } else {
                     self.boolean_conditional(test, cons, alt);
+                    if !self.lacks.null && null_form(ast, self.sem, n).is_some() {
+                        self.null_forms.push(n);
+                    }
                 }
             }
             _ => {}
@@ -4315,7 +4332,7 @@ impl Ctx<'_> {
     fn if_own_assign(&mut self, n: NodeId, operand: NodeId, cons: NodeId, ce: NodeId, text: &str) -> bool {
         let ast = self.ast;
         let NodeKind::Assign { op: crate::ast::AssignOp::Assign, target, .. } = ast[ce].kind else { return false };
-        if self.old_assign || ast[ce].has(flags::PARENTHESIZED) || self.standing(ce) != ce || !same_place(ast, self.sem, operand, target, &|s| self.keeps_value(s)) {
+        if self.lacks.assign || ast[ce].has(flags::PARENTHESIZED) || self.standing(ce) != ce || !same_place(ast, self.sem, operand, target, &|s| self.keeps_value(s)) {
             return false;
         }
         let close = self.first_tok(ast[cons].span.start).wrapping_sub(1);
@@ -4819,16 +4836,17 @@ impl Ctx<'_> {
         } else {
             (right, (self.first_tok(ast[left].span.start), self.first_tok(ast[right].span.start)))
         };
-        // What stays is written `a === null` (or the other way round): three tokens.
+        // What stays is written `a === null` (or the other way round): three tokens, or more for `(a = b) === null`.
         let first = self.first_tok(ast[kept].span.start);
-        if self.last_tok(ast[kept].span.end) != first + 2 {
+        let operator = if name_of(ast, pair.kept) == pair.kept { first + 1 } else { self.last_tok(ast[pair.kept].span.end) + 2 };
+        if self.last_tok(ast[kept].span.end) != operator + 1 {
             return;
         }
         let (strict, text) = if op == crate::ast::BinOp::LogOr { (Punct::EqEqEq, "==") } else { (Punct::NotEqEq, "!=") };
-        if !self.is(first + 1, strict) {
+        if !self.is(operator, strict) {
             return;
         }
-        self.force_text(first + 1, text);
+        self.force_text(operator, text);
         self.dead.push(dead);
     }
 
@@ -5049,7 +5067,7 @@ impl Ctx<'_> {
     /// Whether `n` is an `a || (a = b)` that is written `a ||= b`, which stands only where an assignment may.
     fn own_assign(&self, n: NodeId) -> bool {
         let ast = self.ast;
-        !self.old_assign
+        !self.lacks.assign
             && assigns_itself(ast, self.sem, n, &|s| self.keeps_value(s)).is_some()
             && (ast[n].has(flags::PARENTHESIZED) || self.parent[n.index()].is_some_and(|parent| self.fits_as(2, n, n, parent) || self.condition_of(parent) == Some(n)))
     }
@@ -5096,6 +5114,106 @@ impl Ctx<'_> {
             });
             for i in (operator + 1..=assign).chain([close]) {
                 self.force(i, Action::Skip);
+            }
+        }
+    }
+
+    /// `a == null ? void 0 : a.b` is `a?.b`, and `a != null ? a : b` is `a ?? b` (see `null_form`). Last, as `own_assignments`.
+    fn null_checks(&mut self, moves: &Moves) {
+        if self.null_forms.is_empty() {
+            return;
+        }
+        let mut moved: Vec<usize> = moves.from.keys().copied().collect();
+        moved.sort_unstable();
+        for n in std::mem::take(&mut self.null_forms) {
+            let ast = self.ast;
+            let NodeKind::Conditional { test, cons, alt } = ast[n].kind else { continue };
+            let Some(form) = null_form(ast, self.sem, n) else { continue };
+            if form.link.is_some() && self.may_be_called(n, &moved) {
+                continue;
+            }
+            let first = self.first_tok(ast[n].span.start);
+            let question = self.last_tok(ast[test].span.end) + 1;
+            let colon = self.last_tok(ast[cons].span.end) + 1;
+            let last = self.last_tok(ast[alt].span.end);
+            // The value that is checked, with the parentheses of `(a = b)`.
+            let wide = ast[form.operand].has(flags::PARENTHESIZED) as usize;
+            let (from, to) = (self.first_tok(ast[form.operand].span.start) - wide, self.last_tok(ast[form.operand].span.end) + wide);
+            if !self.is(question, Punct::Question) || !self.is(colon, Punct::Colon) || from < first || to >= question {
+                continue;
+            }
+            let bare = |i: usize| self.closers[i] == 0 && !self.bangs[i] && !self.swaps.contains_key(&i);
+            let plain = |i: usize| self.actions[i] == Action::Keep && bare(i);
+            let keeps_operand = if wide == 1 { plain(from) && plain(to) } else { from == to && plain(from) };
+            if !keeps_operand || !(first..from).chain(to + 1..question).all(bare) || !plain(question) || !plain(colon) {
+                continue;
+            }
+            // What goes besides the rest of the test, and what is written in place of a token.
+            let (gone, texts): (Vec<std::ops::Range<usize>>, Vec<(usize, &str)>) = match (form.link, form.other) {
+                (Some(base), _) => {
+                    let base = self.first_tok(ast[base].span.start);
+                    // `?.` takes the place of a `.`, and stands before a `(` or `[`.
+                    let link = if self.is(base + 1, Punct::Dot) { base + 1 } else { base };
+                    let other = if form.null_first { question..base + 1 } else { colon..last + 1 };
+                    // (`undefined` may be `void 0` by now.)
+                    if !plain(base) || !plain(base + 1) || !other.clone().all(bare) {
+                        continue;
+                    }
+                    let mut gone = vec![other];
+                    if !form.null_first {
+                        gone.push(question..base + 1);
+                    }
+                    (gone, vec![(link, "?.")])
+                }
+                (None, Some(_)) => {
+                    let name = if form.null_first { colon..last + 1 } else { question + 1..colon + 1 };
+                    // Something moves to where `b` is, with parentheses for the place as it was: what it is there is seen when the text is read again.
+                    let b = self.first_tok(ast[form.other.expect("a value")].span.start);
+                    if !name.clone().all(plain) || moves.to.contains_key(&b) {
+                        continue;
+                    }
+                    (vec![name], vec![(question, "??")])
+                }
+                _ => continue,
+            };
+            for i in (first..from).chain(to + 1..question).chain(gone.into_iter().flatten()) {
+                self.force(i, Action::Skip);
+            }
+            for (i, text) in texts {
+                self.force_text(i, text);
+            }
+        }
+    }
+
+    /// Whether the value of `n` may be what is called, or what `delete` is given, where it is written: `(a == null ? void 0 : a.b)()` calls `a.b` without a
+    /// `this`, and `(a?.b)()` with one. `moved`: where values start that are written in another place, in order.
+    fn may_be_called(&self, mut n: NodeId, moved: &[usize]) -> bool {
+        use crate::ast::BinOp;
+        let ast = self.ast;
+        let starts_moved = |i: usize| moved.binary_search(&i).is_ok();
+        loop {
+            let first = self.first_tok(ast[n].span.start);
+            if starts_moved(first) || first > 0 && starts_moved(first - 1) {
+                return true;
+            }
+            let Some(parent) = self.parent[n.index()] else { return true };
+            match ast[parent].kind {
+                NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => return callee == n,
+                NodeKind::TaggedTemplate { .. } | NodeKind::Unary { op: crate::ast::UnaryOp::Delete, .. } => return true,
+                NodeKind::Conditional { test, .. } if test == n => return false,
+                NodeKind::Conditional { .. } | NodeKind::Sequence(_) | NodeKind::Binary { op: BinOp::LogOr | BinOp::LogAnd | BinOp::Nullish, .. } | NodeKind::Chain(_) => n = parent,
+                // The result of a function that is written where it is called.
+                NodeKind::Return(_) | NodeKind::Function { .. } => {
+                    let mut function = parent;
+                    while !matches!(ast[function].kind, NodeKind::Function { .. }) {
+                        let Some(p) = self.parent[function.index()] else { return true };
+                        function = p;
+                    }
+                    let start = self.first_tok(ast[function].span.start);
+                    let at = moved.partition_point(|&m| m < start);
+                    return moved.get(at).is_some_and(|&m| m <= first);
+                }
+                _ => return false,
             }
         }
     }
@@ -6708,6 +6826,108 @@ pub(crate) struct NullishPair {
     pub operand: NodeId,
     /// The first side is the one that has `null`.
     pub null_first: bool,
+    /// The name (or `(a = b)`) of the side that has `null`.
+    pub kept: NodeId,
+}
+
+/// For `(a = b)` the name `a`, else the node itself.
+fn name_of(ast: &Ast, n: NodeId) -> NodeId {
+    match ast[n].kind {
+        NodeKind::Assign { op: crate::ast::AssignOp::Assign, target, .. } if ast[n].has(flags::PARENTHESIZED) && matches!(ast[target].kind, NodeKind::Ident(_)) => target,
+        _ => n,
+    }
+}
+
+/// Whether both are names of one variable.
+fn same_name(ast: &Ast, sem: &Semantic, a: NodeId, b: NodeId) -> bool {
+    match (ast[a].kind, ast[b].kind) {
+        (NodeKind::Ident(x), NodeKind::Ident(y)) => match (sem.symbol_of(a), sem.symbol_of(b)) {
+            (Some(s), Some(t)) => s == t,
+            (None, None) => x == y,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A conditional that asks whether a name is `null` or `undefined`, and could say so with `?.` or `??`.
+pub(crate) struct NullForm {
+    /// What is checked: a name, or `(a = b)`.
+    pub operand: NodeId,
+    /// The branch for `null` is the first one.
+    pub null_first: bool,
+    /// For `a == null ? void 0 : a.b.c()`: the `a` that the other branch begins with.
+    pub link: Option<NodeId>,
+    /// For `a != null ? a : b`: the `b`.
+    pub other: Option<NodeId>,
+}
+
+pub(crate) fn null_form(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<NullForm> {
+    use crate::ast::BinOp::*;
+    let NodeKind::Conditional { test, cons, alt } = ast[n].kind else { return None };
+    if [test, cons, alt].iter().any(|&x| ast[x].has(flags::PARENTHESIZED)) {
+        return None;
+    }
+    let NodeKind::Binary { op, left, right } = ast[test].kind else { return None };
+    let (operand, null_first) = match op {
+        Eq | Ne => {
+            let null = |x: NodeId| !ast[x].has(flags::PARENTHESIZED) && (matches!(ast[x].kind, NodeKind::Null) || is_undefined(ast, sem, x));
+            let operand = if null(right) { left } else if null(left) { right } else { return None };
+            if ast[operand].has(flags::PARENTHESIZED) && name_of(ast, operand) == operand {
+                return None;
+            }
+            (operand, op == Eq)
+        }
+        LogOr | LogAnd => (nullish_pair(ast, sem, test)?.kept, op == LogOr),
+        _ => return None,
+    };
+    let name = name_of(ast, operand);
+    if !matches!(ast[name].kind, NodeKind::Ident(_)) {
+        return None;
+    }
+    let (when_null, value) = if null_first { (cons, alt) } else { (alt, cons) };
+    if same_name(ast, sem, name, value) {
+        // `??` binds more loosely than all but a few operators, and does not stand beside `||` and `&&`.
+        let tight = match ast[when_null].kind {
+            NodeKind::Binary { op, .. } => !matches!(op, LogOr | LogAnd | Nullish),
+            NodeKind::Function { .. } => !ast[when_null].has(flags::ARROW),
+            NodeKind::Conditional { .. } | NodeKind::Assign { .. } | NodeKind::Yield(_) | NodeKind::Sequence(_) => false,
+            _ => true,
+        };
+        return tight.then_some(NullForm { operand, null_first, link: None, other: Some(when_null) });
+    }
+    if !is_undefined(ast, sem, when_null) {
+        return None;
+    }
+    let mut at = value;
+    if let NodeKind::Chain(inner) = ast[at].kind {
+        at = inner;
+    }
+    loop {
+        let inner = match ast[at].kind {
+            NodeKind::Member { object, .. } => object,
+            NodeKind::Call { callee, .. } => callee,
+            _ => return None,
+        };
+        if ast[inner].has(flags::PARENTHESIZED) {
+            return None;
+        }
+        if same_name(ast, sem, name, inner) {
+            // `eval(a)` sees the names around it, and `eval?.(a)` does not.
+            let direct = matches!(ast[inner].kind, NodeKind::Ident(x) if ast.atom(x) == "eval");
+            return (!ast[at].has(flags::OPTIONAL) && !direct).then_some(NullForm { operand, null_first, link: Some(inner), other: None });
+        }
+        at = inner;
+    }
+}
+
+/// `void 0`, or the global `undefined`.
+fn is_undefined(ast: &Ast, sem: &Semantic, x: NodeId) -> bool {
+    match ast[x].kind {
+        NodeKind::Unary { op: UnaryOp::Void, arg } => matches!(ast[arg].kind, NodeKind::Num(_)),
+        NodeKind::Ident(a) => ast.atom(a) == "undefined" && sem.symbol_of(x).is_none() && !ast[x].has(flags::ASSIGNED),
+        _ => false,
+    }
 }
 
 pub(crate) fn nullish_pair(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<NullishPair> {
@@ -6733,26 +6953,21 @@ pub(crate) fn nullish_pair(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<Nulli
     // One side: the name and whether it is compared with `null`.
     let side = |s: NodeId| -> Option<(NodeId, bool)> {
         let NodeKind::Binary { op, left, right } = ast[s].kind else { return None };
-        if op != inner || ast[left].has(flags::PARENTHESIZED) || ast[right].has(flags::PARENTHESIZED) {
+        if op != inner || ast[left].has(flags::PARENTHESIZED) && name_of(ast, left) == left || ast[right].has(flags::PARENTHESIZED) {
             return None;
         }
         match (literal(left), literal(right)) {
-            (None, Some(is_null)) if matches!(ast[left].kind, NodeKind::Ident(_)) => Some((left, is_null)),
+            (None, Some(is_null)) if matches!(ast[left].kind, NodeKind::Ident(_)) || name_of(ast, left) != left => Some((left, is_null)),
             (Some(is_null), None) if matches!(ast[right].kind, NodeKind::Ident(_)) => Some((right, is_null)),
             _ => None,
         }
     };
     let ((first, first_null), (second, second_null)) = (side(left)?, side(right)?);
-    if first_null == second_null {
+    // `(a = b) === null || a === void 0`: what is assigned is looked at first.
+    if first_null == second_null || name_of(ast, second) != second || (name_of(ast, first) != first && !first_null) {
         return None;
     }
-    let (NodeKind::Ident(x), NodeKind::Ident(y)) = (ast[first].kind, ast[second].kind) else { return None };
-    let same = match (sem.symbol_of(first), sem.symbol_of(second)) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => x == y,
-        _ => false,
-    };
-    same.then_some(NullishPair { operand: first, null_first: first_null })
+    same_name(ast, sem, name_of(ast, first), second).then_some(NullishPair { operand: first, null_first: first_null, kept: if first_null { first } else { second } })
 }
 
 pub(crate) fn declares_var(ast: &Ast, root: NodeId) -> bool {

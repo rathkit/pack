@@ -74,6 +74,8 @@ pub(super) struct Notes {
     list: Vec<Note>,
     /// The statements of a function cannot be read apart from it (see `seen_by_name`).
     pub whole: bool,
+    /// See `Options::old_null`.
+    pub old_null: bool,
 }
 
 /// Whether `eval` or `with` can see a name of the text. Such a name is not changed, and a part that is read alone would take a local `Math` for the
@@ -151,7 +153,7 @@ fn punct(p: Punct) -> K {
 
 impl Notes {
     pub fn with_capacity(tokens: usize) -> Notes {
-        Notes { list: Vec::with_capacity(tokens), whole: false }
+        Notes { list: Vec::with_capacity(tokens), whole: false, old_null: false }
     }
 
     /// Adds the notes of a text that is written `by` bytes further on.
@@ -286,6 +288,7 @@ struct Shapes<'a> {
     /// The bracket each token stands in.
     inside: Vec<u32>,
     whole: bool,
+    old_null: bool,
     /// The text is all of a bundle.
     alone: bool,
     /// Its statements are not joined with commas.
@@ -390,6 +393,46 @@ impl Shapes<'_> {
         true
     }
 
+    /// Whether the `?` at `i` is that of `a==null?void 0:a.b`, `a!=null?a:b` or `a==null?b:a`.
+    fn null_check(&self, i: usize) -> bool {
+        if i < 3 || self.text(i - 1) != "null" || self.kind(i - 3) != Some(K::Name) || !matches!(self.text(i - 2), "==" | "!=") || self.before(i - 3) == Some(K::Dot) {
+            return false;
+        }
+        let name = self.text(i - 3);
+        let mut colon = i + 1;
+        while !matches!(self.kind(colon), None | Some(K::Colon)) {
+            // What does not stand beside `??`, or is another conditional.
+            if matches!(self.notes[colon].kind, K::Or | K::And | K::Nullish | K::Question | K::Assign | K::Arrow | K::Semi | K::Comma) {
+                return false;
+            }
+            colon = self.past(colon);
+        }
+        if colon + 1 >= self.notes.len() {
+            return false;
+        }
+        let (null, value) = if self.text(i - 2) == "==" { (i + 1, colon + 1) } else { (colon + 1, i + 1) };
+        if self.text(value) != name {
+            return false;
+        }
+        match self.kind(value + 1) {
+            Some(K::Dot | K::Paren | K::Bracket) => self.text(null) == "void" && !self.has(value, if value > i + 1 { value + 2 } else { colon }, &[K::Operator]),
+            Some(K::Operator | K::WordOperator | K::Star | K::Question) => false,
+            Some(K::Or | K::And | K::Nullish) if value > i + 1 => false,
+            _ if value > i + 1 => true,
+            // `a!=null?a:b||c`
+            _ => {
+                let mut j = null;
+                loop {
+                    match self.kind(j) {
+                        Some(K::Or | K::And | K::Nullish | K::Question | K::Assign | K::Arrow) => return false,
+                        None | Some(K::ParenEnd | K::BracketEnd | K::BraceEnd | K::Comma | K::Semi | K::Colon) => return true,
+                        _ => j = self.past(j),
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a second pass would likely find something shorter for what starts at `i`.
     fn shorter(&self, i: usize) -> bool {
         let Note { kind, .. } = self.notes[i];
@@ -430,6 +473,7 @@ impl Shapes<'_> {
             K::Operator => next == Some(K::Number) && self.value_starts(i) && self.text(i) == "+",
             K::New => next == Some(K::Name) && self.kind(i + 2) == Some(K::Paren) && matches!(self.text(i + 1), "Function" | "Error" | "Array" | "Object" | "TypeError" | "RangeError" | "SyntaxError"),
             K::Assign => self.hardly_read(i),
+            K::Question => !self.old_null && self.null_check(i),
             // `${"a"}`
             K::Head | K::Middle => matches!(next, Some(K::Text | K::Quoted | K::Number)) && matches!(self.kind(i + 2), Some(K::Middle | K::Tail)),
             K::Bracket => self.pair(i) == i + 2 && matches!(self.before(i), Some(K::Name | K::ParenEnd | K::BracketEnd)) && next == Some(K::Text) && {
@@ -978,7 +1022,7 @@ pub(super) enum Part {
 /// `alone`: `out` is all of a bundle, so what it declares at its top is read by nothing else.
 /// `small`: its statements are not joined (see `crate::compress::Outside`).
 pub(super) fn parts(out: &str, notes: &Notes, alone: bool, small: bool) -> Option<Vec<(usize, Part)>> {
-    let (notes, whole) = (&notes.list[..], notes.whole);
+    let (notes, whole, old_null) = (&notes.list[..], notes.whole, notes.old_null);
     let mut pair = vec![NONE; notes.len()];
     let mut inside = vec![NONE; notes.len()];
     let mut open: Vec<u32> = Vec::new();
@@ -1001,7 +1045,7 @@ pub(super) fn parts(out: &str, notes: &Notes, alone: bool, small: bool) -> Optio
     if !open.is_empty() {
         return Some(vec![(0, Part::Again)]);
     }
-    let mut shapes = Shapes { notes, out, pair, inside, whole, alone, small, again: next_places(notes, out), found: Vec::new() };
+    let mut shapes = Shapes { notes, out, pair, inside, whole, old_null, alone, small, again: next_places(notes, out), found: Vec::new() };
     let mut found: Vec<usize> = (0..notes.len()).filter(|&i| shapes.shorter(i)).collect();
     if found.is_empty() {
         return None;

@@ -72,7 +72,7 @@ fn real_main() -> ExitCode {
         Some((cmd, files)) if cmd == "--minify-verify" && !files.is_empty() => minify_verify(files),
         // Development aid: prints each file as the minifier writes it.
         Some((cmd, files)) if cmd == "--minify-print" && !files.is_empty() => {
-            let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
+            let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
             for file in files {
                 match std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|src| rathkit_pack::minify::minify(&src, &options)) {
                     Ok(out) => println!("{out}"),
@@ -224,7 +224,7 @@ fn check_command(args: &[String]) -> ExitCode {
 /// Development aid: minifies each file as a module (those that parse as one) and checks the
 /// result is the same program under other names. Files that need script mode are skipped.
 fn minify_verify(files: &[String]) -> ExitCode {
-    let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
+    let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
     let (mut checked, mut skipped, mut failures, mut before, mut after) = (0, 0, 0, 0usize, 0usize);
     for file in files {
         let Ok(src) = std::fs::read_to_string(file) else { continue };

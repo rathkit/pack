@@ -54,6 +54,14 @@ pub struct Options {
     pub sloppy: bool,
     /// The output may not use `||=`, `&&=` and `??=` (es2021).
     pub old_assign: bool,
+    /// The output may not use `?.` and `??` (es2020).
+    pub old_null: bool,
+}
+
+impl Options {
+    pub(crate) fn lacks(&self) -> crate::compress::Lacks {
+        crate::compress::Lacks { assign: self.old_assign, null: self.old_null }
+    }
 }
 
 impl Options {
@@ -227,7 +235,7 @@ fn run_noting(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>
     let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
     let nothing_known = crate::compress::Outside::default();
     let shared = shared.or((!barriers.is_empty()).then_some(&nothing_known));
-    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, shared, &gone, options.unnames_classes(), options.strict, options.identifiers, options.old_assign, Some(&called), Some(&collapsed)));
+    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, shared, &gone, options.unnames_classes(), options.strict, options.identifiers, options.lacks(), Some(&called), Some(&collapsed)));
     let mut names = || {
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
@@ -257,6 +265,7 @@ fn run_noting(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>
     let out = emit(source, tokens, &renames, &asi, &facts, options, plan.as_ref(), anchors, more_follows, notes.as_deref_mut());
     if let Some(notes) = notes {
         notes.whole = leftover::seen_by_name(&parsed.semantic);
+        notes.old_null = options.old_null;
     }
     lap("emit");
     Ok(out)
@@ -2588,6 +2597,55 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     stack.push((Side::node(pair.operand), Side::node(name)));
                     continue;
                 }
+                // `a == null ? void 0 : a.b` as `a?.b`: the same links after the name, of which the first one is optional.
+                (NodeKind::Conditional { cons, alt, .. }, NodeKind::Chain(inner))
+                    if syntax && !options.old_null && crate::compress::null_form(&a.ast, &a.semantic, x).is_some_and(|f| f.link.is_some()) =>
+                {
+                    let form = crate::compress::null_form(&a.ast, &a.semantic, x).expect("a form");
+                    let mut from = if form.null_first { *alt } else { *cons };
+                    if let NodeKind::Chain(inside) = a.ast[from].kind {
+                        from = inside;
+                    }
+                    let (mut to, mut same) = (*inner, true);
+                    let shape = flags::COMPUTED;
+                    while same {
+                        let (p, q) = match (a.ast[from].kind, b.ast[to].kind) {
+                            (NodeKind::Member { object, prop }, NodeKind::Member { object: ob, prop: pb }) => {
+                                stack.push((Side::node(prop), Side::node(pb)));
+                                (object, ob)
+                            }
+                            (NodeKind::Call { callee, args }, NodeKind::Call { callee: cb, args: ab }) => {
+                                let (args, ab) = (a.ast.list(args), b.ast.list(ab));
+                                same = args.len() == ab.len();
+                                stack.extend(args.iter().zip(ab).map(|(&p, &q)| (Side::node(p), Side::node(q))));
+                                (callee, cb)
+                            }
+                            _ => {
+                                same = false;
+                                break;
+                            }
+                        };
+                        let first = Some(p) == form.link;
+                        same &= a.ast[from].has(shape) == b.ast[to].has(shape) && b.ast[to].has(flags::OPTIONAL) == (first || a.ast[from].has(flags::OPTIONAL));
+                        (from, to) = (p, q);
+                        if first {
+                            break;
+                        }
+                    }
+                    if same {
+                        stack.push((Side::node(form.operand), Side::node(to)));
+                        continue;
+                    }
+                }
+                // `a != null ? a : b` as `a ?? b`.
+                (NodeKind::Conditional { .. }, NodeKind::Binary { op: crate::ast::BinOp::Nullish, left, right })
+                    if syntax && !options.old_null && crate::compress::null_form(&a.ast, &a.semantic, x).is_some_and(|f| f.other.is_some()) =>
+                {
+                    let form = crate::compress::null_form(&a.ast, &a.semantic, x).expect("a form");
+                    stack.push((Side::node(form.operand), Side::node(*left)));
+                    stack.push((Side::node(form.other.expect("a value")), Side::node(*right)));
+                    continue;
+                }
                 // `(a & 16) === 0` as `!(a & 16)`, and `(a & 16) !== 0` as `a & 16`.
                 (NodeKind::Binary { .. }, NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }) if crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2) => {
                     let (operand, ..) = crate::compress::bit_zero_test(&a.ast, x).expect("a test");
@@ -3148,8 +3206,8 @@ mod tests {
         }
     }
 
-    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
-    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
+    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
+    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
 
     fn min(source: &str) -> String {
         verify(source, &ALL).unwrap_or_else(|e| panic!("{e}\n{source}"));
@@ -3743,7 +3801,7 @@ mod tests {
         assert_eq!(syntax("function f(a, b) { a = a.c || b; return a.b || (a.b = b) }"), "function f(a,b){a=a.c||b;return a.b||=b}");
         assert_eq!(syntax("function f(a, b) { return a || (b = a) }"), "function f(a,b){return a||(b=a)}");
         assert_eq!(syntax("function f(a, b) { return a.b || (a.c = b) }"), "function f(a,b){return a.b||(a.c=b)}");
-        let old = Options { whitespace: true, syntax: true, old_assign: true, ..Options::default() };
+        let old = Options { whitespace: true, syntax: true, old_assign: true, old_null: true, ..Options::default() };
         assert_eq!(minify("function f(a, b) { return a || (a = b) }", &old).unwrap(), "function f(a,b){return a||(a=b)}");
     }
 
