@@ -26,7 +26,7 @@ about stability.
 - The text of big CommonJS modules is written by several threads: TypeScript builds 2% faster with a map.
 - Minified style sheets are smaller: zero lengths of single sides without a unit, `grid-area` and `grid-template` from their longhands, prefixed spellings and `@-webkit-keyframes` left out where the plain one follows, neighboring blocks with one condition joined, shorter selectors (`:first-child`, `:hover` for `*:hover`), times, `flex` and `transform-origin`, a `calc()` of plain numbers worked out, four sides made one shorthand with other declarations between them, `inset` and the like inside `@layer`, and no line breaks between sheets or at the end.
 - A big minified build takes a little less memory (3% for the TypeScript compiler).
-- A big minified build takes less memory (6% for the TypeScript compiler).
+- A big minified build takes another 6% less memory (the TypeScript compiler).
 - Large style sheets build faster: the time no longer grows with the square of the number of parentheses in a sheet.
 - Minified output is smaller: a function called once with a body of several statements is written where it is called in more places, `a || (a = b)` is `a ||= b` where the target has it, `typeof a === "string"` is `"string"==typeof a`, guards with the same jump are one, and a `var` that means the same as a `let` is one where most are. Over 200 npm packages, gzip is 0.16% smaller for the browser and 0.1% for Node.js.
 - The minifier's second look at its own text reads less around what it looks for: TypeScript builds about 3% faster.
