@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- What the names in a file mean is looked up on several threads from 4,000 references on, not 50,000: three.js builds 2% faster, react 1%.
 - Finding the parameters that have one value at every call takes fewer steps: lodash builds 2% faster, d3 and date-fns 1%.
 - The top-level names of a bundle are chosen without a copy of every name in its modules, and the exports of a long package index are looked up on several threads: lodash and date-fns build 1% faster.
 - A thread that finds no more files to read helps to parse a big one: react builds 3% faster, d3 and zod 1 to 2%.
