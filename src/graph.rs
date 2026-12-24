@@ -673,6 +673,12 @@ const LONG_QUEUE: usize = 32;
 /// How many imports of a file are handed to the other workers at a time.
 const AHEAD: usize = 4;
 
+/// How many are handed out first. The next one looked up in the same directory has the whole of it listed, which takes long in a big one.
+const FIRST_AHEAD: usize = 2;
+
+/// The most imports looked for at the top of a file before it is parsed: enough for the other workers until then. Each is looked up again after.
+const LEADING: usize = 32;
+
 /// The size in bytes from which the imports at the top of a file are handed out before it is parsed, which takes a quarter of a millisecond.
 const LONG_FILE: usize = 16 << 10;
 
@@ -1180,15 +1186,18 @@ impl<'a> Context<'a> {
                 // What a big file imports at its top is read beside it, not after it: the two halves of three.js took twice as long one after the
                 // other. TypeScript is left alone, where an import that is only of types is no import.
                 if let Some(ahead) = ahead.filter(|_| source.len() >= LONG_FILE && !options.ts) {
-                    let targets: Vec<Target> = leading_imports(&source)
-                        .into_iter()
-                        .map(|(specifier, kind)| {
-                            let request = Request { specifier: specifier.to_string(), kind, attrs: Vec::new(), span: Default::default() };
-                            // What there is to say about it is said when the file has been read.
-                            self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new())
-                        })
-                        .collect();
-                    ahead(&targets);
+                    let mut targets = Vec::new();
+                    let mut given = 0;
+                    for (specifier, kind) in leading_imports(&source) {
+                        let request = Request { specifier: specifier.to_string(), kind, attrs: Vec::new(), span: Default::default() };
+                        // What there is to say about it is said when the file has been read.
+                        targets.push(self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new()));
+                        if targets.len() == FIRST_AHEAD || targets.len() % AHEAD == 0 {
+                            ahead(&targets[given..]);
+                            given = targets.len();
+                        }
+                    }
+                    ahead(&targets[given..]);
                 }
                 let (mut parsed, mut as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                 // `import(\`./dir/${name}.js\`)` becomes a choice among imports of the files that fit (the parser noted there is one).
@@ -1243,11 +1252,13 @@ impl<'a> Context<'a> {
         let virtual_dir = if resolve_dir.is_none() && (path.is_absolute() || path.has_root()) && !id.starts_with('\0') { None } else { Some(resolve_dir.clone().unwrap_or_else(|| self.cwd.to_path_buf())) };
         let dir = virtual_dir.as_deref().unwrap_or_else(|| path.parent().unwrap_or(Path::new("/")));
         let mut targets = Vec::with_capacity(record.requests.len());
+        let mut given = 0;
         for request in &record.requests {
             targets.push(self.resolve_request(dir, path, request, css.is_some() || false, &mut diagnostics));
-            if targets.len() % AHEAD == 0 {
+            if targets.len() == FIRST_AHEAD || targets.len() % AHEAD == 0 {
                 if let Some(ahead) = ahead.filter(|_| record.requests.len() >= 2 * AHEAD) {
-                    ahead(&targets[targets.len() - AHEAD..]);
+                    ahead(&targets[given..]);
+                    given = targets.len();
                 }
             }
         }
@@ -1458,8 +1469,8 @@ fn syntax_for(path: &Path) -> ParseOptions {
 }
 
 /// Parses a file, returning the tree and whether it was read as an ES module.
-/// The files named by the imports a text begins with, up to the first that is anything but plain. Only a hint of what the parser finds: an
-/// import left out here is found there.
+/// The files named by the imports a text begins with (`export ... from` is one), up to the first that is anything but plain, and no more than
+/// `LEADING`. Only a hint of what the parser finds: an import left out here is found there.
 fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
     use crate::lexer::{Kind, Kw, Lexer, Punct};
     let mut out = Vec::new();
@@ -1470,10 +1481,18 @@ fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
     while token.as_ref().is_some_and(|t| matches!(t.kind, Kind::String | Kind::Punct(Punct::Semi))) {
         token = next();
     }
-    while token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::Import) && !t.escaped) {
+    while token.as_ref().is_some_and(|t| matches!(t.kind, Kind::Keyword(Kw::Import | Kw::Export)) && !t.escaped) {
+        let export = token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::Export));
         let mut names = false;
+        let mut last = "";
         let text = loop {
             let Some(t) = next() else { return out };
+            // `export default "text"`, `export { a }` and a line with nothing but a string: those name no file.
+            let first = last.is_empty();
+            if export && (first && !matches!(t.kind, Kind::Punct(Punct::LBrace | Punct::Star)) || t.kind == Kind::String && !names && last != "from") {
+                return out;
+            }
+            last = &source[t.start as usize..t.end as usize];
             match t.kind {
                 Kind::Punct(Punct::LBrace) => names = true,
                 Kind::Punct(Punct::RBrace) => names = false,
@@ -1492,6 +1511,9 @@ fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
             return out;
         }
         out.push((text, RequestKind::Static));
+        if out.len() == LEADING {
+            return out;
+        }
         while token.as_ref().is_some_and(|t| t.kind == Kind::Punct(Punct::Semi)) {
             token = next();
         }
@@ -1513,6 +1535,9 @@ fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
                 return out;
             }
             out.push((text, RequestKind::Require));
+            if out.len() == LEADING {
+                return out;
+            }
             token = next();
             if !is(&token, Kind::Punct(Punct::Comma)) {
                 break;
@@ -1814,6 +1839,12 @@ mod thread_tests {
         assert_eq!(find("var a = require(b), c = require('c');"), "");
         assert_eq!(leading_imports("import 'a'; var b = require('b');"), [("a", RequestKind::Static), ("b", RequestKind::Require)]);
         assert_eq!(find(""), "");
+        assert_eq!(find("export { default as a } from './a';\nexport * from './b'\nimport './c'; export * as d from \"./d\"; export { 'any name' as e } from './e';"), "./a ./b ./c ./d ./e");
+        assert_eq!(find("import './a'; export { b }; import './c';"), "./a");
+        assert_eq!(find("import './a'; export { b }\n'./text'; import './c';"), "./a");
+        assert_eq!(find("import './a'; export default './text';"), "./a");
+        assert_eq!(find("import './a'; export const b = './text';"), "./a");
+        assert_eq!(leading_imports(&"export * from './a';".repeat(LEADING + 5)).len(), LEADING);
     }
 
     /// Two big files, the second named at the top of the first, and what it takes when one of them has an error.
