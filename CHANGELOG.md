@@ -21,6 +21,9 @@ about stability.
 ### Changed
 
 - The texts of the sources of a source map are written to disk while the bundle is minified, in a build with `--outfile` that no plugin, metafile or banner needs the map of. They go to a file beside the map, which takes the place of the old one when the build has succeeded.
+- The segments of a source map are written while they are traced, without a second pass over them, and where the lines of the sources begin is found before the minifier starts: three.js builds 3% faster with a map.
+- Source maps that come with modules are read in fewer steps: rxjs builds 2% faster with a map.
+- The text of big CommonJS modules is written by several threads: TypeScript builds 2% faster with a map.
 - A source map lists its sources in the order the modules have in the bundle. (Before, the order in which the minified code first used them.)
 - Threads that write modules for a bundle with a source map no longer wait for each other at every piece: zod, lodash and d3 build 2% faster with a map.
 - The text of the ES modules of a bundle is written by several threads: lodash builds 3% faster, zod 2%, d3 and three.js 1%.
