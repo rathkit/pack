@@ -70,7 +70,7 @@ pub fn eval(ast: &Ast, semantic: &Semantic, id: NodeId, enum_node: NodeId, value
                         BinOp::Mul => a * b,
                         BinOp::Div => a / b,
                         BinOp::Rem => a % b,
-                        BinOp::Exp => a.powf(b),
+                        BinOp::Exp => crate::pow::pow(a, b),
                         BinOp::Shl => (ia << (ib & 31)) as f64,
                         BinOp::Shr => (ia >> (ib & 31)) as f64,
                         BinOp::UShr => ((ia as u32) >> (ib & 31)) as f64,

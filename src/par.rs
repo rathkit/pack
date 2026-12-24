@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Threads to use: one per core the process may run on. Asking the system takes tens of microseconds (it reads the cgroup limits), and
 /// the answer is wanted for every module of a build, so it is asked once.
@@ -198,17 +199,32 @@ pub(crate) fn called_from_inside() -> bool {
     INNER.load(Ordering::Relaxed) > 0
 }
 
-/// Looks whether `ready` comes true within a fifth of a millisecond. The steps of a build follow each other faster than that, and there are a dozen or
-/// more in ten milliseconds: a thread that sleeps between two of them has to be woken, which takes about as long as a small step does.
-/// It is only a hint: what is waited for is looked at under its lock after it.
+/// Looks whether `ready` comes true within a millisecond. The steps of a build follow each other faster than that, and there are a dozen or more in
+/// ten milliseconds: a thread that sleeps between two of them has to be woken, which takes about as long as a small step does. All but the first
+/// looks offer the processor to others in between. When one of them takes it, the machine has more to do than it has processors (other builds, say),
+/// and this thread is better asleep. It is only a hint: what is waited for is looked at under its lock after it.
 pub(crate) fn soon(ready: impl Fn() -> bool) {
+    const ALONE: Duration = Duration::from_micros(50);
+    const WHOLE: Duration = Duration::from_millis(1);
+    // An offer that no one takes is back in less than one microsecond.
+    const TAKEN: Duration = Duration::from_micros(10);
     if workers() < 2 {
         return;
     }
-    let from = std::time::Instant::now();
-    while !ready() && from.elapsed() < std::time::Duration::from_micros(200) {
-        for _ in 0..20 {
-            std::hint::spin_loop();
+    let from = Instant::now();
+    let mut now = Duration::ZERO;
+    while !ready() && now < WHOLE {
+        if now < ALONE {
+            for _ in 0..20 {
+                std::hint::spin_loop();
+            }
+            now = from.elapsed();
+        } else {
+            std::thread::yield_now();
+            let before = std::mem::replace(&mut now, from.elapsed());
+            if now - before > TAKEN {
+                return;
+            }
         }
     }
 }

@@ -40,7 +40,7 @@ fn arithmetic(op: BinOp, l: &Const, r: &Const) -> Option<Const> {
         BinOp::Div => num(a / b),
         BinOp::Rem => num(a % b),
         // `**` has cases where JavaScript and Rust differ (`1 ** Infinity`, `NaN ** 0`): whole numbers only.
-        BinOp::Exp => (a.fract() == 0.0 && b.fract() == 0.0 && (0.0..=64.0).contains(&b) && a.abs() <= 1e6).then(|| Const::Num(a.powf(b))),
+        BinOp::Exp => (a.fract() == 0.0 && b.fract() == 0.0 && (0.0..=64.0).contains(&b) && a.abs() <= 1e6).then(|| Const::Num(crate::pow::pow(a, b))),
         BinOp::BitOr => num((to_int32(a) | to_int32(b)) as f64),
         BinOp::BitAnd => num((to_int32(a) & to_int32(b)) as f64),
         BinOp::BitXor => num((to_int32(a) ^ to_int32(b)) as f64),

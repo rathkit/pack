@@ -88,5 +88,8 @@ node tools/check-zero-deps.mjs                   # empty dependency tables, no b
 cargo build --release --locked
 ```
 
+The Linux builds for glibc also have libgcc linked in, which `tools/libgcc.sh flags DIR` prints the `RUSTFLAGS` for. Without it `rkp` does the
+same and loads `libgcc_s.so.1` when it starts.
+
 The plugin host (`node` is used when a config lists plugins) and the federation runtime are scripts inside the binary.
 Packages that the tests need (`test-deps/package.json`) are never part of a release.
