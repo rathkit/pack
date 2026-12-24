@@ -1140,7 +1140,7 @@ fn selector_is_plain(sel: &str) -> bool {
 /// `@layer a;@layer b;` is `@layer a,b;` (the order the layers are named in is the same), and a block of a layer that was written before
 /// goes into that block when it names no layer of its own: which rules win between layers is told by the order the layers were first
 /// named in, and the rules of one layer keep the order they were written in, so where a block stands does not matter for the cascade.
-fn merge_layers(items: Vec<(String, Option<String>)>, support: crate::css_fold::Support) -> Vec<(String, Option<String>)> {
+fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)> {
     let layer_names = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
     // The blocks first: a block goes into the first block of its layer, or takes the place of the statement that named the layer alone.
     let mut out: Vec<(String, Option<String>)> = Vec::with_capacity(items.len());
@@ -1190,7 +1190,7 @@ fn merge_layers(items: Vec<(String, Option<String>)>, support: crate::css_fold::
     for k in joined {
         let text = &mut out[k].0;
         let open = text.find('{').expect("a block") + 1;
-        *text = format!("{}{}}}", &text[..open], merge_rules(&text[open..text.len() - 1], support));
+        *text = format!("{}{}}}", &text[..open], merge_rules(&text[open..text.len() - 1], crate::css_fold::Support::all()));
     }
     // Then the statements that follow each other: `@layer a;@layer b;` is `@layer a,b;` (the last one of a block has no `;`).
     let statement = |t: &str| t.starts_with("@layer ") && !t.contains('{') && !t.contains('}');
@@ -1265,12 +1265,13 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
                     all = before;
                 }
                 all.push_str(inner);
+                let support = if name == "container" { crate::css_fold::Support::all() } else { support };
                 items.push((format!("{header}{{{}}}", merge_rules(&all, support)), None));
                 block = Some((header, all));
                 i = end;
                 continue;
             }
-            let text = if name == "layer" { format!("{header}{{{}}}", merge_rules(inner, support)) } else { css[start..end].to_string() };
+            let text = if name == "layer" { format!("{header}{{{}}}", merge_rules(inner, crate::css_fold::Support::all())) } else { css[start..end].to_string() };
             items.push((text, None));
         } else if inner.contains('{') || header.is_empty() {
             items.push((css[start..end].to_string(), None));
@@ -1299,7 +1300,7 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         }
         out.push((header, body));
     }
-    let mut out = merge_layers(out, support);
+    let mut out = merge_layers(out);
     // `@-webkit-keyframes x` before `@keyframes x`: of the two the later one counts, for every browser that reads both.
     let named = |text: &str, rule: &str| text.strip_prefix(rule).and_then(|rest| rest.split_once('{')).map(|(name, _)| name.trim().to_string());
     let own: HashMap<String, usize> = out.iter().enumerate().filter_map(|(k, (text, _))| Some((named(text, "@keyframes ")?, k))).collect();
@@ -1493,6 +1494,9 @@ fn refine_value(property: &str, value: &str) -> String {
         None => (value, ""),
     };
     let mut body = trim_numbers(body);
+    if body.contains("calc(") {
+        body = fold_calc(property, &body);
+    }
     if property == "font-weight" {
         body = match body.as_str() {
             "normal" => "400".into(),
@@ -1544,6 +1548,9 @@ fn refine_value(property: &str, value: &str) -> String {
     }
     if matches!(base, "transform") && (body.contains("translateX(") || body.contains(",0)") || body.contains(",0px)")) {
         body = shorter_translate(&body);
+    }
+    if base == "transform" && (body.contains("translate(0,") || body.contains("translate(0%")) {
+        body = translate_down(&body);
     }
     if matches!(property, "box-shadow" | "text-shadow") {
         body = zero_lengths_at_top(&body);
@@ -1786,6 +1793,215 @@ fn drop_default_ease(value: &str) -> String {
         }
     }
     parts_out.join(",")
+}
+
+/// `translate(0,v)` is `translateY(v)`, and `translate(0%)` is `translate(0)`.
+fn translate_down(value: &str) -> String {
+    let value = value.replace("translate(0%)", "translate(0)");
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value.as_str();
+    while let Some(at) = rest.find("translate(0,") {
+        let from = at + "translate(0,".len();
+        let mut depth = 1;
+        let end = rest[from..].bytes().position(|c| {
+            depth += i32::from(c == b'(') - i32::from(c == b')');
+            depth == 0 || c == b',' && depth == 1
+        });
+        match end.map(|end| from + end).filter(|&end| rest.as_bytes()[end] == b')') {
+            Some(_) => {
+                out.push_str(&rest[..at]);
+                out.push_str("translateY(");
+            }
+            None => out.push_str(&rest[..from]),
+        }
+        rest = &rest[from..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A sum of `calc()`: how much there is of each unit (`""` for a plain number), in millionths, in the order they came.
+type Sum = Vec<(String, i128)>;
+const MILLION: i128 = 1_000_000;
+
+/// Reads the inside of a `calc()` that holds only numbers. `None` for anything else, and for what has no exact answer in millionths.
+struct Calc<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl Calc<'_> {
+    fn spaces(&mut self) -> bool {
+        let from = self.at;
+        while self.text.get(self.at) == Some(&b' ') {
+            self.at += 1;
+        }
+        self.at > from
+    }
+
+    fn sum(&mut self) -> Option<Sum> {
+        let mut all = self.product()?;
+        loop {
+            let from = self.at;
+            let space = self.spaces();
+            match self.text.get(self.at) {
+                // Both signs need a space on each side.
+                Some(sign @ (b'+' | b'-')) if space && self.text.get(self.at + 1) == Some(&b' ') => {
+                    let by = if *sign == b'-' { -1 } else { 1 };
+                    self.at += 1;
+                    self.spaces();
+                    for (unit, n) in self.product()? {
+                        match all.iter_mut().find(|(u, _)| *u == unit) {
+                            Some((_, have)) => *have = have.checked_add(by * n)?,
+                            None => all.push((unit, by * n)),
+                        }
+                    }
+                    // A number and a length have no sum.
+                    if all.len() > 1 && all.iter().any(|(unit, _)| unit.is_empty()) {
+                        return None;
+                    }
+                }
+                _ => {
+                    self.at = from;
+                    return Some(all);
+                }
+            }
+        }
+    }
+
+    fn product(&mut self) -> Option<Sum> {
+        let mut all = self.value()?;
+        loop {
+            let from = self.at;
+            self.spaces();
+            let sign = self.text.get(self.at).copied();
+            if !matches!(sign, Some(b'*' | b'/')) {
+                self.at = from;
+                return Some(all);
+            }
+            self.at += 1;
+            self.spaces();
+            let mut other = self.value()?;
+            let plain = |s: &Sum| if let [(unit, n)] = &s[..] { unit.is_empty().then_some(*n) } else { None };
+            if sign == Some(b'*') && plain(&other).is_none() {
+                std::mem::swap(&mut all, &mut other);
+            }
+            let by = plain(&other)?;
+            for (_, n) in &mut all {
+                let (over, under) = if sign == Some(b'*') { (n.checked_mul(by)?, MILLION) } else { (n.checked_mul(MILLION)?, by) };
+                if under == 0 || over % under != 0 {
+                    return None;
+                }
+                *n = over / under;
+            }
+        }
+    }
+
+    fn value(&mut self) -> Option<Sum> {
+        let rest = &self.text[self.at..];
+        for open in ["calc(", "("] {
+            if rest.starts_with(open.as_bytes()) {
+                self.at += open.len();
+                self.spaces();
+                let inside = self.sum()?;
+                self.spaces();
+                if self.text.get(self.at) != Some(&b')') {
+                    return None;
+                }
+                self.at += 1;
+                return Some(inside);
+            }
+        }
+        let sign = usize::from(matches!(rest.first(), Some(b'-' | b'+')));
+        let whole = rest[sign..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let mut end = sign + whole;
+        let mut number: i128 = if whole == 0 { 0 } else { std::str::from_utf8(&rest[sign..end]).ok()?.parse::<u32>().ok()?.into() };
+        number *= MILLION;
+        if rest.get(end) == Some(&b'.') {
+            let digits = rest[end + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 || digits > 6 {
+                return None;
+            }
+            let text = std::str::from_utf8(&rest[end + 1..end + 1 + digits]).ok()?;
+            number += text.parse::<i128>().ok()? * 10i128.pow(6 - digits as u32);
+            end += 1 + digits;
+        } else if whole == 0 {
+            return None;
+        }
+        let unit = rest[end..].iter().take_while(|c| c.is_ascii_alphabetic() || **c == b'%').count();
+        let name = std::str::from_utf8(&rest[end..end + unit]).ok()?.to_ascii_lowercase();
+        self.at += end + unit;
+        // `1e3`, `2px-x`: not a number and its unit.
+        let odd = name == "e" || self.text.get(self.at).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'%' | b'(' | b'\\'));
+        (!odd).then(|| vec![(name, if rest[0] == b'-' { -number } else { number })])
+    }
+}
+
+/// Millionths as CSS writes them: `-.5`, `16`.
+fn decimal(n: i128) -> String {
+    let (whole, part) = (n.abs() / MILLION, n.abs() % MILLION);
+    let part = format!("{part:06}");
+    let part = part.trim_end_matches('0');
+    let sign = if n < 0 { "-" } else { "" };
+    match (whole, part) {
+        (w, "") => format!("{sign}{w}"),
+        (0, p) => format!("{sign}.{p}"),
+        (w, p) => format!("{sign}{w}.{p}"),
+    }
+}
+
+/// `calc((56px - 24px) / 2)` is `16px`, and `calc(50% - 6px - 32px / 2)` is `calc(50% - 22px)`. Only a `calc()` that is a whole part of the
+/// value, or what `translate()` is given, and only numbers in it. A `calc()` below zero counts as zero where the property takes nothing below
+/// it, but the number itself would not be read there: it stays, but for the properties that take such values.
+fn fold_calc(property: &str, value: &str) -> String {
+    let below = ["margin", "inset", "top", "right", "bottom", "left"].iter().any(|p| property.starts_with(p)) || property.ends_with("transform") || property == "translate";
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    let mut open: Vec<usize> = Vec::new();
+    while i < value.len() {
+        let rest = &value[i..];
+        let c = rest.as_bytes()[0];
+        let begins = i == 0 || matches!(value.as_bytes()[i - 1], b' ' | b',' | b'(');
+        let place = match open[..] {
+            [] => true,
+            [at] => ["translate", "translateX", "translateY", "translate3d"].iter().any(|f| value[..at].ends_with(f)),
+            _ => false,
+        };
+        if c == b'"' || c == b'\'' || c == b'\\' {
+            return value.to_string();
+        }
+        if begins && place && rest.starts_with("calc(") {
+            let mut calc = Calc { text: value.as_bytes(), at: i };
+            let shorter = calc.value().and_then(|sum| {
+                let written = match &sum[..] {
+                    // A plain number may be asked for as a whole one, and a plain 0 is a length as well: both are for the property to say.
+                    [(unit, n)] => (!unit.is_empty() && (below || *n >= 0)).then(|| format!("{}{unit}", decimal(*n)))?,
+                    many => {
+                        // An amount of nothing still makes the sum a sum.
+                        let terms = many.iter().enumerate().map(|(k, (unit, n))| format!("{}{}{unit}", if k == 0 { "" } else if *n < 0 { " - " } else { " + " }, decimal(if k == 0 { *n } else { n.abs() })));
+                        format!("calc({})", terms.collect::<String>())
+                    }
+                };
+                (written.len() < calc.at - i).then_some(written)
+            });
+            if let Some(shorter) = shorter {
+                out.push_str(&shorter);
+                i = calc.at;
+                continue;
+            }
+        }
+        match c {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        let ch = rest.chars().next().expect("a character");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// A time in whole milliseconds as seconds, where that is shorter: `100ms` is `.1s`, `1500ms` is `1.5s`.
@@ -2381,10 +2597,26 @@ mod tests {
         assert_eq!(minify_text("a{flex:1 1 0px}b{flex:1 0}c{flex:2 1 0px}"), "a{flex:0px}b{flex:1 0}c{flex:2 0px}");
         assert_eq!(minify_text("a{transition-delay:.001s,0.015s,.05s,1.005s,-.002s,.0015s}"), "a{transition-delay:1ms,15ms,.05s,1.005s,-2ms,.0015s}");
         assert_eq!(minify_text("a{transform-origin:center bottom}b{transform-origin:center}c{transform-origin:left center}d{transform-origin:top left}"), "a{transform-origin:bottom}b{transform-origin:50%}c{transform-origin:0}d{transform-origin:0 0}");
-        for same in ["a{transform-origin:10px top}", "a{transform-origin:top 50%}", "a{transform-origin:50% left}", "a{transform-origin:50% 10px}", "a{transform-origin:center bottom 2px}", "a{--m:0px;width:calc(0px + 1px)}"] {
+        for same in ["a{transform-origin:10px top}", "a{transform-origin:top 50%}", "a{transform-origin:50% left}", "a{transform-origin:50% 10px}", "a{transform-origin:center bottom 2px}", "a{--m:0px;width:calc(0px + 1%)}"] {
             assert_eq!(minify_text(same), same);
         }
         assert_eq!(minify_text("a{grid-template-areas:\"b  c\"\n \". d\" \". .\" \"e .\"}"), "a{grid-template-areas:\"b c\"\".d\"\". .\"\"e.\"}");
+    }
+
+    #[test]
+    fn a_calc_of_numbers_is_worked_out() {
+        assert_eq!(minify_text("a{top:calc((56px - 24px) / 2);padding-block:calc((1.75rem - 1.5 * 1rem)/2) calc(56px - calc(6px + 32px + 4px));left:calc(50% - 6px - 32px / 2)}"), "a{top:16px;padding-block:.125rem 14px;left:calc(50% - 22px)}");
+        assert_eq!(minify_text("a{transform:translate(calc(-1 * 10px)) rotate(calc(1deg + 1deg));margin:calc(1px - 3px)}"), "a{transform:translate(-10px)rotate(calc(1deg + 1deg));margin:-2px}");
+        // Below zero where that is not read, a plain number, no exact answer, something that is not a number, no space around a sign.
+        for same in ["a{width:calc(1px - 3px)}", "a{z-index:calc(3 / 2)}", "a{width:calc(100% / 3)}", "a{width:calc(1px + var(--x))}", "a{width:calc(1px +2px)}", "a{width:min(calc(1px + 1px),3px)}", "a{width:calc(1e3px + 1px)}", "a{width:calc(1px * 1px)}", "a{width:calc(1px + 1)}", "a{--x:calc(1px + 1px)}", "a{width:calc(1px / 0)}", "a{width:calc(50% + 0px)}"] {
+            assert_eq!(minify_text(same), same);
+        }
+        assert_eq!(minify_text("a{transform:translate(0,100%)}b{transform:translate(0%)}c{transform:translate(0,calc(1px + var(--x)))}"), "a{transform:translateY(100%)}b{transform:translate(0)}c{transform:translateY(calc(1px + var(--x)))}");
+    }
+
+    #[test]
+    fn a_rule_in_a_layer_may_use_what_came_before_layers() {
+        assert_eq!(minify_text("@layer a{b{top:0;left:0;right:0;bottom:0}}c{top:0;left:0;right:0;bottom:0}"), "@layer a{b{inset:0}}c{top:0;left:0;right:0;bottom:0}");
     }
 
     #[test]
@@ -2478,7 +2710,7 @@ mod tests {
         assert_eq!(minify_text("a { transition: opacity 100ms ease, transform 1500ms ease-in; animation-duration: 250ms; transition-delay: -500ms; x: 100ms }"), "a{transition:opacity .1s,transform 1.5s ease-in;animation-duration:.25s;transition-delay:-.5s;x:100ms}");
         assert_eq!(minify_text("a { transition: opacity .3s ease } b { transition: ease .3s } c { transition: opacity .3s cubic-bezier(.4,0,.2,1), color 1s ease }"), "a{transition:opacity .3s}b{transition:ease .3s}c{transition:opacity .3s cubic-bezier(.4,0,.2,1),color 1s ease}");
         assert_eq!(minify_text("a { border: 1px solid currentColor; border-top: currentcolor; background: none; position: relative } b { background: transparent } c { background-position: 0 50%; transform-origin: center center }"), "a{border:1px solid;border-top:currentcolor;background:0 0;position:relative}b{background:0 0}c{background-position:0;transform-origin:50%}");
-        assert_eq!(minify_text("a { transform: translateX(-50%) translate(10px, 0) translate(0, 10px) translate(calc(1px + 2px),0px) rotate(1deg) }"), "a{transform:translate(-50%)translate(10px)translate(0,10px)translate(calc(1px + 2px))rotate(1deg)}");
+        assert_eq!(minify_text("a { transform: translateX(-50%) translate(10px, 0) translate(0, 10px) translate(calc(1px + 2px),0px) rotate(1deg) }"), "a{transform:translate(-50%)translate(10px)translateY(10px)translate(3px)rotate(1deg)}");
     }
 
     #[test]

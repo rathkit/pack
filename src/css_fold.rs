@@ -29,6 +29,11 @@ impl Support {
         Support { inset: target.css_supports(Feature::CssInset), logical: target.css_supports(Feature::CssLogical), gap: target.css_supports(Feature::CssGap), overflow: target.css_supports(Feature::CssOverflow) }
     }
 
+    /// What the browsers have that read the rules in an `@layer` or `@container` block: both came after all of these shorthands.
+    pub fn all() -> Support {
+        Support { inset: true, logical: true, gap: true, overflow: true }
+    }
+
     fn any(self) -> bool {
         self.inset || self.logical || self.gap || self.overflow
     }
@@ -186,6 +191,32 @@ fn expand<'a>(p: &[&'a str]) -> Option<[&'a str; 4]> {
     }
 }
 
+/// Whether a declaration of `name` may set a property of the family (or its logical counterpart), so that none of them may move past it.
+fn touches(fam: &Family, name: &str) -> bool {
+    let stem = if fam.short.starts_with("border") { "border" } else { fam.short };
+    name == "all" || name.contains(stem) || fam.longs.contains(&name)
+}
+
+/// The four sides of a family, each declared once with other declarations between them, moved together: to where the last one is.
+fn gather(fam: &Family, decls: &mut Vec<Decl>) -> bool {
+    let at: Vec<usize> = (0..decls.len()).filter(|&i| fam.longs.contains(&decls[i].name.to_ascii_lowercase().as_str())).collect();
+    let [first, .., last] = at[..] else { return false };
+    if at.len() != 4 || last - first == 3 {
+        return false;
+    }
+    let plain = |i: usize| decls[i].important == decls[first].important && parts(&decls[i].value).is_some_and(|p| p.len() == 1);
+    let mut names: Vec<String> = at.iter().map(|&i| decls[i].name.to_ascii_lowercase()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != 4 || !at.iter().all(|&i| plain(i)) || (first..last).any(|i| !at.contains(&i) && touches(fam, &decls[i].name.to_ascii_lowercase())) {
+        return false;
+    }
+    let sides: Vec<Decl> = at.iter().rev().map(|&i| decls.remove(i)).collect();
+    let to = last - 3;
+    decls.splice(to..to, sides.into_iter().rev());
+    true
+}
+
 /// The rewritten body; the text itself when nothing applies or the body is not a plain list of declarations.
 pub fn fold(body: &str, support: Support) -> String {
     let sides = body.contains("-top") || body.contains("-right") || body.contains("-bottom") || body.contains("-left") || (support.inset && (body.contains("top:") || body.contains("left:") || body.contains("right:") || body.contains("bottom:")));
@@ -211,40 +242,36 @@ pub fn fold(body: &str, support: Support) -> String {
         if fam.short == "inset" && !support.inset {
             continue;
         }
+        changed |= gather(fam, &mut decls);
         let mut i = 0;
         while i < decls.len() {
             let name = decls[i].name.to_ascii_lowercase();
             // A shorthand followed by longhands of its own sides: the longhands are written into it.
             if name == fam.short {
+                let imp = decls[i].important;
+                let Some(mut sides) = parts(&decls[i].value).and_then(|p| expand(&p).map(|a| a.map(str::to_string))) else {
+                    i += 1;
+                    continue;
+                };
                 let mut j = i + 1;
                 let mut seen = [false; 4];
+                let mut folded = false;
                 while j < decls.len() {
                     let n = decls[j].name.to_ascii_lowercase();
                     match fam.longs.iter().position(|l| *l == n) {
-                        Some(k) if !seen[k] => {
+                        Some(k) if !seen[k] && decls[j].important == imp && parts(&decls[j].value).is_some_and(|p| p.len() == 1) => {
                             seen[k] = true;
-                            j += 1;
+                            folded = true;
+                            sides[k] = decls.remove(j).value;
                         }
+                        // What cannot read or set a side may stand between.
+                        None if !touches(fam, &n) => j += 1,
                         _ => break,
                     }
                 }
-                if j > i + 1 {
-                    let imp = decls[i].important;
-                    let sides = {
-                        let p = parts(&decls[i].value);
-                        p.and_then(|p| expand(&p).map(|a| a.map(str::to_string)))
-                    };
-                    let ok = sides.is_some() && decls[i + 1..j].iter().all(|d| d.important == imp && parts(&d.value).is_some_and(|p| p.len() == 1));
-                    if ok {
-                        let mut sides = sides.unwrap();
-                        for d in &decls[i + 1..j] {
-                            let k = fam.longs.iter().position(|l| *l == d.name.to_ascii_lowercase()).unwrap();
-                            sides[k] = d.value.clone();
-                        }
-                        decls[i].value = reduce([&sides[0], &sides[1], &sides[2], &sides[3]]);
-                        decls.drain(i + 1..j);
-                        changed = true;
-                    }
+                if folded {
+                    decls[i].value = reduce([&sides[0], &sides[1], &sides[2], &sides[3]]);
+                    changed = true;
                 }
                 i += 1;
                 continue;
@@ -552,10 +579,9 @@ mod tests {
 
     #[test]
     fn anything_that_could_differ_is_left_alone() {
-        // not all four, not next to each other, a var(), a keyword, a different importance, two parts, a gap in between
+        // not all four, a var(), a keyword, a different importance, two parts, a gap in between
         for body in [
             "margin-top:1px;margin-right:2px;margin-bottom:3px",
-            "margin-top:1px;margin-right:2px;color:red;margin-bottom:3px;margin-left:4px",
             "margin-top:var(--a);margin-right:2px;margin-bottom:3px;margin-left:4px",
             "margin-top:inherit;margin-right:2px;margin-bottom:3px;margin-left:4px",
             "margin-top:1px!important;margin-right:2px;margin-bottom:3px;margin-left:4px",
@@ -566,6 +592,17 @@ mod tests {
             "margin:0 0 0 0 0;margin-top:5px",
             "margin:0;margin-top:5px 6px",
         ] {
+            assert_eq!(fold(body), body);
+        }
+    }
+
+    #[test]
+    fn sides_with_other_declarations_between_them_are_gathered() {
+        assert_eq!(fold("margin-top:1px;color:red;margin-left:2px;margin-right:2px;a:b;margin-bottom:1px;c:d"), "color:red;a:b;margin:1px 2px;c:d");
+        assert_eq!(fold("margin:0 1px;color:red;margin-bottom:-1px"), "margin:0 1px -1px;color:red");
+        assert_eq!(all("left:0;pointer-events:none;position:fixed;top:0;bottom:0;right:0"), "pointer-events:none;position:fixed;inset:0");
+        // Something between them that sets a side too, a side twice, one that is important.
+        for body in ["margin-top:1px;margin-inline:3px;margin-left:2px;margin-right:2px;margin-bottom:1px", "margin-top:1px;all:unset;margin-left:2px;margin-right:2px;margin-bottom:1px", "margin-top:1px;a:b;margin-top:2px;margin-left:2px;c:d;margin-right:2px;margin-bottom:1px", "margin-top:1px!important;a:b;margin-left:2px;margin-right:2px;margin-bottom:1px", "margin:0;margin-inline-start:2px;margin-left:1px", "margin:0;color:red;margin-left:var(--x)"] {
             assert_eq!(fold(body), body);
         }
     }
