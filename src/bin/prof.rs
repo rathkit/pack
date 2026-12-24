@@ -303,7 +303,7 @@ fn main() {
                 }
             }
             "minify" => {
-                let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+                let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
                 for s in &usable {
                     checksum += rathkit_pack::minify::minify(s, &options).map_or(0, |m| m.len());
                 }
@@ -317,7 +317,7 @@ fn main() {
                     let shaken = rathkit_pack::shake::shake(&graph, &linked);
                     let mut options = rathkit_pack::bundle::Options::default();
                     if std::env::var_os("PROF_MINIFY").is_some() {
-                        options.minify = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: true };
+                        options.minify = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: true, sloppy: false };
                     }
                     checksum += rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).map_or(0, |o| o.code.len());
                 }

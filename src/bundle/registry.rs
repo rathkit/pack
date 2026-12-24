@@ -332,7 +332,7 @@ impl Bundler<'_> {
         if !self.keep_scans {
             self.release_scans();
         }
-        let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), ..options.minify };
+        let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), sloppy: true, ..options.minify };
         let (file, deferred) = self.finish_chunk_with(0, raw, crate::minify::Layout::default(), options, &settings, &marks, options.on_files.is_some())?;
         let mut files = vec![file];
         files.extend(self.style_and_asset_files(&settings, options)?);

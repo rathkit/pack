@@ -1951,6 +1951,8 @@ impl<'a> Bundler<'a> {
 
     /// Minifies one chunk's text and builds its map, as asked for.
     fn finish_chunk(&self, c: usize, raw: String, layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark]) -> Result<OutputFile, Vec<Diagnostic>> {
+        // A file with no `"use strict"` at its top is minified as what it is.
+        let settings = &crate::minify::Options { sloppy: self.format != Format::Esm && self.is_sloppy_chunk(self.graph, c), ..settings.clone() };
         self.finish_chunk_with(c, raw, layout, options, settings, marks, false).map(|(file, _)| file)
     }
 
@@ -3669,6 +3671,8 @@ struct Scanner<'b, 'a> {
     top_decl: Option<NodeId>,
     /// Scanning a CommonJS module's text, where top-level names are not renamed.
     in_wrapper: bool,
+    /// What the `var` that a function in a block of a sloppy module is hoisted to is called: see `hoist_block_functions`.
+    hoisted: std::sync::Arc<crate::fxhash::FastMap<SymbolId, String>>,
     /// Enums and namespaces of this module's top level that share their name with another one, found when first needed.
     shared_names: Option<HashSet<SymbolId>>,
     /// An anonymous class expression and the name its surroundings give it (`const X = class {}`).
@@ -3679,7 +3683,7 @@ struct Scanner<'b, 'a> {
 
 impl<'b, 'a> Scanner<'b, 'a> {
     fn new(bundler: &'b mut Bundler<'a>, module: &'a Module, ast: &'a Ast, semantic: &'a Semantic, defines: crate::define::Defines) -> Scanner<'b, 'a> {
-        Scanner { bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
+        Scanner { hoisted: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
     }
 }
 
@@ -3916,6 +3920,7 @@ impl<'a> Scanner<'_, 'a> {
     fn scan_wrapped(&mut self, id: ModuleId) -> Code {
         self.bundler.register(Key::Require(id), None);
         self.in_wrapper = true;
+        self.hoist_block_functions();
         self.walk(self.ast.root, true);
         self.add_erasures(0, self.module.source.len() as u32);
         let require_cases = if self.needs_require {
@@ -3933,6 +3938,64 @@ impl<'a> Scanner<'_, 'a> {
             None
         };
         Code::Wrapped { edits: std::mem::take(&mut self.edits), json: false, require_cases }
+    }
+
+    /// In sloppy code a function in a block is also a `var` of the function around it, set where the declaration stands. A bundle is strict code
+    /// more often than not, and there it is not. So where that `var` is read, it is written out: `{ function f() {} } f()` as
+    /// `{ function f() {}var f_hoisted = f; } f_hoisted()`. And `if (a) function f() {}` is no strict code at all without braces.
+    fn hoist_block_functions(&mut self) {
+        use crate::semantic::{scope_flags, symbol_flags};
+        let (ast, semantic) = (self.ast, self.semantic);
+        // For es5 a function in a block is a `var` with a function already.
+        if self.bundler.legacy || semantic.scope(semantic.root_scope()).flags & scope_flags::BLOCK_FUNCTIONS == 0 {
+            return;
+        }
+        let mut names: crate::fxhash::FastMap<SymbolId, String> = Default::default();
+        for (_, symbol) in semantic.symbols() {
+            let Some(var) = symbol.alias else { continue };
+            let known = semantic.symbol(var);
+            // `catch (f) { var f = 1 }` sets the parameter: the two keep one name.
+            let caught = || semantic.symbols().any(|(_, s)| s.kind == SymbolKind::CatchParam && s.name == known.name);
+            if known.reads == 0 || caught() || known.kind == SymbolKind::Arguments || known.flags & symbol_flags::DYNAMIC != 0 || semantic.scope(known.scope).flags & scope_flags::HAS_EVAL != 0 || names.contains_key(&var) {
+                continue;
+            }
+            let base = format!("{}_hoisted", ast.atom(known.name));
+            let name = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}{i}"))).find(|name| ast.find_atom(name).is_none()).expect("one is free");
+            names.insert(var, name);
+        }
+        let tree = crate::compress::walk(ast);
+        for &n in &tree.order {
+            let NodeKind::Function { name: Some(name), .. } = ast[n].kind else { continue };
+            if !ast[n].has(flags::DECL) {
+                continue;
+            }
+            let var = semantic.symbol_of(name).and_then(|s| semantic.symbol(s).alias).and_then(|var| names.get(&var));
+            let (start, end) = self.span(n);
+            // The block of such a branch is as long as the function: it has no braces.
+            let bare = tree.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::Block(_)) && self.span(p).0 == start);
+            if var.is_none() && !bare {
+                continue;
+            }
+            if bare {
+                self.edits.push(Edit { start, end: start, pieces: vec![Piece::Text("{ ".into())], shorthand: None, transparent: false });
+            }
+            let mut after = String::new();
+            if let (Some(var), NodeKind::BindingIdent(own)) = (var, ast[name].kind) {
+                after = format!(" var {var} = {};", ast.atom(own));
+            }
+            if bare {
+                after.push_str(" }");
+            }
+            self.edits.push(Edit { start: end, end, pieces: vec![Piece::Text(after)], shorthand: None, transparent: false });
+        }
+        self.hoisted = std::sync::Arc::new(names);
+    }
+
+    fn hoisted_ident(&mut self, node: NodeId, sym: SymbolId) {
+        if let Some(name) = self.hoisted.get(&sym) {
+            let pieces = vec![Piece::Text(name.clone())];
+            self.push_ident_edit(node, pieces);
+        }
     }
 
     /// TypeScript-only text in `start..end` is deleted.
@@ -4203,11 +4266,13 @@ impl<'a> Scanner<'_, 'a> {
         }
         let (bundler, defines, skip) = (&*self.bundler, &self.defines, &self.skip);
         let (fn_depth, in_wrapper, top_decl) = (self.fn_depth, self.in_wrapper, self.top_decl);
+        let hoisted = self.hoisted.clone();
         let scanned = crate::par::map_big_first(stretches.len(), |i| stretches[i].1, |i| {
             let mut fork = bundler.scan_fork();
             fork.journal = Some(Vec::new());
             let mut scanner = Scanner::new(&mut fork, module, ast, semantic, defines.clone());
             (scanner.fn_depth, scanner.in_wrapper, scanner.top_decl) = (fn_depth, in_wrapper, top_decl);
+            scanner.hoisted = hoisted.clone();
             scanner.skip = skip.clone();
             let found = scan(&mut scanner, stretches[i].0.clone());
             let (has_tla, needs_require) = (scanner.has_tla, scanner.needs_require);
@@ -4388,6 +4453,8 @@ impl<'a> Scanner<'_, 'a> {
                     if let Some(sym) = self.semantic.symbol_of(node) {
                         if let Some(pieces) = self.enum_member_reference(node, sym) {
                             self.push_ident_edit(node, pieces);
+                        } else {
+                            self.hoisted_ident(node, sym);
                         }
                     } else {
                         match ast.atom(name) {
@@ -4421,6 +4488,8 @@ impl<'a> Scanner<'_, 'a> {
             NodeKind::BindingIdent(_) => {
                 if !wrapped {
                     self.ident(node);
+                } else if let Some(sym) = self.semantic.symbol_of(node) {
+                    self.hoisted_ident(node, sym);
                 }
                 return;
             }

@@ -99,7 +99,7 @@ impl Ahead {
             next: AtomicUsize::new(0),
             reached: AtomicU32::new(0),
             over: AtomicBool::new(false),
-            strict: options.module || directive(b'"') || directive(b'\''),
+            strict: options.module && !options.sloppy || directive(b'"') || directive(b'\''),
             rooms: std::sync::OnceLock::new(),
         })
     }

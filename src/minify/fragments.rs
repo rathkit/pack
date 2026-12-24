@@ -135,7 +135,7 @@ pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: O
     let keep_scans = KEEP_PIECES.load(Ordering::Relaxed);
     let scan_keys: Vec<PieceKey> = if keep_scans { piece_keys(&ranges, source.len(), options, |i| &source[ranges[i].clone()]) } else { Vec::new() };
     let mut known: Vec<super::relocate::Known> = ranges.iter().map(|_| Default::default()).collect();
-    let moved = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, source.len() < SMALL_BUNDLE, &mut known);
+    let moved = super::relocate::relocate(source, &ranges, layout, &scan_keys, keep_scans, BUILD.load(Ordering::Relaxed) as u64, source.len() < SMALL_BUNDLE, options.sloppy, &mut known);
     let mut trees: Vec<Mutex<Option<parser::Parsed>>> = known.into_iter().map(|k| Mutex::new(k.tree)).collect();
     if let Some(moved) = moved {
         let mut found = anchors.is_some().then(Anchors::default);
@@ -445,7 +445,7 @@ fn piece_key(text: &str, options: &Options) -> PieceKey {
     for &b in bytes.iter().step_by(61) {
         sample = (sample ^ b as u64).wrapping_mul(0x0100_0000_01b3);
     }
-    let flags = options.whitespace as u64 | (options.identifiers as u64) << 1 | (options.syntax as u64) << 2 | (options.legacy as u64) << 3 | (options.keep_names.unwrap_or(false) as u64) << 4 | (options.keep_names.is_some() as u64) << 5 | (options.strict as u64) << 6;
+    let flags = options.whitespace as u64 | (options.identifiers as u64) << 1 | (options.syntax as u64) << 2 | (options.legacy as u64) << 3 | (options.keep_names.unwrap_or(false) as u64) << 4 | (options.keep_names.is_some() as u64) << 5 | (options.strict as u64) << 6 | (options.sloppy as u64) << 7;
     (bytes.len(), h.finish(), sample ^ flags.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
@@ -515,7 +515,7 @@ fn private_names<'a>(summaries: &[&'a Summary<'a>], layout: &Layout, source: &st
 fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options, tree: Option<parser::Parsed>) -> Result<Unit<'s>, String> {
     let mut parsed = match tree {
         Some(parsed) => parsed,
-        None => parser::parse(text, super::relocate::PIECE).map_err(|e| format!("cannot minify: {e}"))?,
+        None => parser::parse(text, super::relocate::piece(options.sloppy)).map_err(|e| format!("cannot minify: {e}"))?,
     };
     let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
     let tokens = &parsed.tokens;
@@ -1454,17 +1454,17 @@ export { counter as total, bump };
 
     #[test]
     fn pieces_write_what_one_pass_writes() {
-        compare(Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false });
-        compare(Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false });
-        compare(Options { whitespace: false, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false });
-        compare(Options { whitespace: true, identifiers: false, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false });
+        compare(Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false });
+        compare(Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false, sloppy: false });
+        compare(Options { whitespace: false, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false });
+        compare(Options { whitespace: true, identifiers: false, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false });
     }
 
     #[test]
     fn a_constant_read_once_here_and_in_another_piece_stays_declared() {
         // `K` has one read in the piece that declares it (in `M`'s initializer) and one in the next piece. Written at its one local read and
         // dropped, it would leave the other read with no declaration.
-        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         let source = "var K = 16, M = K | 2;\nfunction f(x) { return x & K }\nconsole.log(f(16), M);\n";
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
@@ -1478,7 +1478,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_constant_only_its_own_piece_reads_is_written_where_it_is_read() {
-        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         // Two pieces: the first two statements, and the rest.
         let pieces = |source: &str| {
             let c = cuts(source);
@@ -1498,7 +1498,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_name_read_in_another_piece_is_renamed_the_same_everywhere() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         let source = "function helper(x) { return x + 1; }\nvar r = helper(2);\nconsole.log(r, helper(3));\n";
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
@@ -1509,7 +1509,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_function_named_by_an_assignment_in_another_piece_keeps_its_name() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false, sloppy: false };
         let source = "var loose, other;\nloose = function () { return 1; };\nother = () => loose();\nconsole.log(loose.name, other.name);\n";
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
@@ -1521,7 +1521,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_top_level_undefined_sends_the_bundle_to_one_pass() {
-        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         let source = "var undefined = 5;\nconsole.log(undefined);\n";
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
@@ -1530,7 +1530,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_wrapper_is_written_around_the_pieces() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: true, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: true, keep_names: None, legacy: false, strict: false, sloppy: false };
         let source = "var Lib = (() => {\n\"use strict\";\nvar one = 1;\nvar two = one + 1;\nreturn { two };\n})();\n";
         let head = source.find("\"use").unwrap();
         let tail = source.find("})();").unwrap();
@@ -1603,7 +1603,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_body_is_written_between_text_that_is_kept() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         let layout = wrapped(WRAPPED);
         let out = in_bundle_pieces(WRAPPED, &layout, &options);
         // The wrapper's own name and parameters are named with the rest (`exports` is `r` inside, where `module` is `i`); the body reuses
@@ -1614,7 +1614,7 @@ export { counter as total, bump };
 
     #[test]
     fn the_var_chain_runs_through_the_wrapper_and_the_anchors_follow() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         let source = "var go = 1;\nvar mod = __cjs(function (exports, module) {\nvar a = 1;\nfunction f(x) { return x + a + go; }\nexports.f = f;\n});\nvar after = mod;\nvar more = after + go;\nconsole.log(more, after);\n";
         let layout = wrapped(source);
         let mut found = Anchors::default();
@@ -1645,7 +1645,7 @@ export { counter as total, bump };
     fn names_in_text_that_is_kept_stay_as_written() {
         // `a` is written in the kept text (a property name there, but nothing tells that from a binding), so what a piece declares as `a` keeps it,
         // while the wrapper's own name and parameters are still named with the rest.
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
         let source = "var mod = __cjs(function (exports, module) {\nvar a = 1;\nexports.a = a;\n}, { a: 1 });\n";
         let open_at = 0;
         let body_at = source.find("var a").unwrap();

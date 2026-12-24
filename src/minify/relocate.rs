@@ -55,7 +55,9 @@ pub(super) struct Known {
 }
 
 /// How a piece is read, here and to be written (`analyze`): the two share the tree.
-pub(super) const PIECE: ParseOptions = ParseOptions::new(true).with_recorded_tokens().with_line_ends().as_fragment();
+pub(super) const fn piece(sloppy: bool) -> ParseOptions {
+    ParseOptions::new(true).as_sloppy(sloppy).with_recorded_tokens().with_line_ends().as_fragment()
+}
 
 /// Whether an expression makes the same value wherever it stands and does nothing else: it reads no name before it is used.
 pub(crate) fn plain(ast: &Ast, n: NodeId) -> bool {
@@ -79,8 +81,8 @@ pub(crate) fn plain_class(ast: &Ast, class: NodeId) -> bool {
         })
 }
 
-fn scan(text: &str) -> Option<(Scan, parser::Parsed)> {
-    let parsed = parser::parse(text, PIECE).ok()?;
+fn scan(text: &str, sloppy: bool) -> Option<(Scan, parser::Parsed)> {
+    let parsed = parser::parse(text, piece(sloppy)).ok()?;
     let (ast, sem) = (&parsed.ast, &parsed.semantic);
     let tree = crate::compress::walk(ast);
     let NodeKind::Program(list) = ast[ast.root].kind else { return None };
@@ -318,7 +320,7 @@ const TAKES_IN: usize = 24 * 1024;
 /// that costs more than it saves: the values stand beside others like them.
 /// `known` is what is known of each piece of `source`, and after a move of each piece of the text it gives.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, small: bool, known: &mut [Known]) -> Option<Moved> {
+pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, small: bool, sloppy: bool, known: &mut [Known]) -> Option<Moved> {
     if std::env::var("RATHKIT_RELOCATE").is_ok_and(|v| v == "off") || ranges.len() < 2 {
         return None;
     }
@@ -334,7 +336,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     // One that was not touched since the last round is known.
     let wanted = |i: usize| told.is_none() && cached[i].is_none() && known[i].scan.is_none();
     let sizes: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
-    let fresh = super::fragments::par_map(&sizes, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
+    let fresh = super::fragments::par_map(&sizes, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()], sloppy) } else { None });
     for (known, fresh) in known.iter_mut().zip(fresh) {
         if let Some((scan, tree)) = fresh {
             *known = Known { scan: Some(Arc::new(scan)), tree: Some(tree) };
@@ -593,7 +595,7 @@ mod tests {
         }
         let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), ..Layout::default() };
         let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
-        let moved = relocate(&source, &ranges, &layout, &[], false, 0, false, &mut known).expect("a function is moved");
+        let moved = relocate(&source, &ranges, &layout, &[], false, 0, false, false, &mut known).expect("a function is moved");
         let (text, places) = moved.whole(&source, &ranges);
         assert!(text[places[1].clone()].contains("function moved"), "{text}");
         // A place in a function that was moved is where the function stood, and one behind it is where it was.
@@ -605,9 +607,9 @@ mod tests {
         assert_eq!(known.iter().map(|k| k.tree.is_some()).collect::<Vec<_>>(), [false, false, true]);
         assert!(known.iter().all(|k| k.tree.is_some() == k.scan.is_some()));
         // The next round moves nothing, and leaves a tree of each piece that is the one of its text.
-        assert!(relocate(&text, &places, &Layout { tail: text.len(), ..layout.clone() }, &[], false, 0, false, &mut known).is_none());
+        assert!(relocate(&text, &places, &Layout { tail: text.len(), ..layout.clone() }, &[], false, 0, false, false, &mut known).is_none());
         for (known, range) in known.iter().zip(&places) {
-            let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&text[range.clone()], PIECE).expect("parses"));
+            let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&text[range.clone()], piece(false)).expect("parses"));
             let spans = |p: &parser::Parsed| p.tokens.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
             assert_eq!(spans(tree), spans(&fresh));
         }
@@ -624,7 +626,7 @@ mod tests {
         let told = Told { names: names.iter().map(|n| n.to_string()).collect(), statements };
         let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), told: Some(Arc::new(told)), ..Layout::default() };
         let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
-        let moved = relocate(&source, &ranges, &layout, &[], false, 0, small, &mut known);
+        let moved = relocate(&source, &ranges, &layout, &[], false, 0, small, false, &mut known);
         assert!(known.iter().all(|k| k.tree.is_none() && k.scan.is_none()), "nothing is read");
         moved.map(|m| m.whole(&source, &ranges).0)
     }

@@ -101,6 +101,9 @@ about stability.
 
 ### Fixed
 
+- CommonJS modules without a `"use strict"` of their own: a function declared in a block and called outside it (`if (a) { function f() {} } f()`) is there in every bundle. It was missing in ES module output, in any bundle that also holds an ES module, and in every minified bundle. `if (a) function f() {}` without braces is written with them; without, ES module output did not parse.
+- Minified `cjs` and `iife` bundles of such modules: a function in a block no longer gets the short name of a variable that the function around it reads.
+- Minified: `catch (e) { var e = 1; use(e) }` keeps the assignment, which sets the parameter `e`.
 - `--watch` and the dev server: a file removed right after the first build that read it is noticed. The import it had taken (`./a` finding a new `a.ts` before `a.js`) kept its text in the output until another file was added or removed.
 - `rkp serve`: a page asked for in the moment between the server starting to listen and its first build starting was answered from the source files. It waits for the build now.
 - A call of a function that a direct `eval` in its module can replace is no longer left out: the output threw a `ReferenceError` or lost what the replacement did.

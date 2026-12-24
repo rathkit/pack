@@ -308,6 +308,9 @@ fn annex_b_hoisting_is_cancelled_by_any_lexical_declaration() {
     let (_, sem) = build("{ function f() {} } { function f() {} } f;", false);
     let vars = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Var).count();
     assert_eq!(vars, 1);
+    // Also when one block is in the other.
+    let (_, sem) = build("{ function f() {} { function f() {} } } f;", false);
+    assert_eq!(sem.symbols().filter(|(_, s)| s.kind == SymbolKind::BlockFunction && s.alias.is_some()).count(), 2);
 }
 
 #[test]
