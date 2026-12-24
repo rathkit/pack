@@ -97,6 +97,22 @@ function isSyntaxRewrite(g, s) {
   return false;
 }
 
+// Rewrites that only the text beside the two places tells from a wrong position. `before`: what stands before the place in the generated
+// file; `after`: what stands after the token in the source.
+function isRewriteInPlace(g, s, before, after) {
+  // The value in `!1`, `!0` and `void 0`.
+  if (s.text === "false") return g.text === "1" && before.endsWith("!");
+  if (s.text === "true") return g.text === "0" && before.endsWith("!");
+  if (s.text === "undefined") return g.text === "0" && before.endsWith("void ");
+  // A declaration joined to the one before it.
+  if (["const", "let", "var"].includes(s.text)) return g.text === ",";
+  // `if (a) b; else c` as `a ? b : c`.
+  if (s.text === "else") return g.text === ":";
+  // `new Error()` as `Error()`.
+  if (s.text === "new") return IDENT.exec(after.trimStart())?.[0] === g.text;
+  return false;
+}
+
 let entries = 0, rewritten = 0, unmapped = 0, same = 0, renamed = 0, bad = 0, badName = 0;
 const examples = [];
 let prev = null;
@@ -124,7 +140,7 @@ for (const e of decode(map.mappings)) {
       if (examples.length < 8) examples.push(`name ${JSON.stringify(map.names[e.name])} but source has ${JSON.stringify(s.text)} at ${map.sources[e.src]}:${e.oline + 1}:${e.ocol + 1}`);
     }
   } else if (g.kind === "punct" && s.kind === "punct" && g.text[0] === s.text[0]) same++;
-  else if (isSyntaxRewrite(g, s)) rewritten++;
+  else if (isSyntaxRewrite(g, s) || isRewriteInPlace(g, s, genLines[e.line].slice(Math.max(0, e.col - 8), e.col), srcLines[e.src][e.oline].slice(e.ocol + s.text.length, e.ocol + s.text.length + 200))) rewritten++;
   else {
     bad++;
     if (examples.length < 8) examples.push(`gen ${e.line + 1}:${e.col + 1} ${JSON.stringify(g.text)} -> ${map.sources[e.src]}:${e.oline + 1}:${e.ocol + 1} ${JSON.stringify(s.text)}`);
