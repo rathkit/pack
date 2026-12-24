@@ -1084,41 +1084,64 @@ fn render_bytes() -> usize {
     *BYTES.get_or_init(|| std::env::var("RATHKIT_RENDER_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(16 << 10).max(1))
 }
 
-/// The marks of a build, numbered in the order they are made. Modules are written side by side, so a mark goes into one of several lists
-/// (by its number) where one lock would have the threads wait for each other.
+/// The marks of a build, by number. Modules are written side by side and each has many marks, so a thread takes a block of numbers at a time and
+/// keeps its marks in a lane of its own: with one counter and shared lists, most of the time a mark took was waiting for other threads.
 struct Marks {
     next: std::sync::atomic::AtomicUsize,
-    shards: Vec<std::sync::Mutex<Vec<(usize, Mark)>>>,
+    lanes: Vec<Lane>,
 }
+
+/// The blocks a thread has taken: the first number of each, and its marks. (With more threads than lanes, some share one.) Lanes do not share a
+/// cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct Lane(std::sync::Mutex<Vec<(usize, Vec<Mark>)>>);
+
+/// How many numbers a thread takes at a time.
+const MARK_BLOCK: usize = 64;
 
 impl Default for Marks {
     fn default() -> Marks {
-        Marks { next: std::sync::atomic::AtomicUsize::new(0), shards: (0..64).map(|_| std::sync::Mutex::new(Vec::new())).collect() }
+        Marks { next: std::sync::atomic::AtomicUsize::new(0), lanes: (0..32).map(|_| Lane::default()).collect() }
     }
 }
 
 impl Marks {
     fn add(&self, mark: Mark) -> usize {
-        let number = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.shards[number % self.shards.len()].lock().expect("marks").push((number, mark));
-        number
+        static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local! {
+            static LANE: usize = THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut blocks = self.lanes[LANE.with(|lane| *lane) % self.lanes.len()].0.lock().expect("marks");
+        if let Some((first, marks)) = blocks.last_mut().filter(|(_, marks)| marks.len() < MARK_BLOCK) {
+            marks.push(mark);
+            return *first + marks.len() - 1;
+        }
+        let first = self.next.fetch_add(MARK_BLOCK, std::sync::atomic::Ordering::Relaxed);
+        let mut marks = Vec::with_capacity(MARK_BLOCK);
+        marks.push(mark);
+        blocks.push((first, marks));
+        first
     }
 
     fn get(&self, number: usize) -> Mark {
-        let shard = self.shards[number % self.shards.len()].lock().expect("marks");
-        shard.iter().rev().find(|(n, _)| *n == number).map(|(_, m)| *m).expect("a mark that was made")
+        let first = number - number % MARK_BLOCK;
+        let find = |lane: &Lane| lane.0.lock().expect("marks").iter().rev().find(|(at, _)| *at == first).map(|(_, marks)| marks[number - first]);
+        self.lanes.iter().find_map(find).expect("a mark that was made")
     }
 
-    /// All the marks, by number; the next ones are numbered from the start again.
+    /// All the marks, by number; the next ones are numbered from the start again. A number that a thread took and did not use has the mark before it
+    /// in its block: no text has that number, and who asks which modules have marks hears of none that has not.
     fn take(&self) -> Vec<Mark> {
         let count = self.next.swap(0, std::sync::atomic::Ordering::Relaxed);
-        let mut all: Vec<Option<Mark>> = vec![None; count];
-        for shard in &self.shards {
-            for (number, mark) in std::mem::take(&mut *shard.lock().expect("marks")) {
-                all[number] = Some(mark);
-            }
+        let mut blocks: Vec<(usize, Vec<Mark>)> = self.lanes.iter().flat_map(|lane| std::mem::take(&mut *lane.0.lock().expect("marks"))).collect();
+        blocks.sort_unstable_by_key(|(first, _)| *first);
+        let mut all = Vec::with_capacity(count);
+        for (_, marks) in blocks {
+            all.extend_from_slice(&marks);
+            all.extend(std::iter::repeat_n(marks[marks.len() - 1], MARK_BLOCK - marks.len()));
         }
-        all.into_iter().map(|m| m.expect("every number has its mark")).collect()
+        all
     }
 }
 

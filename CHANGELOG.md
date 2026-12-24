@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Threads that write modules for a bundle with a source map no longer wait for each other at every piece: zod, lodash and d3 build 2% faster with a map.
 - The text of the ES modules of a bundle is written by several threads: lodash builds 3% faster, zod 2%, d3 and three.js 1%.
 - The positions of a source map take about an eighth less work: zod builds 2% faster with a map.
 - Source maps cost less: the memory for the texts of the sources is asked for in one go, and maps that came with many modules are read on several threads, and the positions of a small bundle are traced on several too. With a map, rxjs builds 6% faster and three.js 4%.
