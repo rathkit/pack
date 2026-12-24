@@ -1747,6 +1747,8 @@ impl<'a> Bundler<'a> {
                 // Places in the body that stand for places in a sheet: (offset, sheet, byte in the sheet's text).
                 let mut anchors: Vec<(usize, ModuleId, u32)> = Vec::new();
                 let mapping = options.sourcemap != SourceMapMode::None;
+                // Minified sheets need nothing between them. (With a map the lines stay as its positions count them.)
+                let tight = settings.whitespace && !mapping;
                 for &id in &sheets {
                     let module = graph.module(id);
                     let sheet = module.css.as_ref().expect("a sheet");
@@ -1797,13 +1799,17 @@ impl<'a> Bundler<'a> {
                         }
                     }
                     body.push_str(&block);
-                    body.push('\n');
+                    if !tight || !block.ends_with('}') {
+                        body.push('\n');
+                    }
                 }
                 let mut out = String::new();
                 // `@charset` has to be the first thing in the file.
                 if let Some(charset) = hoisted.iter().find(|h| h.starts_with("@charset")) {
                     out.push_str(charset);
-                    out.push('\n');
+                    if !tight {
+                        out.push('\n');
+                    }
                 }
                 hoisted.retain(|h| !h.starts_with("@charset"));
                 if let Some(banner) = &options.banner_css {
@@ -1812,7 +1818,9 @@ impl<'a> Bundler<'a> {
                 }
                 for h in hoisted {
                     out.push_str(&h);
-                    out.push('\n');
+                    if !tight || !h.ends_with(';') {
+                        out.push('\n');
+                    }
                 }
                 let body_at = out.len();
                 out.push_str(&body);

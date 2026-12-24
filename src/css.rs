@@ -277,8 +277,7 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
             }
             b'(' => {
                 parens += 1;
-                let before = text[..i].to_ascii_lowercase();
-                if before.ends_with("image-set") && image_set.is_none() {
+                if after_word(text, i, "image-set") && image_set.is_none() {
                     image_set = Some(parens);
                 }
                 i += 1;
@@ -806,7 +805,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                                 }
                                 if b[k] == b'"' || b[k] == b'\'' {
                                     quote = Some(b[k]);
-                                } else if b[k] == b'(' && k >= 3 && chunk[..k].to_ascii_lowercase().ends_with("url") && !matches!(b.get(k + 1), Some(b'"' | b'\'')) {
+                                } else if b[k] == b'(' && k >= 3 && after_word(chunk, k, "url") && !matches!(b.get(k + 1), Some(b'"' | b'\'')) {
                                     in_url = true;
                                 }
                             }
@@ -960,7 +959,7 @@ fn shorten_values(css: &str, support: crate::css_fold::Support) -> String {
                 i += 1;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => i = css[i + 2..].find("*/").map_or(bytes.len(), |p| i + 2 + p + 2),
-            b'(' if css[..i].to_ascii_lowercase().ends_with("url") => {
+            b'(' if after_word(css, i, "url") => {
                 i = url_end(css, i);
             }
             b'{' => {
@@ -1087,6 +1086,11 @@ fn url_end(text: &str, open: usize) -> usize {
     text[i.min(b.len())..].find(')').map_or(b.len(), |p| i + p + 1)
 }
 
+/// Whether `word`, in any case, stands right before `at`. (Asked at every parenthesis of a sheet, so it looks at nothing else.)
+fn after_word(text: &str, at: usize, word: &str) -> bool {
+    at >= word.len() && text.as_bytes()[at - word.len()..at].eq_ignore_ascii_case(word.as_bytes())
+}
+
 /// The end of the text that starts at `from` and is closed by `stop` (a byte that is not in a string, a comment or `url()`), or the end of `text`.
 pub(crate) fn skip_to(text: &str, from: usize, stops: &[u8]) -> usize {
     let b = text.as_bytes();
@@ -1101,7 +1105,7 @@ pub(crate) fn skip_to(text: &str, from: usize, stops: &[u8]) -> usize {
                 }
                 i += 1;
             }
-            b'(' if text[..i].to_ascii_lowercase().ends_with("url") => i = url_end(text, i),
+            b'(' if after_word(text, i, "url") => i = url_end(text, i),
             _ => i += 1,
         }
     }
@@ -1205,9 +1209,14 @@ fn merge_layers(items: Vec<(String, Option<String>)>) -> Vec<(String, Option<Str
 
 fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
     let mut items: Vec<(String, Option<String>)> = Vec::new(); // (header or whole text, body of a plain rule)
+    // The header of the last item when that is a block with a condition.
+    let mut block: Option<&str> = None;
     let mut i = 0;
     while i < css.len() {
         let start = i;
+        if !css[i..].starts_with('@') {
+            block = None;
+        }
         if css[i..].starts_with("/*") {
             i = css[i + 2..].find("*/").map_or(css.len(), |p| i + 2 + p + 2);
             items.push((css[start..i].to_string(), None));
@@ -1244,8 +1253,25 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         let inner = &css[stop + 1..j.min(css.len())];
         if header.starts_with('@') {
             let name: String = header[1..].chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-').collect();
-            let text = if matches!(name.as_str(), "media" | "supports" | "layer" | "container") { format!("{header}{{{}}}", merge_rules(inner, support)) } else { css[start..end].to_string() };
-            items.push((text, None));
+            // Blocks with one condition, one after the other, are one block.
+            if matches!(name.as_str(), "media" | "supports" | "container") && css[start..end].ends_with('}') {
+                if let (true, Some((all, None))) = (block == Some(header), items.last_mut()) {
+                    if all.ends_with("}}") {
+                        all.pop();
+                        all.push_str(inner);
+                        all.push('}');
+                        i = end;
+                        continue;
+                    }
+                }
+                block = Some(header);
+                items.push((css[start..end].to_string(), None));
+                i = end;
+                continue;
+            }
+            block = None;
+            // (What is in a block is merged below, once, when all that belongs in it is there.)
+            items.push((css[start..end].to_string(), None));
         } else if inner.contains('{') || header.is_empty() {
             items.push((css[start..end].to_string(), None));
         } else {
@@ -1273,7 +1299,31 @@ fn merge_rules(css: &str, support: crate::css_fold::Support) -> String {
         }
         out.push((header, body));
     }
-    let out = merge_layers(out);
+    let mut out = merge_layers(out);
+    for (text, body) in &mut out {
+        if body.is_some() || !text.starts_with('@') || !text.ends_with('}') {
+            continue;
+        }
+        let name = &text[1..1 + text[1..].bytes().take_while(|c| c.is_ascii_alphabetic() || *c == b'-').count()];
+        let support = match name {
+            "layer" | "container" => crate::css_fold::Support::all(),
+            "media" | "supports" => support,
+            _ => continue,
+        };
+        let open = skip_to(text, 0, &[b'{']) + 1;
+        *text = format!("{}{}}}", &text[..open], merge_rules(&text[open..text.len() - 1], support));
+    }
+    // `@-webkit-keyframes x` before `@keyframes x`: of the two the later one counts, for every browser that reads both.
+    let named = |text: &str, rule: &str| text.strip_prefix(rule).and_then(|rest| rest.split_once('{')).map(|(name, _)| name.trim().to_string());
+    let own: HashMap<String, usize> = out.iter().enumerate().filter_map(|(k, (text, _))| Some((named(text, "@keyframes ")?, k))).collect();
+    if !own.is_empty() {
+        let mut k = 0;
+        out.retain(|(text, _)| {
+            k += 1;
+            let prefixed = ["@-webkit-keyframes ", "@-moz-keyframes ", "@-o-keyframes "].iter().find_map(|rule| named(text, rule));
+            prefixed.and_then(|name| own.get(&name)).is_none_or(|&at| at < k)
+        });
+    }
     // A rule written again, header and body alike, later in the same list: the later copy decides everything the earlier one did.
     let mut last: HashMap<(&str, &str), usize> = HashMap::new();
     for (k, (header, body)) in out.iter().enumerate() {
@@ -1320,7 +1370,7 @@ fn scan_value(decl: &str, colon: usize) -> String {
     while i < b.len() {
         let c = b[i];
         match c {
-            b'"' | b'\'' | b'(' if c != b'(' || value[..i].to_ascii_lowercase().ends_with("url") => {
+            b'"' | b'\'' | b'(' if c != b'(' || after_word(value, i, "url") => {
                 let end = if c == b'(' {
                     url_end(value, i)
                 } else {
@@ -1376,7 +1426,23 @@ fn scan_value(decl: &str, colon: usize) -> String {
     out
 }
 
-/// Selector spelling: `a ~ b` and `a + b` lose their spaces, `::before` (and `::after`, `::first-line`, `::first-letter`) is the old `:before`,
+/// Places among siblings that have a shorter spelling with the same meaning and the same weight.
+const NTH: [(&str, &str); 12] = [
+    (":nth-child(1)", ":first-child"),
+    (":nth-last-child(1)", ":last-child"),
+    (":nth-of-type(1)", ":first-of-type"),
+    (":nth-last-of-type(1)", ":last-of-type"),
+    (":nth-child(even)", ":nth-child(2n)"),
+    (":nth-last-child(even)", ":nth-last-child(2n)"),
+    (":nth-of-type(even)", ":nth-of-type(2n)"),
+    (":nth-last-of-type(even)", ":nth-last-of-type(2n)"),
+    (":nth-child(2n+1)", ":nth-child(odd)"),
+    (":nth-last-child(2n+1)", ":nth-last-child(odd)"),
+    (":nth-of-type(2n+1)", ":nth-of-type(odd)"),
+    (":nth-last-of-type(2n+1)", ":nth-last-of-type(odd)"),
+];
+
+/// Selector spelling: `*:hover` is `:hover`, `:nth-child(1)` is `:first-child`, `a ~ b` and `a + b` lose their spaces, `::before` (and `::after`, `::first-line`, `::first-letter`) is the old `:before`,
 /// and `[a="b"]` is `[a=b]` when `b` is an identifier. Strings are not touched.
 fn tighten_combinators(prelude: &str) -> String {
     let b = prelude.as_bytes();
@@ -1405,6 +1471,14 @@ fn tighten_combinators(prelude: &str) -> String {
                 }
                 i = j;
             }
+            // `*:hover` is `:hover`. (With a `|` the star may be a namespace, or an element of one.)
+            b'*' if matches!(b.get(i + 1), Some(b':' | b'.' | b'[' | b'#')) && i.checked_sub(1).is_none_or(|p| matches!(b[p], b' ' | b',' | b'>' | b'+' | b'~' | b'(' | b'}' | b';')) && !prelude.contains('|') => i += 1,
+            b':' if prelude[i..].starts_with(":nth-") => {
+                let found = NTH.iter().find(|(long, _)| prelude[i..].starts_with(long));
+                let (long, short) = found.copied().unwrap_or((":", ":"));
+                out.push_str(short);
+                i += long.len();
+            }
             b' ' if matches!(b.get(i + 1), Some(b'~' | b'+')) && b.get(i + 2) == Some(&b' ') => {
                 out.push(b[i + 1] as char);
                 i += 3;
@@ -1432,6 +1506,9 @@ fn refine_value(property: &str, value: &str) -> String {
         None => (value, ""),
     };
     let mut body = trim_numbers(body);
+    if body.contains("calc(") {
+        body = fold_calc(property, &body);
+    }
     if property == "font-weight" {
         body = match body.as_str() {
             "normal" => "400".into(),
@@ -1461,7 +1538,7 @@ fn refine_value(property: &str, value: &str) -> String {
         body = drop_default_ease(&body);
     }
     if base.starts_with("transition") || base.starts_with("animation") {
-        body = seconds_for_milliseconds(&body);
+        body = milliseconds_for_seconds(&seconds_for_milliseconds(&body));
     }
     if matches!(base, "border" | "border-top" | "border-right" | "border-bottom" | "border-left") {
         body = drop_current_color(&body);
@@ -1475,11 +1552,17 @@ fn refine_value(property: &str, value: &str) -> String {
             body = x.to_string();
         }
     }
-    if property == "transform-origin" && body == "center center" {
-        body = "50%".into();
+    if base == "transform-origin" {
+        body = shorter_origin(&body);
+    }
+    if property == "grid-template-areas" {
+        body = tight_areas(&body);
     }
     if matches!(base, "transform") && (body.contains("translateX(") || body.contains(",0)") || body.contains(",0px)")) {
         body = shorter_translate(&body);
+    }
+    if base == "transform" && (body.contains("translate(0,") || body.contains("translate(0%")) {
+        body = translate_down(&body);
     }
     if matches!(property, "box-shadow" | "text-shadow") {
         body = zero_lengths_at_top(&body);
@@ -1499,7 +1582,9 @@ fn refine_value(property: &str, value: &str) -> String {
         body = unquote_fonts(&body);
     }
     let boxed = matches!(property, "margin" | "padding" | "border-width" | "border-style" | "border-color" | "inset" | "scroll-margin" | "scroll-padding");
-    let zeroed = boxed || matches!(property, "top" | "right" | "bottom" | "left" | "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-offset" | "text-indent");
+    let zeroed = boxed || matches!(property, "top" | "right" | "bottom" | "left" | "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-offset" | "text-indent" | "letter-spacing" | "word-spacing" | "flex-basis" | "grid-gap")
+        || ["margin-", "padding-", "scroll-margin-", "scroll-padding-", "inset-"].iter().any(|p| property.starts_with(p))
+        || property.starts_with("border-") && (property.ends_with("-width") || property.ends_with("-radius"));
     if zeroed && !body.contains(['(', '"', '\'']) {
         body = body.split(' ').map(|t| if is_zero_length(t) { "0" } else { t }).collect::<Vec<_>>().join(" ");
     }
@@ -1538,7 +1623,7 @@ fn trim_numbers(value: &str) -> String {
             let j = (j + 1).min(b.len());
             out.push_str(&value[i..j]);
             i = j;
-        } else if c == b'(' && value[..i].to_ascii_lowercase().ends_with("url") {
+        } else if c == b'(' && after_word(value, i, "url") {
             let j = url_end(value, i);
             out.push_str(&value[i..j]);
             i = j;
@@ -1668,14 +1753,20 @@ fn parse_rgb(args: &str) -> Option<[u8; 4]> {
     Some([channel(chan[0])?, channel(chan[1])?, channel(chan[2])?, a])
 }
 
-/// `flex: 1 1 auto` is `auto`, `0 0 auto` is `none`, and a shrink factor of 1 is the default and goes (`0 1 auto` is `0 auto`).
+/// `flex: 1 1 auto` is `auto`, `0 0 auto` is `none`, and a shrink factor of 1 is the default and goes (`0 1 auto` is `0 auto`, `1 1` is `1`).
 fn shorter_flex(value: &str) -> String {
     let p: Vec<&str> = value.split(' ').collect();
     let number = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit() || c == b'.') && t.bytes().any(|c| c.is_ascii_digit());
+    if p.len() == 2 && number(p[0]) && p[1] == "1" {
+        return p[0].to_string();
+    }
     if p.len() != 3 || !number(p[0]) || !number(p[1]) {
         return value.to_string();
     }
-    let basis = p[2];
+    let basis = if is_zero_length(p[2]) && p[1] != "1" { "0" } else { p[2] };
+    if basis == "0" && p[2] != "0" {
+        return format!("{} {} 0", p[0], p[1]);
+    }
     // A basis that is not a number: a keyword, a length with a unit or a percentage (a bare number would be read as a factor).
     let is_basis = !basis.is_empty() && (basis.ends_with('%') || basis.bytes().any(|c| c.is_ascii_alphabetic())) && !basis.contains(['!', '\\', '"', '\'']) && !basis.to_ascii_lowercase().contains("var(");
     if !is_basis {
@@ -1714,6 +1805,215 @@ fn drop_default_ease(value: &str) -> String {
         }
     }
     parts_out.join(",")
+}
+
+/// `translate(0,v)` is `translateY(v)`, and `translate(0%)` is `translate(0)`.
+fn translate_down(value: &str) -> String {
+    let value = value.replace("translate(0%)", "translate(0)");
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value.as_str();
+    while let Some(at) = rest.find("translate(0,") {
+        let from = at + "translate(0,".len();
+        let mut depth = 1;
+        let end = rest[from..].bytes().position(|c| {
+            depth += i32::from(c == b'(') - i32::from(c == b')');
+            depth == 0 || c == b',' && depth == 1
+        });
+        match end.map(|end| from + end).filter(|&end| rest.as_bytes()[end] == b')') {
+            Some(_) => {
+                out.push_str(&rest[..at]);
+                out.push_str("translateY(");
+            }
+            None => out.push_str(&rest[..from]),
+        }
+        rest = &rest[from..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A sum of `calc()`: how much there is of each unit (`""` for a plain number), in millionths, in the order they came.
+type Sum = Vec<(String, i128)>;
+const MILLION: i128 = 1_000_000;
+
+/// Reads the inside of a `calc()` that holds only numbers. `None` for anything else, and for what has no exact answer in millionths.
+struct Calc<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl Calc<'_> {
+    fn spaces(&mut self) -> bool {
+        let from = self.at;
+        while self.text.get(self.at) == Some(&b' ') {
+            self.at += 1;
+        }
+        self.at > from
+    }
+
+    fn sum(&mut self) -> Option<Sum> {
+        let mut all = self.product()?;
+        loop {
+            let from = self.at;
+            let space = self.spaces();
+            match self.text.get(self.at) {
+                // Both signs need a space on each side.
+                Some(sign @ (b'+' | b'-')) if space && self.text.get(self.at + 1) == Some(&b' ') => {
+                    let by = if *sign == b'-' { -1 } else { 1 };
+                    self.at += 1;
+                    self.spaces();
+                    for (unit, n) in self.product()? {
+                        match all.iter_mut().find(|(u, _)| *u == unit) {
+                            Some((_, have)) => *have = have.checked_add(by * n)?,
+                            None => all.push((unit, by * n)),
+                        }
+                    }
+                    // A number and a length have no sum.
+                    if all.len() > 1 && all.iter().any(|(unit, _)| unit.is_empty()) {
+                        return None;
+                    }
+                }
+                _ => {
+                    self.at = from;
+                    return Some(all);
+                }
+            }
+        }
+    }
+
+    fn product(&mut self) -> Option<Sum> {
+        let mut all = self.value()?;
+        loop {
+            let from = self.at;
+            self.spaces();
+            let sign = self.text.get(self.at).copied();
+            if !matches!(sign, Some(b'*' | b'/')) {
+                self.at = from;
+                return Some(all);
+            }
+            self.at += 1;
+            self.spaces();
+            let mut other = self.value()?;
+            let plain = |s: &Sum| if let [(unit, n)] = &s[..] { unit.is_empty().then_some(*n) } else { None };
+            if sign == Some(b'*') && plain(&other).is_none() {
+                std::mem::swap(&mut all, &mut other);
+            }
+            let by = plain(&other)?;
+            for (_, n) in &mut all {
+                let (over, under) = if sign == Some(b'*') { (n.checked_mul(by)?, MILLION) } else { (n.checked_mul(MILLION)?, by) };
+                if under == 0 || over % under != 0 {
+                    return None;
+                }
+                *n = over / under;
+            }
+        }
+    }
+
+    fn value(&mut self) -> Option<Sum> {
+        let rest = &self.text[self.at..];
+        for open in ["calc(", "("] {
+            if rest.starts_with(open.as_bytes()) {
+                self.at += open.len();
+                self.spaces();
+                let inside = self.sum()?;
+                self.spaces();
+                if self.text.get(self.at) != Some(&b')') {
+                    return None;
+                }
+                self.at += 1;
+                return Some(inside);
+            }
+        }
+        let sign = usize::from(matches!(rest.first(), Some(b'-' | b'+')));
+        let whole = rest[sign..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let mut end = sign + whole;
+        let mut number: i128 = if whole == 0 { 0 } else { std::str::from_utf8(&rest[sign..end]).ok()?.parse::<u32>().ok()?.into() };
+        number *= MILLION;
+        if rest.get(end) == Some(&b'.') {
+            let digits = rest[end + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 || digits > 6 {
+                return None;
+            }
+            let text = std::str::from_utf8(&rest[end + 1..end + 1 + digits]).ok()?;
+            number += text.parse::<i128>().ok()? * 10i128.pow(6 - digits as u32);
+            end += 1 + digits;
+        } else if whole == 0 {
+            return None;
+        }
+        let unit = rest[end..].iter().take_while(|c| c.is_ascii_alphabetic() || **c == b'%').count();
+        let name = std::str::from_utf8(&rest[end..end + unit]).ok()?.to_ascii_lowercase();
+        self.at += end + unit;
+        // `1e3`, `2px-x`: not a number and its unit.
+        let odd = name == "e" || self.text.get(self.at).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'%' | b'(' | b'\\'));
+        (!odd).then(|| vec![(name, if rest[0] == b'-' { -number } else { number })])
+    }
+}
+
+/// Millionths as CSS writes them: `-.5`, `16`.
+fn decimal(n: i128) -> String {
+    let (whole, part) = (n.abs() / MILLION, n.abs() % MILLION);
+    let part = format!("{part:06}");
+    let part = part.trim_end_matches('0');
+    let sign = if n < 0 { "-" } else { "" };
+    match (whole, part) {
+        (w, "") => format!("{sign}{w}"),
+        (0, p) => format!("{sign}.{p}"),
+        (w, p) => format!("{sign}{w}.{p}"),
+    }
+}
+
+/// `calc((56px - 24px) / 2)` is `16px`, and `calc(50% - 6px - 32px / 2)` is `calc(50% - 22px)`. Only a `calc()` that is a whole part of the
+/// value, or what `translate()` is given, and only numbers in it. A `calc()` below zero counts as zero where the property takes nothing below
+/// it, but the number itself would not be read there: it stays, but for the properties that take such values.
+fn fold_calc(property: &str, value: &str) -> String {
+    let below = ["margin", "inset", "top", "right", "bottom", "left"].iter().any(|p| property.starts_with(p)) || property.ends_with("transform") || property == "translate";
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    let mut open: Vec<usize> = Vec::new();
+    while i < value.len() {
+        let rest = &value[i..];
+        let c = rest.as_bytes()[0];
+        let begins = i == 0 || matches!(value.as_bytes()[i - 1], b' ' | b',' | b'(');
+        let place = match open[..] {
+            [] => true,
+            [at] => ["translate", "translateX", "translateY", "translate3d"].iter().any(|f| value[..at].ends_with(f)),
+            _ => false,
+        };
+        if c == b'"' || c == b'\'' || c == b'\\' {
+            return value.to_string();
+        }
+        if begins && place && rest.starts_with("calc(") {
+            let mut calc = Calc { text: value.as_bytes(), at: i };
+            let shorter = calc.value().and_then(|sum| {
+                let written = match &sum[..] {
+                    // A plain number may be asked for as a whole one, and a plain 0 is a length as well: both are for the property to say.
+                    [(unit, n)] => (!unit.is_empty() && (below || *n >= 0)).then(|| format!("{}{unit}", decimal(*n)))?,
+                    many => {
+                        // An amount of nothing still makes the sum a sum.
+                        let terms = many.iter().enumerate().map(|(k, (unit, n))| format!("{}{}{unit}", if k == 0 { "" } else if *n < 0 { " - " } else { " + " }, decimal(if k == 0 { *n } else { n.abs() })));
+                        format!("calc({})", terms.collect::<String>())
+                    }
+                };
+                (written.len() < calc.at - i).then_some(written)
+            });
+            if let Some(shorter) = shorter {
+                out.push_str(&shorter);
+                i = calc.at;
+                continue;
+            }
+        }
+        match c {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        let ch = rest.chars().next().expect("a character");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// A time in whole milliseconds as seconds, where that is shorter: `100ms` is `.1s`, `1500ms` is `1.5s`.
@@ -1835,7 +2135,7 @@ fn transparent_as_hex(value: &str) -> String {
             let end = (skip_to(value, i + 1, &[c]) + 1).min(b.len());
             out.push_str(&value[i..end]);
             i = end;
-        } else if c == b'(' && value[..i].to_ascii_lowercase().ends_with("url") {
+        } else if c == b'(' && after_word(value, i, "url") {
             let end = url_end(value, i);
             out.push_str(&value[i..end]);
             i = end;
@@ -1907,7 +2207,7 @@ fn shortest_colors(value: &str) -> String {
             let end = (skip_to(value, i + 1, &[c]) + 1).min(b.len());
             out.push_str(&value[i..end]);
             i = end;
-        } else if c == b'(' && value[..i].to_ascii_lowercase().ends_with("url") {
+        } else if c == b'(' && after_word(value, i, "url") {
             let end = url_end(value, i);
             out.push_str(&value[i..end]);
             i = end;
@@ -1939,6 +2239,82 @@ fn shortest_colors(value: &str) -> String {
             out.push(ch);
             i += ch.len_utf8();
         }
+    }
+    out
+}
+
+/// `.001s` is `1ms` and `.015s` is `15ms`: a time of less than a tenth of a second, where that is shorter.
+fn milliseconds_for_seconds(value: &str) -> String {
+    if !value.contains(".0") || value.contains(['"', '\'', '\\']) {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find(".0") {
+        let digits = rest[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        let after = &rest[at + 1 + digits..];
+        let alone = rest[..at].bytes().next_back().is_none_or(|c| matches!(c, b' ' | b',' | b'-')) && (at > 0 || out.is_empty());
+        if digits == 3 && alone && after.strip_prefix('s').is_some_and(|a| a.is_empty() || a.starts_with([' ', ','])) {
+            let number = rest[at + 1..at + 4].trim_start_matches('0');
+            out.push_str(&rest[..at]);
+            out.push_str(if number.is_empty() { "0" } else { number });
+            out.push_str(if number.is_empty() { "s" } else { "ms" });
+            rest = &after[1..];
+        } else {
+            out.push_str(&rest[..at + 1 + digits]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `transform-origin` in its shorter spelling: `center bottom` is `bottom`, `center` is `50%`, `left` is `0`. One value alone has `center` for the
+/// other direction.
+fn shorter_origin(value: &str) -> String {
+    let p: Vec<&str> = value.split(' ').collect();
+    let one = |t: &str| match t {
+        "center" | "50%" => "50%".to_string(),
+        "left" => "0".to_string(),
+        "right" => "100%".to_string(),
+        t => t.to_string(),
+    };
+    match p[..] {
+        [a] => one(a),
+        ["center", b @ ("top" | "bottom" | "left" | "right" | "center" | "50%")] | ["50%", b @ ("top" | "bottom" | "center" | "50%")] => one(b),
+        // (`top 50%` and `50% left` are not values: beside a percentage the first is the horizontal one.)
+        [a @ ("top" | "bottom" | "left" | "right"), "center"] | [a @ ("left" | "right"), "50%"] => one(a),
+        ["left", "top"] | ["top", "left"] => "0 0".to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// The strings of `grid-template-areas` with one space between names, none beside the `.` of an empty cell, and nothing between the strings.
+fn tight_areas(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut inside = None;
+    let mut space = false;
+    for c in value.chars() {
+        match inside {
+            None if matches!(c, '"' | '\'') => inside = Some(c),
+            // Not a list of strings (`none`, a variable).
+            None if c != ' ' => return value.to_string(),
+            None => continue,
+            Some(q) if c == q => inside = None,
+            Some(_) if c == '\\' => return value.to_string(),
+            Some(_) if c == ' ' => {
+                space = true;
+                continue;
+            }
+            Some(q) => {
+                let last = out.chars().next_back().unwrap_or(q);
+                if space && last != q && (last == '.') == (c == '.') {
+                    out.push(' ');
+                }
+            }
+        }
+        space = false;
+        out.push(c);
     }
     out
 }
@@ -2216,6 +2592,67 @@ mod tests {
     }
 
     #[test]
+    fn selectors_get_their_short_spelling() {
+        assert_eq!(minify_text("a>*:hover,*.b,*::before,:not(*[c]){x:y}"), "a>:hover,.b,:before,:not([c]){x:y}");
+        assert_eq!(minify_text("a{x:y}*:focus{y:z}"), "a{x:y}:focus{y:z}");
+        assert_eq!(minify_text("a:nth-child(1),b:nth-last-of-type(1),c:nth-child(2n+1),d:nth-child(even){x:y}"), "a:first-child,b:last-of-type,c:nth-child(odd),d:nth-child(2n){x:y}");
+        for same in ["*{x:y}", "a *{x:y}", "*|a:hover{x:y}", "svg|*:hover{x:y}", "a:nth-child(12){x:y}", "a:nth-child(1 of .b){x:y}", "[a=\"b *:c\"]{x:y}"] {
+            assert_eq!(minify_text(same), same);
+        }
+    }
+
+    #[test]
+    fn more_values_get_their_short_spelling() {
+        assert_eq!(minify_text("a{margin-left:0px;padding-inline-end:0em;border-top-width:0px;border-top-left-radius:0px 0px;letter-spacing:0px}"), "a{margin-left:0;padding-inline-end:0;border-top-width:0;border-top-left-radius:0 0;letter-spacing:0}");
+        assert_eq!(minify_text("a{flex:1 1;b:c}d{flex:1 0 0px}e{flex:0 1}"), "a{flex:1;b:c}d{flex:1 0 0}e{flex:0}");
+        // `flex:1` has a basis of 0%, which is not 0px in a column.
+        assert_eq!(minify_text("a{flex:1 1 0px}b{flex:1 0}c{flex:2 1 0px}"), "a{flex:0px}b{flex:1 0}c{flex:2 0px}");
+        assert_eq!(minify_text("a{transition-delay:.001s,0.015s,.05s,1.005s,-.002s,.0015s}"), "a{transition-delay:1ms,15ms,.05s,1.005s,-2ms,.0015s}");
+        assert_eq!(minify_text("a{transform-origin:center bottom}b{transform-origin:center}c{transform-origin:left center}d{transform-origin:top left}"), "a{transform-origin:bottom}b{transform-origin:50%}c{transform-origin:0}d{transform-origin:0 0}");
+        for same in ["a{transform-origin:10px top}", "a{transform-origin:top 50%}", "a{transform-origin:50% left}", "a{transform-origin:50% 10px}", "a{transform-origin:center bottom 2px}", "a{--m:0px;width:calc(0px + 1%)}"] {
+            assert_eq!(minify_text(same), same);
+        }
+        assert_eq!(minify_text("a{grid-template-areas:\"b  c\"\n \". d\" \". .\" \"e .\"}"), "a{grid-template-areas:\"b c\"\".d\"\". .\"\"e.\"}");
+    }
+
+    #[test]
+    fn a_calc_of_numbers_is_worked_out() {
+        assert_eq!(minify_text("a{top:calc((56px - 24px) / 2);padding-block:calc((1.75rem - 1.5 * 1rem)/2) calc(56px - calc(6px + 32px + 4px));left:calc(50% - 6px - 32px / 2)}"), "a{top:16px;padding-block:.125rem 14px;left:calc(50% - 22px)}");
+        assert_eq!(minify_text("a{transform:translate(calc(-1 * 10px)) rotate(calc(1deg + 1deg));margin:calc(1px - 3px)}"), "a{transform:translate(-10px)rotate(calc(1deg + 1deg));margin:-2px}");
+        // Below zero where that is not read, a plain number, no exact answer, something that is not a number, no space around a sign.
+        for same in ["a{width:calc(1px - 3px)}", "a{z-index:calc(3 / 2)}", "a{width:calc(100% / 3)}", "a{width:calc(1px + var(--x))}", "a{width:calc(1px +2px)}", "a{width:min(calc(1px + 1px),3px)}", "a{width:calc(1e3px + 1px)}", "a{width:calc(1px * 1px)}", "a{width:calc(1px + 1)}", "a{--x:calc(1px + 1px)}", "a{width:calc(1px / 0)}", "a{width:calc(50% + 0px)}"] {
+            assert_eq!(minify_text(same), same);
+        }
+        assert_eq!(minify_text("a{transform:translate(0,100%)}b{transform:translate(0%)}c{transform:translate(0,calc(1px + var(--x)))}"), "a{transform:translateY(100%)}b{transform:translate(0)}c{transform:translateY(calc(1px + var(--x)))}");
+    }
+
+    #[test]
+    fn a_rule_in_a_layer_may_use_what_came_before_layers() {
+        assert_eq!(minify_text("@layer a{b{top:0;left:0;right:0;bottom:0}}c{top:0;left:0;right:0;bottom:0}"), "@layer a{b{inset:0}}c{top:0;left:0;right:0;bottom:0}");
+    }
+
+    #[test]
+    fn blocks_with_one_condition_in_a_row_are_one() {
+        assert_eq!(minify_text("@media print{a{x:y}}@media print{a{z:w}b{x:y}}"), "@media print{a{x:y;z:w}b{x:y}}");
+        for same in ["@media print{a{x:y}}@media screen{a{x:y}}", "@media print{a{x:y}}b{x:y}@media print{c{x:y}}", "@layer{a{x:y}}@layer{b{x:y}}"] {
+            assert_eq!(minify_text(same), same);
+        }
+    }
+
+    #[test]
+    fn what_a_joined_layer_brings_together_is_one() {
+        assert_eq!(minify_text("@layer a{@media print{b{x:y}}}c{x:y}@layer a{@media print{d{x:y}}}"), "@layer a{@media print{b,d{x:y}}}c{x:y}");
+    }
+
+    #[test]
+    fn prefixed_keyframes_before_the_plain_ones_go() {
+        assert_eq!(minify_text("@-webkit-keyframes a{0%{x:y}}@-moz-keyframes a{0%{x:y}}@keyframes a{0%{x:z}}"), "@keyframes a{0%{x:z}}");
+        for same in ["@-webkit-keyframes a{0%{x:y}}@keyframes b{0%{x:y}}", "@keyframes a{0%{x:y}}@-webkit-keyframes a{0%{x:z}}", "@-webkit-keyframes a{0%{x:y}}@media print{@keyframes a{0%{x:y}}}"] {
+            assert_eq!(minify_text(same), same);
+        }
+    }
+
+    #[test]
     fn a_rule_with_nothing_in_it_is_left_out() {
         assert_eq!(minify_text("a{} b{color:red} @media print{c{} d{}} @media screen{e{color:red} f{}} @keyframes k{} @layer x{} @font-face{} @supports (a:b){g{}}"), "b{color:red}@media screen{e{color:red}}@keyframes k{}@layer x;@font-face{}");
         assert_eq!(minify_text("a{color:red;b{}} @import \"x.css\"; .c{content:\"{}\"}"), "a{color:red;b{}}@import \"x.css\";.c{content:\"{}\"}");
@@ -2285,7 +2722,7 @@ mod tests {
         assert_eq!(minify_text("a { transition: opacity 100ms ease, transform 1500ms ease-in; animation-duration: 250ms; transition-delay: -500ms; x: 100ms }"), "a{transition:opacity .1s,transform 1.5s ease-in;animation-duration:.25s;transition-delay:-.5s;x:100ms}");
         assert_eq!(minify_text("a { transition: opacity .3s ease } b { transition: ease .3s } c { transition: opacity .3s cubic-bezier(.4,0,.2,1), color 1s ease }"), "a{transition:opacity .3s}b{transition:ease .3s}c{transition:opacity .3s cubic-bezier(.4,0,.2,1),color 1s ease}");
         assert_eq!(minify_text("a { border: 1px solid currentColor; border-top: currentcolor; background: none; position: relative } b { background: transparent } c { background-position: 0 50%; transform-origin: center center }"), "a{border:1px solid;border-top:currentcolor;background:0 0;position:relative}b{background:0 0}c{background-position:0;transform-origin:50%}");
-        assert_eq!(minify_text("a { transform: translateX(-50%) translate(10px, 0) translate(0, 10px) translate(calc(1px + 2px),0px) rotate(1deg) }"), "a{transform:translate(-50%)translate(10px)translate(0,10px)translate(calc(1px + 2px))rotate(1deg)}");
+        assert_eq!(minify_text("a { transform: translateX(-50%) translate(10px, 0) translate(0, 10px) translate(calc(1px + 2px),0px) rotate(1deg) }"), "a{transform:translate(-50%)translate(10px)translateY(10px)translate(3px)rotate(1deg)}");
     }
 
     #[test]
