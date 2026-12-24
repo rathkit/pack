@@ -770,10 +770,10 @@ struct Span {
 const NONE: u32 = u32::MAX;
 
 /// What the segments of a map need to say about a source.
-enum SourceText {
+enum SourceText<'m> {
     None,
     Module(ModuleId),
-    Given(Option<String>),
+    Given(Option<&'m str>),
 }
 
 /// Where the body of a CommonJS module is cut: the source offsets of the text kept before it, the boundaries between its pieces (the
@@ -943,7 +943,7 @@ struct Traced<'m> {
     segments: crate::sourcemap::Stretch,
     /// (module, slot in that module's own input map or `u32::MAX` for the module itself, whose path is known without tracing)
     keys: crate::fxhash::FastMap<(u32, u32), u32>,
-    sources: Vec<((u32, u32), String, SourceText)>,
+    sources: Vec<((u32, u32), String, SourceText<'m>)>,
     name_keys: crate::fxhash::FastMap<&'m str, u32>,
     names: Vec<&'m str>,
     /// The replacement that wrote the first segment that one wrote, or `NONE`.
@@ -2281,7 +2281,7 @@ impl<'a> Bundler<'a> {
                         Some(ready) => return builder.add_source_escaped(shown, ready),
                         None => Some(std::borrow::Cow::Borrowed(self.graph.module(id).source.as_str())),
                     },
-                    SourceText::Given(text) => text.map(std::borrow::Cow::Owned),
+                    SourceText::Given(text) => text.map(std::borrow::Cow::Borrowed),
                 };
                 builder.add_source(shown, content)
             })
@@ -2568,10 +2568,10 @@ impl<'a> Bundler<'a> {
                     }
                     let key = (mark.module.index() as u32, hit.source);
                     let slot = *out.keys.entry(key).or_insert_with(|| {
-                        let (path, content) = input.sources.get(hit.source as usize).cloned().unwrap_or_default();
+                        let (path, content) = input.sources.get(hit.source as usize).map_or(("", None), |(path, content)| (path.as_str(), content.as_deref()));
                         let shown = match &options.map_base {
-                            Some(base) => crate::sourcemap::relative(base, std::path::Path::new(&path)),
-                            None => path,
+                            Some(base) => crate::sourcemap::relative(base, std::path::Path::new(path)),
+                            None => path.to_string(),
                         };
                         out.sources.push((key, shown, SourceText::Given(content.filter(|_| options.sources_content))));
                         out.sources.len() as u32 - 1
