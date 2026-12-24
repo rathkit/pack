@@ -993,6 +993,8 @@ pub(crate) fn collapse_shape(ast: &Ast, sem: &Semantic, call: NodeId, func: Node
                         SymbolKind::Class => target.writes == 0,
                         _ => false,
                     };
+                    // One that is declared further on has no value yet: giving it to the function throws, before the value does anything.
+                    let steady = steady && !(matches!(target.kind, SymbolKind::Const | SymbolKind::Class) && target.scope != sem.root_scope() && target.decl.is_some_and(|d| ast[d].span.start > ast[call].span.start));
                     if !steady || target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
                         return None;
                     }
@@ -3300,7 +3302,8 @@ impl Ctx<'_> {
         // `return;`, `return undefined;` and `return void 0;` (the last two are what `return_nothing` would shorten to the first).
         let nothing = match ast[last].kind {
             NodeKind::Return(None) => true,
-            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && self.is_nothing(arg),
+            // A value that is written somewhere else is needed there.
+            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && !self.place.contains_key(&arg) && self.is_nothing(arg),
             _ => false,
         };
         let Some(function) = self.parent[owner.index()].filter(|&p| matches!(ast[p].kind, NodeKind::Function { .. })) else { return };
@@ -5402,6 +5405,10 @@ impl Ctx<'_> {
         let node = &self.ast[arg];
         // The body of `() => undefined` is a return statement too, with no `return` written.
         if node.has(flags::PARENTHESIZED) || !self.kw(self.first_tok(self.ast[n].span.start), Kw::Return) {
+            return;
+        }
+        // What the function returned is written where it is called (see `collapsible_calls`).
+        if self.place.contains_key(&arg) {
             return;
         }
         // The only statement of an arrow becomes its body, `() => undefined`, not an empty one.

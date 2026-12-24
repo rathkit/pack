@@ -22,7 +22,7 @@ fn a_condition_does_not_take_in_part_of_the_value() {
 fn every_value_in_every_place() {
     let values = [
         "g(p) || h(p)", "g(p) && h(p)", "g(p) ?? h(p)", "g(p) ? h(p) : k(p)", "g(p) < h(p)", "g(p) + h(p)", "z.y = g(p)", "q => g(p + q)", "(g(p), h(p))", "{ x: g(p) }",
-        "function (q) { return g(p + q) }", "!g(p)", "-g(p)", "g(p + 'c')", "new Array(g(p))", "new Array", "z?.x", "p.length", "p * 2", "'s'", "z.w++", "typeof p", "p.length ** 2",
+        "function (q) { return g(p + q) }", "!g(p)", "-g(p)", "g(p + 'c')", "new Array(g(p))", "new Array", "z?.x", "p.length", "p * 2", "'s'", "z.w++", "typeof p", "p.length ** 2", "undefined", "void 0", "p",
     ];
     let places = [
         "if (a) f(b);", "if (a) f(b); else g('e');", "if (!a) f(b);", "if (a) g('t'); else f(b);", "if (a) return f(b); return g('k')", "if (a) return 5; return f(b)", "if (a) return; f(b)",
@@ -53,4 +53,17 @@ fn every_value_in_every_place() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong, such as {}", wrong.len(), wrong[..wrong.len().min(3)].join("\n"));
+}
+
+#[test]
+fn a_returned_undefined_is_written_where_the_function_is_called() {
+    assert_eq!(small("function f() { return undefined } export const run = () => f()").unwrap(), "export let run=()=>void 0");
+    assert_eq!(small("function f() { return void 0 } export function run(a) { return a ? f() : 1 }").unwrap(), "export function run(e){return e?void 0:1}");
+    assert_eq!(small("export function run(a) { return [(function () { return undefined })(), a] }").unwrap(), "export function run(e){return[void 0,e]}");
+}
+
+#[test]
+fn a_name_that_has_no_value_yet_is_given_to_the_function() {
+    let kept = small("function f(p, q) { return g(p) && q } export function run(a) { const r = () => f(a, c); r(); const c = 4; return [c, r] }").unwrap();
+    assert!(kept.contains("=>e(") || kept.contains("(e,t)=>"), "{kept}");
 }
