@@ -328,37 +328,34 @@ impl Defines {
         if self.list.is_empty() {
             return None;
         }
-        let mut path: Vec<&str> = Vec::new();
+        // Down to what the path starts with. Most start with a name of the program, which is no define: nothing more is looked at.
         let mut at = node;
-        loop {
+        let mut length = 1;
+        let first = loop {
             match ast[at].kind {
-                NodeKind::Member { object, prop } => {
-                    if ast[at].has(flags::OPTIONAL) {
-                        return None;
-                    }
-                    let name = match ast[prop].kind {
-                        NodeKind::PropName(a) if !ast[at].has(flags::COMPUTED) => a,
-                        NodeKind::Str(a) if ast[at].has(flags::COMPUTED) => a,
-                        _ => return None,
-                    };
-                    path.push(ast.atom(name));
+                NodeKind::Member { object, .. } => {
+                    member_name(ast, at)?;
+                    length += 1;
                     at = object;
                 }
-                NodeKind::Ident(a) => {
-                    if sem.symbol_of(at).is_some() {
-                        return None;
-                    }
-                    path.push(ast.atom(a));
-                    break;
-                }
-                NodeKind::ImportMeta => {
-                    path.push("import.meta");
-                    break;
-                }
+                NodeKind::Ident(_) if sem.symbol_of(at).is_some() => return None,
+                NodeKind::Ident(a) => break ast.atom(a),
+                NodeKind::ImportMeta => break "import.meta",
                 _ => return None,
             }
-        }
-        self.list.iter().find(|d| d.path.len() == path.len() && d.path.iter().rev().zip(&path).all(|(a, b)| a == b))
+        };
+        self.list.iter().find(|d| {
+            if d.path.len() != length || d.path[0] != first {
+                return false;
+            }
+            let mut at = node;
+            d.path[1..].iter().rev().all(|name| {
+                let NodeKind::Member { object, .. } = ast[at].kind else { return false };
+                let same = member_name(ast, at).is_some_and(|a| ast.atom(a) == name.as_str());
+                at = object;
+                same
+            })
+        })
     }
 
     /// The value of `node` when it is a constant: a literal, a defined expression whose value is
@@ -385,8 +382,11 @@ impl Defines {
             NodeKind::Str(a) => Some(Const::Str(ast.atom(a).to_string())),
             NodeKind::Ident(a) if ast.atom(a) == "undefined" && sem.symbol_of(node).is_none() && self.lookup(ast, sem, node).is_none() => Some(Const::Undefined),
             NodeKind::Ident(_) if self.idents.as_ref().is_some_and(|i| i.contains_key(&node)) => self.idents.as_ref().and_then(|i| i.get(&node)).cloned(),
-            NodeKind::Member { .. } if self.frozen_value(ast, sem, node).is_some() => self.frozen_value(ast, sem, node).cloned(),
-            NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
+            NodeKind::Member { .. } => match self.frozen_value(ast, sem, node) {
+                Some(value) => Some(value.clone()),
+                None => self.lookup(ast, sem, node)?.value.clone(),
+            },
+            NodeKind::Ident(_) | NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
             NodeKind::Unary { op, arg } => match op {
                 UnaryOp::Not => Some(Const::Bool(!self.value(ast, sem, arg, full, depth + 1)?.truthy())),
                 UnaryOp::Typeof if self.builtin_function(ast, sem, arg) => Some(Const::Str("function".to_string())),
@@ -528,6 +528,19 @@ impl Defines {
             }
             _ => None,
         }
+    }
+}
+
+/// The property a member expression names, when that is written out and the access is not optional.
+fn member_name(ast: &Ast, node: NodeId) -> Option<crate::ast::Atom> {
+    let NodeKind::Member { prop, .. } = ast[node].kind else { return None };
+    if ast[node].has(flags::OPTIONAL) {
+        return None;
+    }
+    match ast[prop].kind {
+        NodeKind::PropName(a) if !ast[node].has(flags::COMPUTED) => Some(a),
+        NodeKind::Str(a) if ast[node].has(flags::COMPUTED) => Some(a),
+        _ => None,
     }
 }
 
