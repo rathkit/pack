@@ -2292,19 +2292,21 @@ impl<'a> Bundler<'a> {
             let (head, written) = crate::par::join(move || head(numbering, ahead, file, room), || crate::par::map(starts.len(), write));
             (head, written)
         };
-        for text in written {
-            json.push_str(&text);
-        }
-        json.push_str("\"}");
-        if let Some(builder) = in_file {
-            let to = options.map_file.as_ref().expect("a map file");
-            if to.write(json.as_bytes()).is_ok() {
-                to.done();
-                json = String::new();
-            } else {
+        // Each part goes to the file as it is: to put them together first takes as much memory again.
+        let to = options.map_file.as_ref().filter(|_| in_file.is_some());
+        let all = || std::iter::once(json.as_str()).chain(written.iter().map(String::as_str)).chain(std::iter::once("\"}"));
+        if to.is_some_and(|to| all().all(|part| to.write(part.as_bytes()).is_ok())) {
+            to.expect("a map file").done();
+            json = String::new();
+        } else {
+            if let Some(builder) = in_file {
                 // The disk is full, or the like: whoever writes the map says so.
                 json.insert_str(0, &builder.sources_part(file, 0));
             }
+            for text in written {
+                json.push_str(&text);
+            }
+            json.push_str("\"}");
         }
         if timing {
             eprintln!("  trace and write segments: {:.1} ms", tracing.elapsed().as_secs_f64() * 1000.0);
