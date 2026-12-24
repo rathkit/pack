@@ -229,6 +229,20 @@ pub(crate) fn soon(ready: impl Fn() -> bool) {
     }
 }
 
+/// Takes a lock that is never held for long. The library's own way is to sleep after about a hundred looks at it, and to be woken takes 30 us, which
+/// is many times what the one who has the lock needs.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    for _ in 0..100 {
+        if let Ok(guard) = mutex.try_lock() {
+            return guard;
+        }
+        for _ in 0..8 {
+            std::hint::spin_loop();
+        }
+    }
+    mutex.lock().unwrap()
+}
+
 /// A thread of the pool: takes calls for as long as the program runs.
 fn helper() {
     let mut pool = POOL.lock().expect("pool");

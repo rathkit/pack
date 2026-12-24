@@ -15,7 +15,7 @@ use crate::fxhash::{FastMap, HashedPath};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::json::Json;
 
@@ -76,7 +76,7 @@ const LIST_AFTER: u32 = 6;
 /// The real file system. Where names are matched exactly (Linux), a folder that the build asks about again and again is read once.
 #[derive(Default)]
 pub struct RealFs {
-    folders: Mutex<FastMap<PathBuf, Folder>>,
+    folders: RwLock<FastMap<PathBuf, Folder>>,
     /// The real path of each folder that was on the way to one asked for.
     #[cfg(target_os = "linux")]
     real: Mutex<FastMap<PathBuf, PathBuf>>,
@@ -94,8 +94,12 @@ impl RealFs {
             return None;
         }
         let (dir, name) = (path.parent()?, path.file_name()?);
+        // Most of what is asked is about a folder that is listed, and those who ask do not wait for each other.
+        if let Some(names) = self.folders.read().unwrap().get(dir).and_then(|folder| folder.names.as_ref()) {
+            return Some(names.get(name).copied().unwrap_or(Listed::Absent));
+        }
         {
-            let mut folders = self.folders.lock().unwrap();
+            let mut folders = self.folders.write().unwrap();
             let folder = match folders.get_mut(dir) {
                 Some(folder) => folder,
                 None => folders.entry(dir.to_path_buf()).or_default(),
@@ -124,7 +128,7 @@ impl RealFs {
                 })
                 .collect::<FastMap<_, _>>()),
         };
-        let mut folders = self.folders.lock().unwrap();
+        let mut folders = self.folders.write().unwrap();
         let folder = folders.entry(dir.to_path_buf()).or_default();
         match read {
             Some(names) => {
@@ -478,7 +482,7 @@ pub struct Resolver {
 pub struct ResolverMemo {
     /// `package.json` by directory; `Ok(None)` records a directory without one, and a file
     /// that does not parse is remembered too so it is read and reported once.
-    packages: Mutex<FastMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
+    packages: RwLock<FastMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
     /// The real path of each directory a file was found in: a build asks for hundreds of files in a few directories.
     real_dirs: Mutex<FastMap<PathBuf, Option<PathBuf>>>,
     /// What a path that was written out (`./a.js` made absolute) resolved to, with the key saying whether only a directory was meant: a file that
@@ -685,7 +689,7 @@ impl Resolver {
     }
 
     fn read_package(&self, dir: &Path) -> Result<Option<Arc<Package>>, ResolveError> {
-        if let Some(cached) = self.memo.packages.lock().unwrap().get(dir) {
+        if let Some(cached) = self.memo.packages.read().unwrap().get(dir) {
             return cached.clone();
         }
         let file = dir.join("package.json");
@@ -701,7 +705,7 @@ impl Resolver {
                 .and_then(|text| Json::parse(&text).map_err(|e| bad(e.to_string())))
                 .map(|json| Some(Arc::new(Package::from_json(dir, json))))
         };
-        self.memo.packages.lock().unwrap().insert(dir.to_path_buf(), package.clone());
+        self.memo.packages.write().unwrap().insert(dir.to_path_buf(), package.clone());
         package
     }
 

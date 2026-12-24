@@ -764,7 +764,7 @@ impl<'a> Context<'a> {
         let (lock, wake) = self.state;
         loop {
             let (slot, path) = {
-                let mut shared = lock.lock().unwrap();
+                let mut shared = crate::par::lock(lock);
                 let mut looked = false;
                 loop {
                     if let Some(slot) = shared.next_file() {
@@ -784,7 +784,7 @@ impl<'a> Context<'a> {
                         drop(shared);
                         crate::par::soon(|| self.ready.load(std::sync::atomic::Ordering::Relaxed) > 0 || crate::par::called_from_inside());
                         crate::par::between();
-                        shared = lock.lock().unwrap();
+                        shared = crate::par::lock(lock);
                         continue;
                     }
                     looked = false;
@@ -797,7 +797,7 @@ impl<'a> Context<'a> {
             // looked up the last. The files found keep their order whatever is read first (see `finish`). Plugins are told of a module first.
             let ahead = |targets: &[Target]| {
                 let found: Vec<HashedPath> = targets.iter().filter_map(|t| if let Target::Path(p) = t { Some(HashedPath::new(p.clone())) } else { None }).collect();
-                let mut shared = lock.lock().unwrap();
+                let mut shared = crate::par::lock(lock);
                 for path in found {
                     shared.register(path);
                 }
@@ -853,7 +853,7 @@ impl<'a> Context<'a> {
                     .collect();
                 (module, found, p.diagnostics)
             });
-            let mut shared = lock.lock().unwrap();
+            let mut shared = crate::par::lock(lock);
             match processed {
                 Ok((mut module, found, diagnostics)) => {
                     for (at, path, asset) in found {
