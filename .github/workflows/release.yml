@@ -61,6 +61,11 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$TAG" || { echo "tag $TAG is not v$version"; exit 1; }
+      - name: Link libgcc into the build for glibc
+        if: endsWith(matrix.target, '-gnu')
+        run: |
+          flags=$(tools/libgcc.sh flags "$RUNNER_TEMP/libgcc")
+          echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
       - name: Build and test
         shell: bash
         env:
@@ -70,6 +75,9 @@ jobs:
           if [ -n "$TRIPLE" ]; then rustup target add "$TRIPLE"; flags="--target $TRIPLE"; fi
           cargo build --release --locked $flags
           cargo test --release --locked $flags
+      - name: The build for glibc needs only the C library
+        if: endsWith(matrix.target, '-gnu')
+        run: tools/libgcc.sh check target/release/rkp
       - name: Run the musl build in Alpine
         if: matrix.triple
         run: docker run --rm -v "$PWD/target/${{ matrix.triple }}/release:/p:ro" alpine:3.22 /p/rkp --version

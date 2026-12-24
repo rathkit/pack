@@ -65,7 +65,12 @@ jobs:
       # Which address `localhost` resolves to first differs between machines; the dev server answers on both loopback addresses.
       - name: How localhost resolves
         run: getent hosts localhost || true; cat /etc/hosts || true
+      # As the release does it.
+      - run: |
+          flags=$(tools/libgcc.sh flags "$RUNNER_TEMP/libgcc")
+          echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
       - run: cargo build --release
+      - run: tools/libgcc.sh check target/release/rkp
       - run: ./target/release/rkp --version
       # Output size and peak memory against tests/baseline.json (roadmap 3.6): a build that got bigger or used more memory fails here.
       # One leg runs it (GNU time and a fixed CPU count make the memory figures comparable); the leg's name is already required, so

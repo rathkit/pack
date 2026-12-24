@@ -20,6 +20,8 @@ about stability.
 
 ### Changed
 
+- The Linux builds for glibc load no library but the C library: libgcc is linked in, and `**` between constants is worked out by code of our own. `rkp` starts 0.1 ms sooner.
+- `a ** b` between the numbers of an `enum` follows JavaScript where C differs: `1 ** Infinity` is `NaN`.
 - What the names in a file mean is looked up on several threads from 4,000 references on, not 50,000: three.js builds 2% faster, react 1%.
 - Finding the parameters that have one value at every call takes fewer steps: lodash builds 2% faster, d3 and date-fns 1%.
 - The top-level names of a bundle are chosen without a copy of every name in its modules, and the exports of a long package index are looked up on several threads: lodash and date-fns build 1% faster.
