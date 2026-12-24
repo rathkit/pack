@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- A thread without work waits up to a millisecond for the next step before it sleeps, and offers its processor to others while it does: zod, d3, date-fns and react build 3% faster, solid, three.js and lodash 2%, and four builds at once 5 to 12%.
 - The memory a file is read into is touched before the read, so that a reader does not wait for threads that are being started: zod builds 2% faster, preact 1%.
 - The Linux builds for glibc load no library but the C library: libgcc is linked in, and `**` between constants is worked out by code of our own. `rkp` starts 0.1 ms sooner.
 - `a ** b` between the numbers of an `enum` follows JavaScript where C differs: `1 ** Infinity` is `NaN`.
