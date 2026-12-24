@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- The memory a file is read into is touched before the read, so that a reader does not wait for threads that are being started: zod builds 2% faster, preact 1%.
 - The Linux builds for glibc load no library but the C library: libgcc is linked in, and `**` between constants is worked out by code of our own. `rkp` starts 0.1 ms sooner.
 - `a ** b` between the numbers of an `enum` follows JavaScript where C differs: `1 ** Infinity` is `NaN`.
 - What the names in a file mean is looked up on several threads from 4,000 references on, not 50,000: three.js builds 2% faster, react 1%.

@@ -64,9 +64,26 @@ fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(size as u64))?;
     } else if size >= BIG {
         ask_for_pages(&mut bytes, size);
+    } else {
+        touch_pages(&mut bytes);
     }
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// Writes to every page of the room in `bytes`. A fresh page gets its memory when it is first written to. When that happens inside `read`, Linux takes
+/// the lock of the whole address space for it, which a thread that is being started holds too, and the reader sleeps until it is free; when the
+/// program itself writes, the lock of that one piece of memory is mostly enough.
+fn touch_pages(bytes: &mut Vec<u8>) {
+    const PAGE: usize = 4096;
+    let room = bytes.spare_capacity_mut();
+    let last = room.len().saturating_sub(1);
+    for at in (0..room.len()).step_by(PAGE).chain([last]) {
+        if let Some(byte) = room.get_mut(at) {
+            // SAFETY: the reference is to one byte that may be written to. Volatile, since nothing reads it before it is written again.
+            unsafe { std::ptr::from_mut(byte).write_volatile(std::mem::MaybeUninit::new(0)) };
+        }
+    }
 }
 
 /// The size in bytes from which a file is read, and its text checked, on several threads, and how much each takes at a time.
