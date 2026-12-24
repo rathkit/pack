@@ -2597,9 +2597,13 @@ impl<'a> Bundler<'a> {
             // A name is worth recording when an identifier is written differently than in the source.
             let was = if span.replacement { module.source.get(mark.start as usize..mark.end as usize) } else { module.source.get(offset as usize..(offset + anchor.in_len) as usize) };
             let now = &code[anchor.out as usize..(anchor.out + anchor.out_len) as usize];
+            // Its place among the names, when it is listed already: a listed name was looked at when it was, so one search tells both.
+            let mut listed = None;
             let mut name = match was {
-                // (A name that is listed was looked at when it was.)
-                Some(was) if was != now && is_identifier_name(now) && (!odd && out.name_keys.contains_key(was) || is_identifier_name(was)) => Some(was),
+                Some(was) if was != now && is_identifier_name(now) => {
+                    listed = out.name_keys.get(was).copied();
+                    (!odd && listed.is_some() || is_identifier_name(was)).then_some(was)
+                }
                 _ => None,
             };
             let (source, line_in, column_in) = match state.input {
@@ -2611,6 +2615,7 @@ impl<'a> Bundler<'a> {
                     if let Some(n) = hit.name {
                         let written = input.names.get(n as usize).map_or("", |n| n.as_str());
                         name = (written != now).then_some(written);
+                        listed = None;
                     odd |= !is_identifier_name(written);
                     }
                     let key = (mark.module.index() as u32, hit.source);
@@ -2635,8 +2640,8 @@ impl<'a> Bundler<'a> {
                 }
             };
             let name = match name {
-                Some(n) => match out.name_keys.get(n) {
-                    Some(&i) => i,
+                Some(n) => match listed.or_else(|| out.name_keys.get(n).copied()) {
+                    Some(i) => i,
                     None => {
                         out.names.push(n);
                         out.name_keys.insert(n, out.names.len() as u32 - 1);
