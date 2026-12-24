@@ -29,8 +29,11 @@ struct Statement {
 #[derive(Clone, Copy, PartialEq)]
 enum Declares {
     Function,
-    /// `const x = ...` of a value that nothing can tell where it was made (`plain`), or a class like that (`plain_class`).
+    /// A `const` or `let` with a value nothing can tell where it was made (`plain`). (Not a `var`: a piece does not see that another declares it too.)
+    /// The one use of a `let` may be an assignment, which the declaration still stands in front of.
     Constant,
+    /// The same of a function (`const f = (a) => ...`), or a class like that (`plain_class`).
+    Code,
 }
 
 /// How a statement uses a name: one that nothing in the piece declares, or one of the piece that can be moved.
@@ -95,14 +98,14 @@ fn scan(text: &str, sloppy: bool) -> Option<(Scan, parser::Parsed)> {
         let declares = (|| {
             let (name, what) = match ast[s].kind {
                 NodeKind::Function { name: Some(name), .. } => (name, Declares::Function),
-                NodeKind::Class { name: Some(name), .. } if plain_class(ast, s) => (name, Declares::Constant),
-                NodeKind::VarDecl { kind: VarKind::Const, decls } => {
+                NodeKind::Class { name: Some(name), .. } if plain_class(ast, s) => (name, Declares::Code),
+                NodeKind::VarDecl { kind: VarKind::Const | VarKind::Let, decls } => {
                     let &[one] = ast.list(decls) else { return None };
                     let NodeKind::VarDeclarator { target, init: Some(init) } = ast[one].kind else { return None };
                     if !plain(ast, init) {
                         return None;
                     }
-                    (target, Declares::Constant)
+                    (target, if matches!(ast[init].kind, NodeKind::Function { .. }) { Declares::Code } else { Declares::Constant })
                 }
                 _ => return None,
             };
@@ -222,8 +225,10 @@ fn scans_told(source: &str, ranges: &[Range<usize>], layout: &Layout, told: &Tol
             }
             let what = if text.starts_with("function") || text.starts_with("async function") {
                 Some(Declares::Function)
-            } else if text.starts_with("const ") || text.starts_with("class ") {
-                Some(Declares::Constant)
+            } else if text.starts_with("class ") {
+                Some(Declares::Code)
+            } else if text.starts_with("const ") || text.starts_with("let ") {
+                kind_of_value(text)
             } else {
                 None
             };
@@ -237,6 +242,19 @@ fn scans_told(source: &str, ranges: &[Range<usize>], layout: &Layout, told: &Tol
         scans.push(Arc::new(scan));
     }
     Some(scans)
+}
+
+/// What the value in `const x = value;` is, which was a plain one before it was written for the target: a call is not (`wrap(function () {})`).
+fn kind_of_value(text: &str) -> Option<Declares> {
+    let value = text.split_once('=').map_or("", |(_, value)| value.trim_start());
+    let word = &value[..value.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(value.len())];
+    match word {
+        "" if value.starts_with('(') => (!value.starts_with("(0,") && !value.starts_with("(0 ,")).then_some(Declares::Code),
+        "function" | "async" => Some(Declares::Code),
+        "" | "true" | "false" | "null" => Some(Declares::Constant),
+        _ if word.starts_with(|c: char| c.is_ascii_digit()) => Some(Declares::Constant),
+        _ => value[word.len()..].trim_start().starts_with("=>").then_some(Declares::Code),
+    }
 }
 
 type Key = (usize, u64, u64);
@@ -316,8 +334,8 @@ const TAKES_IN: usize = 24 * 1024;
 
 /// Moves functions to where they are used. One that is used by a function that moves itself goes with it, however long the chain is (a serializer
 /// has a function for each kind of value, that is called by one other). Which statement uses what is known from the scans, so no text is read again.
-/// In a `small` bundle a constant of a plain value that is read once goes to where it is read too, as one pass would write it there. In a big one
-/// that costs more than it saves: the values stand beside others like them.
+/// A class, or a variable that holds a function, that is read once goes to where it is read too, as one pass would write it there, and in a `small` bundle one
+/// that holds any plain value. In a big one those cost more than they save: the values stand beside others like them.
 /// `known` is what is known of each piece of `source`, and after a move of each piece of the text it gives.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, keys: &[Key], keep: bool, build: u64, small: bool, sloppy: bool, known: &mut [Known]) -> Option<Moved> {
@@ -431,6 +449,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         let fits = match what {
             Declares::Function => true,
             Declares::Constant => small && in_order[user] && user > f,
+            Declares::Code => in_order[user] && user > f,
         };
         (fits && user != f && !word_in(&outside, text)).then_some(user)
     };
@@ -494,7 +513,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         let user = users[f].expect("what moves has a user");
         // In front of the declarations right before its reader: those may be written in the reader too, for which they must stay next to it.
         let mut at = user;
-        if declared[f].is_some_and(|(_, _, what)| what == Declares::Constant) && !moves(user) {
+        if declared[f].is_some_and(|(_, _, what)| what != Declares::Function) && !moves(user) {
             while at > 0 && placed[at - 1].piece == placed[at].piece && placed[at - 1].variables && !moves(at - 1) {
                 at -= 1;
             }
@@ -681,5 +700,34 @@ mod tests {
         let late = Some(ToldStatement { uses: vec![(0, 1)], ..Default::default() });
         assert_eq!(moved_as_told(&[constant[0], constant[1], "function g() { return k; }\n"], &["k"], told(late), true), None);
         assert_eq!(moved_as_told(&["log(k);\n", constant[1], constant[0]], &["k"], vec![uses(0, 1), one(), declares(0)], true), None);
+    }
+
+    #[test]
+    fn a_function_in_a_variable_moves_in_a_big_bundle_too() {
+        let value = |of: &str| [format!("{of};\n"), "log('one');\n".to_string(), "log({ v });\n".to_string()];
+        let told = || vec![Some(ToldStatement { declares: Some(0), ..Default::default() }), Some(ToldStatement::default()), Some(ToldStatement { uses: vec![(0, 1)], expression: true, ..Default::default() })];
+        let moves = |of: &str, small: bool| {
+            let pieces = value(of);
+            let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+            let as_told = moved_as_told(&pieces, &["v"], told(), small);
+            let source = pieces.concat();
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            for p in &pieces {
+                let start = ranges.last().map_or(0, |r| r.end);
+                ranges.push(start..start + p.len());
+            }
+            let layout = Layout { tail: source.len(), cuts: ranges.iter().map(|r| r.end).collect(), ..Layout::default() };
+            let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
+            let as_read = relocate(&source, &ranges, &layout, &[], false, 0, small, false, &mut known).map(|m| m.whole(&source, &ranges).0);
+            assert_eq!(as_told, as_read, "{of}");
+            as_told.is_some()
+        };
+        for code in ["const v = (a) => a", "let v = a => a", "let v = async (a) => a", "const v = function () { return 1 }", "const v = $a => $a"] {
+            assert!(moves(code, false) && moves(code, true), "{code}");
+        }
+        assert!(!moves("var v = () => 1", true));
+        for value in ["const v = 'a'", "let v = [1, 2]", "let v = true", "const v = /a(b)/", "const v = { k: (a) => a }"] {
+            assert!(!moves(value, false) && moves(value, true), "{value}");
+        }
     }
 }

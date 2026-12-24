@@ -52,6 +52,8 @@ pub struct Options {
     pub strict: bool,
     /// The output is a file without that directive, which runs as sloppy code: see `ParseOptions::sloppy`.
     pub sloppy: bool,
+    /// The output may not use `||=`, `&&=` and `??=` (es2021).
+    pub old_assign: bool,
 }
 
 impl Options {
@@ -225,7 +227,7 @@ fn run_noting(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>
     let collapsed: crate::compress::Handoff<Vec<(SymbolId, SymbolId)>> = crate::compress::Handoff::new();
     let nothing_known = crate::compress::Outside::default();
     let shared = shared.or((!barriers.is_empty()).then_some(&nothing_known));
-    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, shared, &gone, options.unnames_classes(), options.strict, options.identifiers, Some(&called), Some(&collapsed)));
+    let syntax = || options.syntax.then(|| crate::compress::plan_handing_off(source, &parsed.ast, &parsed.semantic, tokens, barriers, options.legacy, shared, &gone, options.unnames_classes(), options.strict, options.identifiers, options.old_assign, Some(&called), Some(&collapsed)));
     let mut names = || {
         if options.any() {
             facts.collect(&parsed.ast, &parsed.semantic, source);
@@ -238,7 +240,7 @@ fn run_noting(source: &str, options: &Options, anchors: Option<&mut Vec<Anchor>>
             // The plan finds them; what the names are called must not depend on when the plan is done.
             let called_in_place = if options.syntax { called.wait() } else { std::sync::Arc::new(Vec::new()) };
             let collapsed_calls = if options.syntax { collapsed.wait() } else { std::sync::Arc::new(Vec::new()) };
-            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &collapsed_calls, &mut renames);
+            facts.plan_renames(&parsed.ast, &parsed.semantic, tokens, source, &prep, &avoid, None, &called_in_place, &collapsed_calls, &[], &mut renames);
             lap("plan renames");
         }
     };
@@ -644,7 +646,7 @@ impl Facts {
     /// each identifier token becomes. In a fragment of a bundle, `roots` holds the new names
     /// of the names that stand at the top level of the whole bundle.
     #[allow(clippy::too_many_arguments)]
-    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], collapsed: &[(SymbolId, SymbolId)], renames: &mut Renames) {
+    fn plan_renames(&self, ast: &Ast, sem: &Semantic, tokens: &[Token], source: &str, prep: &Prep, avoid: &Avoid, roots: Option<&HashMap<&str, String>>, called: &[(NodeId, NodeId)], collapsed: &[(SymbolId, SymbolId)], collapsed_outer: &[(SymbolId, Atom)], renames: &mut Renames) {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some() && roots.is_none();
         let mut clock = std::time::Instant::now();
         let mut lap = |what: &str| {
@@ -654,28 +656,6 @@ impl Facts {
             }
         };
         let symbol_count = sem.symbols().count();
-        // A parameter of a call written as its value is named as the argument is.
-        let aliased: Option<(Vec<usize>, Vec<u32>)> = (!collapsed.is_empty()).then(|| {
-            let (mut canon, mut uses) = (prep.canon.clone(), prep.uses.clone());
-            for &(param, arg) in collapsed {
-                canon[param.index()] = arg.index();
-            }
-            for i in 0..canon.len() {
-                let mut c = canon[i];
-                while canon[c] != c {
-                    c = canon[c];
-                }
-                canon[i] = c;
-            }
-            for &(param, _) in collapsed {
-                uses[canon[param.index()]] += prep.uses[param.index()];
-            }
-            (canon, uses)
-        });
-        let (canon, uses, fixed) = match &aliased {
-            Some((canon, uses)) => (canon, uses, &prep.fixed),
-            None => (&prep.canon, &prep.uses, &prep.fixed),
-        };
         let symbol_ids: Vec<SymbolId> = sem.symbols().map(|(id, _)| id).collect();
 
         let scope_count = sem.scopes().count();
@@ -686,6 +666,23 @@ impl Facts {
             match scope.parent {
                 Some(p) => child_scopes[p.index()].push(id),
                 None => scope_roots.push(id),
+            }
+        }
+        // A function whose parameters take the names of their arguments comes after the scope it is called in, which gives those names.
+        if !collapsed.is_empty() {
+            let mut after: HashMap<ScopeId, ScopeId> = HashMap::default();
+            for &(param, arg) in collapsed {
+                let (own, from) = (sem.symbol(param).scope, sem.symbol(arg).scope);
+                let deeper = |a: ScopeId, b: ScopeId| std::iter::successors(Some(a), |&s| sem.scope(s).parent).any(|s| s == b);
+                if !deeper(own, from) && after.get(&own).is_none_or(|&other| deeper(from, other)) {
+                    after.insert(own, from);
+                }
+            }
+            for (own, from) in after {
+                if let Some(parent) = sem.scope(own).parent {
+                    child_scopes[parent.index()].retain(|&s| s != own);
+                }
+                child_scopes[from.index()].push(own);
             }
         }
         let mut order = Vec::with_capacity(scope_count);
@@ -716,6 +713,40 @@ impl Facts {
                 }
             }
         }
+        // A parameter of a call written as its value is named as the argument is. The place of a name of another fragment comes after those of the
+        // symbols.
+        let aliased: Option<(Vec<usize>, Vec<u32>)> = (!collapsed.is_empty() || !collapsed_outer.is_empty()).then(|| {
+            let (mut canon, mut uses) = (prep.canon.clone(), prep.uses.clone());
+            for &(param, arg) in collapsed {
+                canon[param.index()] = arg.index();
+            }
+            for &(param, atom) in collapsed_outer {
+                let slot = outer_index.entry(atom).or_insert(None);
+                let k = *slot.get_or_insert_with(|| {
+                    // It is written as it is.
+                    outer_names.push(ast.atom(atom).to_string());
+                    outer_names.len() - 1
+                });
+                canon[param.index()] = symbol_count + k;
+            }
+            for i in 0..canon.len() {
+                let mut c = canon[i];
+                while c < symbol_count && canon[c] != c {
+                    c = canon[c];
+                }
+                canon[i] = c;
+            }
+            for &(param, _) in collapsed {
+                if let Some(of) = uses.get_mut(canon[param.index()]) {
+                    *of += prep.uses[param.index()];
+                }
+            }
+            (canon, uses)
+        });
+        let (canon, uses, fixed) = match &aliased {
+            Some((canon, uses)) => (canon, uses, &prep.fixed),
+            None => (&prep.canon, &prep.uses, &prep.fixed),
+        };
         // Which outer symbols each scope reaches.
         let home_of = |c: usize| (c < symbol_count).then(|| sem.symbol(symbol_ids[c]).scope);
         for &(_, sym, here) in &self.occurrences {
@@ -767,12 +798,12 @@ impl Facts {
                 }
             };
             let mut extra: Vec<(ScopeId, usize)> = Vec::new();
-            let takes_name: crate::fxhash::FastSet<SymbolId> = collapsed.iter().map(|&(param, _)| param).collect();
+            let takes_name: crate::fxhash::FastSet<SymbolId> = collapsed.iter().map(|&(param, _)| param).chain(collapsed_outer.iter().map(|&(param, _)| param)).collect();
             for &(node, sym, _) in &self.occurrences {
                 let at = ast[node].span.start;
                 let c = canon[sym.index()];
                 // A parameter that takes the name of its argument is declared where that is.
-                let home = sem.symbol(if takes_name.contains(&sym) { symbol_ids[c] } else { sym }).decl.map(|d| ast[d].span.start);
+                let home = if takes_name.contains(&sym) { symbol_ids.get(c).copied() } else { Some(sym) }.and_then(|s| sem.symbol(s).decl).map(|d| ast[d].span.start);
                 holding(at, &mut |k| {
                     // Declared inside the function: not what it takes from outside, and not what the function it is written in takes either.
                     if home.is_some_and(|h| h >= spans[k].0 && h < spans[k].1) {
@@ -937,7 +968,7 @@ impl Facts {
             }
         };
         // The text of each name is stored once and the tokens point to it.
-        let mut text_ids = vec![NO_RENAME; symbol_count];
+        let mut text_ids = vec![NO_RENAME; names.len()];
         for &(node, sym, _) in &self.occurrences {
             let old = match ast[node].kind {
                 NodeKind::Ident(a) | NodeKind::BindingIdent(a) => ast.atom(a),
@@ -1445,7 +1476,8 @@ fn emit_stretch(source: &str, tokens: &[Token], range: std::ops::Range<usize>, r
                     notes.push(out.len(), leftover::K::Semi);
                 }
                 out.push(';');
-            } else if separator_needed(last, first, &out, whole_number) {
+            } else if !matches!(moved, Some((_, _, false)) if !keyed) && separator_needed(last, first, &out, whole_number) {
+                // (What is written from elsewhere asks for its own space: its first token may be another by then.)
                 out.push(' ');
             }
         }
@@ -2111,7 +2143,7 @@ fn guard_pairs(a: &parser::Parsed, b: &parser::Parsed, test: NodeId, cons: NodeI
 
 /// a statement list count as one declaration (the minifier joins them).
 /// Whether a statement ends with a `}` of its own rather than a `;` (or a line break standing for one).
-fn ends_with_brace(ast: &crate::ast::Ast, mut s: NodeId) -> bool {
+pub(crate) fn ends_with_brace(ast: &crate::ast::Ast, mut s: NodeId) -> bool {
     loop {
         match ast[s].kind {
             NodeKind::If { cons, alt, .. } => s = alt.unwrap_or(cons),
@@ -2195,8 +2227,8 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
             }
         }
         if let NodeKind::VarDecl { kind, decls } = ast[c].kind {
-            // A `const` nobody assigns to is written `let`.
-            let kind = if original && kind == crate::ast::VarKind::Const && crate::compress::const_is_let(ast, &parsed.semantic, c) { crate::ast::VarKind::Let } else { kind };
+            // A `const` nobody assigns to is written `let`, and so is a `var` that means the same.
+            let kind = if original && (unused.lets.contains(&c) || kind == crate::ast::VarKind::Const && crate::compress::const_is_let(ast, &parsed.semantic, c)) { crate::ast::VarKind::Let } else { kind };
             let own: Vec<NodeId> = ast.list(decls).iter().copied().filter(|d| !(original && (inlined.contains_key(d) || unused.declarators.contains(d)))).collect();
             if run_kind == Some(kind) {
                 out.last_mut().and_then(|s| s.declarators.as_mut()).expect("a run").extend(own);
@@ -2272,8 +2304,46 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
         }
     }
     // Calls written as their value: the call stands for the value, and a parameter for the argument.
-    let collapsible: HashMap<NodeId, crate::compress::Collapse> = if syntax { crate::compress::collapsible_calls(&a.ast, &a.semantic, &crate::compress::walk(&a.ast), &relocated).into_iter().map(|c| (c.call, c)).collect() } else { HashMap::default() };
+    let collapsible: HashMap<NodeId, crate::compress::Collapse> = if syntax { {
+        let tree = crate::compress::walk(&a.ast);
+        crate::compress::collapsible_calls(&crate::compress::Locals::new(&a.ast, &a.semantic, &tree, None), &relocated)
+    }.into_iter().map(|c| (c.call, c)).collect() } else { HashMap::default() };
     let mut arguments: HashMap<NodeId, NodeId> = HashMap::default();
+    let mut missing: crate::fxhash::FastSet<NodeId> = Default::default();
+    // A function that is given nothing: neither it nor the call has any of that left.
+    for c in collapsible.values().filter(|c| c.body && unused.collapsed.contains(&c.call)) {
+        let NodeKind::Call { callee, .. } = a.ast[c.call].kind else { continue };
+        let function = inlined.iter().find(|&(_, &usage)| usage == callee).map_or(callee, |(&decl, _)| decl);
+        if let NodeKind::Function { params, .. } = &mut a.ast.node_mut(function).kind {
+            *params = Default::default();
+        }
+        if let NodeKind::Call { args, .. } = &mut a.ast.node_mut(c.call).kind {
+            *args = Default::default();
+        }
+        arguments.extend(c.uses.iter().chain(&c.values).copied());
+        missing.extend(c.missing.iter().copied());
+    }
+    // A call that is a statement of its own and is written as `a, b`: its parts are joined with the statements around it. And one that is written as
+    // `a || b` or `a && b`: that is part of the conditions around it.
+    let parent = if collapsible.is_empty() { Vec::new() } else { crate::compress::walk(&a.ast).parent };
+    for c in collapsible.values().filter(|c| !c.body && unused.collapsed.contains(&c.call)) {
+        // The value may be such a call too.
+        let mut chain = vec![c];
+        while let Some(next) = collapsible.get(&chain[chain.len() - 1].value).filter(|c| !c.body && unused.collapsed.contains(&c.call)) {
+            chain.push(next);
+        }
+        let value = chain[chain.len() - 1].value;
+        let statement = parent[c.call.index()].filter(|&s| matches!(a.ast[s].kind, NodeKind::ExprStmt(_)));
+        match (a.ast[value].kind, statement) {
+            (NodeKind::Sequence(_), Some(s)) => a.ast.node_mut(s).kind = NodeKind::ExprStmt(value),
+            (kind @ NodeKind::Binary { .. }, _) => a.ast.node_mut(c.call).kind = kind,
+            _ => continue,
+        }
+        for c in chain {
+            arguments.extend(c.uses.iter().chain(&c.values).copied());
+            missing.extend(c.missing.iter().copied());
+        }
+    }
     let no_inlined: HashMap<NodeId, NodeId> = HashMap::default();
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))).with_builtins(!options.legacy) } else { crate::define::Defines::default() };
@@ -2294,6 +2364,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     let mut backward: HashMap<SymbolId, SymbolId> = HashMap::default();
     let mut private_forward: HashMap<&str, &str> = HashMap::default();
     let mut private_backward: HashMap<&str, &str> = HashMap::default();
+    // The block of the arrow function that `n` calls with nothing, as a statement, a `return` or a value: it may be written there itself.
+    let called_block = |ast: &Ast, n: NodeId| {
+        let call = match ast[n].kind {
+            NodeKind::Return(Some(e)) | NodeKind::ExprStmt(e) => e,
+            _ => n,
+        };
+        let NodeKind::Call { callee, args } = ast[call].kind else { return None };
+        match ast[moved.get(&callee).copied().unwrap_or(callee)].kind {
+            NodeKind::Function { params, body, .. } if args.is_empty() && params.is_empty() && matches!(ast[body].kind, NodeKind::Block(_)) => Some(body),
+            _ => None,
+        }
+    };
     let mut stack = vec![(Side::node(a.ast.root), Side::node(b.ast.root))];
     'pairs: while let Some((mut sx, sy)) = stack.pop() {
         let ny = &b.ast[sy.id];
@@ -2302,6 +2384,18 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             loop {
                 let nx = &a.ast[sx.id];
                 match nx.kind {
+                    NodeKind::Return(Some(_)) | NodeKind::ExprStmt(_) | NodeKind::Call { .. } if matches!(ny.kind, NodeKind::Block(_)) && called_block(&a.ast, sx.id).is_some() => {
+                        // In two pairs of braces where a name of it is a parameter's too.
+                        if let (NodeKind::Block(list), true) = (ny.kind, matches!(nx.kind, NodeKind::Call { .. })) {
+                            if let [only] = *b.ast.list(list) {
+                                if matches!(b.ast[only].kind, NodeKind::Block(_)) {
+                                    stack.push((sx, Side::node(only)));
+                                    continue 'pairs;
+                                }
+                            }
+                        }
+                        sx = Side::node(called_block(&a.ast, sx.id).expect("a block"));
+                    }
                     NodeKind::If { test, cons, alt } if constant_test(&a, &da, test).is_some() && !matches!(ny.kind, NodeKind::If { test: t, .. } if constant_test(&b, &db, t).is_some()) => {
                         let v = constant_test(&a, &da, test).expect("constant");
                         match (v, alt) {
@@ -2329,10 +2423,16 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
+                    // A parameter that the call gives nothing.
+                    NodeKind::Ident(_) if missing.contains(&sx.id) => match ny.kind {
+                        NodeKind::Unary { op: crate::ast::UnaryOp::Void, arg } if matches!(b.ast[arg].kind, NodeKind::Num(_)) => continue 'pairs,
+                        _ => return Err(format!("the parameter at {} is not `void 0` in the result", nx.span.start)),
+                    },
                     NodeKind::Ident(_) if arguments.contains_key(&sx.id) => sx = Side::node(arguments[&sx.id]),
-                    NodeKind::Call { .. } if collapsible.contains_key(&sx.id) && unused.collapsed.contains(&sx.id) => {
+                    NodeKind::Call { .. } if collapsible.get(&sx.id).is_some_and(|c| !c.body) && unused.collapsed.contains(&sx.id) => {
                         let c = &collapsible[&sx.id];
-                        arguments.extend(c.uses.iter().copied());
+                        arguments.extend(c.uses.iter().chain(&c.values).copied());
+                        missing.extend(c.missing.iter().copied());
                         sx = Side::node(c.value);
                     }
                     _ => break,
@@ -2427,6 +2527,32 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr, .. } | NodeKind::Conditional { .. } => Some(y),
                 _ => None,
             };
+            // `if (!a) a = b;` as `a ||= b;`.
+            let own = match ny.kind {
+                NodeKind::ExprStmt(e) => e,
+                _ => y,
+            };
+            if let (NodeKind::If { test, cons, alt: None }, NodeKind::Assign { op: crate::ast::AssignOp::Op(op @ (crate::ast::BinOp::LogOr | crate::ast::BinOp::LogAnd)), target, value }) = (&nx.kind, &b.ast[own].kind) {
+                let operand = match a.ast[*test].kind {
+                    NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } if *op == crate::ast::BinOp::LogOr => Some(arg),
+                    _ if *op == crate::ast::BinOp::LogAnd => Some(*test),
+                    _ => None,
+                };
+                let mut body = *cons;
+                while let NodeKind::Block(list) = a.ast[body].kind {
+                    let [only] = *a.ast.list(list) else { break };
+                    body = only;
+                }
+                if let (Some(operand), NodeKind::ExprStmt(e)) = (operand, a.ast[body].kind) {
+                    if let NodeKind::Assign { op: crate::ast::AssignOp::Assign, target: from, value: given } = a.ast[e].kind {
+                        if !options.old_assign && crate::compress::same_place(&a.ast, &a.semantic, operand, from, &|_| true) {
+                            stack.push((Side::node(operand), Side::node(*target)));
+                            stack.push((Side::node(given), Side::node(*value)));
+                            continue;
+                        }
+                    }
+                }
+            }
             match (&nx.kind, &ny.kind) {
                 (NodeKind::If { test, cons, alt }, _) if if_target.is_some() => match (&b.ast[if_target.expect("a target")].kind, alt) {
                     (NodeKind::Binary { op: crate::ast::BinOp::LogAnd, left, right }, None) => {
@@ -2475,8 +2601,25 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     stack.push((Side::node(operand), sy));
                     continue;
                 }
+                // `a || (a = b)` as `a ||= b`.
+                (NodeKind::Binary { op, left, .. }, NodeKind::Assign { op: crate::ast::AssignOp::Op(ob), target, value }) if op == ob && !options.old_assign && crate::compress::assigns_itself(&a.ast, &a.semantic, x, &|_| true).is_some() => {
+                    stack.push((Side::node(*left), Side::node(*target)));
+                    stack.push((Side::node(crate::compress::assigns_itself(&a.ast, &a.semantic, x, &|_| true).expect("a value")), Side::node(*value)));
+                    continue;
+                }
                 (NodeKind::Binary { op, left, right }, NodeKind::Binary { op: ob, left: lb, right: rb }) => {
                     use crate::ast::BinOp::*;
+                    // `typeof a === "string"` as `"string" == typeof a`, and `typeof a === "undefined"` as `"u" < typeof a`.
+                    let is_typeof = |ast: &Ast, n: NodeId| matches!(ast[n].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Typeof, .. });
+                    if let (true, true, NodeKind::Str(from), NodeKind::Str(to)) = (is_typeof(&a.ast, *left), is_typeof(&b.ast, *rb), a.ast[*right].kind, b.ast[*lb].kind) {
+                        let (from, to) = (a.ast.atom(from), b.ast.atom(to));
+                        let same = from == to && matches!((op, ob), (StrictEq | Eq, StrictEq | Eq) | (StrictNe | Ne, StrictNe | Ne));
+                        let undefined = from == "undefined" && to == "u" && matches!((op, ob), (StrictEq | Eq, Lt) | (StrictNe | Ne, Gt));
+                        if same || undefined {
+                            stack.push((Side::node(*left), Side::node(*rb)));
+                            continue;
+                        }
+                    }
                     let is_undefined_text = matches!(a.ast[*right].kind, NodeKind::Str(t) if a.ast.atom(t) == "undefined") && matches!(b.ast[*rb].kind, NodeKind::Str(t) if b.ast.atom(t) == "u");
                     if is_undefined_text && matches!(a.ast[*left].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Typeof, .. }) && matches!((op, ob), (StrictEq | Eq, Gt) | (StrictNe | Ne, Lt)) {
                         stack.push((Side::node(*left), Side::node(*lb)));
@@ -2613,7 +2756,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     continue;
                 }
                 // `new Error(m)` as `Error(m)`.
-                (NodeKind::New { callee: c1, args: a1 }, NodeKind::Call { callee: c2, args: a2 }) if crate::compress::builtin_callable_without_new(&a.ast, &a.semantic, *c1) && a.ast.list(*a1).len() == b.ast.list(*a2).len() => {
+                (NodeKind::New { callee: c1, args: a1 }, NodeKind::Call { callee: c2, args: a2 }) if crate::compress::builtin_callable_without_new(&a.ast, &a.semantic, *c1, a.ast.list(*a1)) && a.ast.list(*a1).len() == b.ast.list(*a2).len() => {
                     stack.push((Side::node(*c1), Side::node(*c2)));
                     stack.extend(a.ast.list(*a1).iter().zip(b.ast.list(*a2)).map(|(&x, &y)| (Side::node(x), Side::node(y))));
                     continue;
@@ -2746,11 +2889,71 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             let in_list = matches!(nx.kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. });
             let mut i = 0;
             while i < ca.len() {
-                let item = ca[i].clone();
+                let mut item = ca[i].clone();
                 i += 1;
+                // A `var` that is a `let` in the result (see `called_body`) is one run there with the `let`s next to it.
+                if let (Some(declarators), Some(Some(run)), true) = (&mut item.declarators, cb.get(j).map(|other| other.declarators.as_ref()), in_list) {
+                    while declarators.len() < run.len() && ca.get(i).is_some_and(|next| next.declarators.is_some()) {
+                        declarators.extend(ca.remove(i).declarators.expect("declarators"));
+                    }
+                }
                 let removable = item.declarators.is_none() && removable(&a, &da, item.id);
                 if removable && in_list {
                     continue;
+                }
+                // `return a ? b : (() => { c(); return d })()` as `if (a) return b; c(); return d`.
+                if in_list && item.declarators.is_none() {
+                    let whole = if let NodeKind::Return(Some(e)) = a.ast[item.id].kind { e } else { item.id };
+                    if let (NodeKind::Conditional { test, cons, alt }, Some(NodeKind::If { test: test2, cons: cons2, alt: None })) = (a.ast[whole].kind, cb.get(j).map(|other| b.ast[other.id].kind)) {
+                        let mut last = alt;
+                        while let NodeKind::Conditional { alt, .. } = a.ast[last].kind {
+                            last = alt;
+                        }
+                        if let (NodeKind::Return(Some(value)), true) = (b.ast[cons2].kind, called_block(&a.ast, last).is_some()) {
+                            aligned.push((Side::node(test), Side::node(test2)));
+                            aligned.push((Side::node(cons), Side::node(value)));
+                            i -= 1;
+                            ca[i] = Side::node(alt);
+                            j += 1;
+                            continue;
+                        }
+                    }
+                }
+                // `return (() => { a(); return b })()` as `a(); return b`.
+                if let Some(body) = called_block(&a.ast, item.id).filter(|_| in_list && item.declarators.is_none()) {
+                    // Not where the result has a call like it: that call, and not one its first statement makes (whose function has all the names of properties
+                    // that are in it).
+                    fn properties<'a>(ast: &'a Ast, n: NodeId, out: &mut crate::fxhash::FastSet<&'a str>) {
+                        if let NodeKind::PropName(a) = ast[n].kind {
+                            out.insert(ast.atom(a));
+                        }
+                        ast.for_each_child(n, |c| properties(ast, c, out));
+                    }
+                    let first = if let NodeKind::Block(list) = a.ast[body].kind { a.ast.list(list).first().and_then(|&s| called_block(&a.ast, s)) } else { None };
+                    let same = cb.get(j).is_some_and(|other| {
+                        let mut stack = vec![other.id];
+                        while let Some(n) = stack.pop() {
+                            match b.ast[n].kind {
+                                NodeKind::Call { callee, args } if args.is_empty() && matches!(b.ast[callee].kind, NodeKind::Function { .. }) => {
+                                    let (NodeKind::Function { body: written, .. }, Some(first)) = (b.ast[callee].kind, first) else { return true };
+                                    let (mut of_first, mut of_written) = (Default::default(), Default::default());
+                                    properties(&a.ast, first, &mut of_first);
+                                    properties(&b.ast, written, &mut of_written);
+                                    return !of_written.is_subset(&of_first);
+                                }
+                                NodeKind::Block(_) if n == other.id => return true,
+                                NodeKind::Function { .. } => continue,
+                                _ => b.ast.for_each_child(n, |c| stack.push(c)),
+                            }
+                        }
+                        false
+                    });
+                    if !same {
+                        let inner = children(&a, &Side::node(body), syntax, true, options.legacy, &inlined, &unused, &da);
+                        ca.splice(i - 1..i, inner);
+                        i -= 1;
+                        continue;
+                    }
                 }
                 let Some(other) = cb.get(j) else {
                     return Err(format!("{:?} at {} has more children than the result", nx.kind, nx.span.start));
@@ -2870,7 +3073,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                                     // `x === null || x === void 0` is `x == null`.
                                     pairs.push((Side::node(owner), Side::node(y)));
                                     i += 2;
-                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || matches!(a.ast[x].kind, NodeKind::Ident(_)) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || matches!(a.ast[x].kind, NodeKind::Ident(_) | NodeKind::Call { .. }) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
                                     pairs.push((Side::node(x), Side::node(y)));
                                     i += 1;
                                 } else {
@@ -2887,7 +3090,7 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         while crate::compress::statement_leaves(&a.ast, *bodies.last().expect("a body")) && ca.get(k).is_some_and(|n| n.declarators.is_none()) {
                             let NodeKind::If { test, cons, alt: None } = a.ast[ca[k].id].kind else { break };
                             // One body: the same tree, not only the same number of statements.
-                            if tree_signature(&a.ast, cons) != tree_signature(&a.ast, c1) {
+                            if tree_signature(&a.ast, cons) != tree_signature(&a.ast, c1) && !crate::compress::same_jump(&a.ast, cons, c1) {
                                 break;
                             }
                             tests.push(test);
@@ -2945,8 +3148,8 @@ mod tests {
         }
     }
 
-    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
-    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
+    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
 
     fn min(source: &str) -> String {
         verify(source, &ALL).unwrap_or_else(|e| panic!("{e}\n{source}"));
@@ -3170,8 +3373,8 @@ mod tests {
     fn an_arrow_whose_last_statement_is_written_elsewhere_ends_well() {
         for (source, expected) in [
             ("x = (e) => { return y(e, h()); function h() { return e.a } }; z();", "x=e=>y(e,e.a);z()"),
-            ("x = (e) => { y(e); return h(e); function h(a) { for (;;) y(a) } }; z();", "x=e=>(y(e),(e=>{for(;;)y(e)})(e));z()"),
-            ("x = (e) => { if (e) return y; return h(e); function h(a) { for (;;) y(a) } }; z();", "x=e=>e?y:(e=>{for(;;)y(e)})(e);z()"),
+            ("x = (e) => { y(e); return h(e); function h(a) { for (;;) y(a) } }; z();", "x=e=>(y(e),(()=>{for(;;)y(e)})());z()"),
+            ("x = (e) => { if (e) return y; return h(e); function h(a) { for (;;) y(a) } }; z();", "x=e=>e?y:(()=>{for(;;)y(e)})();z()"),
         ] {
             verify(source, &SYNTAX).unwrap_or_else(|e| panic!("{e}\n{source}"));
             assert_eq!(minify(source, &SYNTAX).unwrap(), expected);
@@ -3523,12 +3726,45 @@ mod tests {
 
     #[test]
     fn typeof_undefined_is_compared_by_order() {
-        assert_eq!(syntax("x = typeof a === 'undefined'; y = typeof b != \"undefined\"; z = typeof c === 'string'"), "x=typeof a>\"u\";y=typeof b<\"u\";z=typeof c==\"string\"");
+        assert_eq!(syntax("x = typeof a === 'undefined'; y = typeof b != \"undefined\"; z = typeof c === 'string'"), "x=\"u\"<typeof a;y=\"u\">typeof b;z=\"string\"==typeof c");
+    }
+
+    #[test]
+    fn a_value_assigned_where_it_is_missing_is_a_short_assignment() {
+        assert_eq!(syntax("function f(a, b) { a || (a = b); a && (a = b); a ?? (a = b); return a }"), "function f(a,b){a||=b;a&&=b;a??=b;return a}");
+        assert_eq!(syntax("function f(a, b) { return a.b || (a.b = b) }"), "function f(a,b){return a.b||=b}");
+        assert_eq!(syntax("function f(a, b) { if (!a) a = b; if (a.c) { a.c = 1 } return a }"), "function f(a,b){a||=b;a.c&&=1;return a}");
+        assert_eq!(syntax("function f(a) { if (!a.b) a.b = 2; if (a.c) { a.c = 1 } return a }"), "function f(a){a.b||=2;a.c&&=1;return a}");
+        // An assignment stands in fewer places than `||`.
+        assert_eq!(syntax("function f(a, b) { return b && (a || (a = b)) }"), "function f(a,b){return b&&(a||=b)}");
+        assert_eq!(syntax("function f(a, b) { return a || (a = b) ? 1 : 2 }"), "function f(a,b){return a||(a=b)?1:2}");
+        // `a` changes: a getter could make the second `a.b` a property of something else. Another name, another key, and a target that has no `||=`.
+        assert_eq!(syntax("function f(a, b) { function g() { a = b } return a.b || (a.b = g) }"), "function f(a,b){function g(){a=b}return a.b||(a.b=g)}");
+        assert_eq!(syntax("function f(a, b) { a = a.c || b; return a.b || (a.b = b) }"), "function f(a,b){a=a.c||b;return a.b||=b}");
+        assert_eq!(syntax("function f(a, b) { return a || (b = a) }"), "function f(a,b){return a||(b=a)}");
+        assert_eq!(syntax("function f(a, b) { return a.b || (a.c = b) }"), "function f(a,b){return a.b||(a.c=b)}");
+        let old = Options { whitespace: true, syntax: true, old_assign: true, ..Options::default() };
+        assert_eq!(minify("function f(a, b) { return a || (a = b) }", &old).unwrap(), "function f(a,b){return a||(a=b)}");
+    }
+
+    #[test]
+    fn a_var_in_a_catch_of_its_name_is_not_a_let() {
+        // The `var` sets the parameter; `catch (e) { let e = c }` is an error.
+        let out = minify("export function f(a, b) { return ((c, d) => { try { var t = a(c); a(t) } catch (e) { var e = d } return d })(b, b) }", &Options { sloppy: true, ..SYNTAX }).unwrap();
+        assert!(!out.contains("{let"), "{out}");
+        parser::parse(&out, ParseOptions::new(true)).expect("the output is a program");
+    }
+
+    #[test]
+    fn guards_with_the_same_jump_are_one_in_braces_or_not() {
+        assert_eq!(syntax("for (const o of l) { if (e[o]) continue; if (r(o)) { continue; } let q = a(o); a(q, q) }"), "for(let o of l){if(e[o]||r(o))continue;let q=a(o);a(q,q)}");
+        assert_eq!(syntax("for (const o of l) { if (e[o]) continue; // faster\n if (r(o)) continue; let q = a(o); a(q, q) }"), "for(let o of l){if(e[o]||r(o))continue;let q=a(o);a(q,q)}");
+        assert_eq!(syntax("p: for (;;) for (const o of l) { if (e[o]) continue p; if (r(o)) { continue; } let q = a(o); a(q, q) }"), "p:for(;;)for(let o of l){if(e[o])continue p;if(r(o))continue;let q=a(o);a(q,q)}");
     }
 
     #[test]
     fn strict_equality_of_two_strings_is_loose() {
-        assert_eq!(syntax("x = typeof a === 'string' || 'number' === typeof b || typeof a !== 'object' || typeof a === typeof b"), "x=typeof a==\"string\"||\"number\"==typeof b||typeof a!=\"object\"||typeof a==typeof b");
+        assert_eq!(syntax("x = typeof a === 'string' || 'number' === typeof b || typeof a !== 'object' || typeof a === typeof b"), "x=\"string\"==typeof a||\"number\"==typeof b||\"object\"!=typeof a||typeof a==typeof b");
         // A value that is not known to be a string keeps the strict operator.
         assert_eq!(syntax("x = a === 'string' || typeof a === b || (typeof a) === 'x'"), "x=a===\"string\"||typeof a===b||typeof a===\"x\"");
     }

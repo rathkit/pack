@@ -28,6 +28,10 @@ about stability.
 - A big minified build takes a little less memory (3% for the TypeScript compiler).
 - A big minified build takes less memory (6% for the TypeScript compiler).
 - Large style sheets build faster: the time no longer grows with the square of the number of parentheses in a sheet.
+- Minified output is smaller: a function called once with a body of several statements is written where it is called in more places, `a || (a = b)` is `a ||= b` where the target has it, `typeof a === "string"` is `"string"==typeof a`, guards with the same jump are one, and a `var` that means the same as a `let` is one where most are. Over 200 npm packages, gzip is 0.16% smaller for the browser and 0.1% for Node.js.
+- The minifier's second look at its own text reads less around what it looks for: TypeScript builds about 3% faster.
+- Watch mode: a rebuild of a big minified bundle that writes one piece again no longer gives memory back that the next edit needs.
+- Watch mode: a rebuild writes a big output only from the first byte that changed, so a page or server that reads it meanwhile does not get half a file, and long texts are copied by several threads: an unminified TypeScript rebuild takes 3 ms instead of 4.5.
 - A source map lists its sources in the order the modules have in the bundle. (Before, the order in which the minified code first used them.)
 - Threads that write modules for a bundle with a source map no longer wait for each other at every piece: zod, lodash and d3 build 2% faster with a map.
 - The text of the ES modules of a bundle is written by several threads: lodash builds 3% faster, zod 2%, d3 and three.js 1%.

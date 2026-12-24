@@ -71,6 +71,8 @@ pub(crate) struct Plan {
     pub collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
     /// The calls written as their value.
     pub collapsed_calls: Vec<NodeId>,
+    /// As `collapsed`, for names that other pieces of the bundle declare.
+    pub collapsed_outer: Vec<(crate::semantic::SymbolId, crate::ast::Atom)>,
     /// The declarators of constants written at their reads.
     pub constants: Vec<NodeId>,
     /// Two token ranges written in each other's place, by the first token of the first: where the second starts and ends, and where the
@@ -193,6 +195,8 @@ pub(crate) struct Outside {
     pub inside: bool,
     /// It is part of a text that is too small for its statements to be joined with commas.
     pub small: bool,
+    /// The names of the piece are chosen with the names of the others at hand: a parameter may take the name of a settled one.
+    pub naming: bool,
 }
 
 /// The size of a text from which the expression statements of a block are joined with commas. Over 200 packages the smallest fifth of the
@@ -219,7 +223,7 @@ pub(crate) fn movable_values(ast: &Ast, sem: &Semantic, tree: &Walk, defines: &c
     let module = sem.scope(root).kind == ScopeKind::Module;
     let captured = std::sync::OnceLock::new();
     // The functions whose parameters can change through `arguments`.
-    let with_arguments: crate::fxhash::FastSet<crate::semantic::ScopeId> = sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect();
+    let with_arguments = functions_with_arguments(sem);
     // Whether the declarator `d` of the declaration `declaration` can move into `first`, the expression that runs next.
     let consider = |out: &mut crate::fxhash::FastMap<NodeId, NodeId>, declaration: NodeId, d: NodeId, first: NodeId| {
         let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { return };
@@ -341,6 +345,118 @@ struct Search<'a> {
     captured: &'a std::sync::OnceLock<Vec<bool>>,
 }
 
+/// By symbol, whether a function other than the one that declares it reads or writes it: nothing that runs in between can change the others.
+fn captured_names(ast: &Ast, sem: &Semantic, tree: &Walk) -> Vec<bool> {
+    // The function, class or static block each node is in. The walk comes to a node after the one it is in.
+    let mut home: Vec<Option<NodeId>> = vec![None; tree.parent.len()];
+    for &n in &tree.order {
+        home[n.index()] = tree.parent[n.index()].and_then(|p| match ast[p].kind {
+            NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_) => Some(p),
+            _ => home[p.index()],
+        });
+    }
+    let mut out = vec![false; sem.symbols().count()];
+    for &n in &tree.order {
+        if !matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::BindingIdent(_)) {
+            continue;
+        }
+        let Some(sym) = sem.symbol_of(n) else { continue };
+        // A parameter is declared in its function, not outside it: its declaration is inside the function that holds it.
+        if home[n.index()] != sem.symbol(sym).decl.and_then(|d| home[d.index()]) {
+            out[sym.index()] = true;
+        }
+    }
+    out
+}
+
+/// What the search for calls that can be written as their value needs to know of a text, worked out when it is first asked for.
+pub(crate) struct Locals<'a> {
+    ast: &'a Ast,
+    sem: &'a Semantic,
+    tree: &'a Walk,
+    shared_top: Option<&'a Outside>,
+    captured: std::sync::OnceLock<Vec<bool>>,
+    with_arguments: std::sync::OnceLock<crate::fxhash::FastSet<crate::semantic::ScopeId>>,
+    reads: std::sync::OnceLock<Reads>,
+    /// The calls of a function that is written there, as `collapsible_calls` came to them.
+    in_place: std::sync::OnceLock<Vec<NodeId>>,
+}
+
+/// Where each symbol is named in an expression: `nodes[starts[s]..starts[s + 1]]`.
+struct Reads {
+    starts: Vec<u32>,
+    nodes: Vec<NodeId>,
+}
+
+impl Reads {
+    fn new(ast: &Ast, sem: &Semantic, tree: &Walk) -> Reads {
+        let named = || tree.order.iter().filter(|n| matches!(ast[**n].kind, NodeKind::Ident(_))).filter_map(|&n| Some((sem.symbol_of(n)?.index(), n)));
+        let mut starts = vec![0u32; sem.symbols().count() + 2];
+        named().for_each(|(s, _)| starts[s + 2] += 1);
+        for i in 2..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut nodes = vec![ast.root; starts[starts.len() - 1] as usize];
+        for (s, n) in named() {
+            nodes[starts[s + 1] as usize] = n;
+            starts[s + 1] += 1;
+        }
+        Reads { starts, nodes }
+    }
+
+    fn of(&self, sym: crate::semantic::SymbolId) -> &[NodeId] {
+        &self.nodes[self.starts[sym.index()] as usize..self.starts[sym.index() + 1] as usize]
+    }
+}
+
+impl<'a> Locals<'a> {
+    pub fn new(ast: &'a Ast, sem: &'a Semantic, tree: &'a Walk, shared_top: Option<&'a Outside>) -> Locals<'a> {
+        Locals { ast, sem, tree, shared_top, captured: Default::default(), with_arguments: Default::default(), reads: Default::default(), in_place: Default::default() }
+    }
+
+    /// The functions whose parameters can change through `arguments`.
+    fn with_arguments(&self) -> &crate::fxhash::FastSet<crate::semantic::ScopeId> {
+        self.with_arguments.get_or_init(|| functions_with_arguments(self.sem))
+    }
+
+    /// Whether `sym` is a local that only the function it is declared in touches: nothing a call runs can change it.
+    fn untouched(&self, sym: crate::semantic::SymbolId) -> bool {
+        use crate::semantic::SymbolKind;
+        let symbol = self.sem.symbol(sym);
+        matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const | SymbolKind::Param)
+            && symbol.scope != self.sem.root_scope()
+            && self.captured.get().map_or_else(|| self.in_its_function(sym), |captured| !captured[sym.index()])
+            && !self.with_arguments().contains(&symbol.scope)
+    }
+
+    fn reads(&self) -> &Reads {
+        self.reads.get_or_init(|| Reads::new(self.ast, self.sem, self.tree))
+    }
+
+    /// The same as `captured_names` has, for one symbol.
+    fn in_its_function(&self, sym: crate::semantic::SymbolId) -> bool {
+        let home = |mut n: NodeId| loop {
+            n = self.tree.parent[n.index()]?;
+            if matches!(self.ast[n].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_)) {
+                return Some(n);
+            }
+        };
+        let own = self.sem.symbol(sym).decl.and_then(home);
+        self.reads().of(sym).iter().all(|&n| home(n) == own)
+    }
+
+    /// Whether `value` reads the parameter `param` before anything in it could notice that `arg` has not been evaluated yet.
+    fn reads_first(&self, value: NodeId, param: crate::semantic::SymbolId, arg: NodeId, call: NodeId) -> bool {
+        let search = Search { ast: self.ast, sem: self.sem, tree: self.tree, shared_top: self.shared_top, with_arguments: self.with_arguments(), sym: param, before: self.ast[call].span.start, init: arg, captured: &self.captured };
+        matches!(search.visit(value, 0), Reached::Use(_))
+    }
+}
+
+fn functions_with_arguments(sem: &Semantic) -> crate::fxhash::FastSet<crate::semantic::ScopeId> {
+    use crate::semantic::SymbolKind;
+    sem.symbols().filter(|(_, s)| s.kind == SymbolKind::Arguments && s.reads > 0).map(|(_, s)| s.scope).collect()
+}
+
 impl Search<'_> {
     /// Whether reading `n` cannot throw and gives the same before the moved value is evaluated as after.
     fn stable(&self, n: NodeId) -> bool {
@@ -368,31 +484,9 @@ impl Search<'_> {
         }
     }
 
-    /// By symbol, whether a function other than the one that declares it reads or writes it: nothing that runs in between can change the others.
+    /// See `captured_names`.
     fn captured(&self) -> &[bool] {
-        self.captured.get_or_init(|| {
-            let ast = self.ast;
-            // The function, class or static block each node is in. The walk comes to a node after the one it is in.
-            let mut home: Vec<Option<NodeId>> = vec![None; self.tree.parent.len()];
-            for &n in &self.tree.order {
-                home[n.index()] = self.tree.parent[n.index()].and_then(|p| match ast[p].kind {
-                    NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_) => Some(p),
-                    _ => home[p.index()],
-                });
-            }
-            let mut out = vec![false; self.sem.symbols().count()];
-            for &n in &self.tree.order {
-                if !matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::BindingIdent(_)) {
-                    continue;
-                }
-                let Some(sym) = self.sem.symbol_of(n) else { continue };
-                // A parameter is declared in its function, not outside it: its declaration is inside the function that holds it.
-                if home[n.index()] != self.sem.symbol(sym).decl.and_then(|d| home[d.index()]) {
-                    out[sym.index()] = true;
-                }
-            }
-            out
-        })
+        self.captured.get_or_init(|| captured_names(self.ast, self.sem, self.tree))
     }
 
     /// Whether `target` of a compound assignment is a local that nothing but this function touches, and the value that moves does not write.
@@ -538,6 +632,19 @@ impl Search<'_> {
             NodeKind::Await(arg) | NodeKind::Yield(Some(arg)) => self.only(arg, depth),
             _ => Stop,
         }
+    }
+}
+
+/// Whether both are the same `continue` or `break`, or a `return` of nothing, in a block of its own or not.
+pub(crate) fn same_jump(ast: &Ast, a: NodeId, b: NodeId) -> bool {
+    let only = |s: NodeId| match ast[s].kind {
+        NodeKind::Block(list) if ast.list(list).len() == 1 => ast.list(list)[0],
+        _ => s,
+    };
+    match (ast[only(a)].kind, ast[only(b)].kind) {
+        (NodeKind::Return(None), NodeKind::Return(None)) => true,
+        (NodeKind::Continue(x), NodeKind::Continue(y)) | (NodeKind::Break(x), NodeKind::Break(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -895,8 +1002,9 @@ fn free_names(ast: &Ast, sem: &Semantic, decl: NodeId, cache: &NameScopes) -> Ve
     out
 }
 
-/// A call of a function that is only `return` of a value, whose arguments are names that no one writes: the call is that value, with the names
-/// of the arguments where the parameters were (`(function (a, b) { return f(a, b, 1) })(x, y)` is `f(x, y, 1)`).
+/// A call of a function that is only `return` of a value: the call is that value, with the arguments where the parameters were
+/// (`(function (a, b) { return f(a, b, 1) })(x, y)` is `f(x, y, 1)`). An argument is a name that still has the same value where the parameter is
+/// read, a `this`, or a value that is read once, before anything could notice that it was not evaluated yet.
 pub(crate) struct Collapse {
     pub call: NodeId,
     pub value: NodeId,
@@ -904,110 +1012,441 @@ pub(crate) struct Collapse {
     pub uses: Vec<(NodeId, NodeId)>,
     /// The parameters that are read, with the symbols of the arguments.
     pub symbols: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
+    /// The same for arguments that another piece of the bundle declares, by name.
+    pub outer: Vec<(crate::semantic::SymbolId, crate::ast::Atom)>,
+    /// Where a parameter is read, and the argument that is written there: a value, or a `this`.
+    pub values: Vec<(NodeId, NodeId)>,
+    /// Where a parameter is read that the call gives nothing.
+    pub missing: Vec<NodeId>,
+    /// The function has more to it than a value (`value` is its block): it stays a function, one that is given nothing.
+    pub body: bool,
 }
 
-pub(crate) fn collapsible_calls(ast: &Ast, sem: &Semantic, tree: &Walk, relocated: &[(NodeId, NodeId, NodeId)]) -> Vec<Collapse> {
-    let mut out = Vec::new();
+pub(crate) fn collapsible_calls(locals: &Locals, relocated: &[(NodeId, NodeId, NodeId)]) -> Vec<Collapse> {
+    let (ast, tree) = (locals.ast, locals.tree);
+    let (mut out, mut in_place) = (Vec::new(), Vec::new());
     for &call in &tree.order {
         let NodeKind::Call { callee, .. } = ast[call].kind else { continue };
         if matches!(ast[callee].kind, NodeKind::Function { name: None, .. }) {
-            out.extend(collapse_shape(ast, sem, call, callee));
+            in_place.push(call);
+            out.extend(collapse_shape(locals, call, callee));
         }
     }
+    let _ = locals.in_place.set(in_place);
     // A function that is called once, where it is written (see `single_use_values`).
     for &(decl, value, usage) in relocated {
         let Some(call) = tree.parent[usage.index()] else { continue };
         if decl == value && matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == usage) {
-            out.extend(collapse_shape(ast, sem, call, decl));
+            out.extend(collapse_shape(locals, call, decl));
         }
     }
     out
 }
 
-/// `call` calls `func`: whether the call is its value, and what stands for what.
-pub(crate) fn collapse_shape(ast: &Ast, sem: &Semantic, call: NodeId, func: NodeId) -> Option<Collapse> {
-    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
-    let NodeKind::Call { args, .. } = ast[call].kind else { return None };
-    let NodeKind::Function { params, body, .. } = ast[func].kind else { return None };
-    {
-        let callee = func;
-        if ast[call].has(flags::OPTIONAL) || ast[callee].has(flags::ASYNC) || ast[callee].has(flags::GENERATOR) {
-            return None;
-        }
-        let value = if ast[callee].has(flags::EXPR_BODY) {
-            body
-        } else {
-            let NodeKind::Block(list) = ast[body].kind else { return None };
-            let [only] = *ast.list(list) else { return None };
-            let NodeKind::Return(Some(value)) = ast[only].kind else { return None };
-            value
+/// What is evaluated first in an expression, before anything else in it happens.
+fn first_evaluated(ast: &Ast, mut n: NodeId) -> NodeId {
+    loop {
+        n = match ast[n].kind {
+            NodeKind::New { callee, .. } | NodeKind::Call { callee, .. } => callee,
+            NodeKind::Member { object, .. } => object,
+            NodeKind::Binary { left, .. } => left,
+            NodeKind::Conditional { test, .. } => test,
+            NodeKind::Sequence(list) => ast.list(list)[0],
+            _ => return n,
         };
-        let (params, args) = (ast.list(params), ast.list(args));
-        if args.len() > params.len() {
-            return None;
+    }
+}
+
+/// Whether the `var` declaration `decl` of `name` is in a `catch` that has that name: `catch (e) { { var e = 1 } }` sets the parameter, and a `let`
+/// is an error or another name there.
+fn sets_caught(ast: &Ast, parent: &[Option<NodeId>], decl: NodeId, name: crate::ast::Atom) -> bool {
+    std::iter::successors(parent[decl.index()], |p| parent[p.index()])
+        .take_while(|&p| !matches!(ast[p].kind, NodeKind::Function { .. }))
+        .any(|p| matches!(ast[p].kind, NodeKind::Catch { param: Some(param), .. } if matches!(ast[param].kind, NodeKind::BindingIdent(other) if other == name)))
+}
+
+/// The `var`s in functions that would mean the same as a `let`: each name is declared once, and what reads it comes after that and in the same
+/// block (or, for the head of a `for`, in the loop). A function that is declared there may be called before, so none reads it. In a loop a `let` is
+/// a new variable each time around, so there it is given a value and no function keeps it.
+fn vars_that_are_lets(locals: &Locals) -> crate::fxhash::FastSet<NodeId> {
+    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+    let (ast, sem, tree) = (locals.ast, locals.sem, locals.tree);
+    let mut found = crate::fxhash::FastSet::default();
+    let (mut vars, mut others) = (Vec::new(), 0);
+    for &n in &tree.order {
+        match ast[n].kind {
+            NodeKind::VarDecl { kind: VarKind::Var, .. } => vars.push(n),
+            NodeKind::VarDecl { kind: VarKind::Let | VarKind::Const, .. } => others += 1,
+            _ => {}
         }
-        // Nothing in the value may mean something else where the call stands, or hold a name that could be taken.
-        let mut stack = vec![value];
-        let mut reads: Vec<(NodeId, crate::semantic::SymbolId)> = Vec::new();
-        while let Some(n) = stack.pop() {
-            match ast[n].kind {
-                NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::This | NodeKind::Super | NodeKind::NewTarget | NodeKind::Yield(_) | NodeKind::Await(_) => return None,
-                NodeKind::Ident(a) => {
-                    if matches!(ast.atom(a), "arguments" | "eval") {
+    }
+    // Only where most are `let` already: text that is `var` throughout compresses better as it is.
+    if vars.is_empty() || others < vars.len() {
+        return found;
+    }
+    let up = |n: NodeId| tree.parent[n.index()];
+    // `named`: where the name is read or written after its declaration; `None` when that is not only in the region given.
+    let is_let = |decl: NodeId, named: &mut dyn FnMut(crate::semantic::SymbolId, bool) -> Option<Vec<NodeId>>| -> Option<()> {
+        let NodeKind::VarDecl { decls, .. } = ast[decl].kind else { return None };
+        let region = up(decl)?;
+        let owner = up(region)?;
+        let (from, given, body) = match ast[region].kind {
+            NodeKind::Block(list) => {
+                let body = matches!(ast[owner].kind, NodeKind::Function { .. });
+                // `if (a) { var b = 1 }` is shorter without the braces, and in `catch (e) { var e }` the names are two.
+                if (!body && ast.list(list).len() == 1) || matches!(ast[owner].kind, NodeKind::Catch { .. }) {
+                    return None;
+                }
+                (0, false, body)
+            }
+            NodeKind::For { init: Some(d), .. } if d == decl => (0, false, false),
+            NodeKind::ForIn { left, body, .. } | NodeKind::ForOf { left, body, .. } if left == decl => (ast[body].span.start, true, false),
+            _ => return None,
+        };
+        // Whether it can run more than once in a call.
+        let head = !matches!(ast[region].kind, NodeKind::Block(_));
+        let again = head || !body && {
+            let mut n = owner;
+            loop {
+                match ast[n].kind {
+                    NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::Program(_) => break false,
+                    NodeKind::For { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } | NodeKind::While { .. } | NodeKind::DoWhile { .. } => break true,
+                    _ => n = up(n)?,
+                }
+            }
+        };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return None };
+            if (given && init.is_some()) || (again && !given && init.is_none()) {
+                return None;
+            }
+            // `var f = function () { f() }`: it has its value when the function is called.
+            let made = init.filter(|&i| matches!(ast[i].kind, NodeKind::Function { .. })).map(|i| ast[i].span);
+            let mut stack = vec![target];
+            while let Some(n) = stack.pop() {
+                if let NodeKind::BindingIdent(name) = ast[n].kind {
+                    let sym = sem.symbol_of(n)?;
+                    let symbol = sem.symbol(sym);
+                    let plain = symbol.kind == SymbolKind::Var && symbol.decl == Some(n) && symbol.scope != sem.root_scope();
+                    let caught = sets_caught(ast, &tree.parent, decl, name);
+                    if !plain || caught || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED | symbol_flags::DECLARED_AGAIN) != 0 || sem.scope(symbol.scope).flags & scope_flags::HAS_EVAL != 0 || matches!(ast.atom(name), "let" | "arguments") {
                         return None;
                     }
-                    if let Some(sym) = sem.symbol_of(n) {
-                        reads.push((n, sym));
+                    for read in named(sym, given || init.is_some())? {
+                        let span = ast[read].span;
+                        let after = span.start >= from.max(ast[d].span.end) || made.is_some_and(|m| m.start <= span.start && span.end <= m.end);
+                        if !after || span.end > ast[region].span.end {
+                            return None;
+                        }
+                        let mut p = up(read)?;
+                        while p != region {
+                            if matches!(ast[p].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) && (again || ast[p].has(flags::DECL)) {
+                                return None;
+                            }
+                            p = up(p)?;
+                        }
                     }
                 }
-                _ => {}
+                if !matches!(ast[n].kind, NodeKind::Function { .. }) {
+                    ast.for_each_child(n, |c| stack.push(c));
+                }
+            }
+        }
+        Some(())
+    };
+    // First without a look at the reads. Then the blocks that hold what is left are searched for them, each once: they are little of the text.
+    let mut number = vec![0u32; sem.symbols().count()];
+    let mut count = 0;
+    let likely: Vec<NodeId> = vars
+        .iter()
+        .copied()
+        .filter(|&decl| {
+            let mut names = Vec::new();
+            let fine = is_let(decl, &mut |sym, _| {
+                names.push(sym);
+                Some(Vec::new())
+            });
+            if fine.is_some() {
+                for sym in names {
+                    count += 1;
+                    number[sym.index()] = count;
+                }
+            }
+            fine.is_some()
+        })
+        .collect();
+    let mut places: Vec<(Vec<NodeId>, u32, u32)> = vec![Default::default(); count as usize + 1];
+    let mut searched = 0;
+    // In the order of the text, so a block comes before those in it.
+    let mut regions: Vec<NodeId> = likely.iter().filter_map(|&decl| up(decl)).collect();
+    regions.sort_by_key(|&r| (ast[r].span.start, std::cmp::Reverse(ast[r].span.end)));
+    for region in regions {
+        if ast[region].span.start < searched {
+            continue;
+        }
+        searched = ast[region].span.end;
+        let mut stack = vec![region];
+        while let Some(n) = stack.pop() {
+            if matches!(ast[n].kind, NodeKind::Ident(_)) {
+                if let Some(sym) = sem.symbol_of(n).filter(|s| number[s.index()] != 0) {
+                    let (nodes, reads, writes) = &mut places[number[sym.index()] as usize];
+                    let assigned = ast[n].has(flags::ASSIGNED);
+                    nodes.push(n);
+                    *reads += (!assigned || ast[n].has(flags::READ_ALSO)) as u32;
+                    *writes += assigned as u32;
+                }
             }
             ast.for_each_child(n, |c| stack.push(c));
         }
-        let mut uses = Vec::new();
-        let mut symbols = Vec::new();
-        for (i, &param) in params.iter().enumerate() {
-            let NodeKind::BindingIdent(_) = ast[param].kind else { return None };
-            let Some(psym) = sem.symbol_of(param) else { return None };
-            let symbol = sem.symbol(psym);
-            if symbol.writes != 0 || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 {
-                return None;
+    }
+    found.extend(likely.into_iter().filter(|&decl| {
+        let all = |sym: crate::semantic::SymbolId, given: bool| {
+            let (nodes, reads, writes) = std::mem::take(&mut places[number[sym.index()] as usize]);
+            (sem.symbol(sym).reads == reads && sem.symbol(sym).writes == writes + given as u32).then_some(nodes)
+        };
+        is_let(decl, &mut { all }).is_some()
+    }));
+    // One that is joined to a `var` beside it, or stands in the head of the loop after it, is shorter as it is.
+    loop {
+        let split: Vec<NodeId> = vars.iter().copied().filter(|&decl| found.contains(&decl)).filter(|&decl| {
+            let Some(region) = up(decl) else { return false };
+            let NodeKind::Block(list) = ast[region].kind else { return false };
+            let list = ast.list(list);
+            let Some(at) = list.iter().position(|&s| s == decl) else { return false };
+            let var = |s: &NodeId| matches!(ast[*s].kind, NodeKind::VarDecl { kind: VarKind::Var, .. }) && !found.contains(s);
+            let next = list.get(at + 1);
+            let head = next.is_some_and(|&s| match ast[s].kind {
+                NodeKind::While { .. } => true,
+                NodeKind::For { init, .. } => init.is_none_or(|i| var(&i)),
+                _ => false,
+            });
+            head || next.is_some_and(var) || at > 0 && var(&list[at - 1])
+        }).collect();
+        if split.is_empty() {
+            break;
+        }
+        for decl in split {
+            found.remove(&decl);
+        }
+    }
+    found
+}
+
+/// Whether something may read the value of the expression `n`: it is not all of a statement, nor a part of one whose value goes nowhere.
+fn result_read(ast: &Ast, tree: &Walk, mut n: NodeId) -> bool {
+    while let Some(p) = tree.parent[n.index()] {
+        match ast[p].kind {
+            NodeKind::ExprStmt(_) => return ast[p].has(flags::DIRECTIVE),
+            NodeKind::Sequence(list) if ast.list(list).last() != Some(&n) => return false,
+            NodeKind::Sequence(_) => {}
+            NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr | crate::ast::BinOp::Nullish, right, .. } if right == n => {}
+            NodeKind::Conditional { cons, alt, .. } if cons == n || alt == n => {}
+            _ => return true,
+        }
+        n = p;
+    }
+    true
+}
+
+/// `call` calls `func`: whether the call is its value, and what stands for what.
+pub(crate) fn collapse_shape(locals: &Locals, call: NodeId, func: NodeId) -> Option<Collapse> {
+    use crate::semantic::{SymbolKind, scope_flags, symbol_flags};
+    let (ast, sem, tree) = (locals.ast, locals.sem, locals.tree);
+    let NodeKind::Call { args, .. } = ast[call].kind else { return None };
+    let NodeKind::Function { params, body, .. } = ast[func].kind else { return None };
+    if ast[call].has(flags::OPTIONAL) || ast[func].has(flags::ASYNC) || ast[func].has(flags::GENERATOR) {
+        return None;
+    }
+    let (value, whole) = if ast[func].has(flags::EXPR_BODY) {
+        (body, false)
+    } else {
+        let NodeKind::Block(list) = ast[body].kind else { return None };
+        match *ast.list(list) {
+            [only] if matches!(ast[only].kind, NodeKind::Return(Some(_))) => {
+                let NodeKind::Return(Some(value)) = ast[only].kind else { unreachable!() };
+                (value, false)
             }
-            let read_here: Vec<NodeId> = reads.iter().filter(|&&(_, s)| s == psym).map(|&(n, _)| n).collect();
-            match args.get(i) {
-                None if read_here.is_empty() => {}
-                Some(&arg) if read_here.is_empty() && matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_)) => {}
-                Some(&arg) => {
-                    // A name that is not read is still evaluated by the call (a name not yet declared throws).
-                    let NodeKind::Ident(_) = ast[arg].kind else { return None };
-                    if read_here.is_empty() || ast[arg].has(flags::PARENTHESIZED) {
-                        return None;
-                    }
-                    let Some(asym) = sem.symbol_of(arg) else { return None };
-                    let target = sem.symbol(asym);
-                    // A name that nothing assigns, and that no other rewrite takes the value of (a name that is read once is moved or inlined).
-                    let steady = match target.kind {
-                        SymbolKind::Param => target.writes == 0,
-                        SymbolKind::Const => target.writes <= 1 && target.reads >= 2,
-                        SymbolKind::Import | SymbolKind::Function | SymbolKind::LexicalFunction => target.writes == 0 && target.reads >= 2,
-                        SymbolKind::Class => target.writes == 0,
-                        _ => false,
-                    };
-                    // One that is declared further on has no value yet: giving it to the function throws, before the value does anything.
-                    let steady = steady && !(matches!(target.kind, SymbolKind::Const | SymbolKind::Class) && target.scope != sem.root_scope() && target.decl.is_some_and(|d| ast[d].span.start > ast[call].span.start));
-                    if !steady || target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
-                        return None;
-                    }
-                    for n in read_here {
-                        uses.push((n, arg));
-                    }
-                    symbols.push((psym, asym));
+            // `a && (() => { b() })()` is `a && b()` where nothing reads what the call gives, which is nothing.
+            [only] if matches!(ast[only].kind, NodeKind::ExprStmt(_)) && !ast[only].has(flags::DIRECTIVE) && !result_read(ast, tree, call) => {
+                let NodeKind::ExprStmt(value) = ast[only].kind else { unreachable!() };
+                (value, false)
+            }
+            _ => (body, true),
+        }
+    };
+    let (params, args) = (ast.list(params), ast.list(args));
+    if args.len() > params.len() || (whole && params.is_empty()) {
+        return None;
+    }
+    // Nothing in the value may mean something else where the call stands. (A function in it may have a name that is the argument's: the naming
+    // sees the argument read in there.) Each read goes with whether a function in the value holds it.
+    let mut stack = vec![(value, false)];
+    let mut reads: Vec<(NodeId, crate::semantic::SymbolId, bool)> = Vec::new();
+    if whole {
+        // A long body is not walked for each call: what its parameters are read by is looked up. First what tells most calls apart.
+        let simple = |&arg: &NodeId| matches!(ast[arg].kind, NodeKind::Ident(_) | NodeKind::This | NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_));
+        let own = |&param: &NodeId| sem.symbol_of(param).filter(|&s| matches!(ast[param].kind, NodeKind::BindingIdent(_)) && sem.symbol(s).writes == 0);
+        if !args.iter().all(simple) || !params.iter().all(|p| own(p).is_some()) {
+            return None;
+        }
+        let scope = sem.symbol(own(&params[0])?).scope;
+        if sem.scope(scope).flags & scope_flags::HAS_EVAL != 0 || locals.with_arguments().contains(&scope) {
+            return None;
+        }
+        let index = locals.reads();
+        for sym in params.iter().filter_map(own) {
+            for &n in index.of(sym) {
+                let mut up = tree.parent[n.index()];
+                while up.is_some_and(|p| p != func && !matches!(ast[p].kind, NodeKind::Function { .. } | NodeKind::Class { .. })) {
+                    up = up.and_then(|p| tree.parent[p.index()]);
                 }
-                None => return None,
+                reads.push((n, sym, up != Some(func)));
             }
         }
-        Some(Collapse { call, value, uses, symbols })
+        stack.clear();
     }
+    while let Some((n, inner)) = stack.pop() {
+        match ast[n].kind {
+            NodeKind::Class { .. } | NodeKind::This | NodeKind::Super | NodeKind::NewTarget | NodeKind::Yield(_) | NodeKind::Await(_) if !whole => return None,
+            NodeKind::Ident(a) => {
+                if matches!(ast.atom(a), "arguments" | "eval") {
+                    return None;
+                }
+                if let Some(sym) = sem.symbol_of(n) {
+                    reads.push((n, sym, inner));
+                }
+            }
+            _ => {}
+        }
+        let inner = inner || matches!(ast[n].kind, NodeKind::Function { .. } | NodeKind::Class { .. });
+        ast.for_each_child(n, |c| stack.push((c, inner)));
+    }
+    // A read that is itself an argument of a function written there may be read later, by a function in that one.
+    let handed_on = |n: NodeId| {
+        tree.parent[n.index()].is_some_and(|p| match ast[p].kind {
+            NodeKind::Call { callee, .. } if callee != n => match ast[callee].kind {
+                // Only a function that is declared, or the value of a variable, is written where it is called: see `single_use_values`.
+                NodeKind::Ident(_) => sem.symbol_of(callee).is_some_and(|s| {
+                    let symbol = sem.symbol(s);
+                    symbol.reads == 1
+                        && symbol.kind != SymbolKind::Import
+                        && symbol.decl.and_then(|d| tree.parent[d.index()]).is_none_or(|d| !matches!(ast[d].kind, NodeKind::VarDeclarator { init: Some(init), .. } if !matches!(ast[init].kind, NodeKind::Function { .. })))
+                }),
+                NodeKind::Member { .. } => false,
+                _ => true,
+            },
+            _ => false,
+        })
+    };
+    let mut found = Collapse { call, value, uses: Vec::new(), symbols: Vec::new(), outer: Vec::new(), values: Vec::new(), missing: Vec::new(), body: whole };
+    // The argument that is evaluated later than it was, and whether every other one keeps its value whatever that one does.
+    let (mut late, mut all_steady) = (None, true);
+    for (i, &param) in params.iter().enumerate() {
+        let NodeKind::BindingIdent(_) = ast[param].kind else { return None };
+        let psym = sem.symbol_of(param)?;
+        let symbol = sem.symbol(psym);
+        if symbol.writes != 0 || symbol.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 {
+            return None;
+        }
+        let here: Vec<(NodeId, bool)> = reads.iter().filter(|&&(_, s, _)| s == psym).map(|&(n, _, inner)| (n, inner)).collect();
+        // `const self = param`: the name stands for the parameter wherever it is read, which only another name can take the place of.
+        let renamed = here.iter().any(|&(n, _)| tree.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::VarDeclarator { .. })));
+        let Some(&arg) = args.get(i) else {
+            if renamed || here.iter().any(|&(n, _)| handed_on(n)) {
+                return None;
+            }
+            found.missing.extend(here.into_iter().map(|(n, _)| n));
+            continue;
+        };
+        let literal = matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_));
+        if here.is_empty() {
+            // A name that is not read is still evaluated by the call (a name not yet declared throws).
+            if literal || matches!(ast[arg].kind, NodeKind::This) {
+                continue;
+            }
+            return None;
+        }
+        if ast[arg].has(flags::PARENTHESIZED) {
+            return None;
+        }
+        // Read once, in the value itself, and by nothing that keeps it for later.
+        let once = here.len() == 1 && !here[0].1 && !handed_on(here[0].0);
+        match ast[arg].kind {
+            NodeKind::Ident(name) => {
+                let at_once = once && first_evaluated(ast, value) == here[0].0 && ast.atom(name) != "eval";
+                let Some(asym) = sem.symbol_of(arg) else {
+                    // One that may not have its value yet is read at the same moment when the value begins with it.
+                    if !locals.shared_top.is_some_and(|top| top.naming && (at_once || top.settled.contains(ast.atom(name)))) {
+                        return None;
+                    }
+                    all_steady &= !at_once;
+                    found.uses.extend(here.into_iter().map(|(n, _)| (n, arg)));
+                    found.outer.push((psym, name));
+                    continue;
+                };
+                let target = sem.symbol(asym);
+                if target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
+                    return None;
+                }
+                // One that is declared further on has no value yet: giving it to the function throws, before the value does anything.
+                let lexical = matches!(target.kind, SymbolKind::Let | SymbolKind::Const | SymbolKind::Class);
+                if lexical && !at_once && target.scope != sem.root_scope() && target.decl.is_some_and(|d| ast[d].span.start > ast[call].span.start) {
+                    return None;
+                }
+                // A name that nothing assigns, and that no other rewrite takes the value of (a name that is read once is moved or inlined).
+                let steady = match target.kind {
+                    SymbolKind::Param => target.writes == 0 && !locals.with_arguments().contains(&target.scope),
+                    SymbolKind::Const => target.writes <= 1 && target.reads >= 2,
+                    SymbolKind::Import | SymbolKind::Function | SymbolKind::LexicalFunction => target.writes == 0 && target.reads >= 2,
+                    SymbolKind::Class => target.writes == 0,
+                    _ => false,
+                };
+                if !steady {
+                    // What a call gives to a name of the top level stays where it is: only what is declared beside a read moves to it.
+                    let stays = target.reads >= 2 || target.scope == sem.root_scope() && target.decl.and_then(|d| tree.parent[d.index()]).is_some_and(|d| matches!(ast[d].kind, NodeKind::VarDeclarator { init: Some(init), .. } if matches!(ast[init].kind, NodeKind::Call { .. } | NodeKind::New { .. })) && !same_function(ast, tree, d, call));
+                    let plain = matches!(target.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const | SymbolKind::Param);
+                    let kept = target.reads >= 2 && here.iter().all(|&(n, inner)| !inner && !handed_on(n)) && locals.untouched(asym);
+                    if renamed || !(plain && stays && (at_once || kept)) {
+                        return None;
+                    }
+                    all_steady = false;
+                }
+                found.uses.extend(here.into_iter().map(|(n, _)| (n, arg)));
+                found.symbols.push((psym, asym));
+            }
+            // It is the same in the value, and in the arrow functions of the value.
+            NodeKind::This => {
+                if renamed || here.iter().any(|&(n, inner)| inner || handed_on(n)) {
+                    return None;
+                }
+                found.values.extend(here.into_iter().map(|(n, _)| (n, arg)));
+            }
+            _ if literal && once && !renamed => found.values.push((here[0].0, arg)),
+            NodeKind::Spread(_) | NodeKind::Sequence(_) | NodeKind::Assign { .. } | NodeKind::Yield(_) | NodeKind::Await(_) | NodeKind::Class { .. } => return None,
+            _ if once && late.is_none() && !whole => {
+                late = Some((psym, arg));
+                found.values.push((here[0].0, arg));
+            }
+            _ => return None,
+        }
+    }
+    if let Some((psym, arg)) = late {
+        if !all_steady || !locals.reads_first(value, psym, arg, call) {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+/// Whether the two nodes are in one function.
+fn same_function(ast: &Ast, tree: &Walk, a: NodeId, b: NodeId) -> bool {
+    let holder = |mut n: NodeId| loop {
+        n = tree.parent[n.index()]?;
+        if matches!(ast[n].kind, NodeKind::Function { .. } | NodeKind::Class { .. } | NodeKind::StaticBlock(_)) {
+            return Some(n);
+        }
+    };
+    holder(a) == holder(b)
 }
 
 /// Whether the function declared at `decl` may be written where `call` calls it: the call is not inside the function, and no `with`, `eval` or
@@ -1575,6 +2014,8 @@ pub(crate) struct Unused {
     pub collapsed: crate::fxhash::FastSet<NodeId>,
     /// The declarators of constants the plan wrote at their reads (only filled for the verifier).
     pub constants: crate::fxhash::FastSet<NodeId>,
+    /// The `var`s the plan wrote as `let`s (only filled for the verifier).
+    pub lets: crate::fxhash::FastSet<NodeId>,
 }
 
 /// Names declared inside a function that nothing reads (`unused_items`, then `unused_from`): `const t = 'x';` that no code uses, a helper function nobody calls, a class never
@@ -1730,13 +2171,13 @@ pub(crate) fn bare_block_scoped(ast: &Ast, statements: &[NodeId]) -> bool {
     })
 }
 
-pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool) -> Plan {
-    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, None, None)
+pub(crate) fn plan(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, old_assign: bool) -> Plan {
+    plan_handing_off(source, ast, sem, tokens, barriers, legacy, shared_top, gone, unnamed, strict, renames, old_assign, None, None)
 }
 
 /// As `plan`; the functions it writes where they are called are also given to `handoff` as soon as they are known.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
+pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, gone: &[(u32, u32)], unnamed: bool, strict: bool, renames: bool, old_assign: bool, handoff: Option<&Handoff<Vec<(NodeId, NodeId)>>>, collapse: Option<&Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>) -> Plan {
     let _filler = handoff.map(Filler);
     let _collapse_filler = collapse.map(Filler);
     let tree = walk(ast);
@@ -1763,15 +2204,17 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
         found
     };
     let unread = || if unnamed { (unread_names(ast, sem, &tree), single_use_classes(ast, sem, &tree, shared_top)) } else { Default::default() };
-    let calls = || collapsible_calls(ast, sem, &tree, &[]);
-    let (((uses, called), values), ((items, constants), (aliases, ((unread, classes), calls)))) = if source.len() >= SIDE_BY_SIDE {
+    let locals = Locals::new(ast, sem, &tree, shared_top);
+    let calls = || collapsible_calls(&locals, &[]);
+    let lets = || if legacy { Default::default() } else { vars_that_are_lets(&locals) };
+    let (((uses, called), values), ((items, constants), ((aliases, lets), ((unread, classes), calls)))) = if source.len() >= SIDE_BY_SIDE {
         use crate::par::join;
-        join(|| join(single, values), || join(|| join(items, constants), || join(aliases, || join(unread, calls))))
+        join(|| join(single, values), || join(|| join(items, constants), || join(|| join(aliases, lets), || join(unread, calls))))
     } else {
-        ((single(), values()), ((items(), constants()), (aliases(), (unread(), calls()))))
+        ((single(), values()), ((items(), constants()), ((aliases(), lets()), (unread(), calls()))))
     };
     let (starts, ends) = (block_index(tokens, source.len(), |t, edge| t.start < edge).into(), block_index(tokens, source.len(), |t, edge| t.end <= edge).into());
-    let shared = Shared { starts, ends, classes: &classes, tree: &tree, values: &values, items: &items, uses: &uses, constants: &constants, aliases: &aliases, unread: &unread, calls: &calls, collapse, renames };
+    let shared = Shared { starts, ends, classes: &classes, tree: &tree, values: &values, items: &items, uses: &uses, constants: &constants, aliases: &aliases, unread: &unread, calls: &calls, locals: &locals, lets: &lets, collapse, renames, old_assign };
     let (first, late) = plan_with(source, ast, sem, tokens, barriers, legacy, shared_top, &shared, &Unused::default(), gone, unnamed, strict);
     // Names that were read only by code the plan left out or folded (`const mode = 'fast'` and `if (mode === 'slow')`) are unused now: the
     // plan is made again with them left out, because the rewrites around a declaration that goes (joined declarations) are decided with it.
@@ -1780,6 +2223,7 @@ pub(crate) fn plan_handing_off(source: &str, ast: &Ast, sem: &Semantic, tokens: 
         _ => first,
     };
     plan.called = called;
+    plan.unused.lets = lets;
     plan
 }
 
@@ -1791,6 +2235,9 @@ const SIDE_BY_SIDE: usize = 64 << 10;
 
 /// What every plan of one text needs.
 struct Shared<'a> {
+    locals: &'a Locals<'a>,
+    /// See `vars_that_are_lets`.
+    lets: &'a crate::fxhash::FastSet<NodeId>,
     /// `Ctx::tok_start_at` and `Ctx::tok_end_at`.
     starts: std::sync::Arc<[u32]>,
     ends: std::sync::Arc<[u32]>,
@@ -1811,13 +2258,14 @@ struct Shared<'a> {
     /// Where the names of collapsed calls go as soon as they are known.
     collapse: Option<&'a Handoff<Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>>>,
     /// Names are chosen afterward: a parameter can take the name of its argument.
+    old_assign: bool,
     renames: bool,
 }
 
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), stands: Default::default(), place: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), old_assign: shared.old_assign, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -1847,8 +2295,8 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
     }
     // Where a value is written in place of a name: a `!` in front of the name would only reach the start of the value.
+    let collapsed = ctx.collapse_calls(shared.calls, &mut moves);
     ctx.landings = moves.to.keys().copied().collect();
-    let collapsed = ctx.collapse_calls(shared.calls);
     if let Some(h) = shared.collapse {
         h.put(collapsed.clone());
     }
@@ -1895,6 +2343,9 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     ctx.swap_branches(&shared.tree.order);
     ctx.join_expressions(&shared.tree.order);
+    ctx.called_bodies(shared.uses, &mut moves);
+    ctx.texts_before_typeof();
+    ctx.own_assignments();
     // The reads the plan leaves out or writes as something else, of the names that could go.
     let late = (extra.declarators.is_empty() && extra.statements.is_empty() && !shared.items.is_empty()).then(|| {
         // A declaration that became the `return` of its value is used: the read that went is the one it was written for.
@@ -1914,7 +2365,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         let gone: crate::fxhash::FastSet<NodeId> = gone.into_iter().collect();
         unused_from(shared.items, ast, sem, &gone, shared_top)
     });
-    (Plan { actions: ctx.actions.all, interior, texts: ctx.texts, closers: ctx.closers.all, bangs: ctx.bangs.all, bodies: ctx.bodies.all, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, constants, swaps: ctx.swaps }, late)
+    (Plan { actions: ctx.actions.all, interior, texts: ctx.texts, closers: ctx.closers.all, bangs: ctx.bangs.all, bodies: ctx.bodies.all, unused, moves, dropped: ctx.dropped, anchor_at: ctx.anchor_at, called: Vec::new(), collapsed, collapsed_calls: ctx.collapsed_calls, collapsed_outer: ctx.collapsed_outer, constants, swaps: ctx.swaps }, late)
 }
 
 const BLOCK_BITS: u32 = 5;
@@ -2051,6 +2502,9 @@ fn long_list() -> usize {
 }
 
 struct Ctx<'a> {
+    /// The `var`s that are written `let`.
+    lets: &'a crate::fxhash::FastSet<NodeId>,
+    locals: &'a Locals<'a>,
     /// What decides a condition: nothing the build defined, and the names that have one value inside a function (`local_values`).
     defines: crate::define::Defines,
     /// The output is es5.
@@ -2079,6 +2533,11 @@ struct Ctx<'a> {
     /// Token ranges written as one value (`fold_constant`): what is inside is not rewritten again.
     folded: Vec<(usize, usize)>,
     kept_semi: Vec<usize>,
+    /// Where a `typeof` starts that is compared with a text, and where the text is.
+    typeofs: Vec<(usize, usize)>,
+    /// The `a || (a = b)` to write as `a ||= b`.
+    own_assigns: Vec<NodeId>,
+    old_assign: bool,
     /// `if` statements already turned into expressions, as the `else` of another.
     done: crate::fxhash::FastSet<NodeId>,
     /// `if` statements whose rewrites have been decided (a body that wants to know whether an `if` inside it is an expression decides it first).
@@ -2115,14 +2574,19 @@ struct Ctx<'a> {
     collapsed_calls: Vec<NodeId>,
     /// A call that is written as a value (see `collapsible_calls`), by the call: what stands there binds as the value does, not as a call.
     stands: crate::fxhash::FastMap<NodeId, NodeId>,
+    /// The values that calls are written as.
+    away: crate::fxhash::FastSet<NodeId>,
     /// Where a value is written that does not stand where it was, when nothing is put around it: the call or the name it is written for.
     place: crate::fxhash::FastMap<NodeId, NodeId>,
     /// The first token of a call that is written as a value, and that of the value.
     starts_as: crate::fxhash::FastMap<usize, usize>,
+    collapsed_outer: Vec<(crate::semantic::SymbolId, crate::ast::Atom)>,
     /// The arguments of calls that were written as their value: the parameter's reads stand for them, so the name is still read.
     rescued: crate::fxhash::FastSet<NodeId>,
     /// Function declarations written as arrow functions where they are called.
     arrow_decls: crate::fxhash::FastSet<NodeId>,
+    /// Functions that are written without their parameters (see `give_nothing`).
+    emptied: crate::fxhash::FastSet<NodeId>,
     /// Names are chosen afterward.
     renames: bool,
     texts: Vec<String>,
@@ -2135,6 +2599,8 @@ impl<'a> Ctx<'a> {
     /// A context as this one is now, that visits the statements which are the tokens `own`.
     fn stretch(&self, own: std::ops::Range<usize>) -> Ctx<'a> {
         Ctx {
+            lets: self.lets,
+            locals: self.locals,
             defines: self.defines.clone(),
             legacy: self.legacy,
             strict: self.strict,
@@ -2153,6 +2619,9 @@ impl<'a> Ctx<'a> {
             gone: self.gone.stretch(own.clone()),
             folded: self.folded.clone(),
             kept_semi: Vec::new(),
+            typeofs: Vec::new(),
+            own_assigns: Vec::new(),
+            old_assign: self.old_assign,
             done: self.done.clone(),
             visited: self.visited.clone(),
             as_expr: self.as_expr.clone(),
@@ -2176,9 +2645,12 @@ impl<'a> Ctx<'a> {
             collapsed_calls: self.collapsed_calls.clone(),
             stands: self.stands.clone(),
             place: self.place.clone(),
+            away: self.away.clone(),
             starts_as: self.starts_as.clone(),
+            collapsed_outer: Vec::new(),
             rescued: self.rescued.clone(),
             arrow_decls: self.arrow_decls.clone(),
+            emptied: self.emptied.clone(),
             renames: self.renames,
             texts: Vec::new(),
             texts_from: self.texts_from + self.texts.len() as u32,
@@ -2303,32 +2775,35 @@ impl Ctx<'_> {
         first
     }
 
-    /// Notes that `call` is written as `value`.
-    fn stand_for(&mut self, call: NodeId, value: NodeId) {
+    /// Notes that `call` is written as `value`, in parentheses or not.
+    fn stand_for(&mut self, call: NodeId, value: NodeId, parens: bool) {
         self.collapsed_calls.push(call);
+        self.away.insert(value);
+        if parens {
+            return;
+        }
         self.stands.insert(call, value);
         self.place.insert(value, call);
         self.starts_as.insert(self.first_tok(self.ast[call].span.start), self.first_tok(self.ast[value].span.start));
     }
 
-    /// Whether the value of a collapsed call can stand where the call stands as it is written: see `collapsible_calls`. The call may itself be a
-    /// value that is written somewhere else, with nothing around it: it has to stand there too.
-    fn collapse_fits(&self, call: NodeId, value: NodeId) -> bool {
-        let mut slot = call;
+    /// Whether the value of a collapsed call can stand where the call stands (see `collapsible_calls`), and then whether it needs parentheses. The
+    /// call may itself be a value that is written somewhere else, with nothing around it: it has to stand there too.
+    fn collapse_fits(&self, call: NodeId, value: NodeId) -> Option<bool> {
+        let (mut slot, mut parens) = (call, false);
         loop {
-            if !self.collapse_fits_at(slot, value) {
-                return false;
-            }
+            parens |= !self.collapse_fits_at(slot, value)?;
             match self.place.get(&slot) {
                 Some(&next) => slot = next,
-                None => return true,
+                None => return Some(parens),
             }
         }
     }
 
-    fn collapse_fits_at(&self, call: NodeId, value: NodeId) -> bool {
+    /// Whether the value can stand there as it is, or `None` when it cannot in parentheses either.
+    fn collapse_fits_at(&self, call: NodeId, value: NodeId) -> Option<bool> {
         let ast = self.ast;
-        let Some(parent) = self.parent[call.index()] else { return false };
+        let parent = self.parent[call.index()]?;
         // Where the value would be called or deleted, or would be read for something else than its value.
         let blocked = match ast[parent].kind {
             NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee == call,
@@ -2337,44 +2812,166 @@ impl Ctx<'_> {
             _ => false,
         };
         if blocked || self.in_new_callee(call) || self.in_for_head(call) {
-            return false;
+            return None;
         }
         let first = self.first_written(value);
         let starts_a_declaration = matches!(self.text(first), "function" | "class" | "{" | "async" | "let");
         if starts_a_declaration && self.starts_statement(call) {
-            return false;
+            return Some(false);
         }
         // The value stands where the call stood: what is written around it was decided for a call.
         let value = self.standing(value);
-        self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
+        Some(self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
             NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
             NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
-            _ => false,
+            // Conditions, and what is returned or thrown, take any expression.
+            _ => match ast[parent].kind {
+                NodeKind::If { test: at, .. } | NodeKind::While { test: at, .. } | NodeKind::DoWhile { test: at, .. } | NodeKind::Switch { disc: at, .. } | NodeKind::Return(Some(at)) | NodeKind::Throw(at) => at == call,
+                NodeKind::ExprStmt(_) => matches!(ast[value].kind, NodeKind::Sequence(_)),
+                _ => false,
+            },
+        })
+    }
+
+    /// The arguments of a collapsed call that are written where its parameters are read; the rest of `list`, the tokens that hold the arguments,
+    /// goes. Nothing is changed when one does not fit.
+    fn place_arguments(&mut self, c: &Collapse, list: (usize, usize), moves: &mut Moves) -> bool {
+        let ast = self.ast;
+        let mut placed: Vec<(usize, NodeId, NodeId, (usize, usize, bool))> = Vec::new();
+        for &(read, arg) in &c.values {
+            let at = self.first_tok(ast[read].span.start);
+            let (from, to) = (self.first_tok(ast[arg].span.start), self.last_tok(ast[arg].span.end) + 1);
+            if self.locked[at] || moves.to.contains_key(&at) || moves.from.contains_key(&from) || moves.keyed.contains(&at) {
+                return false;
+            }
+            let Some(parent) = self.parent[read.index()] else { return false };
+            if self.in_for_head(read) || self.is_shorthand_value(read) {
+                return false;
+            }
+            let opens = matches!(self.text(self.first_written(arg)), "function" | "class" | "{" | "async" | "let");
+            let whole = if read == c.value { self.collapse_fits(c.call, arg) } else { Some(true) };
+            if opens && self.first_tok(ast[c.value].span.start) == at || whole.is_none() {
+                return false;
+            }
+            let plain = whole == Some(false) || whole == Some(true) && read != c.value && !self.in_new_callee(read) && !ast[read].has(flags::PARENTHESIZED) && self.fits(arg, read, parent) || matches!(ast[arg].kind, NodeKind::This);
+            placed.push((at, read, arg, (from, to, !plain)));
         }
+        for &read in &c.missing {
+            let fits = self.parent[read.index()].is_some_and(|p| match ast[p].kind {
+                NodeKind::Call { callee, .. } | NodeKind::New { callee, .. } => callee != read,
+                NodeKind::Property { .. } => !self.is_shorthand_value(read),
+                NodeKind::Array(_) | NodeKind::Return(_) | NodeKind::Conditional { .. } | NodeKind::Template { .. } => true,
+                NodeKind::Function { body, .. } => body == read,
+                _ => false,
+            });
+            let at = self.first_tok(ast[read].span.start);
+            if !fits || self.locked[at] || moves.to.contains_key(&at) {
+                return false;
+            }
+        }
+        for &read in &c.missing {
+            self.force_text(self.first_tok(ast[read].span.start), "void 0");
+        }
+        let mut from = list.0;
+        placed.sort_unstable_by_key(|p| p.3.0);
+        for &(at, read, arg, to) in &placed {
+            if matches!(ast[arg].kind, NodeKind::This) {
+                self.force_text(at, "this");
+                continue;
+            }
+            self.dead.push((from, to.0));
+            from = to.1;
+            moves.to.insert(at, to);
+            moves.sites.insert(at, read);
+            moves.from.insert(to.0, to.1);
+            if !to.2 {
+                self.place.insert(arg, read);
+                self.stands.insert(read, arg);
+                self.starts_as.insert(at, to.0);
+            }
+        }
+        self.dead.push((from, list.1));
+        true
     }
 
     /// A call of a function that is only its returned value is written as the value: see `collapsible_calls`. The parameters that stand for
     /// arguments, with those.
-    fn collapse_calls(&mut self, found: &[Collapse]) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
+    fn collapse_calls(&mut self, found: &[Collapse], moves: &mut Moves) -> Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)> {
         let ast = self.ast;
         let mut out = std::mem::take(&mut self.collapsed);
         for c in found {
             let (call, value) = (c.call, c.value);
-            if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, value) {
+            if !self.renames && !(c.symbols.is_empty() && c.outer.is_empty()) {
                 continue;
             }
+            if c.body {
+                if let NodeKind::Call { callee, .. } = ast[call].kind {
+                    // Only an arrow function has the `this` of the call.
+                    let this = c.values.iter().any(|&(_, arg)| matches!(ast[arg].kind, NodeKind::This));
+                    if (!this || ast[callee].has(flags::ARROW)) && self.give_nothing(c, callee, moves) {
+                        out.extend(c.symbols.iter().copied());
+                    }
+                }
+                continue;
+            }
+            let Some(parens) = self.collapse_fits(call, value) else { continue };
             let lead = (self.first_tok(ast[call].span.start), self.first_tok(ast[value].span.start));
             let trail = (self.last_tok(ast[value].span.end) + 1, self.last_tok(ast[call].span.end) + 1);
             if lead.0 >= lead.1 || trail.0 >= trail.1 || (lead.0..lead.1).chain(trail.0..trail.1).any(|i| self.locked[i]) {
                 continue;
             }
-            self.dead.push(lead);
-            self.dead.push(trail);
-            self.stand_for(call, value);
+            if !self.place_arguments(c, (trail.0, trail.1 - usize::from(parens)), moves) {
+                continue;
+            }
+            self.dead.push((lead.0 + usize::from(parens), lead.1));
+            if parens {
+                self.force_text(lead.0, "(");
+                self.force_text(trail.1 - 1, ")");
+            }
+            self.stand_for(call, value, parens);
             self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
             out.extend(c.symbols.iter().copied());
+            self.collapsed_outer.extend(c.outer.iter().copied());
         }
         out
+    }
+
+    /// `((a, b) => { .. })(x, y)` is `(() => { .. })()` with `x` and `y` in the body, where they are the same as the parameters.
+    fn give_nothing(&mut self, c: &Collapse, function: NodeId, moves: &mut Moves) -> bool {
+        let ast = self.ast;
+        let (NodeKind::Function { params, body, .. }, NodeKind::Call { callee, args, .. }) = (ast[function].kind, ast[c.call].kind) else { return false };
+        let (Some(&first), Some(&last)) = (ast.list(params).first(), ast.list(params).last()) else { return false };
+        let (from, to) = (self.first_tok(ast[first].span.start), self.last_tok(ast[last].span.end) + 1);
+        // One name in front of `=>`, without parentheses.
+        let bare = from == 0 || !self.is(from - 1, Punct::LParen) || self.first_tok(ast[function].span.start) == from;
+        let to = if self.is(to, Punct::Comma) { to + 1 } else { to };
+        let body = self.first_tok(ast[body].span.start);
+        if (from..to).any(|i| self.locked[i] || moves.to.contains_key(&i)) || (bare && (to != from + 1 || !self.is(to, Punct::Arrow))) || (!bare && !self.is(to, Punct::RParen)) || to >= body {
+            return false;
+        }
+        let mut open = self.last_tok(ast[callee].span.end) + 1;
+        while self.is(open, Punct::RParen) {
+            open += 1;
+        }
+        let close = self.last_tok(ast[c.call].span.end);
+        if !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || (open..=close).any(|i| self.locked[i]) || (args.is_empty() && open + 1 != close) || !self.place_arguments(c, (open + 1, close), moves) {
+            return false;
+        }
+        if bare {
+            self.force_text(from, "()");
+        } else {
+            // They stay: only what has one name in them is written without.
+            if ast[function].has(flags::ARROW) {
+                self.force(from - 1, Action::Keep);
+                self.force(to, Action::Keep);
+            }
+            self.dead.push((from, to));
+        }
+        self.emptied.insert(function);
+        self.collapsed_calls.push(c.call);
+        self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
+        self.collapsed_outer.extend(c.outer.iter().copied());
+        true
     }
 
     /// A function that is called once, where it is written (see `single_use_values`), and is only its returned value: the value is written there,
@@ -2385,10 +2982,11 @@ impl Ctx<'_> {
         if !matches!(ast[call].kind, NodeKind::Call { callee, .. } if callee == usage) {
             return false;
         }
-        let Some(c) = collapse_shape(ast, self.sem, call, decl) else { return false };
-        if (!self.renames && !c.symbols.is_empty()) || !self.collapse_fits(call, c.value) {
+        let Some(c) = collapse_shape(self.locals, call, decl).filter(|c| !c.body) else { return false };
+        if !self.renames && !(c.symbols.is_empty() && c.outer.is_empty()) {
             return false;
         }
+        let Some(parens) = self.collapse_fits(call, c.value) else { return false };
         let (from, to) = (self.first_tok(ast[c.value].span.start), self.last_tok(ast[c.value].span.end) + 1);
         let (start, end) = (self.first_tok(ast[decl].span.start), self.last_tok(ast[decl].span.end) + 1);
         let at = self.first_tok(ast[usage].span.start);
@@ -2396,14 +2994,17 @@ impl Ctx<'_> {
         if rest.0 >= rest.1 || (rest.0..rest.1).any(|i| self.locked[i]) || moves.from.contains_key(&from) || moves.to.keys().any(|&k| k >= rest.0 && k < rest.1) {
             return false;
         }
+        if !self.place_arguments(&c, rest, moves) {
+            return false;
+        }
         self.dead.push((start, from));
         self.dead.push((to, end));
-        self.dead.push(rest);
         self.removed.insert(decl);
-        moves.to.insert(at, (from, to, false));
+        moves.to.insert(at, (from, to, parens));
         moves.from.insert(from, to);
         self.collapsed.extend(c.symbols.iter().copied());
-        self.stand_for(call, c.value);
+        self.stand_for(call, c.value, parens);
+        self.collapsed_outer.extend(c.outer.iter().copied());
         self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
         true
     }
@@ -2453,6 +3054,17 @@ impl Ctx<'_> {
             let arrow = called && self.arrowed(decl, false);
             if arrow {
                 self.arrow_decls.insert(decl);
+            }
+            if called {
+                let given = self.parent[usage.index()].and_then(|call| collapse_shape(self.locals, call, decl)).filter(|c| c.body && (self.renames || c.symbols.is_empty() && c.outer.is_empty()));
+                if let Some(c) = given.filter(|c| arrow || !c.values.iter().any(|&(_, arg)| matches!(self.ast[arg].kind, NodeKind::This))) {
+                    if self.give_nothing(&c, decl, moves) {
+                        self.collapsed.extend(c.symbols.iter().copied());
+                        if arrow {
+                            self.empty_head(decl);
+                        }
+                    }
+                }
             }
             moves.to.insert(at, (from, to, parens || arrow));
             moves.from.insert(from, to);
@@ -2868,6 +3480,8 @@ impl Ctx<'_> {
             self.dead.extend(part.dead);
             self.folded.extend(part.folded);
             self.kept_semi.extend(part.kept_semi);
+            self.typeofs.extend(part.typeofs);
+            self.own_assigns.extend(part.own_assigns);
             self.dropped.extend(part.dropped);
             self.anchor_at.extend(part.anchor_at);
             self.swaps.extend(part.swaps);
@@ -2992,8 +3606,14 @@ impl Ctx<'_> {
                 }
             }
             // `new Error(m)` is `Error(m)`: these built-ins make the same object called as a function.
-            NodeKind::New { callee, .. } if builtin_callable_without_new(ast, self.sem, callee) && self.drop_new(n, callee) => {}
+            NodeKind::New { callee, args } if builtin_callable_without_new(ast, self.sem, callee, ast.list(args)) && self.drop_new(n, callee) => {}
             NodeKind::New { callee, args } if ast.list(args).is_empty() => self.new_without_parens(n, callee),
+            NodeKind::VarDecl { kind: VarKind::Var, .. } if self.lets.contains(&n) => {
+                let i = self.first_tok(ast[n].span.start);
+                if self.kw(i, Kw::Var) && self.actions[i] == Action::Keep {
+                    self.set_text(i, "let");
+                }
+            }
             NodeKind::VarDecl { kind: VarKind::Const, .. } if const_is_let(ast, self.sem, n) => {
                 let i = self.first_tok(node.span.start);
                 // Not when the declaration was joined to the one before it: its keyword is gone.
@@ -3022,6 +3642,9 @@ impl Ctx<'_> {
                 }
             }
             NodeKind::Binary { op, left, right } => {
+                if self.own_assign(n) {
+                    self.own_assigns.push(n);
+                }
                 self.typeof_undefined(op, left, right);
                 self.loose_string_equality(op, left, right);
                 self.zero_bit_test(n);
@@ -3243,7 +3866,8 @@ impl Ctx<'_> {
             }
             let text = |n: NodeId| &self.source[ast[n].span.start as usize..ast[n].span.end as usize];
             // Next to each other in the source too: what stood between them, and went elsewhere, may have been read by the second condition.
-            if text(ca) != text(cb) || !self.source[ast[a].span.end as usize..ast[b].span.start as usize].trim().is_empty() {
+            let same = text(ca) == text(cb) || same_jump(ast, ca, cb);
+            if !same || self.last_tok(ast[a].span.end) + 1 != self.first_tok(ast[b].span.start) {
                 continue;
             }
             if [a, b].iter().any(|s| self.done.contains(s) || self.consumed.contains(s) || self.joined_ifs.contains(s) || self.as_expr.contains(s) || self.removed.contains(s)) {
@@ -3303,7 +3927,7 @@ impl Ctx<'_> {
         let nothing = match ast[last].kind {
             NodeKind::Return(None) => true,
             // A value that is written somewhere else is needed there.
-            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && !self.place.contains_key(&arg) && self.is_nothing(arg),
+            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && !self.away.contains(&arg) && self.is_nothing(arg),
             _ => false,
         };
         let Some(function) = self.parent[owner.index()].filter(|&p| matches!(ast[p].kind, NodeKind::Function { .. })) else { return };
@@ -3687,6 +4311,31 @@ impl Ctx<'_> {
         true
     }
 
+    /// `if (!a) a = b;` is `a||=b;`, and `if (a) a = b;` is `a&&=b;`: the statement `n`, where `ce` is the assignment.
+    fn if_own_assign(&mut self, n: NodeId, operand: NodeId, cons: NodeId, ce: NodeId, text: &str) -> bool {
+        let ast = self.ast;
+        let NodeKind::Assign { op: crate::ast::AssignOp::Assign, target, .. } = ast[ce].kind else { return false };
+        if self.old_assign || ast[ce].has(flags::PARENTHESIZED) || self.standing(ce) != ce || !same_place(ast, self.sem, operand, target, &|s| self.keeps_value(s)) {
+            return false;
+        }
+        let close = self.first_tok(ast[cons].span.start).wrapping_sub(1);
+        let (from, assign) = (self.first_tok(ast[target].span.start), self.last_tok(ast[target].span.end) + 1);
+        let named = self.first_tok(ast[operand].span.start)..self.last_tok(ast[operand].span.end) + 1;
+        let plain = |i: usize| self.actions[i] == Action::Keep && self.closers[i] == 0 && !self.bangs[i];
+        if !self.is(assign, Punct::Eq) || !(from..=assign).chain(named).all(plain) || !matches!(self.paren_closer(cons, true), Some(None)) {
+            return false;
+        }
+        let if_tok = self.first_tok(ast[n].span.start);
+        self.force(if_tok, Action::Skip);
+        self.force(if_tok + 1, Action::Skip);
+        self.force_text(close, text);
+        for i in from..=assign {
+            self.force(i, Action::Skip);
+        }
+        self.levels.insert(n, 2);
+        true
+    }
+
     /// `if (a) b();` is `a&&b();`, `if (!a) b();` is `a||b();` and `if (a) b(); else c();` is `a?b():c();`.
     fn if_to_expression(&mut self, n: NodeId, test: NodeId, cons: NodeId, alt: Option<NodeId>) -> bool {
         let ast = self.ast;
@@ -3722,6 +4371,10 @@ impl Ctx<'_> {
                     let arg_precedence = self.precedence(arg);
                     let arg_nullish = matches!(ast[self.standing(arg)].kind, NodeKind::Binary { op: crate::ast::BinOp::Nullish, .. }) && !ast[arg].has(flags::PARENTHESIZED);
                     if arg_precedence >= 6 && !arg_nullish && ce_precedence >= 2 && !self.starts_statement_badly(arg) && self.is(bang, Punct::Bang) {
+                        if self.if_own_assign(n, arg, cons, ce, "||=") {
+                            self.force(bang, Action::Skip);
+                            return true;
+                        }
                         // What is not tight enough to stand beside `||` is put in parentheses, closed where its `;` is.
                         let Some(closer) = self.paren_closer(cons, ce_precedence >= 6) else { return false };
                         self.force(if_tok, Action::Skip);
@@ -3741,6 +4394,9 @@ impl Ctx<'_> {
                         return true;
                     }
                 } else if test_precedence >= 6 && !keeps_parens && ce_precedence >= 2 {
+                    if self.if_own_assign(n, test, cons, ce, "&&=") {
+                        return true;
+                    }
                     let Some(closer) = self.paren_closer(cons, ce_precedence >= 7) else { return false };
                     self.force(if_tok, Action::Skip);
                     self.force(open, Action::Skip);
@@ -4149,6 +4805,7 @@ impl Ctx<'_> {
         if wanted && self.tokens.get(value).is_some_and(|t| t.kind == Kind::String) {
             self.set_text(operator, if equal { ">" } else { "<" });
             self.set_text(value, "\"u\"");
+            self.typeofs.push((self.first_tok(ast[left].span.start), value));
         }
     }
 
@@ -4340,7 +4997,7 @@ impl Ctx<'_> {
     fn loose_string_equality(&mut self, op: crate::ast::BinOp, left: NodeId, right: NodeId) {
         use crate::ast::BinOp::*;
         let ast = self.ast;
-        if !matches!(op, StrictEq | StrictNe) || ast[left].has(flags::PARENTHESIZED) || ast[right].has(flags::PARENTHESIZED) {
+        if !matches!(op, StrictEq | StrictNe | Eq | Ne) || ast[left].has(flags::PARENTHESIZED) || ast[right].has(flags::PARENTHESIZED) {
             return;
         }
         let is_typeof = |n: NodeId| matches!(ast[n].kind, NodeKind::Unary { op: UnaryOp::Typeof, .. });
@@ -4355,6 +5012,91 @@ impl Ctx<'_> {
             Some(Kind::Punct(Punct::EqEqEq)) if op == StrictEq => self.set_text(operator, "=="),
             Some(Kind::Punct(Punct::NotEqEq)) if op == StrictNe => self.set_text(operator, "!="),
             _ => {}
+        }
+        if is_typeof(left) && is_text(right) {
+            self.typeofs.push((self.first_tok(ast[left].span.start), operator + 1));
+        }
+    }
+
+    /// `typeof a == "string"` is `"string" == typeof a`: a text compresses better between a sign and a word than behind a name, and `return` needs no
+    /// space before it. This comes last: other rewrites find the operator where it was.
+    fn texts_before_typeof(&mut self) {
+        for (start, value) in std::mem::take(&mut self.typeofs) {
+            let operator = value - 1;
+            let written = |i: usize| match self.actions[i] {
+                Action::Keep => Some(self.text(i)),
+                Action::Text(id) => Some(self.texts[id as usize].as_str()),
+                _ => None,
+            };
+            let plain = |i: usize| self.closers[i] == 0 && !self.bangs[i] && !self.swaps.contains_key(&i);
+            let (Some(text), Some(sign)) = (written(value), written(operator)) else { continue };
+            let sign = match sign {
+                "==" | "!=" | "===" | "!==" => sign,
+                "<" => ">",
+                ">" => "<",
+                _ => continue,
+            };
+            if self.actions[start] != Action::Keep || self.tokens[value].kind != Kind::String || ![start, operator, value].into_iter().all(plain) {
+                continue;
+            }
+            let all = format!("{text}{sign}typeof");
+            self.force_text(start, &all);
+            self.force(operator, Action::Skip);
+            self.force(value, Action::Skip);
+        }
+    }
+
+    /// Whether `n` is an `a || (a = b)` that is written `a ||= b`, which stands only where an assignment may.
+    fn own_assign(&self, n: NodeId) -> bool {
+        let ast = self.ast;
+        !self.old_assign
+            && assigns_itself(ast, self.sem, n, &|s| self.keeps_value(s)).is_some()
+            && (ast[n].has(flags::PARENTHESIZED) || self.parent[n.index()].is_some_and(|parent| self.fits_as(2, n, n, parent) || self.condition_of(parent) == Some(n)))
+    }
+
+    /// Whether `sym` has the same value after a property of it was read. Reading one can run a getter, which could only give another value to a
+    /// variable that a function around or in the one it belongs to writes. One that is written once has its value by then.
+    fn keeps_value(&self, sym: crate::semantic::SymbolId) -> bool {
+        use crate::semantic::{SymbolKind, symbol_flags};
+        let symbol = self.sem.symbol(sym);
+        let once = match symbol.kind {
+            SymbolKind::Var | SymbolKind::Let | SymbolKind::Const | SymbolKind::Class => symbol.writes <= 1,
+            _ => symbol.writes == 0,
+        };
+        once || symbol.flags & symbol_flags::DYNAMIC == 0 && symbol.scope != self.sem.root_scope() && !self.locals.with_arguments().contains(&symbol.scope) && self.locals.in_its_function(sym)
+    }
+
+    /// What stands in the parentheses of a condition, or behind `return` and `throw`.
+    fn condition_of(&self, parent: NodeId) -> Option<NodeId> {
+        match self.ast[parent].kind {
+            NodeKind::If { test: at, .. } | NodeKind::While { test: at, .. } | NodeKind::DoWhile { test: at, .. } | NodeKind::Switch { disc: at, .. } | NodeKind::Return(Some(at)) | NodeKind::Throw(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// `a || (a = b)` is `a ||= b`, and `&&` and `??` the same way. Last, as `texts_before_typeof`.
+    fn own_assignments(&mut self) {
+        for n in std::mem::take(&mut self.own_assigns) {
+            let ast = self.ast;
+            let NodeKind::Binary { op, left, right } = ast[n].kind else { continue };
+            let NodeKind::Assign { target, .. } = ast[right].kind else { continue };
+            let start = self.first_tok(ast[left].span.start);
+            let operator = self.last_tok(ast[left].span.end) + 1;
+            let assign = self.last_tok(ast[target].span.end) + 1;
+            let close = self.last_tok(ast[right].span.end) + 1;
+            let whole = self.first_tok(ast[target].span.start) == operator + 2 && self.is(operator + 1, Punct::LParen) && self.is(assign, Punct::Eq) && self.is(close, Punct::RParen);
+            let plain = |i: usize| self.actions[i] == Action::Keep && self.closers[i] == 0 && !self.bangs[i] && !self.swaps.contains_key(&i);
+            if !whole || !(start..=assign).all(plain) || !plain(close) {
+                continue;
+            }
+            self.force_text(operator, match op {
+                crate::ast::BinOp::LogOr => "||=",
+                crate::ast::BinOp::LogAnd => "&&=",
+                _ => "??=",
+            });
+            for i in (operator + 1..=assign).chain([close]) {
+                self.force(i, Action::Skip);
+            }
         }
     }
 
@@ -4480,6 +5222,7 @@ impl Ctx<'_> {
             NodeKind::Function { .. } if self.ast[n].has(flags::ARROW) => 2,
             NodeKind::Conditional { .. } => 3,
             NodeKind::If { .. } => self.levels.get(&n).copied().unwrap_or(0),
+            NodeKind::Binary { op: LogOr | LogAnd | Nullish, .. } if self.own_assign(n) => 2,
             NodeKind::Binary { op, .. } => match op {
                 Nullish => 4,
                 LogOr => 5,
@@ -4508,9 +5251,13 @@ impl Ctx<'_> {
 
     /// Whether `n` fits without parentheses in the place `slot` has under `parent`: `slot` is `n` itself, or a name that a value moves to.
     fn fits(&self, n: NodeId, slot: NodeId, parent: NodeId) -> bool {
-        let ast = self.ast;
         let n = self.standing(n);
-        let p = self.precedence(n);
+        self.fits_as(self.precedence(n), n, slot, parent)
+    }
+
+    /// As `fits`, for an `n` that binds as tightly as `p`.
+    fn fits_as(&self, p: u8, n: NodeId, slot: NodeId, parent: NodeId) -> bool {
+        let ast = self.ast;
         // A logical operator mixed with `??` needs them either way.
         let mixes_nullish = |a: crate::ast::BinOp, b: crate::ast::BinOp| {
             use crate::ast::BinOp::*;
@@ -4646,7 +5393,7 @@ impl Ctx<'_> {
             // Not written, so there would be nothing left for the `if` or loop to run: its braces stay.
             NodeKind::ExprStmt(_) => !node.has(flags::DIRECTIVE) && !self.is_void_statement(s),
             // A declaration that is left out is not written either: the braces stay, or the `if` would take the next statement.
-            NodeKind::VarDecl { kind, .. } => kind == VarKind::Var && !self.removed.contains(&s),
+            NodeKind::VarDecl { kind, .. } => kind == VarKind::Var && !self.lets.contains(&s) && !self.removed.contains(&s),
             NodeKind::If { .. } | NodeKind::For { .. } | NodeKind::ForIn { .. } | NodeKind::ForOf { .. } | NodeKind::While { .. } | NodeKind::DoWhile { .. } => true,
             NodeKind::Return(_) | NodeKind::Break(_) | NodeKind::Continue(_) | NodeKind::Throw(_) | NodeKind::Try { .. } | NodeKind::Switch { .. } | NodeKind::Debugger => true,
             _ => false,
@@ -4714,7 +5461,7 @@ impl Ctx<'_> {
         self.rewrite_statements(block, all);
         let items = self.written(&reachable);
         // Declarations that were joined are one statement, which ends like the last of them.
-        let joined = |s: &NodeId| matches!(self.ast[*s].kind, NodeKind::VarDecl { kind: VarKind::Var, .. }) && !self.removed.contains(s) && !self.inlined.contains(s);
+        let joined = |s: &NodeId| matches!(self.ast[*s].kind, NodeKind::VarDecl { kind: VarKind::Var, .. }) && !self.lets.contains(s) && !self.removed.contains(s) && !self.inlined.contains(s);
         let one = items.len() > 1 && items.iter().all(joined) && items[1..].iter().all(|&s| self.actions[self.first_tok(self.ast[s].span.start)] == Action::Joiner);
         let (s, last) = match &items[..] {
             [s] => (*s, *s),
@@ -4866,7 +5613,7 @@ impl Ctx<'_> {
         let ast = self.ast;
         for (at, pair) in items.windows(2).enumerate() {
             let (NodeKind::VarDecl { kind: VarKind::Var, .. }, NodeKind::While { test, .. }) = (ast[pair[0]].kind, ast[pair[1]].kind) else { continue };
-            if self.removed.contains(&pair[0]) || self.inlined.contains(&pair[0]) || self.consumed.contains(&pair[1]) || matches!(ast[test].kind, NodeKind::Bool(true)) || ast[test].has(flags::PARENTHESIZED) {
+            if self.lets.contains(&pair[0]) || self.removed.contains(&pair[0]) || self.inlined.contains(&pair[0]) || self.consumed.contains(&pair[1]) || matches!(ast[test].kind, NodeKind::Bool(true)) || ast[test].has(flags::PARENTHESIZED) {
                 continue;
             }
             // The first declaration of the run that was joined into one.
@@ -4984,7 +5731,13 @@ impl Ctx<'_> {
             if self.inlined.contains(&pair[0]) || self.inlined.contains(&pair[1]) || self.removed.contains(&pair[0]) || self.removed.contains(&pair[1]) {
                 continue;
             }
-            // A `const` that is written `let` joins its neighbors.
+            // A `const` or `var` that is written `let` joins its neighbors.
+            if self.lets.contains(&pair[0]) {
+                k1 = VarKind::Let;
+            }
+            if self.lets.contains(&pair[1]) {
+                k2 = VarKind::Let;
+            }
             if k1 == VarKind::Const && const_is_let(self.ast, self.sem, pair[0]) {
                 k1 = VarKind::Let;
             }
@@ -5081,13 +5834,22 @@ impl Ctx<'_> {
         } else {
             self.set(kw, Action::Skip);
         }
-        if plain {
+        if plain && !self.emptied.contains(&f) {
             self.set(lparen, Action::Skip);
             self.set_text(rparen, "=>");
         } else {
             self.set_text(rparen, ")=>");
         }
         true
+    }
+
+    /// The head of a function that `arrowed` wrote as `a=>`, and that has no parameters after all.
+    fn empty_head(&mut self, f: NodeId) {
+        let NodeKind::Function { body, .. } = self.ast[f].kind else { return };
+        let rparen = self.first_tok(self.ast[body].span.start) - 1;
+        let lparen = self.first_tok(self.ast[f].span.start) + 1 + usize::from(self.ast[f].has(flags::ASYNC)) + usize::from(matches!(self.ast[f].kind, NodeKind::Function { name: Some(_), .. }));
+        self.force_text(lparen, "(");
+        self.force_text(rparen, ")=>");
     }
 
     /// `(() => f(x))()` is `f(x)`: an arrow function without parameters, called without arguments, whose body is one call, name or member
@@ -5277,7 +6039,7 @@ impl Ctx<'_> {
         let wrap = arg.is_some_and(|arg| {
             let arg_node = &self.ast[arg];
             // An object literal would read as a block, a sequence as several arguments.
-            !arg_node.has(flags::PARENTHESIZED) && (matches!(arg_node.kind, NodeKind::Sequence(_)) || self.is(self.first_written(arg), Punct::LBrace))
+            !arg_node.has(flags::PARENTHESIZED) && (matches!(self.ast[self.standing(arg)].kind, NodeKind::Sequence(_)) || self.is(self.first_written(arg), Punct::LBrace))
         });
         if wrap {
             self.set_text(open, "(");
@@ -5391,7 +6153,314 @@ impl Ctx<'_> {
         false
     }
 
-    /// `return undefined` and `return void 0` are `return`.
+    /// `return (() => { .. })();` is the `..`: see `called_body`. Done last, when it is known which statements are written as they stand.
+    fn called_bodies(&mut self, uses: &[(NodeId, NodeId, NodeId)], moves: &mut Moves) {
+        let ast = self.ast;
+        if self.legacy {
+            return;
+        }
+        let locals = self.locals;
+        let there = locals.in_place.get().into_iter().flatten().filter_map(|&call| match ast[call].kind {
+            NodeKind::Call { callee, .. } if ast[callee].has(flags::ARROW) => Some((call, callee)),
+            _ => None,
+        });
+        let elsewhere: Vec<(NodeId, NodeId)> = uses.iter().filter(|(decl, value, _)| decl == value && self.arrow_decls.contains(decl)).filter_map(|&(decl, _, usage)| Some((self.parent[usage.index()]?, decl))).collect();
+        for (call, function) in there.chain(elsewhere) {
+            // `return a ? b : (() => { .. })();`: `if (a) return b; ..`
+            let (mut at, mut top) = (self.parent[call.index()], call);
+            while let Some(NodeKind::Conditional { alt, .. }) = at.map(|n| ast[n].kind) {
+                if alt != top {
+                    break;
+                }
+                (at, top) = (self.parent[at.expect("a conditional").index()], at.expect("a conditional"));
+            }
+            let Some(at) = at else { continue };
+            if top != call && !matches!(ast[at].kind, NodeKind::Return(_)) {
+                continue;
+            }
+            let fits = match ast[at].kind {
+                NodeKind::Return(_) => true,
+                NodeKind::ExprStmt(_) => !ast[at].has(flags::DIRECTIVE),
+                NodeKind::Function { body, .. } => body == call,
+                _ => false,
+            };
+            if fits {
+                self.called_body(at, call, function, moves);
+            }
+        }
+    }
+
+    /// The `var`s of a body (`decls`), when each can be a `let` where it stands: its name is declared once, and all that reads it comes after that, in
+    /// the same block or, for the head of a `for`, in the loop. Where that is not the body itself, which runs once, it is also given a value there, and
+    /// no function reads it. With each, the `while` it was made the head of, if it was.
+    fn vars_as_lets(&self, body: NodeId, vars: &[NodeId]) -> Option<Vec<(NodeId, Option<NodeId>)>> {
+        let (ast, reads) = (self.ast, self.locals.reads());
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for &decl in vars {
+            let NodeKind::VarDecl { decls, .. } = ast[decl].kind else { return None };
+            let region = self.parent[decl.index()]?;
+            // `from`: where the names have a value (`for (var k in k)` reads one that has none).
+            let (in_loop, given, from) = match ast[region].kind {
+                NodeKind::Block(_) => (false, false, 0),
+                NodeKind::For { init: Some(d), .. } if d == decl => (true, false, 0),
+                NodeKind::ForIn { left, body, .. } | NodeKind::ForOf { left, body, .. } if left == decl => (true, true, ast[body].span.start),
+                _ => return None,
+            };
+            for &d in ast.list(decls) {
+                let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return None };
+                if region != body && !given && init.is_none() {
+                    return None;
+                }
+                let mut stack = vec![target];
+                while let Some(n) = stack.pop() {
+                    if let NodeKind::BindingIdent(name) = ast[n].kind {
+                        if sets_caught(ast, self.parent, decl, name) {
+                            return None;
+                        }
+                        let sym = self.sem.symbol_of(n)?;
+                        let fine = |&n: &NodeId| ast[n].span.start >= from.max(ast[d].span.end) && ast[n].span.end <= ast[region].span.end;
+                        if seen.contains(&sym) || !reads.of(sym).iter().all(fine) || (region != body && !self.locals.in_its_function(sym)) {
+                            return None;
+                        }
+                        seen.push(sym);
+                    }
+                    if !matches!(ast[n].kind, NodeKind::Function { .. }) {
+                        ast.for_each_child(n, |c| stack.push(c));
+                    }
+                }
+            }
+            let keyword = self.first_tok(ast[decl].span.start);
+            // A block that is written without its braces cannot hold a `let`.
+            if !in_loop && region != body && [self.first_tok(ast[region].span.start), self.last_tok(ast[region].span.end)].iter().any(|&i| self.actions[i] != Action::Keep) {
+                return None;
+            }
+            match &self.actions[keyword] {
+                Action::Keep if self.kw(keyword, Kw::Var) => out.push((decl, None)),
+                Action::Joiner | Action::Skip => {}
+                Action::Text(_) if !in_loop => {
+                    let NodeKind::Block(list) = ast[region].kind else { return None };
+                    let next = ast.list(list).iter().copied().skip_while(|&n| n != decl).find(|&n| !matches!(ast[n].kind, NodeKind::VarDecl { .. }))?;
+                    let NodeKind::While { .. } = ast[next].kind else { return None };
+                    if self.actions[self.first_tok(ast[next].span.start)] != Action::Skip {
+                        return None;
+                    }
+                    out.push((decl, Some(next)));
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// The body of an arrow function that is given nothing, in place of its call, where what it returns is returned: `return (() => { .. })();`, or
+    /// `() => (() => { .. })()`, or a call that is a statement when the body returns nothing. `at`: the statement, or the function the call is the
+    /// value of. `function`: what is called, there or (see `single_use_values`) declared elsewhere.
+    fn called_body(&mut self, at: NodeId, call: NodeId, function: NodeId, moves: &mut Moves) -> Option<()> {
+        let ast = self.ast;
+        let (NodeKind::Call { callee, args }, NodeKind::Function { params, body, .. }) = (ast[call].kind, ast[function].kind) else { return None };
+        let NodeKind::Block(list) = ast[body].kind else { return None };
+        let has = |n: NodeId, flag| ast[n].has(flag);
+        let given = !(ast.list(args).is_empty() && ast.list(params).is_empty()) && !self.emptied.contains(&function);
+        if given || has(call, flags::OPTIONAL) || has(call, flags::PARENTHESIZED) || has(function, flags::EXPR_BODY) || has(function, flags::ASYNC) || self.away.contains(&call) || self.stands.contains_key(&call) {
+            return None;
+        }
+        // The tokens around the body, each still written as it stands.
+        let arrow = matches!(ast[at].kind, NodeKind::Function { .. });
+        let statement = matches!(ast[at].kind, NodeKind::ExprStmt(_));
+        let first = self.first_tok(ast[at].span.start);
+        let head = self.first_tok(ast[call].span.start);
+        let (open, close) = (self.first_tok(ast[body].span.start), self.last_tok(ast[body].span.end));
+        let end = self.last_tok(ast[call].span.end);
+        let semi = if arrow { None } else { self.semi_of(at) };
+        let elsewhere = function != callee;
+        let mut goes = Vec::with_capacity(12);
+        let mut guards = Vec::new();
+        if arrow {
+            if head == 0 || !self.is(head - 1, Punct::Arrow) || self.actions[head - 1] != Action::Keep {
+                return None;
+            }
+        } else if !statement {
+            if !self.kw(first, Kw::Return) {
+                return None;
+            }
+            goes.push(first);
+            // The conditionals it is the last part of: (`return` or `:` before it, `?`, `:`).
+            let NodeKind::Return(Some(mut part)) = ast[at].kind else { return None };
+            let mut before = first;
+            while part != call {
+                let NodeKind::Conditional { test, cons, alt } = ast[part].kind else { return None };
+                let (mark, colon) = (self.last_tok(ast[test].span.end) + 1, self.last_tok(ast[cons].span.end) + 1);
+                if has(part, flags::PARENTHESIZED) || self.first_tok(ast[part].span.start) != before + 1 || !self.is(mark, Punct::Question) || !self.is(colon, Punct::Colon) {
+                    return None;
+                }
+                goes.extend([mark, colon]);
+                guards.push((before, mark, colon, self.first_tok(ast[test].span.start)));
+                (before, part) = (colon, alt);
+            }
+            if before + 1 != head {
+                return None;
+            }
+        }
+        if elsewhere {
+            let whole = (self.first_tok(ast[function].span.start), close + 1);
+            if self.first_tok(ast[callee].span.start) != head || self.actions[head] != Action::Keep || moves.to.get(&head).is_none_or(|&(from, to, _)| (from, to) != whole) || moves.keyed.contains(&head) || !self.is(head + 1, Punct::LParen) {
+                return None;
+            }
+            goes.extend([head + 1, end]);
+        } else {
+            let mut args = close + 1;
+            while self.is(args, Punct::RParen) {
+                args += 1;
+            }
+            if !self.is(head, Punct::LParen) || args != close + 2 || !self.is(args, Punct::LParen) || self.actions[open - 1] != Action::Keep {
+                return None;
+            }
+            goes.extend([head, close + 1, args, end]);
+        }
+        let stands = |ctx: &Self, i: usize| ctx.actions[i] == Action::Keep && ctx.closers[i] == 0 && !ctx.bangs[i] && !ctx.swaps.contains_key(&i);
+        if goes.iter().chain([&open, &close]).chain(semi.as_ref()).any(|&i| !stands(self, i)) || (!arrow && semi.is_none() && self.kw(end + 1, Kw::Else)) || !self.is(end, Punct::RParen) {
+            return None;
+        }
+        // It is a statement still, not a part of `a && f()` or `a(), f()`: what is written before it says so.
+        if statement {
+            let before = (0..head).rev().find(|&i| self.actions[i] != Action::Skip);
+            let starts = |i: usize| match self.actions[i] {
+                Action::Keep => matches!(self.tokens[i].kind, Kind::Punct(Punct::Semi | Punct::LBrace | Punct::RBrace | Punct::RParen | Punct::Colon) | Kind::Keyword(Kw::Else)) && self.closers[i] == 0,
+                Action::Semi | Action::KeptSemi => true,
+                _ => false,
+            };
+            if !before.is_none_or(starts) {
+                return None;
+            }
+        }
+        let list = ast.list(list);
+        let (&last, parent) = (list.last()?, self.parent[at.index()]?);
+        if arrow && (matches!(ast[parent].kind, NodeKind::Call { callee, .. } if callee == at) || self.away.contains(&at)) {
+            return None;
+        }
+        // What belongs to the function, and would to the one around it.
+        let (mut returns, mut vars) = (Vec::new(), Vec::new());
+        let mut stack: Vec<(NodeId, bool)> = list.iter().map(|&s| (s, false)).collect();
+        while let Some((n, inner)) = stack.pop() {
+            match ast[n].kind {
+                NodeKind::VarDecl { kind: VarKind::Var, .. } if !inner && !self.lets.contains(&n) => vars.push(n),
+                NodeKind::Labeled { .. } | NodeKind::With { .. } if !inner => return None,
+                NodeKind::Function { .. } if has(n, flags::DECL) && !inner => return None,
+                NodeKind::Function { .. } if !has(n, flags::ARROW) => continue,
+                NodeKind::ExprStmt(_) if has(n, flags::DIRECTIVE) && !inner => return None,
+                NodeKind::Ident(a) if ast.atom(a) == "eval" => return None,
+                NodeKind::Return(value) if !inner => returns.push(value),
+                _ => {}
+            }
+            let inner = inner || matches!(ast[n].kind, NodeKind::Function { .. });
+            ast.for_each_child(n, |c| stack.push((c, inner)));
+        }
+        // Whether the function around it ends there: otherwise what follows would run where the body goes on to its end.
+        let ends = arrow || (matches!(ast[parent].kind, NodeKind::Block(l) if ast.list(l).last() == Some(&at)) && self.parent[parent.index()].is_some_and(|f| matches!(ast[f].kind, NodeKind::Function { .. })));
+        let fine = match statement {
+            true => returns.is_empty() || (ends && returns.iter().all(|value| value.is_none())),
+            false => ends || (list.iter().any(|&s| never_goes_on(ast, self.sem, &self.defines, s)) && returns.iter().all(|value| value.is_some_and(|v| !self.is_nothing(v)))),
+        };
+        if !fine {
+            return None;
+        }
+        let lets = self.vars_as_lets(body, &vars)?;
+        // `e => (() => { let e = .. })()`: what the body declares would stand beside the parameters. Its names are known when nothing is renamed.
+        let mut declared = Vec::new();
+        for &s in list {
+            match ast[s].kind {
+                NodeKind::VarDecl { decls, .. } => declared.extend(ast.list(decls).iter().copied()),
+                NodeKind::Class { .. } => declared.push(s),
+                _ => {}
+            }
+        }
+        let beside = arrow && !declared.is_empty() && {
+            if self.renames {
+                return None;
+            }
+            let names = |n: NodeId| {
+                let (mut names, mut stack) = (Vec::new(), vec![n]);
+                while let Some(n) = stack.pop() {
+                    if let NodeKind::BindingIdent(a) = ast[n].kind {
+                        names.push(ast.atom(a));
+                    }
+                    if !matches!(ast[n].kind, NodeKind::Function { .. }) {
+                        ast.for_each_child(n, |c| stack.push(c));
+                    }
+                }
+                names
+            };
+            let NodeKind::Function { params: outer, .. } = ast[at].kind else { unreachable!() };
+            let taken: Vec<&str> = ast.list(outer).iter().flat_map(|&p| names(p)).collect();
+            declared.iter().flat_map(|&d| names(d)).any(|name| taken.contains(&name))
+        };
+        // Without the braces among other statements, when the last one ends as this one does. (Not in a block that is written without its own.)
+        let list_of = match ast[parent].kind {
+            NodeKind::Program(_) | NodeKind::Case { .. } => true,
+            NodeKind::Block(_) => stands(self, self.first_tok(ast[parent].span.start)) && self.actions[self.last_tok(ast[parent].span.end)] == Action::Keep,
+            _ => false,
+        };
+        if !guards.is_empty() && !list_of {
+            return None;
+        }
+        for (decl, head_of) in lets {
+            self.force_text(self.first_tok(ast[decl].span.start), "let");
+            if let Some(NodeKind::While { test, .. }) = head_of.map(|w| ast[w].kind) {
+                let w = self.first_tok(ast[head_of.expect("a loop")].span.start);
+                for i in [w, w + 1, self.last_tok(ast[test].span.end) + 1] {
+                    self.force(i, Action::Keep);
+                }
+            }
+        }
+        for i in goes {
+            self.force(i, Action::Skip);
+        }
+        for (at, &(before, mark, colon, test)) in guards.iter().enumerate() {
+            // See `swap_branches`: the two are written in their order again.
+            if self.swaps.remove(&(mark + 1)).is_some() {
+                self.force(test, Action::Keep);
+            }
+            self.force_text(before, if at == 0 { "if(" } else { ";if(" });
+            self.force_text(mark, ")return");
+            self.force_text(colon, ";");
+        }
+        if !elsewhere {
+            for i in head + 1..open {
+                self.force(i, Action::Skip);
+            }
+        }
+        let ended = self.is(close - 1, Punct::Semi);
+        let plain = matches!(ast[last].kind, NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::ExprStmt(_)) && stands(self, close - 1);
+        let mut from = open;
+        if beside {
+            self.force_text(open, "{{");
+            self.force_text(close, "}}");
+        } else if !arrow && declared.is_empty() && list_of && plain && close > open + 2 {
+            self.force(open, Action::Skip);
+            self.force(close, Action::Skip);
+            if ended {
+                self.force(close - 1, Action::Skip);
+            }
+            from = open + 1;
+        } else {
+            if let Some(semi) = semi {
+                self.force(semi, Action::Skip);
+            }
+            // A block around it that is written without braces: its `}` stood for the `;`, unless that is the one of a statement after this.
+            if let NodeKind::Block(_) = ast[parent].kind {
+                let outer = self.last_tok(ast[parent].span.end);
+                if self.actions[outer] == Action::Semi && (end + 1..outer).all(|i| self.actions[i] == Action::Skip) {
+                    self.force(outer, Action::Skip);
+                }
+            }
+        }
+        if elsewhere {
+            moves.to.insert(head, (from, close + 1, false));
+        }
+        Some(())
+    }
+
     /// `undefined` or `void 0`: what `return_nothing` leaves out.
     fn is_nothing(&self, arg: NodeId) -> bool {
         match self.ast[arg].kind {
@@ -5408,7 +6477,7 @@ impl Ctx<'_> {
             return;
         }
         // What the function returned is written where it is called (see `collapsible_calls`).
-        if self.place.contains_key(&arg) {
+        if self.away.contains(&arg) {
             return;
         }
         // The only statement of an arrow becomes its body, `() => undefined`, not an empty one.
@@ -5596,6 +6665,42 @@ pub(crate) fn bit_zero_test(ast: &Ast, n: NodeId) -> Option<(NodeId, bool, bool)
     let NodeKind::Binary { op: BitAnd | BitOr | BitXor, left: l, right: r } = ast[operand].kind else { return None };
     let number = |x: NodeId| matches!(ast[x].kind, NodeKind::Num(_)) && !ast[x].has(flags::PARENTHESIZED);
     (ast[operand].has(flags::PARENTHESIZED) && (number(l) || number(r))).then_some((operand, zero_first, matches!(op, StrictEq | Eq)))
+}
+
+/// For `a || (a = b)`, `a && (a = b)` and `a ?? (a = b)`: the value `b`. `a` is a name, or a property of `this` or of a name that keeps its
+/// value: it is looked up twice as written, and once in `a ||= b`.
+pub(crate) fn assigns_itself(ast: &Ast, sem: &Semantic, n: NodeId, keeps: &dyn Fn(crate::semantic::SymbolId) -> bool) -> Option<NodeId> {
+    use crate::ast::BinOp::*;
+    let NodeKind::Binary { op: LogOr | LogAnd | Nullish, left, right } = ast[n].kind else { return None };
+    let NodeKind::Assign { op: crate::ast::AssignOp::Assign, target, value } = ast[right].kind else { return None };
+    (ast[right].has(flags::PARENTHESIZED) && same_place(ast, sem, left, target, keeps)).then_some(value)
+}
+
+/// Whether `left` and `target` are one variable, or one property. `keeps`: whether a variable has the same value after a property of it was read.
+pub(crate) fn same_place(ast: &Ast, sem: &Semantic, left: NodeId, target: NodeId, keeps: &dyn Fn(crate::semantic::SymbolId) -> bool) -> bool {
+    if ast[left].has(flags::PARENTHESIZED) || ast[target].has(flags::PARENTHESIZED) {
+        return false;
+    }
+    let same_name = |a: NodeId, b: NodeId| match (ast[a].kind, ast[b].kind) {
+        (NodeKind::Ident(x), NodeKind::Ident(y)) => match (sem.symbol_of(a), sem.symbol_of(b)) {
+            (Some(s), Some(t)) => s == t,
+            (None, None) => x == y,
+            _ => false,
+        },
+        _ => false,
+    };
+    match (ast[left].kind, ast[target].kind) {
+        (NodeKind::Member { object: a, prop: p }, NodeKind::Member { object: b, prop: q }) => {
+            let plain = |m: NodeId| !ast[m].has(flags::COMPUTED) && !ast[m].has(flags::OPTIONAL);
+            let object = matches!((ast[a].kind, ast[b].kind), (NodeKind::This, NodeKind::This)) || same_name(a, b) && sem.symbol_of(a).is_none_or(keeps);
+            let prop = match (ast[p].kind, ast[q].kind) {
+                (NodeKind::PropName(x), NodeKind::PropName(y)) | (NodeKind::PrivateName(x), NodeKind::PrivateName(y)) => x == y,
+                _ => false,
+            };
+            plain(left) && plain(target) && object && prop && !ast[a].has(flags::PARENTHESIZED) && !ast[b].has(flags::PARENTHESIZED)
+        }
+        _ => same_name(left, target),
+    }
 }
 
 pub(crate) struct NullishPair {
@@ -6000,12 +7105,51 @@ fn contains_in_operator(ast: &Ast, n: NodeId) -> bool {
     false
 }
 
-/// A global function that makes the same object called without `new`: the error types, `Array`, `Object` and `Function`.
-pub(crate) fn builtin_callable_without_new(ast: &Ast, sem: &Semantic, callee: NodeId) -> bool {
+/// Whether the value of `n` is a string, whatever the names in it stand for.
+fn surely_string(ast: &Ast, n: NodeId) -> bool {
+    match ast[n].kind {
+        NodeKind::Str(_) | NodeKind::Template { .. } => true,
+        NodeKind::Binary { op: crate::ast::BinOp::Add, left, right } => surely_string(ast, left) || surely_string(ast, right),
+        NodeKind::Conditional { cons, alt, .. } => surely_string(ast, cons) && surely_string(ast, alt),
+        _ => false,
+    }
+}
+
+/// A global function that makes the same object called without `new`: the error types, `Array`, `Object` and `Function`, and `RegExp` where
+/// it is given a string or flags (a regular expression alone it would give back, and not copy).
+pub(crate) fn builtin_callable_without_new(ast: &Ast, sem: &Semantic, callee: NodeId, args: &[NodeId]) -> bool {
     let NodeKind::Ident(name) = ast[callee].kind else { return false };
+    if ast.atom(name) == "RegExp" {
+        let copies = match *args {
+            [pattern] => surely_string(ast, pattern),
+            [pattern, given, ..] => !matches!(ast[pattern].kind, NodeKind::Spread(_)) && surely_string(ast, given) || surely_string(ast, pattern),
+            [] => true,
+        };
+        return copies && !ast[callee].has(flags::PARENTHESIZED) && sem.symbol_of(callee).is_none();
+    }
     !ast[callee].has(flags::PARENTHESIZED)
         && sem.symbol_of(callee).is_none()
         && matches!(ast.atom(name), "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError" | "URIError" | "AggregateError" | "Array" | "Object" | "Function")
+}
+
+#[cfg(test)]
+mod regexp_tests {
+    fn small(code: &str) -> String {
+        crate::minify::minify(code, &crate::minify::Options { syntax: true, ..Default::default() }).expect("minifies")
+    }
+
+    #[test]
+    fn regexp_is_called_where_it_makes_a_new_one() {
+        for code in ["new RegExp('a')", "new RegExp(`a${b}`)", "new RegExp(a+'b')", "new RegExp(a?'b':`c`)", "new RegExp(a,'u')", "new RegExp('a',b)"] {
+            let out = small(&format!("x({code})"));
+            assert!(out.contains("RegExp(") && !out.contains("new"), "{code}: {out}");
+        }
+        for code in ["new RegExp(a)", "new RegExp(a+b)", "new RegExp(a?'b':c)", "new RegExp(a,b)", "new RegExp(...a,'u')"] {
+            let out = small(&format!("x({code})"));
+            assert!(out.contains("new RegExp("), "{code}: {out}");
+        }
+        assert!(small("export function f(RegExp){return new RegExp('a')}").contains("new "));
+    }
 }
 
 #[cfg(test)]

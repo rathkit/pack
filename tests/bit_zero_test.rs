@@ -35,5 +35,5 @@ fn a_mask_that_is_only_tested_is_the_mask() {
 #[test]
 fn a_guard_that_is_a_mask_test_joins_the_guard_before_it() {
     let source = "export function check(returnValue, created, name, promise, parent) { if (returnValue === undefined && created !== null && wFR) { if (parent !== undefined && parent._r()) return; if ((promise._bitField & 65535) === 0) return; if (name) name = name + ' '; warn(name) } }";
-    assert_eq!(small(source), "export function check(e,t,n,r,i){if(e===void 0&&t!==null&&wFR){if(i!==void 0&&i._r()||!(r._bitField&65535))return;n&&(n=n+\" \");warn(n)}}");
+    assert_eq!(small(source), "export function check(e,t,n,r,i){if(e===void 0&&t!==null&&wFR){if(i!==void 0&&i._r()||!(r._bitField&65535))return;n&&=n+\" \";warn(n)}}");
 }

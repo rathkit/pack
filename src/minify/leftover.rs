@@ -402,6 +402,10 @@ impl Shapes<'_> {
                 if self.before(i) != Some(K::Else) && self.if_expression(i) {
                     return true;
                 }
+                // `if(a)return b;if(c)return b`, `if(a)continue;if(b)continue`
+                if self.same_guards(close + 1) {
+                    return true;
+                }
                 // `if(a)return b;return c`, where neither is the end of something else.
                 if self.kind(close + 1) != Some(K::Return) || !matches!(self.before(i), None | Some(K::Semi | K::Brace | K::BraceEnd)) {
                     return false;
@@ -420,6 +424,8 @@ impl Shapes<'_> {
             }
             // `return a}else return b`
             K::Else => self.before(i) == Some(K::Semi) && matches!(self.kind(self.statement_before(i - 1)), Some(K::Return | K::Statement)),
+            // `3*6`
+            K::Operator | K::Star if next == Some(K::Number) && self.before(i) == Some(K::Number) && self.text(i) == "*" => true,
             // `+1`
             K::Operator => next == Some(K::Number) && self.value_starts(i) && self.text(i) == "+",
             K::New => next == Some(K::Name) && self.kind(i + 2) == Some(K::Paren) && matches!(self.text(i + 1), "Function" | "Error" | "Array" | "Object" | "TypeError" | "RangeError" | "SyntaxError"),
@@ -482,6 +488,26 @@ impl Shapes<'_> {
                 if next == Some(K::Paren) && self.pair(i + 1) == i + 2 && self.kind(i + 3) == Some(K::Arrow) && self.kind(i + 4) != Some(K::Brace) && self.kind(close + 1) == Some(K::Paren) && self.pair(close + 1) == close + 2 {
                     return true;
                 }
+                // `(()=>{return a})()`, and `(e=>a)()`.
+                if self.kind(close + 1) == Some(K::Paren) {
+                    let arrow = if next == Some(K::Paren) { self.pair(i + 1) + 1 } else { i + 2 };
+                    let none = arrow == i + 3;
+                    if self.kind(arrow) == Some(K::Arrow) && if self.kind(arrow + 1) == Some(K::Brace) { none && self.kind(arrow + 2) == Some(K::Return) && self.pair(arrow + 1) + 1 == close } else { self.pair(close + 1) == close + 2 } {
+                        return true;
+                    }
+                }
+                // `a&&(()=>{b})()`, where nothing reads what the call gives.
+                if next == Some(K::Paren) && self.pair(i + 1) == i + 2 && self.kind(i + 3) == Some(K::Arrow) && self.kind(i + 4) == Some(K::Brace) && self.kind(close + 1) == Some(K::Paren) && self.pair(close + 1) == close + 2 && self.pair(i + 4) == close - 1 {
+                    let alone = matches!(self.before(i), None | Some(K::And | K::Or | K::Nullish | K::Question | K::Colon | K::Semi | K::Comma | K::Brace | K::BraceEnd | K::ParenEnd | K::Else));
+                    let part = self.before(i) == Some(K::Return) && self.kind(close + 3) == Some(K::Comma);
+                    if (alone || part) && matches!(self.kind(close + 3), None | Some(K::Semi | K::Comma | K::Colon | K::BraceEnd)) && self.end(i + 5) == Some(close - 1) {
+                        return true;
+                    }
+                }
+                // `e=>(()=>{a})()`: whether the body can stand there is known when the names are.
+                if self.before(i) == Some(K::Arrow) && next == Some(K::Paren) && self.pair(i + 1) == i + 2 && self.kind(i + 3) == Some(K::Arrow) && self.kind(i + 4) == Some(K::Brace) && self.kind(close + 1) == Some(K::Paren) && self.pair(close + 1) == close + 2 {
+                    return matches!(self.kind(close + 3), None | Some(K::Semi | K::BraceEnd | K::Comma | K::ParenEnd | K::BracketEnd)) && !self.has(i + 5, close - 1, &[K::Var]);
+                }
                 if !self.called(i) && self.loose(i, close) {
                     return true;
                 }
@@ -491,6 +517,10 @@ impl Shapes<'_> {
             K::Semi => {
                 // `var a=1;while(b)c` is `for(var a=1;b;)c`.
                 if next == Some(K::While) && self.kind(self.statement_before(i)) == Some(K::Var) {
+                    return true;
+                }
+                // `let a=b;let c=d`
+                if matches!(next, Some(K::Let | K::Var)) && self.kind(self.statement_before(i)) == next {
                     return true;
                 }
                 // `let a=b;return{a}` is `return{a:b}`, and `{a;return b}` can be `return a,b`.
@@ -541,6 +571,36 @@ impl Shapes<'_> {
         j
     }
 
+    /// Whether the jump that starts at `i` is followed by an `if` with the same jump: the two conditions are one.
+    fn same_guards(&self, i: usize) -> bool {
+        if !(self.kind(i) == Some(K::Return) || self.kind(i) == Some(K::Statement) && matches!(self.text(i), "continue" | "break")) {
+            return false;
+        }
+        let mut end = i;
+        while !matches!(self.kind(end), None | Some(K::Semi | K::BraceEnd)) {
+            end = self.past(end);
+        }
+        if self.kind(end) != Some(K::Semi) || self.kind(end + 1) != Some(K::If) || self.kind(end + 2) != Some(K::Paren) {
+            return false;
+        }
+        let other = self.pair(end + 2) + 1;
+        let long = end - i;
+        (0..long).all(|k| self.kind(other + k) == self.kind(i + k) && self.text(other + k) == self.text(i + k)) && matches!(self.kind(other + long), Some(K::Semi | K::BraceEnd))
+    }
+
+    /// For the `;` at `i`: where the `if(a)return b` starts that it ends.
+    fn guard_before(&self, i: usize) -> Option<usize> {
+        let mut j = i;
+        while j > 0 && !matches!(self.notes[j - 1].kind, K::Semi | K::Paren | K::Bracket | K::Brace | K::Head | K::Else) {
+            if self.notes[j - 1].kind == K::Return {
+                let test = (self.before(j - 1) == Some(K::ParenEnd)).then(|| self.pair(j - 2))?;
+                return (self.before(test) == Some(K::If) && matches!(self.before(test - 1), None | Some(K::Semi | K::Brace | K::BraceEnd))).then(|| test - 1);
+            }
+            j = if matches!(self.notes[j - 1].kind, K::ParenEnd | K::BracketEnd | K::BraceEnd | K::Tail) { self.pair(j - 1) } else { j - 1 };
+        }
+        None
+    }
+
     /// Whether the statement that the `;` at `i` ends is an expression, and one of the block that starts at `block`.
     fn follows_expression(&self, i: usize, block: usize) -> bool {
         let j = self.statement_before(i);
@@ -569,11 +629,18 @@ impl Shapes<'_> {
             // A number of one or two digits is no longer than the names that stand for it.
             let short = self.kind(value) == Some(K::Number) && self.text(value).len() < 3;
             let mut reads = std::iter::successors(Some(at), |&k| Some(self.again[k] as usize).filter(|&k| read(k as u32)));
-            literal && (short || !read(self.again[at])) && reads.all(|k| !counted(k + 1) && !counted(k - 1) && !matches!(self.kind(k + 1), Some(K::Assign)))
+            // `!0` and `!1` decide a condition they are read in. Only the first place counts: further on the name may be another one's.
+            let flag = value == i + 2 && (self.before(at) == Some(K::Bang) || matches!(self.kind(at + 1), Some(K::Question | K::And | K::Or)));
+            literal && (flag || short || !read(self.again[at])) && (flag || reads.all(|k| !counted(k + 1) && !counted(k - 1) && !matches!(self.kind(k + 1), Some(K::Assign))))
         };
         // What a call gives is not left out, read or not.
         let idle = || {
             let mut j = i + 1;
+            // `Object.freeze([1])`
+            if self.kind(j + 2) == Some(K::Name) && self.text(j) == "Object" && self.text(j + 2) == "freeze" {
+                j += 3;
+                j = self.past(j);
+            }
             while !matches!(self.kind(j), None | Some(K::Comma | K::Semi | K::BraceEnd | K::Paren)) {
                 j = self.past(j);
             }
@@ -615,9 +682,7 @@ impl Shapes<'_> {
         let named = |k: &usize| self.notes[*k].kind == K::Name && self.text(*k) == self.text(name) && self.before(*k) != Some(K::Dot) && !key(*k);
         let mut uses = (i + 2..end).filter(named);
         let (Some(first), None) = (uses.next(), uses.next()) else { return false };
-        // A value that calls nothing can be made later than the names before it are read.
-        let quiet = !(name + 1..i).any(|k| self.notes[k].kind == K::Paren);
-        (i + 2..first).all(|k| (quiet && matches!(self.notes[k].kind, K::Name | K::Dot | K::Paren)) || matches!(self.notes[k].kind, K::Brace | K::Bracket | K::Paren | K::Comma | K::Colon | K::Text | K::Quoted | K::Number | K::Bang | K::New) || key(k) || (self.before(k) == Some(K::New)))
+        (i + 2..first).all(|k| matches!(self.notes[k].kind, K::Name | K::Dot | K::Paren) || matches!(self.notes[k].kind, K::Brace | K::Bracket | K::Paren | K::Comma | K::Colon | K::Text | K::Quoted | K::Number | K::Bang | K::New) || key(k) || (self.before(k) == Some(K::New)))
     }
 
     /// Whether the `;` at `i` ends the last of the expressions that are, with the `return` after it, all of a body: what could be one statement.
@@ -798,8 +863,8 @@ impl Shapes<'_> {
                     if let Some(function) = self.function(i) {
                         // A name whose value can stand where it is read: that is only seen in all of the function.
                         let first = self.found.partition_point(|&k| k < i);
-                        let together = place(end) - place(i) < 6 * LONG && self.found[first..].iter().take_while(|&&k| k < end).any(|&k| self.notes[k].kind == K::Assign && self.inside[k] == i as u32);
-                        if self.found_in(covered, function.0) && size < 4 * LONG {
+                        let together = place(end) - place(i) < TOGETHER && self.found[first..].iter().take_while(|&&k| k < end).any(|&k| self.notes[k].kind == K::Assign && self.inside[k] == i as u32);
+                        if self.found_in(covered, function.0) && size < ONE_STATEMENT {
                             break;
                         }
                         covered = end;
@@ -810,7 +875,7 @@ impl Shapes<'_> {
                 }
                 i += 1;
             }
-            if self.found_in(covered, to) && size < 4 * LONG {
+            if self.found_in(covered, to) && size < ONE_STATEMENT {
                 bodies.clear();
             }
         }
@@ -821,7 +886,7 @@ impl Shapes<'_> {
         let mut edge = from;
         for (open, end, (head, before, after), together) in bodies {
             parts.push((edge, Part::Edge));
-            if together || place(end) - place(head) < 4 * LONG {
+            if together || place(end) - place(head) < LONG_BODY {
                 parts.push((head, Part::Function(before, after)));
                 edge = end + 1;
             } else {
@@ -883,7 +948,16 @@ impl Shapes<'_> {
 }
 
 /// The size in bytes from which a statement is taken apart.
-const LONG: usize = 4 << 10;
+const LONG: usize = 256;
+
+/// The size from which the statements in the body of a function are each looked at, instead of all of the function.
+const LONG_BODY: usize = 1 << 10;
+
+/// A statement of less than this in which something was found outside the functions in it is read again as a whole.
+const ONE_STATEMENT: usize = 16 << 10;
+
+/// A function of less than this in which a value may stand where it is read is read again as a whole.
+const TOGETHER: usize = 24 << 10;
 
 /// What to do with a part of a text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -940,7 +1014,18 @@ pub(super) fn parts(out: &str, notes: &Notes, alone: bool, small: bool) -> Optio
     for k in 0..found.len() {
         match notes[found[k]].kind {
             K::Semi => found.push(found[k] + 1),
-            K::If => found.push(shapes.statement_end(found[k])),
+            // `if((a))return b` too: what is left of the condition may be joined to the guards around it.
+            K::If | K::Paren if notes[found[k]].kind == K::If || shapes.before(found[k]) == Some(K::If) => {
+                let guard = if notes[found[k]].kind == K::If { found[k] } else { found[k] - 1 };
+                found.push(guard);
+                found.push(shapes.statement_end(guard));
+                // `if(a)return b;if(c)return d;return e` is one conditional: all of the guards before it.
+                let mut at = guard;
+                while let Some(start) = at.checked_sub(1).filter(|&end| notes[end].kind == K::Semi).and_then(|end| shapes.guard_before(end)) {
+                    found.push(start);
+                    at = start;
+                }
+            }
             _ => {}
         }
     }
@@ -950,3 +1035,4 @@ pub(super) fn parts(out: &str, notes: &Notes, alone: bool, small: bool) -> Optio
     shapes.statements(0, notes.len(), Part::Again, &mut parts);
     Some(parts.iter().enumerate().map(|(k, &(at, part))| (if k == 0 { 0 } else { notes[at].at as usize }, part)).collect())
 }
+

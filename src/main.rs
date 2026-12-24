@@ -72,7 +72,7 @@ fn real_main() -> ExitCode {
         Some((cmd, files)) if cmd == "--minify-verify" && !files.is_empty() => minify_verify(files),
         // Development aid: prints each file as the minifier writes it.
         Some((cmd, files)) if cmd == "--minify-print" && !files.is_empty() => {
-            let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+            let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
             for file in files {
                 match std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|src| rathkit_pack::minify::minify(&src, &options)) {
                     Ok(out) => println!("{out}"),
@@ -224,7 +224,7 @@ fn check_command(args: &[String]) -> ExitCode {
 /// Development aid: minifies each file as a module (those that parse as one) and checks the
 /// result is the same program under other names. Files that need script mode are skipped.
 fn minify_verify(files: &[String]) -> ExitCode {
-    let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+    let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false };
     let (mut checked, mut skipped, mut failures, mut before, mut after) = (0, 0, 0, 0usize, 0usize);
     for file in files {
         let Ok(src) = std::fs::read_to_string(file) else { continue };
@@ -2525,7 +2525,7 @@ fn run_build(job: &Job) -> Outcome {
                 let kind = rathkit_pack::written::kind_of(&output, file);
                 rathkit_pack::written::record(&dir.join(&file.name), kind, file.data.as_ref().map_or(file.code.len(), |d| d.len()) as u64);
                 if let Some(map) = &file.map {
-                    if let Err(e) = std::fs::write(dir.join(format!("{}.map", file.name)), map) {
+                    if let Err(e) = rathkit_pack::watch::write(&dir.join(format!("{}.map", file.name)), map.as_bytes()) {
                         eprintln!("{}.map: {e}", file.name);
                         return outcome;
                     }
@@ -3118,11 +3118,11 @@ fn write_outfile(output: &rathkit_pack::bundle::Output, path: &str, map_file: Op
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(target, &output.code)?;
+    rathkit_pack::watch::write(target, output.code.as_bytes())?;
     let first = output.files.first();
     record(target, first.map_or(Kind::Entry, |f| kind_of(output, f)), output.code.len() as u64);
     if let Some(map) = first.and_then(|f| f.map.as_ref()) {
-        std::fs::write(format!("{path}.map"), map)?;
+        rathkit_pack::watch::write(std::path::Path::new(&format!("{path}.map")), map.as_bytes())?;
         record(std::path::Path::new(&format!("{path}.map")), Kind::Map, map.len() as u64);
     } else if let Some(len) = map_file.map_or(Ok(None), |map| map.keep())? {
         record(std::path::Path::new(&format!("{path}.map")), Kind::Map, len);
@@ -3132,7 +3132,7 @@ fn write_outfile(output: &rathkit_pack::bundle::Output, path: &str, map_file: Op
         write_output(&dir, f)?;
         record(&dir.join(&f.name), kind_of(output, f), f.data.as_ref().map_or(f.code.len(), |d| d.len()) as u64);
         if let Some(map) = &f.map {
-            std::fs::write(dir.join(format!("{}.map", f.name)), map)?;
+            rathkit_pack::watch::write(&dir.join(format!("{}.map", f.name)), map.as_bytes())?;
             record(&dir.join(format!("{}.map", f.name)), Kind::Map, map.len() as u64);
         }
     }
@@ -3167,8 +3167,8 @@ fn write_output(dir: &std::path::Path, file: &rathkit_pack::bundle::OutputFile) 
         std::fs::create_dir_all(parent)?;
     }
     match &file.data {
-        Some(bytes) => std::fs::write(target, bytes),
-        None => std::fs::write(target, &file.code),
+        Some(bytes) => rathkit_pack::watch::write(&target, bytes),
+        None => rathkit_pack::watch::write(&target, file.code.as_bytes()),
     }
 }
 
