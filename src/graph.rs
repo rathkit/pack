@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::fxhash::HashedPath;
 use crate::json::Json;
 use crate::loader::{Asset, Loader};
 use crate::module::{JsxOptions, ModuleRecord, Request, RequestKind};
@@ -456,7 +457,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         None => Resolver::with_fs(Box::new(RealFs::new()), options.resolve.clone()),
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), limit: 1 };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: 1 };
     let Processed { mut module, targets, diagnostics } = context.process(0, path, None).ok()?;
     if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
         return None;
@@ -514,7 +515,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
         if let Some(host) = &options.plugins {
             match host.resolve_id(entry, None, true, "import-statement") {
                 Ok(Some(found)) if !found.external => {
-                    entry_slots.push(shared.register(PathBuf::from(found.id)));
+                    entry_slots.push(shared.register(HashedPath::new(PathBuf::from(found.id))));
                     continue;
                 }
                 Ok(_) => {}
@@ -527,7 +528,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
         // `.hidden/x.js` is a path, not a relative specifier: only `./` and `../` are.
         let specifier = entry_specifier(entry);
         match resolver.resolve(cwd, &specifier, ResolveKind::Import) {
-            Ok(found) => entry_slots.push(shared.register(found.path)),
+            Ok(found) => entry_slots.push(shared.register(HashedPath::new(found.path))),
             Err(e) => diagnostics.push(Diagnostic { severity: Severity::Error, message: format!("Entry point: {e}"), file: None, pos: None }),
         }
     }
@@ -538,7 +539,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     }
     let threads = if options.threads == 0 { crate::par::workers() } else { options.threads };
     let state = (Mutex::new(shared), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), limit: threads.max(1) };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: threads.max(1) };
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
@@ -604,7 +605,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         slots.push(at);
     }
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), limit: 1 };
+    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: 1 };
     let mut fresh = Vec::with_capacity(slots.len());
     for &at in &slots {
         let old = &graph.modules[at];
@@ -689,7 +690,7 @@ struct Shared {
     /// (Boxed, so that a longer list does not move the modules while the others wait for the lock.)
     modules: Vec<Option<Box<Module>>>,
     paths: Vec<PathBuf>,
-    by_path: crate::fxhash::FastMap<PathBuf, usize>,
+    by_path: crate::fxhash::FastMap<HashedPath, usize>,
     queue: std::collections::VecDeque<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
@@ -713,13 +714,13 @@ impl Shared {
     }
 
     /// Returns the slot for `path`, queueing the file the first time it is seen.
-    fn register(&mut self, path: PathBuf) -> usize {
+    fn register(&mut self, path: HashedPath) -> usize {
         if let Some(&slot) = self.by_path.get(&path) {
             return slot;
         }
         let slot = self.modules.len();
         self.modules.push(None);
-        self.paths.push(path.clone());
+        self.paths.push(path.path.clone());
         self.by_path.insert(path, slot);
         self.queue.push_back(slot);
         self.pending += 1;
@@ -734,6 +735,8 @@ struct Context<'a> {
     state: &'a (Mutex<Shared>, Condvar),
     /// How many files are queued, and one more when discovery is done, for those who look at it without the lock.
     ready: std::sync::atomic::AtomicUsize,
+    /// Whether `as_assets` has anything. It is set with the lock held, before the file is queued, so who takes that file from the queue sees it.
+    any_assets: std::sync::atomic::AtomicBool,
     /// The most workers there are.
     limit: usize,
 }
@@ -793,11 +796,10 @@ impl<'a> Context<'a> {
             // A file with many imports (the index of a package) hands them out as it finds them: the others would have nothing to do until it had
             // looked up the last. The files found keep their order whatever is read first (see `finish`). Plugins are told of a module first.
             let ahead = |targets: &[Target]| {
+                let found: Vec<HashedPath> = targets.iter().filter_map(|t| if let Target::Path(p) = t { Some(HashedPath::new(p.clone())) } else { None }).collect();
                 let mut shared = lock.lock().unwrap();
-                for target in targets {
-                    if let Target::Path(p) = target {
-                        shared.register(p.clone());
-                    }
+                for path in found {
+                    shared.register(path);
                 }
                 // This worker takes none of them for a while.
                 self.hand_out(shared, team, 1);
@@ -826,24 +828,41 @@ impl<'a> Context<'a> {
                     host.module_parsed(&done.module.path.to_string_lossy(), &imported, &dynamic, done.module.kind == ModuleKind::Esm, done.module.side_effects, &exports, entry);
                 }
             }
-            let processed = processed.map(|p| (Box::new(p.module), p.targets, p.diagnostics));
+            // Everything that can be is done before the lock is taken: with hundreds of small files the threads wait for it more than they read.
+            let processed = processed.map(|p| {
+                let (mut module, targets) = (Box::new(p.module), p.targets);
+                // A module the next build may take from the cache keeps where its imports went, unless looking them up said something.
+                module.targets = (self.options.cache.is_some() && module.stamp.is_some() && p.diagnostics.is_empty()).then(|| targets.clone());
+                // An edge to a module is put right below, when the module has its number.
+                let mut found = Vec::with_capacity(targets.len());
+                module.edges = targets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, t)| match t {
+                        Target::Path(p) => {
+                            found.push((at, HashedPath::new(p), false));
+                            Edge::Unresolved
+                        }
+                        Target::Asset(p) => {
+                            found.push((at, HashedPath::new(p), true));
+                            Edge::Unresolved
+                        }
+                        Target::External(name) => Edge::External(name),
+                        Target::Unresolved => Edge::Unresolved,
+                    })
+                    .collect();
+                (module, found, p.diagnostics)
+            });
             let mut shared = lock.lock().unwrap();
             match processed {
-                Ok((mut module, targets, diagnostics)) => {
-                    // A module the next build may take from the cache keeps where its imports went, unless looking them up said something.
-                    module.targets = (self.options.cache.is_some() && module.stamp.is_some() && diagnostics.is_empty()).then(|| targets.clone());
-                    module.edges = targets
-                        .into_iter()
-                        .map(|t| match t {
-                            Target::Path(p) => Edge::Module(ModuleId(shared.register(p) as u32)),
-                            Target::Asset(p) => {
-                                shared.as_assets.insert(p.clone());
-                                Edge::Module(ModuleId(shared.register(p) as u32))
-                            }
-                            Target::External(name) => Edge::External(name),
-                            Target::Unresolved => Edge::Unresolved,
-                        })
-                        .collect();
+                Ok((mut module, found, diagnostics)) => {
+                    for (at, path, asset) in found {
+                        if asset {
+                            shared.as_assets.insert(path.path.clone());
+                            self.any_assets.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        module.edges[at] = Edge::Module(ModuleId(shared.register(path) as u32));
+                    }
                     shared.diagnostics.extend(diagnostics);
                     shared.modules[slot] = Some(module);
                 }
@@ -981,7 +1000,7 @@ impl<'a> Context<'a> {
         }
         // `Page.vue?vue&type=script&lang.ts` is TypeScript: the language named in the query wins over the file's own extension (as in Vite).
         let extension = lang_extension(&query).map(str::to_ascii_lowercase).or_else(|| path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase));
-        let forced_asset = self.state.0.lock().unwrap().as_assets.contains(path);
+        let forced_asset = self.any_assets.load(std::sync::atomic::Ordering::Relaxed) && self.state.0.lock().unwrap().as_assets.contains(path);
         let ext_loader = match &worker {
             Some(WorkerQuery::Bundled) => Some(Loader::File),
             Some(WorkerQuery::Wrapper { .. }) => None,

@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use crate::fxhash::FastMap;
+use crate::fxhash::{FastMap, HashedPath};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -482,8 +482,8 @@ pub struct ResolverMemo {
     /// The real path of each directory a file was found in: a build asks for hundreds of files in a few directories.
     real_dirs: Mutex<FastMap<PathBuf, Option<PathBuf>>>,
     /// What a path that was written out (`./a.js` made absolute) resolved to, with the key saying whether only a directory was meant: a file that
-    /// many modules import is looked for once.
-    paths: Mutex<FastMap<(PathBuf, bool), Resolved>>,
+    /// many modules import is looked for once. In parts, each with its own lock: every import of a build is looked up here.
+    paths: [Mutex<FastMap<(HashedPath, bool), Resolved>>; 16],
     /// What a package's name resolved to, by the folder of the file that asks: the files of a folder import the same few packages.
     named: Mutex<FastMap<(PathBuf, String, ResolveKind), Resolved>>,
 }
@@ -533,15 +533,16 @@ impl Resolver {
             // A trailing slash says "directory"; a bare `.` or `..` does too.
             let directory_only = specifier.ends_with('/') || specifier == "." || specifier == "..";
             if !self.options.browser_map {
-                let key = (joined, directory_only);
-                if let Some(found) = self.memo.paths.lock().unwrap().get(&key) {
+                let key = (HashedPath::new(joined), directory_only);
+                let paths = &self.memo.paths[key.0.part(self.memo.paths.len())];
+                if let Some(found) = paths.lock().unwrap().get(&key) {
                     return Ok(found.clone());
                 }
-                let path = self.load_path(&key.0, directory_only)?.ok_or_else(not_found)?;
+                let path = self.load_path(&key.0.path, directory_only)?.ok_or_else(not_found)?;
                 let path = if self.options.preserve_symlinks { path } else { self.real_path(path) };
                 let package = self.package_for_file(&path).unwrap_or(None);
                 let found = Resolved { path, package };
-                self.memo.paths.lock().unwrap().insert(key, found.clone());
+                paths.lock().unwrap().insert(key, found.clone());
                 return Ok(found);
             }
             self.load_path(&joined, directory_only)?
