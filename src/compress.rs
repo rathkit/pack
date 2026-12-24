@@ -5120,6 +5120,7 @@ impl Ctx<'_> {
 
     /// `a == null ? void 0 : a.b` is `a?.b`, and `a != null ? a : b` is `a ?? b` (see `null_form`). Last, as `own_assignments`.
     fn null_checks(&mut self, moves: &Moves) {
+        let plain_pair = |me: &Self, open: usize, close: usize| [open, close].iter().all(|&i| me.actions[i] == Action::Keep && me.closers[i] == 0 && !me.bangs[i] && !me.swaps.contains_key(&i));
         if self.null_forms.is_empty() {
             return;
         }
@@ -5182,6 +5183,27 @@ impl Ctx<'_> {
             for (i, text) in texts {
                 self.force_text(i, text);
             }
+            // `(a == null ? void 0 : a.b) && c` needs no parentheses any more.
+            let open = first.wrapping_sub(1);
+            if form.link.is_some() && self.is(open, Punct::LParen) && self.is(last + 1, Punct::RParen) && plain_pair(self, open, last + 1) && self.link_stands_alone(n) {
+                self.force(open, Action::Skip);
+                self.force(last + 1, Action::Skip);
+            }
+        }
+    }
+
+    /// Whether the conditional `n`, written as `a?.b`, is beside an operator that stays: a link binds tighter than all of them. (Not where it is what is
+    /// called or read from, nor where it could take the place of what is around it.)
+    fn link_stands_alone(&self, n: NodeId) -> bool {
+        use crate::ast::BinOp;
+        let ast = self.ast;
+        let Some(parent) = self.parent[n.index()] else { return false };
+        match ast[parent].kind {
+            NodeKind::Binary { op: BinOp::LogOr | BinOp::LogAnd | BinOp::Nullish, left, right } => [left, right].iter().all(|&side| side == n || self.constant(side).is_none()),
+            NodeKind::Binary { .. } => true,
+            NodeKind::Unary { op, .. } => op != crate::ast::UnaryOp::Delete,
+            NodeKind::Conditional { test, .. } => test == n,
+            _ => false,
         }
     }
 
