@@ -256,6 +256,11 @@ struct MovedPiece {
 }
 
 impl Moved {
+    /// How long `text` is, without making it.
+    pub fn len_of(&self, i: usize, range: &Range<usize>) -> usize {
+        self.pieces[i].as_ref().map_or(range.len(), |piece| piece.len)
+    }
+
     /// The text of the piece `i`, which was `range` of `source`.
     pub fn text<'a>(&'a self, i: usize, source: &'a str, range: &Range<usize>) -> &'a str {
         let Some(piece) = &self.pieces[i] else { return &source[range.clone()] };
@@ -328,7 +333,8 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
     };
     // One that was not touched since the last round is known.
     let wanted = |i: usize| told.is_none() && cached[i].is_none() && known[i].scan.is_none();
-    let fresh = super::fragments::par_map(ranges, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
+    let sizes: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
+    let fresh = super::fragments::par_map(&sizes, wanted, |i| if wanted(i) { scan(&source[ranges[i].clone()]) } else { None });
     for (known, fresh) in known.iter_mut().zip(fresh) {
         if let Some((scan, tree)) = fresh {
             *known = Known { scan: Some(Arc::new(scan)), tree: Some(tree) };

@@ -74,10 +74,14 @@ pub struct ToldStatement {
 }
 
 /// Bundles smaller than this are not worth cutting.
-const MIN_BYTES: usize = 24 * 1024;
+const MIN_BYTES: usize = 16 * 1024;
 
 /// The least size of a piece, outside watch mode.
 const PIECE_BYTES: usize = 8 * 1024;
+
+/// The same for a bundle under `FEW_PIECES_BYTES`. In pieces of 8 KB it is two or three, of which one is most of the work.
+const SMALL_PIECE_BYTES: usize = 4 * 1024;
+const FEW_PIECES_BYTES: usize = 24 * 1024;
 
 /// Below this a bundle is a small one (see `relocate`).
 const SMALL_BUNDLE: usize = 96 * 1024;
@@ -90,6 +94,10 @@ const WATCH_PIECE_BYTES: usize = 8 * 1024;
 /// side of a cut, and the names are chosen by group), so they must not depend on the number of cores: the same bundle gives the same text on a
 /// machine of one core and on one of sixty-four. 32 is what a machine of eight threads cut into (`threads * 4`), the machine of the published runs.
 const PIECES: usize = 32;
+
+/// The size a piece gets at most, so a bundle of more than 4 MB is cut into more of them. In 32 pieces TypeScript's compiler had some that take
+/// 15 ms, and the threads that found none left waited 6 ms for the last.
+const MOST_PIECE_BYTES: usize = 128 * 1024;
 
 /// As `minify`, for a bundle whose layout is known, saying where every token went when asked.
 pub fn minify_chunk(source: &str, layout: &Layout, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
@@ -192,11 +200,11 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
     // A build that stays up to rebuild (watch mode) cuts smaller bundles too, so that a change minifies the one piece it is in and keeps the rest: the
     // second look at a whole small bundle is most of what a minified rebuild costs. The text is up to one percent larger than a build that is run
     // once makes of the same files.
-    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, PIECE_BYTES) };
+    let (least, floor) = if KEEP_PIECES.load(Ordering::Relaxed) { (WATCH_MIN_BYTES, WATCH_PIECE_BYTES) } else { (MIN_BYTES, if size < FEW_PIECES_BYTES { SMALL_PIECE_BYTES } else { PIECE_BYTES }) };
     if forced.is_none() && size < least {
         return Vec::new();
     }
-    let target = forced.unwrap_or_else(|| (size / PIECES).clamp(floor, 2 * 1024 * 1024));
+    let target = forced.unwrap_or_else(|| (size / PIECES).clamp(floor, MOST_PIECE_BYTES));
     let mut out = Vec::new();
     for region in regions {
         let first = out.len();
@@ -224,18 +232,20 @@ fn pieces(len: usize, layout: &Layout) -> Vec<std::ops::Range<usize>> {
 }
 
 /// Runs `f` for `0..n`, results in order: on several threads where `work` says there is something to do, and on this one for the rest. In a
-/// rebuild most pieces are kept, and starting threads for them takes longer than what is left to do. The biggest of `ranges` go first.
-pub(super) fn par_map<T: Send>(ranges: &[std::ops::Range<usize>], work: impl Fn(usize) -> bool, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let n = ranges.len();
+/// rebuild most pieces are kept, and starting threads for them takes longer than what is left to do. Those with the greatest of
+/// `sizes` go first.
+pub(super) fn par_map<T: Send>(sizes: &[usize], work: impl Fn(usize) -> bool, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let n = sizes.len();
     let busy: Vec<usize> = (0..n).filter(|&i| work(i)).collect();
-    let mut made = crate::par::map_big_first(busy.len(), |k| ranges[busy[k]].len(), |k| f(busy[k])).into_iter();
+    let mut made = crate::par::map_big_first(busy.len(), |k| sizes[busy[k]], |k| f(busy[k])).into_iter();
     let mut next = busy.iter().peekable();
     (0..n).map(|i| if next.next_if_eq(&&i).is_some() { made.next().expect("one for each piece with work") } else { f(i) }).collect()
 }
 
 /// The keys of the pieces of `source`; hashing is quick, so only the text of a large bundle is shared out.
 fn piece_keys<'a>(ranges: &[std::ops::Range<usize>], len: usize, options: &Options, text_of: impl Fn(usize) -> &'a str + Sync) -> Vec<PieceKey> {
-    par_map(ranges, |_| len >= 1 << 20, |i| piece_key(text_of(i), options))
+    let sizes: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
+    par_map(&sizes, |_| len >= 1 << 20, |i| piece_key(text_of(i), options))
 }
 
 /// One piece, parsed and analyzed.
@@ -671,6 +681,9 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
 
     let text_of = |i: usize| moved.map_or(&source[ranges[i].clone()], |m| m.text(i, source, &ranges[i]));
 
+    // What there is to do for each: a piece that functions were moved to is bigger than its range.
+    let sizes: Vec<usize> = (0..ranges.len()).map(|i| moved.map_or(ranges[i].len(), |m| m.len_of(i, &ranges[i]))).collect();
+
     // 0. Pieces kept from the last build: the same text under the same options.
     let keep = KEEP_PIECES.load(Ordering::Relaxed) && anchors.is_none();
     let keys: Vec<PieceKey> = if keep { piece_keys(ranges, source.len(), &options, text_of) } else { Vec::new() };
@@ -682,13 +695,13 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     };
 
     // 1. Parse and analyze every piece that was not kept.
-    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
+    let analyzed: Vec<Result<Option<Unit>, String>> = par_map(&sizes, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
     // Each piece is taken from here by who writes it, and dropped there: all of them together are most of the memory of a big build.
     let units: Vec<Mutex<Option<Unit>>> = analyzed.into_iter().map(|unit| unit.map(Mutex::new)).collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.scope_at(&ranges[i])).collect();
-    let names: Vec<Option<Names>> = units.iter().map(|u| u.lock().expect("unit").as_ref().map(|u| u.parsed.ast.names())).collect();
-    let fresh: Vec<Option<Summary>> = par_map(ranges, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().zip(names[i].as_ref()).map(|(unit, names)| Summary::of(unit, names)));
+    let names: Vec<Option<Names>> = par_map(&sizes, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().map(|u| u.parsed.ast.names()));
+    let fresh: Vec<Option<Summary>> = par_map(&sizes, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().zip(names[i].as_ref()).map(|(unit, names)| Summary::of(unit, names)));
     let summaries: Vec<&Summary> = (0..ranges.len()).map(|i| fresh[i].as_ref().unwrap_or_else(|| &before[i].as_ref().expect("a piece is fresh or kept").summary)).collect();
 
     // 2. Name the top level of the bundle.
@@ -715,9 +728,9 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i], &settled[i]))).collect() } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
-    let again: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
+    let again: Vec<Result<Option<Unit>, String>> = par_map(&sizes, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
     let again: Vec<Mutex<Option<Unit>>> = again.into_iter().map(|unit| unit.map(Mutex::new)).collect::<Result<_, _>>()?;
-    let written: Vec<(String, Vec<Anchor>)> = par_map(ranges, |i| !reused[i], |i| {
+    let written: Vec<(String, Vec<Anchor>)> = par_map(&sizes, |i| !reused[i], |i| {
         if reused[i] {
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }
@@ -929,8 +942,9 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
         fixed: bool,
     }
     let scopes = layout.bodies.len() + 1;
-    let mut groups: Vec<Group> = Vec::new();
-    let mut index: HashMap<(usize, &str), usize> = HashMap::default();
+    let count = summaries.iter().map(|s| s.roots.len()).sum();
+    let mut groups: Vec<Group> = Vec::with_capacity(count);
+    let mut index: HashMap<(usize, &str), usize> = HashMap::with_capacity_and_hasher(count, Default::default());
     let parents = layout.parents();
     // The group a name means from a piece in `scope`: the body's own, else that of a body around it, else the bundle's.
     let lookup = |index: &HashMap<(usize, &str), usize>, mut scope: usize, name: &str| -> Option<usize> {
@@ -1049,6 +1063,10 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             }
         }
     }
+    // The names no declaration gets, in one set. A new name is short, so only the short ones are in it.
+    const SHORT: usize = 4;
+    let short: HashSet<&str> = kept.iter().chain(&globals).chain(&taken).copied().filter(|n| n.len() <= SHORT).collect();
+    let is_out = |name: &str| if name.len() <= SHORT { short.contains(name) } else { kept.contains(name) || globals.contains(name) || taken.contains(name) };
     // The bundle's own top level first, then each body (one that lies in another after it): a body may reuse a name from around it unless
     // one of its pieces reads that one.
     for scope in 0..scopes {
@@ -1063,13 +1081,14 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             .map(|_| loop {
                 let candidate = name_at(next);
                 next += 1;
-                if is_reserved(&candidate) || kept.contains(candidate.as_str()) || globals.contains(candidate.as_str()) || taken.contains(candidate.as_str()) || avoid.contains(&candidate) {
+                if is_reserved(&candidate) || is_out(&candidate) || avoid.contains(&candidate) {
                     continue;
                 }
                 break candidate;
             })
             .collect();
         in_declaration_order_by_length(&mut list, &chosen);
+        names[scope].reserve(list.len());
         for (i, name) in list.into_iter().zip(chosen) {
             names[scope].insert(groups[i].name, name);
         }
@@ -1405,12 +1424,14 @@ export { counter as total, bump };
     }
 
     #[test]
-    fn a_bundle_of_thirty_kilobytes_is_cut_and_a_small_one_is_not() {
+    fn a_bundle_of_twenty_kilobytes_is_cut_and_a_small_one_is_not() {
         // Lines of 1 KB, each a statement.
         let layout = |len: usize| Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
         assert!(pieces(120 * 1024, &layout(120 * 1024)).len() > 1);
         assert!(pieces(30 * 1024, &layout(30 * 1024)).len() > 1);
-        assert!(pieces(20 * 1024, &layout(20 * 1024)).is_empty());
+        // Small pieces, or two threads would have all the work.
+        assert!(pieces(20 * 1024, &layout(20 * 1024)).len() >= 4);
+        assert!(pieces(12 * 1024, &layout(12 * 1024)).is_empty());
     }
 
     #[test]
@@ -1422,6 +1443,13 @@ export { counter as total, bump };
         let n = pieces(len, &layout).len();
         assert!((28..=36).contains(&n), "{n} pieces");
         assert_eq!(pieces(len, &layout), pieces(len, &layout));
+    }
+
+    #[test]
+    fn a_huge_bundle_has_no_huge_pieces() {
+        let len = 9 * 1024 * 1024;
+        let layout = Layout { head: 0, tail: len, cuts: (1..=len / 1024).map(|i| i * 1024).collect(), reserved: Vec::new(), ..Layout::default() };
+        assert!(pieces(len, &layout).iter().all(|p| p.len() <= MOST_PIECE_BYTES + 1024));
     }
 
     #[test]

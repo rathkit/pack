@@ -20,6 +20,16 @@ about stability.
 
 ### Changed
 
+- What the names in a file mean is looked up on several threads from 4,000 references on, not 50,000: three.js builds 2% faster, react 1%.
+- Finding the parameters that have one value at every call takes fewer steps: lodash builds 2% faster, d3 and date-fns 1%.
+- The top-level names of a bundle are chosen without a copy of every name in its modules, and the exports of a long package index are looked up on several threads: lodash and date-fns build 1% faster.
+- A thread that finds no more files to read helps to parse a big one: react builds 3% faster, d3 and zod 1 to 2%.
+- The files a package index names with `export ... from` are read while the index itself is still being parsed: lodash and date-fns build 1% faster.
+- A minified build without a source map gives back the text of its modules before the chunks are minified: 9 MB less for TypeScript's compiler.
+- A bundle of more than 4 MB is minified in more and smaller pieces. TypeScript's compiler builds 5% faster, with 8 MB less memory and at a slightly smaller gzip size.
+- The biggest pieces of a bundle are minified first, by the size they have after functions are moved between them: d3 builds 7% faster, react 4%.
+- A bundle of 16 to 24 KB is minified in pieces on several threads, as bigger ones are. A small Preact app builds 20% faster, at the same gzip size.
+- A big file is parsed on several threads from its first statement on, and the threads that parsed its segments put them in place, which one did alone; one of 2 MB or more is read and checked on several threads too. TypeScript's compiler, react and d3 build 4 to 6% faster.
 - A minified build of 1 MB of source or more drops the syntax trees of the modules before the minifier makes its own: TypeScript's compiler needs 127 MB where it needed 171, three.js 29 MB where it needed 35 (and 1 ms more).
 - The minifier drops the syntax tree of each piece of a bundle as soon as the piece is written, on the thread that wrote it, where all were dropped at the end by one: TypeScript's compiler builds 2 to 3% faster.
 - A big file is read into memory that is asked for in one go, what it imports is looked for on several threads, and unused CommonJS exports and functions used once are found in fewer passes: a minified build of react takes 10.9 ms where it took 11.9 and three.js 24.4 where it took 25.4.

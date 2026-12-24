@@ -171,8 +171,12 @@ pub fn export_names(graph: &Graph, module: ModuleId) -> Vec<String> {
     exports_of(graph, module).into_iter().map(|(name, _)| name).collect()
 }
 
+/// How many exports of one module are looked up on several threads: each can be a search through all that the module has an `export *` of.
+const MANY_EXPORTS: usize = 128;
+
 fn exports_of(graph: &Graph, module: ModuleId) -> Vec<(String, Binding)> {
-    Linker { graph }.names_of(module).into_iter().filter_map(|n| resolve_export(graph, module, n).map(|binding| (n.to_string(), binding))).collect()
+    let names: Vec<&str> = Linker { graph }.names_of(module).into_iter().collect();
+    crate::par::gather(names.len(), MANY_EXPORTS, |some| names[some].iter().filter_map(|n| resolve_export(graph, module, n).map(|binding| (n.to_string(), binding))).collect())
 }
 
 /// What the exports of `module` whose name `wanted` accepts refer to: `export_names` and `resolve_export` of each, without resolving the

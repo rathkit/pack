@@ -289,6 +289,9 @@ pub(crate) struct ScopeBuilder {
     unbound_exports: bool,
 }
 
+/// From this many references on, what they mean is looked up on several threads. A file of 150 KB has about as many.
+const MANY_REFERENCES: usize = 4_000;
+
 impl ScopeBuilder {
     pub fn new(module: bool, source_len: usize) -> ScopeBuilder {
         let kind = if module { ScopeKind::Module } else { ScopeKind::Script };
@@ -700,7 +703,7 @@ impl ScopeBuilder {
         let refs = std::mem::take(&mut self.refs);
         // An identifier later rewritten as a binding (an arrow parameter) is not a reference.
         let builder = &self;
-        let found = crate::par::gather(refs.len(), 50_000, |stretch| {
+        let found = crate::par::gather(refs.len(), MANY_REFERENCES, |stretch| {
             refs[stretch]
                 .iter()
                 .filter_map(|&(node, scope)| match ast[node].kind {

@@ -59,17 +59,88 @@ fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     // One more, so that the end is found without growing.
     bytes.try_reserve_exact(size + 1)?;
-    if size >= BIG {
+    if size >= HUGE && read_in_parts(&file, &mut bytes, size) {
+        // Only what was added since its size was asked for is left, if anything.
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(size as u64))?;
+    } else if size >= BIG {
         ask_for_pages(&mut bytes, size);
     }
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
+/// The size in bytes from which a file is read, and its text checked, on several threads, and how much each takes at a time.
+const HUGE: usize = 2 << 20;
+const PART: usize = 512 << 10;
+
+/// Reads `size` bytes of `file` into the empty `bytes`, which has room for them. `false`, and nothing read, when it does not go smoothly.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn read_in_parts(file: &std::fs::File, bytes: &mut Vec<u8>, size: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn pread(fd: i32, to: *mut u8, count: usize, offset: i64) -> isize;
+    }
+    if crate::par::workers() < 2 {
+        return false;
+    }
+    let fd = file.as_raw_fd();
+    let parts: Vec<Mutex<&mut [std::mem::MaybeUninit<u8>]>> = bytes.spare_capacity_mut()[..size].chunks_mut(PART).map(Mutex::new).collect();
+    let read = crate::par::map(parts.len(), |i| {
+        let mut part = parts[i].lock().expect("part");
+        ask_for_these_pages(&mut part);
+        let mut done = 0;
+        while done < part.len() {
+            let rest = &mut part[done..];
+            // SAFETY: `rest` is memory of this part alone, and the call writes no more than its length.
+            let got = unsafe { pread(fd, rest.as_mut_ptr().cast(), rest.len(), (i * PART + done) as i64) };
+            if got <= 0 {
+                return false;
+            }
+            done += got as usize;
+        }
+        true
+    });
+    drop(parts);
+    let all = read.into_iter().all(|read| read);
+    if all {
+        // SAFETY: every part was read to its end.
+        unsafe { bytes.set_len(size) };
+    }
+    all
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn read_in_parts(_file: &std::fs::File, _bytes: &mut Vec<u8>, _size: usize) -> bool {
+    false
+}
+
+/// `String::from_utf8`.
+pub fn text_of(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
+    if bytes.len() < HUGE || crate::par::workers() < 2 {
+        return String::from_utf8(bytes);
+    }
+    // Where a part begins: at the first byte from there on that is not in the middle of a character.
+    let cut = |i: usize| (i * PART..bytes.len()).find(|&at| bytes[at] & 0xc0 != 0x80).unwrap_or(bytes.len());
+    let count = bytes.len().div_ceil(PART);
+    if crate::par::map(count, |i| std::str::from_utf8(&bytes[cut(i)..cut(i + 1)]).is_ok()).into_iter().all(|ok| ok) {
+        // SAFETY: each part is UTF-8, and so is one after the other.
+        return Ok(unsafe { String::from_utf8_unchecked(bytes) });
+    }
+    // To say what is wrong with it.
+    String::from_utf8(bytes)
+}
+
 /// Asks the system for the pages of the next `count` items of `list`, which has room for them and is about to get them. A new page is a trip into
 /// the kernel when it is first touched, and while other threads start or map memory each trip waits for them: reading a file of 300 KB took
 /// 0.5 ms for 0.1 ms of work. It is one trip this way.
 pub(crate) fn ask_for_pages<T>(list: &mut Vec<T>, count: usize) {
+    let room = list.spare_capacity_mut();
+    let count = count.min(room.len());
+    ask_for_these_pages(&mut room[..count]);
+}
+
+/// The same for memory that is about to be written.
+pub(crate) fn ask_for_these_pages<T>(room: &mut [std::mem::MaybeUninit<T>]) {
     #[cfg(target_os = "linux")]
     {
         const PAGE: usize = 4096;
@@ -77,18 +148,16 @@ pub(crate) fn ask_for_pages<T>(list: &mut Vec<T>, count: usize) {
         unsafe extern "C" {
             fn madvise(address: *mut u8, len: usize, advice: i32) -> i32;
         }
-        let room = list.spare_capacity_mut();
-        let bytes = count.min(room.len()) * size_of::<T>();
-        let start = room.as_mut_ptr() as usize;
-        // Only whole pages of the list itself. With bigger pages than these, or a kernel before 5.14, the call is refused and nothing is lost.
+        let (start, bytes) = (room.as_mut_ptr() as usize, size_of_val(room));
+        // Only whole pages of the room itself. With bigger pages than these, or a kernel before 5.14, the call is refused and nothing is lost.
         let (from, to) = (start.next_multiple_of(PAGE), (start + bytes) / PAGE * PAGE);
         if from < to {
-            // SAFETY: memory of the list. The call makes its pages present and leaves what is in them.
+            // SAFETY: memory the caller has for itself. The call makes its pages present and leaves what is in them.
             unsafe { madvise(from as *mut u8, to - from, POPULATE_WRITE) };
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (list, count);
+    let _ = room;
 }
 
 pub fn is_file(path: &Path) -> bool {
@@ -129,4 +198,32 @@ pub fn all() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let read = seen.iter().filter(|(_, f)| **f).map(|(k, _)| named(k)).collect();
     let missing = seen.iter().filter(|(_, f)| !**f).map(|(k, _)| named(k)).collect();
     (read, missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_huge_file_is_read_as_the_library_reads_it() {
+        let path = std::env::temp_dir().join(format!("rk-huge-{}", std::process::id()));
+        // Characters of one to four bytes, so that parts begin in the middle of some.
+        for unit in ["x", "aé", "語", "a😀b語"] {
+            for size in [HUGE - 1, HUGE, HUGE + 1, 5 * PART, 5 * PART + 7] {
+                let text = unit.repeat(size / unit.len() + 1);
+                std::fs::write(&path, &text).unwrap();
+                assert_eq!(text_of(read(&path).unwrap()).unwrap(), text);
+                let mut wrong = text.into_bytes();
+                for at in [0, PART - 1, PART, wrong.len() - 1] {
+                    let was = std::mem::replace(&mut wrong[at], 0xff);
+                    assert_eq!(text_of(wrong.clone()).unwrap_err().utf8_error(), std::str::from_utf8(&wrong).unwrap_err());
+                    wrong[at] = was;
+                }
+                // A character that is cut off at the end.
+                wrong.extend([0xe8, 0xaa]);
+                assert!(text_of(wrong).is_err());
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }

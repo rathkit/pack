@@ -797,6 +797,16 @@ fn value_is_free(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, fr
     }
 }
 
+/// The bytes of the member or the path of `u`, with dots between its names.
+fn name_bytes(u: &Use) -> impl Iterator<Item = u8> + '_ {
+    let names: &[String] = match u {
+        Use::Symbol(_) => &[],
+        Use::Member(_, name) => std::slice::from_ref(name),
+        Use::Path(_, names) => names,
+    };
+    names.iter().enumerate().flat_map(|(i, name)| (i > 0).then_some(b'.').into_iter().chain(name.bytes()))
+}
+
 /// Every module-level name the subtree at `root_node` refers to, however deeply nested.
 fn collect_uses(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, root: crate::semantic::ScopeId, defines: Option<&crate::define::Defines>, enums: Option<(&EnumTable, &Linked)>, id: ModuleId, root_node: NodeId, stack: &mut Vec<NodeId>, cond: Option<&CondCtx>) -> Vec<Use> {
     use crate::ast::NodeKind;
@@ -883,10 +893,12 @@ let mut uses = Vec::new();
             }
         });
     }
-    uses.sort_by_key(|u| match u {
-        Use::Symbol(s) => (s.index(), String::new()),
-        Use::Member(s, n) => (s.index(), n.clone()),
-        Use::Path(s, n) => (s.index(), n.join(".")),
+    // By symbol, then by the name or the path as it is written.
+    uses.sort_by(|a, b| {
+        let symbol = |u: &Use| match u {
+            Use::Symbol(s) | Use::Member(s, _) | Use::Path(s, _) => s.index(),
+        };
+        symbol(a).cmp(&symbol(b)).then_with(|| name_bytes(a).cmp(name_bytes(b)))
     });
     uses.dedup();
     uses

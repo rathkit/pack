@@ -1149,7 +1149,7 @@ impl Marked {
 
 /// The `index`th name: all one-letter names, then two letters, and so on.
 fn name_at(mut index: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(8);
     if index < FIRST.len() {
         out.push(FIRST[index] as char);
         return out;
@@ -1164,17 +1164,13 @@ fn name_at(mut index: usize) -> String {
     }
     // `index` counts within names of this width. The first letter changes fastest, so
     // neighbors share their ending, which compresses better than sharing their start.
-    let first = FIRST[index % FIRST.len()];
+    out.push(FIRST[index % FIRST.len()] as char);
     index /= FIRST.len();
-    let mut digits = Vec::with_capacity(width);
+    // The last digit comes first in the name.
+    let mut unit = count / FIRST.len();
     for _ in 1..width {
-        digits.push(REST[index % REST.len()]);
-        index /= REST.len();
-    }
-    let mut out = String::new();
-    out.push(first as char);
-    for d in digits.iter().rev() {
-        out.push(*d as char);
+        unit /= REST.len();
+        out.push(REST[index / unit % REST.len()] as char);
     }
     out
 }

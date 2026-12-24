@@ -208,7 +208,7 @@ impl FileSystem for RealFs {
         // Source text that is not valid UTF-8 is decoded leniently, as Node does, rather than
         // refusing the file.
         let bytes = crate::reads::read(path)?;
-        Ok(match String::from_utf8(bytes) {
+        Ok(match crate::reads::text_of(bytes) {
             Ok(text) => text,
             Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
         })

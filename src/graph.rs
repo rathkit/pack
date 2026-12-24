@@ -50,6 +50,8 @@ pub struct Module {
     pub id: ModuleId,
     pub path: PathBuf,
     pub source: String,
+    /// How many bytes were cut off the end of `source` once nothing read them any more (see `bundle::bundle_once`).
+    pub cut_off: usize,
     pub kind: ModuleKind,
     /// `None` for JSON.
     pub parsed: Option<Parsed>,
@@ -469,7 +471,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, legal: Vec::new(), record: Default::default(), edges: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
@@ -540,7 +542,8 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
-    crate::par::help(0, &|team| context.work(team));
+    let caller = std::thread::current().id();
+    crate::par::help(0, &|team| context.work(team, std::thread::current().id() == caller));
     let shared = state.0.into_inner().unwrap();
     let mut graph = finish(shared, &entry_slots);
     graph.jsx = options.jsx.clone();
@@ -671,6 +674,12 @@ const LONG_QUEUE: usize = 32;
 /// How many imports of a file are handed to the other workers at a time.
 const AHEAD: usize = 4;
 
+/// How many are handed out first. The next one looked up in the same directory has the whole of it listed, which takes long in a big one.
+const FIRST_AHEAD: usize = 2;
+
+/// The most imports looked for at the top of a file before it is parsed: enough for the other workers until then. Each is looked up again after.
+const LEADING: usize = 32;
+
 /// The size in bytes from which the imports at the top of a file are handed out before it is parsed, which takes a quarter of a millisecond.
 const LONG_FILE: usize = 16 << 10;
 
@@ -684,9 +693,9 @@ struct Shared {
     queue: std::collections::VecDeque<usize>,
     /// Files queued or being processed. Discovery is done when this reaches zero.
     pending: usize,
-    /// Workers waiting for something to be queued.
+    /// 1 while the thread that asked for the graph waits for something to be queued. The other workers go when they find nothing.
     sleeping: usize,
-    /// Workers started so far.
+    /// The workers there are, and those that were asked for.
     spawned: usize,
     /// Files met as `new URL("./x", import.meta.url)`: copied files whatever their extension.
     as_assets: std::collections::HashSet<PathBuf>,
@@ -746,7 +755,9 @@ pub enum Target {
 }
 
 impl<'a> Context<'a> {
-    fn work(&self, team: &crate::par::Team) {
+    /// Reads files for as long as there are any. The one that asked for the graph (`stays`) waits for the last; another goes back to the threads that
+    /// wait for any work, or it could not be called to a part of a big file (see `parser::ahead`), and is asked for again when there are more files.
+    fn work(&self, team: &crate::par::Team, stays: bool) {
         let (lock, wake) = self.state;
         loop {
             let (slot, path) = {
@@ -760,11 +771,16 @@ impl<'a> Context<'a> {
                     if shared.pending == 0 {
                         return;
                     }
+                    if !stays {
+                        shared.spawned -= 1;
+                        return;
+                    }
                     // It counts as busy meanwhile: a file that is queued is left to it (see `hand_out`).
                     if !looked {
                         looked = true;
                         drop(shared);
-                        crate::par::soon(|| self.ready.load(std::sync::atomic::Ordering::Relaxed) > 0);
+                        crate::par::soon(|| self.ready.load(std::sync::atomic::Ordering::Relaxed) > 0 || crate::par::called_from_inside());
+                        crate::par::between();
                         shared = lock.lock().unwrap();
                         continue;
                     }
@@ -1178,15 +1194,18 @@ impl<'a> Context<'a> {
                 // What a big file imports at its top is read beside it, not after it: the two halves of three.js took twice as long one after the
                 // other. TypeScript is left alone, where an import that is only of types is no import.
                 if let Some(ahead) = ahead.filter(|_| source.len() >= LONG_FILE && !options.ts) {
-                    let targets: Vec<Target> = leading_imports(&source)
-                        .into_iter()
-                        .map(|(specifier, kind)| {
-                            let request = Request { specifier: specifier.to_string(), kind, attrs: Vec::new(), span: Default::default() };
-                            // What there is to say about it is said when the file has been read.
-                            self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new())
-                        })
-                        .collect();
-                    ahead(&targets);
+                    let mut targets = Vec::new();
+                    let mut given = 0;
+                    for (specifier, kind) in leading_imports(&source) {
+                        let request = Request { specifier: specifier.to_string(), kind, attrs: Vec::new(), span: Default::default() };
+                        // What there is to say about it is said when the file has been read.
+                        targets.push(self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, css.is_some(), &mut Vec::new()));
+                        if targets.len() == FIRST_AHEAD || targets.len() % AHEAD == 0 {
+                            ahead(&targets[given..]);
+                            given = targets.len();
+                        }
+                    }
+                    ahead(&targets[given..]);
                 }
                 let (mut parsed, mut as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                 // `import(\`./dir/${name}.js\`)` becomes a choice among imports of the files that fit (the parser noted there is one).
@@ -1241,11 +1260,13 @@ impl<'a> Context<'a> {
         let virtual_dir = if resolve_dir.is_none() && (path.is_absolute() || path.has_root()) && !id.starts_with('\0') { None } else { Some(resolve_dir.clone().unwrap_or_else(|| self.cwd.to_path_buf())) };
         let dir = virtual_dir.as_deref().unwrap_or_else(|| path.parent().unwrap_or(Path::new("/")));
         let mut targets = Vec::with_capacity(record.requests.len());
+        let mut given = 0;
         for request in &record.requests {
             targets.push(self.resolve_request(dir, path, request, css.is_some() || false, &mut diagnostics));
-            if targets.len() % AHEAD == 0 {
+            if targets.len() == FIRST_AHEAD || targets.len() % AHEAD == 0 {
                 if let Some(ahead) = ahead.filter(|_| record.requests.len() >= 2 * AHEAD) {
-                    ahead(&targets[targets.len() - AHEAD..]);
+                    ahead(&targets[given..]);
+                    given = targets.len();
                 }
             }
         }
@@ -1255,7 +1276,7 @@ impl<'a> Context<'a> {
             None => package.as_ref().is_none_or(|p| p.file_has_side_effects(path)),
         });
         let stamp = if used_glob { None } else { stamp };
-        let module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, legal: Vec::new(), record, edges: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
+        let module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
         Ok(Processed { module, targets, diagnostics })
     }
 
@@ -1456,8 +1477,8 @@ fn syntax_for(path: &Path) -> ParseOptions {
 }
 
 /// Parses a file, returning the tree and whether it was read as an ES module.
-/// The files named by the imports a text begins with, up to the first that is anything but plain. Only a hint of what the parser finds: an
-/// import left out here is found there.
+/// The files named by the imports a text begins with (`export ... from` is one), up to the first that is anything but plain, and no more than
+/// `LEADING`. Only a hint of what the parser finds: an import left out here is found there.
 fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
     use crate::lexer::{Kind, Kw, Lexer, Punct};
     let mut out = Vec::new();
@@ -1468,10 +1489,18 @@ fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
     while token.as_ref().is_some_and(|t| matches!(t.kind, Kind::String | Kind::Punct(Punct::Semi))) {
         token = next();
     }
-    while token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::Import) && !t.escaped) {
+    while token.as_ref().is_some_and(|t| matches!(t.kind, Kind::Keyword(Kw::Import | Kw::Export)) && !t.escaped) {
+        let export = token.as_ref().is_some_and(|t| t.kind == Kind::Keyword(Kw::Export));
         let mut names = false;
+        let mut last = "";
         let text = loop {
             let Some(t) = next() else { return out };
+            // `export default "text"`, `export { a }` and a line with nothing but a string: those name no file.
+            let first = last.is_empty();
+            if export && (first && !matches!(t.kind, Kind::Punct(Punct::LBrace | Punct::Star)) || t.kind == Kind::String && !names && last != "from") {
+                return out;
+            }
+            last = &source[t.start as usize..t.end as usize];
             match t.kind {
                 Kind::Punct(Punct::LBrace) => names = true,
                 Kind::Punct(Punct::RBrace) => names = false,
@@ -1490,6 +1519,9 @@ fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
             return out;
         }
         out.push((text, RequestKind::Static));
+        if out.len() == LEADING {
+            return out;
+        }
         while token.as_ref().is_some_and(|t| t.kind == Kind::Punct(Punct::Semi)) {
             token = next();
         }
@@ -1511,6 +1543,9 @@ fn leading_imports(source: &str) -> Vec<(&str, RequestKind)> {
                 return out;
             }
             out.push((text, RequestKind::Require));
+            if out.len() == LEADING {
+                return out;
+            }
             token = next();
             if !is(&token, Kind::Punct(Punct::Comma)) {
                 break;
@@ -1812,6 +1847,12 @@ mod thread_tests {
         assert_eq!(find("var a = require(b), c = require('c');"), "");
         assert_eq!(leading_imports("import 'a'; var b = require('b');"), [("a", RequestKind::Static), ("b", RequestKind::Require)]);
         assert_eq!(find(""), "");
+        assert_eq!(find("export { default as a } from './a';\nexport * from './b'\nimport './c'; export * as d from \"./d\"; export { 'any name' as e } from './e';"), "./a ./b ./c ./d ./e");
+        assert_eq!(find("import './a'; export { b }; import './c';"), "./a");
+        assert_eq!(find("import './a'; export { b }\n'./text'; import './c';"), "./a");
+        assert_eq!(find("import './a'; export default './text';"), "./a");
+        assert_eq!(find("import './a'; export const b = './text';"), "./a");
+        assert_eq!(leading_imports(&"export * from './a';".repeat(LEADING + 5)).len(), LEADING);
     }
 
     /// Two big files, the second named at the top of the first, and what it takes when one of them has an error.
