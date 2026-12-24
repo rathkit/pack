@@ -256,6 +256,11 @@ struct MovedPiece {
 }
 
 impl Moved {
+    /// How long `text` is, without making it.
+    pub fn len_of(&self, i: usize, range: &Range<usize>) -> usize {
+        self.pieces[i].as_ref().map_or(range.len(), |piece| piece.len)
+    }
+
     /// The text of the piece `i`, which was `range` of `source`.
     pub fn text<'a>(&'a self, i: usize, source: &'a str, range: &Range<usize>) -> &'a str {
         let Some(piece) = &self.pieces[i] else { return &source[range.clone()] };

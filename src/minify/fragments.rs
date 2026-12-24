@@ -678,7 +678,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let text_of = |i: usize| moved.map_or(&source[ranges[i].clone()], |m| m.text(i, source, &ranges[i]));
 
     // What there is to do for each: a piece that functions were moved to is bigger than its range.
-    let sizes: Vec<usize> = (0..ranges.len()).map(|i| text_of(i).len()).collect();
+    let sizes: Vec<usize> = (0..ranges.len()).map(|i| moved.map_or(ranges[i].len(), |m| m.len_of(i, &ranges[i]))).collect();
 
     // 0. Pieces kept from the last build: the same text under the same options.
     let keep = KEEP_PIECES.load(Ordering::Relaxed) && anchors.is_none();
