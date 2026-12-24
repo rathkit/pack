@@ -11,11 +11,11 @@
 
 use std::collections::HashMap;
 
-use crate::fxhash::FastMap;
+use crate::fxhash::{FastMap, HashedPath};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::json::Json;
 
@@ -76,7 +76,7 @@ const LIST_AFTER: u32 = 6;
 /// The real file system. Where names are matched exactly (Linux), a folder that the build asks about again and again is read once.
 #[derive(Default)]
 pub struct RealFs {
-    folders: Mutex<FastMap<PathBuf, Folder>>,
+    folders: RwLock<FastMap<PathBuf, Folder>>,
     /// The real path of each folder that was on the way to one asked for.
     #[cfg(target_os = "linux")]
     real: Mutex<FastMap<PathBuf, PathBuf>>,
@@ -94,8 +94,12 @@ impl RealFs {
             return None;
         }
         let (dir, name) = (path.parent()?, path.file_name()?);
+        // Most of what is asked is about a folder that is listed, and those who ask do not wait for each other.
+        if let Some(names) = self.folders.read().unwrap().get(dir).and_then(|folder| folder.names.as_ref()) {
+            return Some(names.get(name).copied().unwrap_or(Listed::Absent));
+        }
         {
-            let mut folders = self.folders.lock().unwrap();
+            let mut folders = self.folders.write().unwrap();
             let folder = match folders.get_mut(dir) {
                 Some(folder) => folder,
                 None => folders.entry(dir.to_path_buf()).or_default(),
@@ -124,7 +128,7 @@ impl RealFs {
                 })
                 .collect::<FastMap<_, _>>()),
         };
-        let mut folders = self.folders.lock().unwrap();
+        let mut folders = self.folders.write().unwrap();
         let folder = folders.entry(dir.to_path_buf()).or_default();
         match read {
             Some(names) => {
@@ -478,12 +482,12 @@ pub struct Resolver {
 pub struct ResolverMemo {
     /// `package.json` by directory; `Ok(None)` records a directory without one, and a file
     /// that does not parse is remembered too so it is read and reported once.
-    packages: Mutex<FastMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
+    packages: RwLock<FastMap<PathBuf, Result<Option<Arc<Package>>, ResolveError>>>,
     /// The real path of each directory a file was found in: a build asks for hundreds of files in a few directories.
     real_dirs: Mutex<FastMap<PathBuf, Option<PathBuf>>>,
     /// What a path that was written out (`./a.js` made absolute) resolved to, with the key saying whether only a directory was meant: a file that
-    /// many modules import is looked for once.
-    paths: Mutex<FastMap<(PathBuf, bool), Resolved>>,
+    /// many modules import is looked for once. In parts, each with its own lock: every import of a build is looked up here.
+    paths: [Mutex<FastMap<(HashedPath, bool), Resolved>>; 16],
     /// What a package's name resolved to, by the folder of the file that asks: the files of a folder import the same few packages.
     named: Mutex<FastMap<(PathBuf, String, ResolveKind), Resolved>>,
 }
@@ -533,15 +537,16 @@ impl Resolver {
             // A trailing slash says "directory"; a bare `.` or `..` does too.
             let directory_only = specifier.ends_with('/') || specifier == "." || specifier == "..";
             if !self.options.browser_map {
-                let key = (joined, directory_only);
-                if let Some(found) = self.memo.paths.lock().unwrap().get(&key) {
+                let key = (HashedPath::new(joined), directory_only);
+                let paths = &self.memo.paths[key.0.part(self.memo.paths.len())];
+                if let Some(found) = paths.lock().unwrap().get(&key) {
                     return Ok(found.clone());
                 }
-                let path = self.load_path(&key.0, directory_only)?.ok_or_else(not_found)?;
+                let path = self.load_path(&key.0.path, directory_only)?.ok_or_else(not_found)?;
                 let path = if self.options.preserve_symlinks { path } else { self.real_path(path) };
                 let package = self.package_for_file(&path).unwrap_or(None);
                 let found = Resolved { path, package };
-                self.memo.paths.lock().unwrap().insert(key, found.clone());
+                paths.lock().unwrap().insert(key, found.clone());
                 return Ok(found);
             }
             self.load_path(&joined, directory_only)?
@@ -684,7 +689,7 @@ impl Resolver {
     }
 
     fn read_package(&self, dir: &Path) -> Result<Option<Arc<Package>>, ResolveError> {
-        if let Some(cached) = self.memo.packages.lock().unwrap().get(dir) {
+        if let Some(cached) = self.memo.packages.read().unwrap().get(dir) {
             return cached.clone();
         }
         let file = dir.join("package.json");
@@ -700,7 +705,7 @@ impl Resolver {
                 .and_then(|text| Json::parse(&text).map_err(|e| bad(e.to_string())))
                 .map(|json| Some(Arc::new(Package::from_json(dir, json))))
         };
-        self.memo.packages.lock().unwrap().insert(dir.to_path_buf(), package.clone());
+        self.memo.packages.write().unwrap().insert(dir.to_path_buf(), package.clone());
         package
     }
 

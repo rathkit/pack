@@ -3,7 +3,6 @@
 //!
 //! Columns are counted in UTF-16 code units, which is what JavaScript engines report.
 
-use std::fmt::Write;
 
 /// Where a generated position came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +192,11 @@ impl<'a> Builder<'a> {
         let mut places = Vec::with_capacity(self.sources.len());
         let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + room + 4096;
         let mut out = String::with_capacity(size);
+        // Most of the time this takes is the system's, for memory that is written to for the first time.
+        if size >= crate::reads::BIG {
+            // SAFETY: nothing is written to the text, only its room is touched.
+            crate::reads::ask_for_pages(unsafe { out.as_mut_vec() }, size);
+        }
         out.push_str("{\"version\":3,\"file\":");
         out.push_str(&json_string(file));
         out.push_str(",\"sources\":[");
@@ -338,26 +342,26 @@ fn last_url(text: &[u8]) -> Option<usize> {
     }
 }
 
-/// The first index at or after `from` of a byte that `json_string` may have to change: a quote, a backslash, a control character or
-/// 0xE2 (the first byte of U+2028 and U+2029). Eight bytes are looked at in one step; most source text has none of them for a long way.
-fn next_special(bytes: &[u8], mut from: usize) -> usize {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let zero_byte = |x: u64| x.wrapping_sub(ONES) & !x & HIGHS;
-    while from + 8 <= bytes.len() {
-        let word = u64::from_le_bytes(bytes[from..from + 8].try_into().expect("eight bytes"));
-        // A byte below 0x20 is a byte whose top three bits are zero: `(b & 0xE0) == 0`.
-        let control = zero_byte(word & (ONES * 0xE0));
-        let found = zero_byte(word ^ (ONES * 0x22)) | zero_byte(word ^ (ONES * 0x5C)) | zero_byte(word ^ (ONES * 0xE2)) | control;
-        if found != 0 {
-            return from + (found.trailing_zeros() / 8) as usize;
-        }
-        from += 8;
-    }
-    while from < bytes.len() && !matches!(bytes[from], b'"' | b'\\' | 0..=0x1f | 0xE2) {
-        from += 1;
-    }
-    from
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+/// The high bit of each byte of `x` that is zero. Bytes above the lowest such byte may be marked too.
+#[cfg(not(target_arch = "x86_64"))]
+fn zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(ONES) & !x & HIGHS
+}
+
+/// The high bit of each byte of `x` that is zero, and no other bit.
+fn zero_bytes(x: u64) -> u64 {
+    !(((x & !HIGHS) + !HIGHS) | x | !HIGHS)
+}
+
+/// Whether a JSON string may have to change this byte: a quote, a backslash, a control character or 0xE2 (the first byte of U+2028 and U+2029).
+/// The lowest bit that is set tells of the first such byte of `word`.
+#[cfg(not(target_arch = "x86_64"))]
+fn special(word: u64) -> u64 {
+    // A byte below 0x20 is a byte whose top three bits are zero.
+    zero_byte(word ^ (ONES * 0x22)) | zero_byte(word ^ (ONES * 0x5C)) | zero_byte(word ^ (ONES * 0xE2)) | zero_byte(word & (ONES * 0xE0))
 }
 
 fn json_string(text: &str) -> String {
@@ -366,50 +370,85 @@ fn json_string(text: &str) -> String {
     out
 }
 
+/// How many bytes `escape_into` looks at in one step.
+const STEP: usize = if cfg!(target_arch = "x86_64") { 16 } else { 8 };
+
+/// Copies the `STEP` bytes at `from` to `to`, and says how many of them come before the first that a JSON string may have to change.
+///
+/// # Safety
+/// `STEP` bytes can be read at `from` and written at `to`.
+#[inline]
+unsafe fn copy_step(from: *const u8, to: *mut u8) -> usize {
+    // SAFETY: as the caller says; every x86-64 processor has SSE2.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let bytes = _mm_loadu_si128(from.cast());
+        _mm_storeu_si128(to.cast(), bytes);
+        let is = |b: u8| _mm_cmpeq_epi8(bytes, _mm_set1_epi8(b as i8));
+        // Below 0x20: what is left of it when 0x1f is taken away, and never less than 0, is 0.
+        let control = _mm_cmpeq_epi8(_mm_subs_epu8(bytes, _mm_set1_epi8(0x1f)), _mm_setzero_si128());
+        let found = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(is(b'"'), is(b'\\')), _mm_or_si128(is(0xE2), control)));
+        (found as u32 | 1 << STEP).trailing_zeros() as usize
+    }
+    // SAFETY: as the caller says.
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let word = from.cast::<u64>().read_unaligned();
+        to.cast::<u64>().write_unaligned(word);
+        (special(u64::from_le(word)).trailing_zeros() / 8) as usize
+    }
+}
+
 /// `text` as a JSON string (with its quotes), appended to `out`.
 fn escape_into(out: &mut String, text: &str) {
+    out.reserve(text.len() + text.len() / 16 + 2);
     out.push('"');
     let bytes = text.as_bytes();
-    let mut run = 0;
+    // SAFETY: what is appended is `text`, whole, with some of its characters replaced by ASCII.
+    let out = unsafe { out.as_mut_vec() };
     let mut i = 0;
-    while i < bytes.len() {
-        i = next_special(bytes, i);
-        let Some(&b) = bytes.get(i) else { break };
-        // Only quotes, backslashes, control characters and U+2028/9 (E2 80 A8/A9) need escaping.
-        let escape: Option<&str> = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0..=0x1f => None,
-            0xE2 if bytes.get(i + 1) == Some(&0x80) && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9)) => None,
-            _ => {
-                i += 1;
-                continue;
-            }
+    // Every step is copied before it is known how much of it stands for itself: source text has a line break or a tab every few words, and a copy
+    // of just what is between two of them would cost more than looking for them.
+    while i + STEP <= bytes.len() {
+        if out.capacity() - out.len() < STEP {
+            out.reserve(bytes.len() - i + STEP);
+        }
+        // SAFETY: there is a step left of `bytes`, and room for one in `out`, of which the part that is counted has been written.
+        let plain = unsafe {
+            let plain = copy_step(bytes.as_ptr().add(i), out.as_mut_ptr().add(out.len()));
+            out.set_len(out.len() + plain);
+            plain
         };
-        out.push_str(&text[run..i]);
-        match escape {
-            Some(e) => {
-                out.push_str(e);
-                run = i + 1;
-                i += 1;
-            }
-            None if b == 0xE2 => {
-                out.push_str(if bytes[i + 2] == 0xA8 { "\\u2028" } else { "\\u2029" });
-                run = i + 3;
-                i += 3;
-            }
-            None => {
-                let _ = write!(out, "\\u{:04x}", b);
-                run = i + 1;
-                i += 1;
-            }
+        i += plain;
+        if plain < STEP {
+            i += escape_one(out, bytes, i);
         }
     }
-    out.push_str(&text[run..]);
-    out.push('"');
+    while i < bytes.len() {
+        i += escape_one(out, bytes, i);
+    }
+    out.push(b'"');
+}
+
+/// Appends what stands for the character at `at` in a JSON string, and says how many bytes that character has. (One of a character that stands for
+/// itself: its other bytes do too.)
+fn escape_one(out: &mut Vec<u8>, bytes: &[u8], at: usize) -> usize {
+    match bytes[at] {
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\t' => out.extend_from_slice(b"\\t"),
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        b @ 0..=0x1f => out.extend_from_slice(format!("\\u{b:04x}").as_bytes()),
+        // U+2028 and U+2029 are E2 80 A8 and E2 80 A9.
+        0xE2 if bytes.get(at + 1) == Some(&0x80) && matches!(bytes.get(at + 2), Some(0xA8 | 0xA9)) => {
+            out.extend_from_slice(if bytes[at + 2] == 0xA8 { b"\\u2028" } else { b"\\u2029" });
+            return 3;
+        }
+        b => out.push(b),
+    }
+    1
 }
 
 /// A source map that came with a file, read so that positions in that file can be traced
@@ -432,6 +471,11 @@ pub struct InputSegment {
 }
 
 impl Input {
+    /// Whether `text` may name a map (see `find`).
+    pub fn is_named(text: &str) -> bool {
+        last_url(text.as_bytes()).is_some()
+    }
+
     /// The map `text` (the source of the file at `path`) points to with a trailing
     /// `//# sourceMappingURL=` comment, if there is one and it can be read.
     pub fn find(path: &std::path::Path, text: &str) -> Option<Input> {
@@ -613,27 +657,31 @@ pub struct Lines {
 
 /// Where the lines that begin inside `from..to` of `bytes` begin.
 fn breaks(bytes: &[u8], from: usize, to: usize) -> Vec<u32> {
-    let mut starts = Vec::new();
+    let mut starts = Vec::with_capacity((to - from) / 32);
     let mut i = from;
-    while i < to {
-        match bytes[i] {
-            b'\n' => starts.push(i as u32 + 1),
-            b'\r' => {
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    i += 1;
-                }
-                starts.push(i as u32 + 1);
-            }
-            // U+2028 and U+2029 are three bytes, E2 80 A8 and E2 80 A9.
-            0xE2 if bytes.get(i + 1) == Some(&0x80) && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9)) => {
-                i += 2;
-                starts.push(i as u32 + 1);
-            }
-            _ => {}
+    // The bytes that may be a line break, eight at a time.
+    while i + 8 <= to {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("eight bytes"));
+        let mut found = zero_bytes(word ^ (ONES * 0x0A)) | zero_bytes(word ^ (ONES * 0x0D)) | zero_bytes(word ^ (ONES * 0xE2));
+        while found != 0 {
+            starts.extend(break_at(bytes, i + (found.trailing_zeros() / 8) as usize));
+            found &= found - 1;
         }
-        i += 1;
+        i += 8;
     }
+    starts.extend((i..to).filter_map(|at| break_at(bytes, at)));
     starts
+}
+
+/// Where the next line begins, if a line break ends its line at `at`: for `\r\n` that is at the `\n`.
+fn break_at(bytes: &[u8], at: usize) -> Option<u32> {
+    match bytes[at] {
+        b'\n' => Some(at as u32 + 1),
+        b'\r' if bytes.get(at + 1) != Some(&b'\n') => Some(at as u32 + 1),
+        // U+2028 and U+2029 are three bytes, E2 80 A8 and E2 80 A9.
+        0xE2 if bytes.get(at + 1) == Some(&0x80) && matches!(bytes.get(at + 2), Some(0xA8 | 0xA9)) => Some(at as u32 + 3),
+        _ => None,
+    }
 }
 
 impl Lines {
@@ -761,6 +809,50 @@ mod tests {
     }
 
     use super::*;
+
+    /// The text a byte at a time, as the format says it.
+    fn escaped_slowly(text: &str) -> String {
+        let mut out = String::from('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0'..='\x1f' | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    }
+
+    fn lines_slowly(text: &str) -> Vec<u32> {
+        let mut starts = vec![0];
+        for (at, c) in text.char_indices() {
+            if matches!(c, '\n' | '\u{2028}' | '\u{2029}') || c == '\r' && !text[at + 1..].starts_with('\n') {
+                starts.push((at + c.len_utf8()) as u32);
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn texts_of_every_kind_are_escaped_and_their_lines_found() {
+        let parts = ["a", "word", "\n", "\r", "\r\n", "\t\t", "\"", "\\", "\u{1}", "\u{1f}", " ", "\u{7f}", "\u{2028}", "\u{2029}", "\u{2027}", "\u{e2}", "\u{20ac}", "\u{1f600}", "a longer run of plain text"];
+        let mut seed = 7u32;
+        for length in 0..400 {
+            let mut text = String::new();
+            while text.len() < length {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                text.push_str(parts[(seed >> 16) as usize % parts.len()]);
+            }
+            let mut out = String::new();
+            escape_into(&mut out, &text);
+            assert_eq!(out, escaped_slowly(&text));
+            assert_eq!(Lines::new(&text).starts, lines_slowly(&text), "{text:?}");
+        }
+    }
 
     #[test]
     fn vlq_round_trips_and_matches_the_spec() {

@@ -3,7 +3,8 @@
 //! chooses and could use to force collisions on purpose.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::path::PathBuf;
 
 const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
 
@@ -64,3 +65,37 @@ impl Hasher for FxHasher {
 
 pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 pub type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+/// A path with its hash, for the maps that several threads share: the hash of a path goes over all its parts, and is worked out before the lock of
+/// the map is taken.
+#[derive(Clone, Debug)]
+pub struct HashedPath {
+    hash: u64,
+    pub path: PathBuf,
+}
+
+impl HashedPath {
+    pub fn new(path: PathBuf) -> HashedPath {
+        HashedPath { hash: BuildHasherDefault::<FxHasher>::default().hash_one(&path), path }
+    }
+
+    /// Which of `n` maps it belongs in. (The lowest bits are what the map itself goes by, and the highest.)
+    pub fn part(&self, n: usize) -> usize {
+        (self.hash >> 32) as usize % n
+    }
+}
+
+impl PartialEq for HashedPath {
+    fn eq(&self, other: &HashedPath) -> bool {
+        // The same text is the same path, and that is quicker to see; `a//b` is `a/b` too.
+        self.hash == other.hash && (self.path.as_os_str() == other.path.as_os_str() || self.path == other.path)
+    }
+}
+
+impl Eq for HashedPath {}
+
+impl Hash for HashedPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
