@@ -993,6 +993,8 @@ pub(crate) fn collapse_shape(ast: &Ast, sem: &Semantic, call: NodeId, func: Node
                         SymbolKind::Class => target.writes == 0,
                         _ => false,
                     };
+                    // One that is declared further on has no value yet: giving it to the function throws, before the value does anything.
+                    let steady = steady && !(matches!(target.kind, SymbolKind::Const | SymbolKind::Class) && target.scope != sem.root_scope() && target.decl.is_some_and(|d| ast[d].span.start > ast[call].span.start));
                     if !steady || target.flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(target.scope).flags & scope_flags::HAS_EVAL != 0 || asym == psym {
                         return None;
                     }
@@ -1815,7 +1817,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), stands: Default::default(), place: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -2111,6 +2113,12 @@ struct Ctx<'a> {
     /// Parameters that take the name of their argument (see `collapsible_calls`).
     collapsed: Vec<(crate::semantic::SymbolId, crate::semantic::SymbolId)>,
     collapsed_calls: Vec<NodeId>,
+    /// A call that is written as a value (see `collapsible_calls`), by the call: what stands there binds as the value does, not as a call.
+    stands: crate::fxhash::FastMap<NodeId, NodeId>,
+    /// Where a value is written that does not stand where it was, when nothing is put around it: the call or the name it is written for.
+    place: crate::fxhash::FastMap<NodeId, NodeId>,
+    /// The first token of a call that is written as a value, and that of the value.
+    starts_as: crate::fxhash::FastMap<usize, usize>,
     /// The arguments of calls that were written as their value: the parameter's reads stand for them, so the name is still read.
     rescued: crate::fxhash::FastSet<NodeId>,
     /// Function declarations written as arrow functions where they are called.
@@ -2166,6 +2174,9 @@ impl<'a> Ctx<'a> {
             moved: self.moved.clone(),
             collapsed: Vec::new(),
             collapsed_calls: self.collapsed_calls.clone(),
+            stands: self.stands.clone(),
+            place: self.place.clone(),
+            starts_as: self.starts_as.clone(),
             rescued: self.rescued.clone(),
             arrow_decls: self.arrow_decls.clone(),
             renames: self.renames,
@@ -2275,8 +2286,47 @@ impl Ctx<'_> {
         }
     }
 
-    /// Whether the value of a collapsed call can stand where the call stands as it is written: see `collapsible_calls`.
+    /// What is written for `n`: the value, for a call that is written as one.
+    fn standing(&self, mut n: NodeId) -> NodeId {
+        while let Some(&value) = self.stands.get(&n) {
+            n = value;
+        }
+        n
+    }
+
+    /// The first token that is written of `n`, where the calls that are written as their value begin with that.
+    fn first_written(&self, n: NodeId) -> usize {
+        let mut first = self.first_tok(self.ast[n].span.start);
+        while let Some(&next) = self.starts_as.get(&first) {
+            first = next;
+        }
+        first
+    }
+
+    /// Notes that `call` is written as `value`.
+    fn stand_for(&mut self, call: NodeId, value: NodeId) {
+        self.collapsed_calls.push(call);
+        self.stands.insert(call, value);
+        self.place.insert(value, call);
+        self.starts_as.insert(self.first_tok(self.ast[call].span.start), self.first_tok(self.ast[value].span.start));
+    }
+
+    /// Whether the value of a collapsed call can stand where the call stands as it is written: see `collapsible_calls`. The call may itself be a
+    /// value that is written somewhere else, with nothing around it: it has to stand there too.
     fn collapse_fits(&self, call: NodeId, value: NodeId) -> bool {
+        let mut slot = call;
+        loop {
+            if !self.collapse_fits_at(slot, value) {
+                return false;
+            }
+            match self.place.get(&slot) {
+                Some(&next) => slot = next,
+                None => return true,
+            }
+        }
+    }
+
+    fn collapse_fits_at(&self, call: NodeId, value: NodeId) -> bool {
         let ast = self.ast;
         let Some(parent) = self.parent[call.index()] else { return false };
         // Where the value would be called or deleted, or would be read for something else than its value.
@@ -2289,11 +2339,13 @@ impl Ctx<'_> {
         if blocked || self.in_new_callee(call) || self.in_for_head(call) {
             return false;
         }
-        let starts_a_declaration = matches!(self.text(self.first_tok(ast[value].span.start)), "function" | "class" | "{" | "async" | "let");
+        let first = self.first_written(value);
+        let starts_a_declaration = matches!(self.text(first), "function" | "class" | "{" | "async" | "let");
         if starts_a_declaration && self.starts_statement(call) {
             return false;
         }
         // The value stands where the call stood: what is written around it was decided for a call.
+        let value = self.standing(value);
         self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
             NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
             NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
@@ -2318,7 +2370,7 @@ impl Ctx<'_> {
             }
             self.dead.push(lead);
             self.dead.push(trail);
-            self.collapsed_calls.push(call);
+            self.stand_for(call, value);
             self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
             out.extend(c.symbols.iter().copied());
         }
@@ -2351,7 +2403,7 @@ impl Ctx<'_> {
         moves.to.insert(at, (from, to, false));
         moves.from.insert(from, to);
         self.collapsed.extend(c.symbols.iter().copied());
-        self.collapsed_calls.push(call);
+        self.stand_for(call, c.value);
         self.rescued.extend(c.uses.iter().map(|&(_, arg)| arg));
         true
     }
@@ -2457,6 +2509,9 @@ impl Ctx<'_> {
             };
             moves.to.insert(at, (from, to, !plain));
             moves.sites.insert(at, usage);
+            if plain {
+                self.place.insert(init, usage);
+            }
             moves.from.insert(from, to);
         }
         moves
@@ -3168,7 +3223,7 @@ impl Ctx<'_> {
         let ast = self.ast;
         let tight = |s: &Self, t: NodeId| -> bool {
             // Written beside `||` without parentheses: `a || b` and what binds tighter, no `??`, and no parentheses of its own that a rewrite may drop.
-            !ast[t].has(flags::PARENTHESIZED) && s.precedence(t) >= 5 && !matches!(ast[t].kind, NodeKind::Binary { op: BinOp::Nullish, .. })
+            !ast[t].has(flags::PARENTHESIZED) && s.precedence(t) >= 5 && !matches!(ast[s.standing(t)].kind, NodeKind::Binary { op: BinOp::Nullish, .. })
         };
         for (i, pair) in items.windows(2).enumerate() {
             let (a, b) = (pair[0], pair[1]);
@@ -3247,7 +3302,8 @@ impl Ctx<'_> {
         // `return;`, `return undefined;` and `return void 0;` (the last two are what `return_nothing` would shorten to the first).
         let nothing = match ast[last].kind {
             NodeKind::Return(None) => true,
-            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && self.is_nothing(arg),
+            // A value that is written somewhere else is needed there.
+            NodeKind::Return(Some(arg)) => !ast[arg].has(flags::PARENTHESIZED) && !self.place.contains_key(&arg) && self.is_nothing(arg),
             _ => false,
         };
         let Some(function) = self.parent[owner.index()].filter(|&p| matches!(ast[p].kind, NodeKind::Function { .. })) else { return };
@@ -3560,7 +3616,7 @@ impl Ctx<'_> {
     }
 
     fn starts_statement_badly(&self, n: NodeId) -> bool {
-        let first = self.first_tok(self.ast[n].span.start);
+        let first = self.first_written(n);
         match self.tokens.get(first) {
             Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
             None => true,
@@ -3664,7 +3720,7 @@ impl Ctx<'_> {
                 if let (NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }, false) = (ast[test].kind, keeps_parens) {
                     let bang = self.first_tok(ast[test].span.start);
                     let arg_precedence = self.precedence(arg);
-                    let arg_nullish = matches!(ast[arg].kind, NodeKind::Binary { op: crate::ast::BinOp::Nullish, .. }) && !ast[arg].has(flags::PARENTHESIZED);
+                    let arg_nullish = matches!(ast[self.standing(arg)].kind, NodeKind::Binary { op: crate::ast::BinOp::Nullish, .. }) && !ast[arg].has(flags::PARENTHESIZED);
                     if arg_precedence >= 6 && !arg_nullish && ce_precedence >= 2 && !self.starts_statement_badly(arg) && self.is(bang, Punct::Bang) {
                         // What is not tight enough to stand beside `||` is put in parentheses, closed where its `;` is.
                         let Some(closer) = self.paren_closer(cons, ce_precedence >= 6) else { return false };
@@ -4171,7 +4227,7 @@ impl Ctx<'_> {
         let keeps_parens = ast[test].has(flags::PARENTHESIZED);
         let negated = match (ast[test].kind, keeps_parens) {
             (NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }, false) => {
-                let nullish = matches!(ast[arg].kind, NodeKind::Binary { op: crate::ast::BinOp::Nullish, .. }) && !ast[arg].has(flags::PARENTHESIZED);
+                let nullish = matches!(ast[self.standing(arg)].kind, NodeKind::Binary { op: crate::ast::BinOp::Nullish, .. }) && !ast[arg].has(flags::PARENTHESIZED);
                 let bang = self.first_tok(ast[test].span.start);
                 if self.precedence(arg) >= 6 && !nullish && !self.starts_statement_badly(arg) && self.is(bang, Punct::Bang) { Some(bang) } else { None }
             }
@@ -4334,7 +4390,7 @@ impl Ctx<'_> {
     /// Whether the expression `n` is written with `{`, `function`, `class`, `async` or `let` first, which is read as something else where a
     /// statement or an arrow's body starts.
     fn begins_badly(&self, n: NodeId) -> bool {
-        let first = self.first_tok(self.ast[n].span.start);
+        let first = self.first_written(n);
         match self.tokens.get(first) {
             Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
             None => true,
@@ -4417,6 +4473,7 @@ impl Ctx<'_> {
     /// How tightly an expression binds (higher is tighter); the precedence levels of the language.
     fn precedence(&self, n: NodeId) -> u8 {
         use crate::ast::BinOp::*;
+        let n = self.standing(n);
         match self.ast[n].kind {
             NodeKind::Sequence(_) => 1,
             NodeKind::Assign { .. } | NodeKind::Yield(_) => 2,
@@ -4452,6 +4509,7 @@ impl Ctx<'_> {
     /// Whether `n` fits without parentheses in the place `slot` has under `parent`: `slot` is `n` itself, or a name that a value moves to.
     fn fits(&self, n: NodeId, slot: NodeId, parent: NodeId) -> bool {
         let ast = self.ast;
+        let n = self.standing(n);
         let p = self.precedence(n);
         // A logical operator mixed with `??` needs them either way.
         let mixes_nullish = |a: crate::ast::BinOp, b: crate::ast::BinOp| {
@@ -4550,6 +4608,7 @@ impl Ctx<'_> {
     /// Whether an optional link or a `new` without arguments sits in the chain of members and calls under `n`.
     fn has_chain_or_new(&self, mut n: NodeId) -> bool {
         loop {
+            n = self.standing(n);
             let node = &self.ast[n];
             if node.has(flags::OPTIONAL) {
                 return true;
@@ -5217,9 +5276,8 @@ impl Ctx<'_> {
         }
         let wrap = arg.is_some_and(|arg| {
             let arg_node = &self.ast[arg];
-            let first = self.first_tok(arg_node.span.start);
             // An object literal would read as a block, a sequence as several arguments.
-            !arg_node.has(flags::PARENTHESIZED) && (matches!(arg_node.kind, NodeKind::Sequence(_)) || self.is(first, Punct::LBrace))
+            !arg_node.has(flags::PARENTHESIZED) && (matches!(arg_node.kind, NodeKind::Sequence(_)) || self.is(self.first_written(arg), Punct::LBrace))
         });
         if wrap {
             self.set_text(open, "(");
@@ -5347,6 +5405,10 @@ impl Ctx<'_> {
         let node = &self.ast[arg];
         // The body of `() => undefined` is a return statement too, with no `return` written.
         if node.has(flags::PARENTHESIZED) || !self.kw(self.first_tok(self.ast[n].span.start), Kw::Return) {
+            return;
+        }
+        // What the function returned is written where it is called (see `collapsible_calls`).
+        if self.place.contains_key(&arg) {
             return;
         }
         // The only statement of an arrow becomes its body, `() => undefined`, not an empty one.
