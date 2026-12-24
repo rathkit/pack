@@ -4662,25 +4662,25 @@ impl Bundler<'_> {
     fn allocate_names(&self) -> std::sync::Arc<Names> {
         let graph = self.graph;
         let mut globals: crate::fxhash::FastSet<&str> = RESERVED.iter().copied().collect();
-        let mut nested: crate::fxhash::FastMap<ModuleId, &crate::fxhash::FastSet<String>> = Default::default();
-        // What a module uses is worked out once for as long as the module is kept. A build that keeps nothing holds it here only, so it
-        // is gone when the names are made instead of sitting in every module until the process ends.
+        let mut nested: crate::fxhash::FastMap<ModuleId, Nested> = Default::default();
+        // What a module uses is worked out once for as long as the module is kept, in text of its own. A build that keeps nothing reads the names
+        // where they are, in the trees.
         let mut worked_out: Vec<(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)> = Vec::new();
-        let used_by = |module: &Module, parsed: &crate::parser::Parsed| {
-            let root = parsed.semantic.root_scope();
-            let wrapped = module.kind != ModuleKind::Esm;
-            std::sync::Arc::new(crate::graph::ModuleNames {
-                unresolved: parsed.semantic.unresolved().iter().filter_map(|&node| if let NodeKind::Ident(name) = parsed.ast[node].kind { Some(parsed.ast.atom(name)) } else { None }).collect::<HashSet<&str>>().into_iter().map(str::to_string).collect(),
-                // What an inner scope declares can capture a reference to a bundle-level name.
-                nested: parsed.semantic.symbols().filter(|(_, s)| wrapped || s.scope != root).map(|(_, s)| parsed.ast.atom(s.name).to_string()).collect(),
-            })
-        };
+        let mut borrowed: Vec<(Vec<&str>, crate::fxhash::FastSet<&str>)> = Vec::new();
         let read: Vec<(&Module, &crate::parser::Parsed)> = graph.modules.iter().filter(|m| self.included(m.id)).filter_map(|m| Some((m, m.parsed.as_ref()?))).collect();
-        if !graph.keeps_modules && crate::par::worth_it(read.len(), read.iter().map(|(m, _)| m.source.len()).sum()) {
-            let used = crate::par::map_big_first(read.len(), |i| read[i].0.source.len(), |i| used_by(read[i].0, read[i].1));
-            worked_out.extend(read.iter().map(|(m, _)| m.id).zip(used));
+        if graph.keeps_modules {
+            let used_by = |module: &Module, parsed: &crate::parser::Parsed| {
+                let unresolved = unresolved_names(parsed).collect::<HashSet<&str>>().into_iter().map(str::to_string).collect();
+                std::sync::Arc::new(crate::graph::ModuleNames { unresolved, nested: nested_names(module, parsed).map(str::to_string).collect() })
+            };
+            worked_out.extend(read.iter().map(|&(module, parsed)| (module.id, module.memo.names.get_or_init(|| used_by(module, parsed)).clone())));
         } else {
-            worked_out.extend(read.iter().map(|&(module, parsed)| (module.id, if graph.keeps_modules { module.memo.names.get_or_init(|| used_by(module, parsed)).clone() } else { used_by(module, parsed) })));
+            let used_by = |i: usize| (unresolved_names(read[i].1).collect(), nested_names(read[i].0, read[i].1).collect());
+            borrowed = if crate::par::worth_it(read.len(), read.iter().map(|(m, _)| m.source.len()).sum()) {
+                crate::par::map_big_first(read.len(), |i| read[i].0.source.len(), used_by)
+            } else {
+                (0..read.len()).map(used_by).collect()
+            };
         }
         let has_eval = |m: ModuleId| graph.module(m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0);
         if graph.keeps_modules {
@@ -4693,10 +4693,14 @@ impl Bundler<'_> {
         }
         for (id, used) in &worked_out {
             globals.extend(used.unresolved.iter().map(String::as_str));
-            nested.insert(*id, &used.nested);
+            nested.insert(*id, Nested::Kept(&used.nested));
+        }
+        for ((module, _), (unresolved, inner)) in read.iter().zip(&borrowed) {
+            globals.extend(unresolved);
+            nested.insert(module.id, Nested::Read(inner));
         }
         let mut names: Names = Names::with_capacity_and_hasher(self.keys.len(), Default::default());
-        let mut taken: crate::fxhash::FastSet<String> = crate::fxhash::FastSet::with_capacity_and_hasher(self.keys.len(), Default::default());
+        let mut taken: crate::fxhash::FastSet<std::borrow::Cow<str>> = crate::fxhash::FastSet::with_capacity_and_hasher(self.keys.len(), Default::default());
         // Who gets a name two modules declare: first a module with a direct `eval` (its code may spell the name), then an entry.
         let rank = |k: &Key| match k {
             Key::Symbol(m, _) if has_eval(*m) => 0,
@@ -4710,9 +4714,9 @@ impl Bundler<'_> {
             let refs = &self.key_refs[key];
             let mut n = 1;
             let name = loop {
-                let candidate = if n == 1 { base.clone() } else { format!("{base}{n}") };
+                let candidate = if n == 1 { std::borrow::Cow::Borrowed(base.as_str()) } else { std::borrow::Cow::Owned(format!("{base}{n}")) };
                 n += 1;
-                if taken.contains(&candidate) || globals.contains(candidate.as_str()) {
+                if taken.contains(&candidate) || globals.contains(&*candidate) {
                     continue;
                 }
                 let captured = refs.iter().flatten().any(|r| {
@@ -4723,8 +4727,8 @@ impl Bundler<'_> {
                     break candidate;
                 }
             };
-            taken.insert(name.clone());
-            names.insert(key.clone(), name);
+            names.insert(key.clone(), name.to_string());
+            taken.insert(name);
         }
         let names = std::sync::Arc::new(names);
         if graph.keeps_modules {
@@ -4759,6 +4763,33 @@ impl Bundler<'_> {
         let renamed = |(key, base): (&Key, &String)| matches!(key, Key::Symbol(m, _) if read_again.contains(m)) && self.base_name(key) != *base;
         !self.keys.iter().zip(&kept.bases).any(renamed) && self.key_refs == kept.refs
     }
+}
+
+/// The names that something in an inner scope of a module has.
+enum Nested<'a> {
+    Kept(&'a crate::fxhash::FastSet<String>),
+    Read(&'a crate::fxhash::FastSet<&'a str>),
+}
+
+impl Nested<'_> {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Nested::Kept(names) => names.contains(name),
+            Nested::Read(names) => names.contains(name),
+        }
+    }
+}
+
+/// The names a module uses and does not declare, as often as it uses them.
+fn unresolved_names(parsed: &crate::parser::Parsed) -> impl Iterator<Item = &str> {
+    parsed.semantic.unresolved().iter().filter_map(|&node| if let NodeKind::Ident(name) = parsed.ast[node].kind { Some(parsed.ast.atom(name)) } else { None })
+}
+
+/// What an inner scope declares, which can capture a reference to a bundle-level name.
+fn nested_names<'a>(module: &Module, parsed: &'a crate::parser::Parsed) -> impl Iterator<Item = &'a str> {
+    let root = parsed.semantic.root_scope();
+    let wrapped = module.kind != ModuleKind::Esm;
+    parsed.semantic.symbols().filter(move |(_, s)| wrapped || s.scope != root).map(|(_, s)| parsed.ast.atom(s.name))
 }
 
 /// `"file:///a/b%20c.js"` for an absolute path, as `import.meta.url` reads in Node.
