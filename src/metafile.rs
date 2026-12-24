@@ -105,7 +105,7 @@ pub fn build(graph: &Graph, output: &Output, cwd: &Path, dir: Option<&Path>) -> 
             let (path, external) = match edge {
                 Edge::Module(id) => (shown(cwd, &graph.module(*id).path.to_string_lossy()), false),
                 Edge::External(spec) => (spec.clone(), true),
-                Edge::Unresolved => continue,
+                Edge::Unresolved | Edge::Unasked => continue,
             };
             let mut fields = vec![("path", Json::String(path)), ("kind", Json::String(kind_name(request.kind).to_string()))];
             if external {

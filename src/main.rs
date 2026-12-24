@@ -542,6 +542,7 @@ fn graph(args: &[String]) -> ExitCode {
                     Edge::Module(id) => format!("-> {}", show(&graph.module(*id).path)),
                     Edge::External(name) => format!("-> external {name}"),
                     Edge::Unresolved => "-> UNRESOLVED".to_string(),
+                    Edge::Unasked => "-> not read: nothing asks for it".to_string(),
                 };
                 println!("        {:?} {} {target}", request.kind, request.specifier);
             }
@@ -1427,6 +1428,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         bundle_options.hmr = true;
         treeshake = false;
+        options.skip_unasked = true;
         // React Fast Refresh needs the runtime of the project's own `react-refresh`.
         let runtime = cwd.ancestors().map(|d| d.join("node_modules").join("react-refresh").join("cjs").join("react-refresh-runtime.development.js")).find(|f| f.is_file());
         let has_react = cwd.ancestors().any(|d| d.join("node_modules").join("react").join("package.json").is_file());
@@ -2055,6 +2057,7 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
     std::sync::Arc::new(move |entry: &std::path::Path| {
         let mut inner = options.clone();
         inner.cache = None;
+        inner.skip_unasked = false;
         inner.federation = None;
         inner.worker_builder = (depth < 3).then(|| worker_builder(cwd.clone(), options.clone(), bundle_options.clone(), treeshake, log.clone(), depth + 1));
         let graph = rathkit_pack::graph::build(&cwd, &[entry.to_string_lossy().into_owned()], &inner);

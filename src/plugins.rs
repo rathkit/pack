@@ -633,7 +633,7 @@ impl PluginHost {
             match edge {
                 Edge::Module(m) => Some(graph.module(*m).path.to_string_lossy().into_owned()),
                 Edge::External(spec) => Some(spec.clone()),
-                Edge::Unresolved => None,
+                Edge::Unresolved | Edge::Unasked => None,
             }
         };
         let mut importers: HashMap<String, Vec<String>> = HashMap::new();

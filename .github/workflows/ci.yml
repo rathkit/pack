@@ -125,6 +125,7 @@ jobs:
       - run: node tools/run-watch.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
+      - run: node tools/run-unasked.mjs
       - run: node tools/run-jsx.mjs
       - run: node tools/test-federation-runtime.mjs
       - run: node tools/diff-semver.mjs

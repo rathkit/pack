@@ -37,6 +37,8 @@ pub struct ServeState {
     modules: Mutex<Option<HashMap<String, String>>>,
     /// With `--hmr`: the rest of what the last build said of each module, and whether any of them waits (top-level await).
     shapes: Mutex<(HashMap<String, Shape>, bool)>,
+    /// The code of the modules of the last build that pass names on when they are asked for, without that part.
+    rests: Mutex<HashMap<String, String>>,
     /// The update for the pages, made when the modules of a build were published.
     update: Mutex<Option<String>>,
     /// The modules of the last two builds, so that a file that was one (and may be gone) is known to be a module.
@@ -76,11 +78,18 @@ fn own_names(code: &str) -> std::collections::HashSet<&str> {
 }
 
 /// One module of an update message.
-fn update_entry(m: &crate::bundle::HmrModule) -> String {
+/// `more`: only what it passes on is not as it was, and the page adds that to the module it has.
+fn update_entry(m: &crate::bundle::HmrModule, more: bool) -> String {
     let quote = crate::loader::quote;
     let deps = m.deps.iter().map(|d| quote(d)).collect::<Vec<_>>().join(",");
     let specs = m.specs.iter().map(|(s, t)| format!("{}:{}", quote(s), quote(t))).collect::<Vec<_>>().join(",");
-    format!("{}:{{\"kind\":{},\"code\":{},\"deps\":[{deps}],\"specs\":{{{specs}}},\"refresh\":{}}}", quote(&m.id), quote(m.kind), quote(&m.code), m.refresh)
+    let more = m.passes.as_ref().filter(|_| more).map_or(String::new(), |text| format!(",\"more\":{}", quote(&format!("function (exports, __r) {{\n{text}}}"))));
+    format!("{}:{{\"kind\":{},\"code\":{},\"deps\":[{deps}],\"specs\":{{{specs}}},\"refresh\":{}{more}}}", quote(&m.id), quote(m.kind), quote(&m.code), m.refresh)
+}
+
+/// The code of a module without what it passes on (see `HmrModule::passes`).
+fn without_passes(m: &crate::bundle::HmrModule) -> Option<String> {
+    m.passes.as_ref().map(|text| m.code.replacen(text.as_str(), "", 1))
 }
 
 /// The files a rebuild was started for.
@@ -100,7 +109,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -251,12 +260,15 @@ impl ServeState {
         let mut update = None;
         if let Some(before) = known.as_ref() {
             let mut entries = Vec::new();
-            entries.extend(modules.iter().filter(|m| before.get(&m.id) != Some(&m.code)).map(update_entry));
+            let rests = self.rests.lock().unwrap();
+            let same_rest = |m: &crate::bundle::HmrModule| m.passes.is_some() && rests.get(&m.id).is_some_and(|rest| without_passes(m).as_ref() == Some(rest));
+            entries.extend(modules.iter().filter(|m| before.get(&m.id) != Some(&m.code)).map(|m| update_entry(m, same_rest(m))));
             let removed: Vec<String> = before.keys().filter(|k| !next.contains_key(*k)).map(|k| quote(k)).collect();
             if !entries.is_empty() || !removed.is_empty() {
                 update = Some(format!("{{\"type\":\"hmr\",\"modules\":{{{}}},\"removed\":[{}]}}", entries.join(","), removed.join(",")));
             }
         }
+        *self.rests.lock().unwrap() = modules.iter().filter_map(|m| Some((m.id.clone(), without_passes(m)?))).collect();
         let mut ids: std::collections::HashSet<String> = next.keys().cloned().collect();
         if let Some(before) = known.as_ref() {
             ids.extend(before.keys().cloned());
@@ -287,7 +299,7 @@ impl ServeState {
         if shapes.1 || fresh.is_empty() || !fresh.iter().all(fits) {
             return false;
         }
-        let entries: Vec<String> = fresh.iter().filter(|m| codes.get(&m.id) != Some(&m.code)).map(update_entry).collect();
+        let entries: Vec<String> = fresh.iter().filter(|m| codes.get(&m.id) != Some(&m.code)).map(|m| update_entry(m, false)).collect();
         if entries.is_empty() {
             return false;
         }
