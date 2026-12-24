@@ -170,6 +170,51 @@ if (failed) {
   console.log(`FAIL serve: ${failed.message}`);
   process.exit(1);
 }
+// A configuration that changes starts the server again, at the address it had (with `--port 0` too): what is open is closed, and the page is told to
+// come back. A second server at an address in use says so and ends.
+const again = mkdtempSync(join(tmpdir(), 'serve-again-'));
+const config = (value) => writeFileSync(join(again, 'rathkit.config.mjs'), `export default { define: { VALUE: '"${value}"' } };\n`);
+writeFileSync(join(again, 'main.js'), 'console.log(VALUE);\n');
+config('one');
+const second = spawn(bin, ['serve', 'main.js', '--port', '0'], { cwd: again, stdio: ['ignore', 'pipe', 'pipe'] });
+let said = '';
+for (const stream of [second.stdout, second.stderr]) stream.on('data', (d) => (said += d));
+try {
+  const wait = async (what, look) => {
+    for (const end = Date.now() + 20000; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) {
+      const found = await look();
+      if (found) return found;
+    }
+    throw new Error(`${what}\n${said}`);
+  };
+  const port = await wait('the server did not start', () => /localhost:(\d+)/.exec(said)?.[1]);
+  const script = () => fetch(`http://127.0.0.1:${port}/bundle.js`).then((r) => r.text(), () => '');
+  await wait('the first configuration is not used', async () => (await script()).includes('"one"'));
+  const page = await fetch(`http://127.0.0.1:${port}/__rathkit/events`);
+  const closed = (async () => { for await (const _ of page.body); })().then(() => true, () => true);
+  // A change in the moment the first build ends is part of it.
+  await wait('the server does not watch', () => /watching \d+ files/.test(said));
+  config('two');
+  await wait('the new configuration is not used at the same address', async () => (await script()).includes('"two"'));
+  if (!(await Promise.race([closed, new Promise((r) => setTimeout(r, 5000))]))) throw new Error('the page was not told that the server started again');
+  const other = spawn(bin, ['serve', 'main.js', '--no-config', '--port', port], { cwd: again, stdio: ['ignore', 'ignore', 'pipe'] });
+  let complaint = '';
+  other.stderr.on('data', (d) => (complaint += d));
+  const code = await new Promise((r) => other.on('close', r));
+  if (code !== 1 || !complaint.includes('cannot listen on')) throw new Error(`a second server at the same address: exit code ${code}, ${complaint}`);
+} catch (error) {
+  failed = error;
+}
+second.kill('SIGKILL');
+if (failed) {
+  console.log(`FAIL serve again: ${failed.message}`);
+  process.exit(1);
+}
+try {
+  rmSync(again, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+} catch (error) {
+  if (process.platform !== 'win32') throw error;
+}
 console.log('serve: pages, files, middlewares, html hooks, css swaps, reloads, errors and plugin events all work');
 // A killed server (and its plugin host) may still hold the folder for a moment on Windows, which cannot delete what a process is in.
 try {

@@ -2698,6 +2698,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     let mut _proxy = None;
     // Where the server is, once it is listening: the address of the page and its port.
     let mut listening: Option<(String, u16)> = None;
+    let mut opening = None;
     // A file left by an earlier run must not be taken for this one's.
     if let Some(file) = &job.ready_file {
         let _ = std::fs::remove_file(job.cwd.join(file));
@@ -2706,6 +2707,22 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         // Before the server listens: a page asked for from its first moment on is answered with the build, not with the sources.
         state.hold_files();
         match &job.https {
+            // Opening the port takes the system a millisecond or two, which a small build does not take: the build does not wait for it (below).
+            // Plugins do: they are told of the server before the first build.
+            None if job.host.is_none() => {
+                let (state, bind) = (state.clone(), job.bind.clone());
+                opening = Some(std::thread::spawn(move || match rathkit_pack::serve::start(state, &bind.0, bind.1) {
+                    Ok(port) => {
+                        println!("rkp serving at http://{}:{port}/", bind.0);
+                        (format!("http://{}:{port}/", bind.0), port)
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot listen on {}:{}: {e}", bind.0, bind.1);
+                        // Nobody could see the build: it is not waited for.
+                        std::process::exit(1);
+                    }
+                }));
+            }
             None => match rathkit_pack::serve::start(state.clone(), &job.bind.0, job.bind.1) {
                 Ok(port) => {
                     println!("rkp serving at http://{}:{port}/", job.bind.0);
@@ -2746,6 +2763,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             state.set_error(message);
         }
         state.open_gate();
+    }
+    if let Some(thread) = opening {
+        listening = thread.join().ok();
     }
     let mut stamps: std::collections::HashMap<std::path::PathBuf, Stamp> = std::collections::HashMap::new();
     // A file seen for the first time is stamped as it was when the build began; if it changed after that, the next look rebuilds.
