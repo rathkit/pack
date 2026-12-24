@@ -20,6 +20,7 @@
 //! (names are chosen by group, not by frequency in one scope), so these are checked by running programs.
 
 use super::leftover::{self, Part};
+use crate::ast::Names;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -278,7 +279,8 @@ struct Summary<'a> {
 }
 
 impl<'a> Summary<'a> {
-    fn of(unit: &'a Unit) -> Summary<'a> {
+    /// `names`: those of the piece's tree, which is dropped as soon as the piece is written.
+    fn of(unit: &Unit, names: &'a Names) -> Summary<'a> {
         let (ast, sem) = (&unit.parsed.ast, &unit.parsed.semantic);
         let mut summary = Summary::default();
         if let Some(prep) = &unit.prep {
@@ -289,18 +291,18 @@ impl<'a> Summary<'a> {
                 if c != sym.index() {
                     continue;
                 }
-                summary.roots.push((Cow::Borrowed(ast.atom(sem.symbol(sym).name)), prep.uses[c], prep.fixed[c]));
+                summary.roots.push((Cow::Borrowed(names.of(sem.symbol(sym).name)), prep.uses[c], prep.fixed[c]));
             }
-            summary.inferred_outer = prep.inferred_outer.iter().map(|&a| Cow::Borrowed(ast.atom(a))).collect();
-            summary.kept = prep.kept.iter().map(|&a| Cow::Borrowed(ast.atom(a))).collect();
+            summary.inferred_outer = prep.inferred_outer.iter().map(|&a| Cow::Borrowed(names.of(a))).collect();
+            summary.kept = prep.kept.iter().map(|&a| Cow::Borrowed(names.of(a))).collect();
         }
-        summary.unresolved = unit.unresolved.iter().map(|&(a, n)| (Cow::Borrowed(ast.atom(a)), n)).collect();
+        summary.unresolved = unit.unresolved.iter().map(|&(a, n)| (Cow::Borrowed(names.of(a)), n)).collect();
         for &n in sem.unresolved() {
             if let NodeKind::Ident(a) = ast[n].kind && ast[n].has(flags::ASSIGNED) {
-                summary.assigned.push(Cow::Borrowed(ast.atom(a)));
+                summary.assigned.push(Cow::Borrowed(names.of(a)));
             }
         }
-        summary.steady = steady_names(ast, sem);
+        summary.steady = steady_names(ast, sem, names);
         let var_at = |first: bool| -> bool {
             let NodeKind::Program(list) = ast[ast.root].kind else { return false };
             let statements = ast.list(list);
@@ -328,13 +330,13 @@ impl<'a> Summary<'a> {
 }
 
 /// The names a piece declares at its top level and gives a value once (see `Summary::steady`).
-fn steady_names<'a>(ast: &'a Ast, sem: &Semantic) -> Vec<(Cow<'a, str>, bool)> {
+fn steady_names<'a>(ast: &Ast, sem: &Semantic, names: &'a Names) -> Vec<(Cow<'a, str>, bool)> {
     use crate::semantic::symbol_flags::DYNAMIC;
     let mut out = Vec::new();
     for &sym in sem.scope(sem.root_scope()).symbols() {
         let symbol = sem.symbol(sym);
         if matches!(symbol.kind, SymbolKind::Function | SymbolKind::LexicalFunction | SymbolKind::Import) && symbol.writes == 0 && symbol.flags & DYNAMIC == 0 {
-            out.push((Cow::Borrowed(ast.atom(symbol.name)), true));
+            out.push((Cow::Borrowed(names.of(symbol.name)), true));
         }
     }
     let NodeKind::Program(list) = ast[ast.root].kind else { return out };
@@ -345,7 +347,7 @@ fn steady_names<'a>(ast: &'a Ast, sem: &Semantic) -> Vec<(Cow<'a, str>, bool)> {
             let NodeKind::BindingIdent(name) = ast[target].kind else { continue };
             let once = sem.symbol_of(target).map(|sym| sem.symbol(sym)).is_some_and(|symbol| symbol.writes == 1 && symbol.decl == Some(target) && symbol.flags & DYNAMIC == 0);
             if once {
-                out.push((Cow::Borrowed(ast.atom(name)), false));
+                out.push((Cow::Borrowed(names.of(name)), false));
             }
         }
     }
@@ -681,10 +683,12 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
 
     // 1. Parse and analyze every piece that was not kept.
     let analyzed: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_none(), |i| if before[i].is_some() { Ok(None) } else { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) });
-    let units: Vec<Option<Unit>> = analyzed.into_iter().collect::<Result<_, _>>()?;
+    // Each piece is taken from here by who writes it, and dropped there: all of them together are most of the memory of a big build.
+    let units: Vec<Mutex<Option<Unit>>> = analyzed.into_iter().map(|unit| unit.map(Mutex::new)).collect::<Result<_, _>>()?;
     lap("parse and analyze (pieces)");
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.scope_at(&ranges[i])).collect();
-    let fresh: Vec<Option<Summary>> = units.iter().map(|u| u.as_ref().map(Summary::of)).collect();
+    let names: Vec<Option<Names>> = units.iter().map(|u| u.lock().expect("unit").as_ref().map(|u| u.parsed.ast.names())).collect();
+    let fresh: Vec<Option<Summary>> = par_map(ranges, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().zip(names[i].as_ref()).map(|(unit, names)| Summary::of(unit, names)));
     let summaries: Vec<&Summary> = (0..ranges.len()).map(|i| fresh[i].as_ref().unwrap_or_else(|| &before[i].as_ref().expect("a piece is fresh or kept").summary)).collect();
 
     // 2. Name the top level of the bundle.
@@ -712,12 +716,13 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     // A kept piece whose names changed is parsed now.
     let again: Vec<Result<Option<Unit>, String>> = par_map(ranges, |i| before[i].is_some() && !reused[i], |i| if before[i].is_some() && !reused[i] { analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take())).map(Some) } else { Ok(None) });
-    let again: Vec<Option<Unit>> = again.into_iter().collect::<Result<_, _>>()?;
+    let again: Vec<Mutex<Option<Unit>>> = again.into_iter().map(|unit| unit.map(Mutex::new)).collect::<Result<_, _>>()?;
     let written: Vec<(String, Vec<Anchor>)> = par_map(ranges, |i| !reused[i], |i| {
         if reused[i] {
             return (before[i].as_ref().expect("reused").written.clone(), Vec::new());
         }
-        let unit = units[i].as_ref().or(again[i].as_ref()).expect("a piece that is not reused was parsed");
+        let list = if before[i].is_none() { &units } else { &again };
+        let unit = list[i].lock().expect("unit").take().expect("a piece that is not reused was parsed");
         let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect(), inside: false, small: false };
         let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&known), &unit.gone, options.unnames_classes(), options.strict, options.identifiers));
         crate::par::between();
@@ -733,12 +738,17 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         let mut notes = second_round(&options).then(|| super::leftover::Notes::with_capacity(tokens.len()));
         let mut found = anchors.is_some().then(Vec::new);
         let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], notes.as_mut());
+        if let Some(notes) = &mut notes {
+            notes.whole = super::leftover::seen_by_name(&unit.parsed.semantic);
+        }
+        let group = unit.group;
+        drop((plan, renames));
+        drop(unit);
         crate::par::between();
         let out = match notes {
-            Some(mut notes) => {
-                notes.whole = super::leftover::seen_by_name(&unit.parsed.semantic);
+            Some(notes) => {
                 // The names of other pieces as they were written.
-                let names = shared.as_ref().map(|top| &top.names[unit.group]);
+                let names = shared.as_ref().map(|top| &top.names[group]);
                 let settled = settled[i].iter().map(|&n| names.and_then(|names| names.get(n)).map_or_else(|| n.to_string(), |new| new.clone())).collect();
                 second_look_where_needed(out, &notes, &options, found.as_mut(), follows[i], Some(&crate::compress::Outside { own: Default::default(), settled, inside: false, small: false }))
             }
@@ -865,12 +875,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         }
     }
     out.push_str(&tail);
-    // The syntax trees and tokens of every piece are done with.
     drop(shared);
-    drop(summaries);
-    drop(fresh);
-    drop(again);
-    drop(units);
     // Only a big bundle has enough to give back for it to be worth the time.
     if source.len() >= 2 << 20 {
         release_free_memory();

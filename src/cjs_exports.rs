@@ -268,25 +268,8 @@ fn facts(module: &Module) -> Facts {
             _ => {}
         }
     }
-    // A function written as an export that reads `this` may be calling the other exports.
-    for i in 1..=ast.node_count() {
-        let n = ast.node_id(i);
-        if !matches!(ast[n].kind, NodeKind::This) {
-            continue;
-        }
-        let mut at = n;
-        loop {
-            let Some(p) = tree.up(at) else { return facts };
-            if matches!(ast[p].kind, NodeKind::Function { .. }) && !ast[p].has(flags::ARROW) {
-                // A function that is the value of an assignment to a property of `exports`.
-                let assigned = tree.up(p).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { value, .. } if value == p) && tree.up(a).is_some_and(|s| matches!(ast[s].kind, NodeKind::ExprStmt(_))));
-                if assigned {
-                    return facts;
-                }
-                break;
-            }
-            at = p;
-        }
+    if this_in_assigned(ast) {
+        return facts;
     }
     facts.understood = true;
     facts
@@ -336,8 +319,44 @@ fn require_escapes(ast: &Ast, sem: &Semantic) -> bool {
     })
 }
 
+/// Whether there is a `this` in a function that a statement assigns, which may be an export and be calling the other ones, or in none at all.
+///
+/// The parser makes a node after those inside of it, so the first function that is come to around a `this` is the one it belongs to, and the
+/// statement comes after the function.
+fn this_in_assigned(ast: &Ast) -> bool {
+    // Those whose function has not been come to, and the functions that have one.
+    let mut open: Vec<u32> = Vec::new();
+    let mut having: HashSet<NodeId> = HashSet::default();
+    for n in Ast::numbered(0..ast.node_count()) {
+        match ast[n].kind {
+            NodeKind::This => open.push(ast[n].span.start),
+            NodeKind::Function { .. } if !open.is_empty() && !ast[n].has(flags::ARROW) => {
+                let (before, span) = (open.len(), ast[n].span);
+                open.retain(|&at| at < span.start || span.end <= at);
+                if open.len() < before {
+                    having.insert(n);
+                }
+            }
+            NodeKind::ExprStmt(e) if !having.is_empty() => {
+                if matches!(ast[e].kind, NodeKind::Assign { value, .. } if having.contains(&value)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
+/// What was found about a module for one round and serves the next.
+#[derive(Default)]
+struct Looked<'a> {
+    tree: std::cell::OnceCell<Tree<'a>>,
+    refs: std::cell::OnceCell<Refs>,
+}
+
 /// What one module reads of the CommonJS modules it requests or imports, by request.
-fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
+fn reads<'a>(module: &'a Module, looked: &Looked<'a>, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
     let mut out: HashMap<usize, Read> = HashMap::default();
     let Some(parsed) = &module.parsed else { return out };
     let (ast, sem) = (&parsed.ast, &parsed.semantic);
@@ -404,15 +423,15 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
         }
         return out;
     }
-    let tree = Tree::new(ast);
+    let tree = looked.tree.get_or_init(|| Tree::new(ast));
     // The references to the names the module binds, found once.
-    let refs = std::cell::LazyCell::new(|| Refs::new(ast, sem));
+    let refs = || looked.refs.get_or_init(|| Refs::new(ast, sem));
     let in_cut = |n: NodeId| cut(ast[n].span.start);
     // `import`s.
     for entry in &record.imports {
         match &entry.name {
             ImportName::Named(name) => merge(&mut out, entry.request, Read::Names(vec![name.clone()])),
-            ImportName::Default => match names_read(&tree, sem, &refs, entry.local, &HashSet::default(), &in_cut) {
+            ImportName::Default => match names_read(tree, sem, refs(), entry.local, &HashSet::default(), &in_cut) {
                 Some(names) => merge(&mut out, entry.request, Read::Object(names)),
                 None => all(&mut out, entry.request),
             },
@@ -446,7 +465,7 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
                         None => all(&mut out, request),
                     },
                     NodeKind::ExprStmt(_) => merge(&mut out, request, Read::Names(Vec::new())),
-                    NodeKind::VarDeclarator { target, init: Some(init) } if init == n && matches!(ast[target].kind, NodeKind::BindingIdent(_)) => match sem.symbol_of(target).and_then(|s| names_read(&tree, sem, &refs, s, &HashSet::default(), &in_cut)) {
+                    NodeKind::VarDeclarator { target, init: Some(init) } if init == n && matches!(ast[target].kind, NodeKind::BindingIdent(_)) => match sem.symbol_of(target).and_then(|s| names_read(tree, sem, refs(), s, &HashSet::default(), &in_cut)) {
                         Some(names) => merge(&mut out, request, Read::Object(names)),
                         None => all(&mut out, request),
                     },
@@ -455,8 +474,8 @@ fn reads(module: &Module, cut: &dyn Fn(u32) -> bool) -> HashMap<usize, Read> {
                             merge(&mut out, request, Read::Alias);
                         } else if let (NodeKind::Ident(_), Some(s)) = (ast[target].kind, sem.symbol_of(target)) {
                             // `x = require("y")` in more than one place binds the same name: all the places are what the name is.
-                            let defs: HashSet<NodeId> = refs.of(ast, s).filter(|&r| tree.up(r).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { target: t, value, .. } if t == r && require_call(ast, sem, value).is_some()))).collect();
-                            match names_read(&tree, sem, &refs, s, &defs, &in_cut) {
+                            let defs: HashSet<NodeId> = refs().of(ast, s).filter(|&r| tree.up(r).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { target: t, value, .. } if t == r && require_call(ast, sem, value).is_some()))).collect();
+                            match names_read(tree, sem, refs(), s, &defs, &in_cut) {
                                 Some(names) => merge(&mut out, request, Read::Object(names)),
                                 None => all(&mut out, request),
                             }
@@ -496,9 +515,9 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
     // What a module reads is of interest only where it imports one of them.
     let imports_commonjs = |m: &Module| m.edges.iter().any(|e| matches!(e, Edge::Module(t) if graph.module(*t).kind == ModuleKind::CommonJs && included(*t)));
     // What each module has to cut and what each reads, for the first round, are looked for side by side: one big module is most of some programs.
-    enum Found {
+    enum Found<'g> {
         Facts(usize, Facts),
-        Reads(usize, HashMap<usize, Read>),
+        Reads(usize, HashMap<usize, Read>, Box<Looked<'g>>),
     }
     let mut work: Vec<(&Module, bool)> = Vec::new();
     for m in &graph.modules {
@@ -507,16 +526,23 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
     }
     let one = |k: usize| match work[k] {
         (m, true) => Found::Facts(m.id.index(), facts(m)),
-        (m, false) => Found::Reads(m.id.index(), reads(m, &|_| false)),
+        (m, false) => {
+            let looked = Box::<Looked>::default();
+            Found::Reads(m.id.index(), reads(m, &looked, &|_| false), looked)
+        }
     };
     let bytes = work.iter().map(|(m, _)| m.source.len()).sum();
     let found: Vec<Found> = if crate::par::worth_it(work.len(), bytes) { crate::par::map_big_first(work.len(), |k| work[k].0.source.len(), one) } else { (0..work.len()).map(one).collect() };
     let mut facts_of: Vec<Option<Facts>> = (0..n).map(|_| None).collect();
     let mut reads_of: Vec<Option<HashMap<usize, Read>>> = (0..n).map(|_| None).collect();
+    let mut looked_at: Vec<Option<Box<Looked>>> = (0..n).map(|_| None).collect();
     for f in found {
         match f {
             Found::Facts(i, facts) => facts_of[i] = Some(facts),
-            Found::Reads(i, reads) => reads_of[i] = Some(reads),
+            Found::Reads(i, reads, looked) => {
+                reads_of[i] = Some(reads);
+                looked_at[i] = Some(looked);
+            }
         }
     }
     // Does `exports.__esModule` possibly make the default import of the module something other than its exports?
@@ -597,9 +623,10 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
         }
         // What a module reads is another only where what is cut from it is.
         for m in &graph.modules {
-            if reads_of[m.id.index()].is_some() && next.get(&m.id) != cuts.get(&m.id) {
+            let Some(looked) = looked_at[m.id.index()].as_deref() else { continue };
+            if next.get(&m.id) != cuts.get(&m.id) {
                 let own = next.get(&m.id);
-                reads_of[m.id.index()] = Some(reads(m, &|at| own.is_some_and(|spans| spans.iter().any(|&(a, b)| a <= at && at < b))));
+                reads_of[m.id.index()] = Some(reads(m, looked, &|at| own.is_some_and(|spans| spans.iter().any(|&(a, b)| a <= at && at < b))));
             }
         }
         cuts = next;
@@ -660,6 +687,51 @@ mod tests {
             }
         }
         assert!(near > 1000 && near * 10 > all * 8, "{near} of {all}");
+    }
+
+    /// `this_in_assigned`, by going up from each `this`.
+    fn this_in_assigned_slowly(ast: &Ast) -> bool {
+        let tree = Tree::new(ast);
+        let plain = |f: NodeId| matches!(ast[f].kind, NodeKind::Function { .. }) && !ast[f].has(flags::ARROW);
+        Ast::numbered(0..ast.node_count()).filter(|&n| matches!(ast[n].kind, NodeKind::This)).any(|n| {
+            let up = |n: NodeId| tree.table()[n.index()];
+            let Some(function) = std::iter::successors(up(n), |&p| up(p)).find(|&p| plain(p)) else { return true };
+            up(function).is_some_and(|a| matches!(ast[a].kind, NodeKind::Assign { value, .. } if value == function) && up(a).is_some_and(|s| matches!(ast[s].kind, NodeKind::ExprStmt(_))))
+        })
+    }
+
+    #[test]
+    fn this_in_an_assigned_function_is_found() {
+        let cases = [
+            ("exports.a = function () { return this.b; };", true),
+            ("exports.a = function () { return () => this.b; };", true),
+            ("exports.a = function () { function f() { return this; } };", false),
+            ("exports.a = function () { class K { x = this.y; } };", true),
+            ("exports.a = function () { class K { m() { return this; } } };", false),
+            ("exports.a = (function () { return this; })();", false),
+            ("var a = function () { return this; };", false),
+            ("exports.a = function (b = this) {};", true),
+            ("exports.a = () => this;", true),
+            ("exports.a = function () { var o = { f: function () { this.x; }, g: this }; };", true),
+            ("function K() { this.x = 1; } K.prototype.f = function () { return 1; };", false),
+        ];
+        for (text, expected) in cases {
+            let ast = parse(text, ParseOptions::new(false)).expect("parses").ast;
+            assert_eq!((this_in_assigned(&ast), this_in_assigned_slowly(&ast)), (expected, expected), "{text}");
+        }
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "js" || e == "mjs" || e == "cjs") {
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let Ok(parsed) = parse(&text, ParseOptions::new(true)).or_else(|_| parse(&text, ParseOptions::new(false))) else { continue };
+                    assert_eq!(this_in_assigned(&parsed.ast), this_in_assigned_slowly(&parsed.ast), "{}", path.display());
+                }
+            }
+        }
     }
 
     #[test]

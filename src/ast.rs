@@ -603,6 +603,9 @@ impl Ast {
     pub(crate) fn splice(&mut self, other: Ast, atoms: &[Atom]) -> Shift {
         let by = Shift { nodes: self.nodes.len() as u32 - 1, lists: self.lists.len() as u32 };
         assert!(self.nodes.len() + other.nodes.len() < u32::MAX as usize && self.lists.len() + other.lists.len() < u32::MAX as usize, "too many syntax nodes");
+        if other.nodes.len() * size_of::<Node>() >= crate::reads::BIG {
+            crate::reads::ask_for_pages(&mut self.nodes, other.nodes.len());
+        }
         self.nodes.extend(other.nodes[1..].iter().map(|n| Node { kind: n.kind.shifted(by, atoms), span: n.span, flags: n.flags }));
         self.lists.extend(other.lists.iter().map(|&n| by.of(n)));
         self.variable_import |= other.variable_import;
@@ -1155,6 +1158,25 @@ struct Interner {
     hashes: Vec<u32>,
     /// Open addressing with linear probing; 0 means empty. Length is a power of two.
     table: Vec<u32>,
+}
+
+/// The names of a tree, for who needs them when the tree is gone.
+pub(crate) struct Names {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl Names {
+    pub(crate) fn of(&self, atom: Atom) -> &str {
+        let i = atom.index();
+        &self.text[self.ends[i - 1] as usize..self.ends[i] as usize]
+    }
+}
+
+impl Ast {
+    pub(crate) fn names(&self) -> Names {
+        Names { text: self.atoms.text.clone(), ends: self.atoms.ends.clone() }
+    }
 }
 
 /// Multiply-rotate hash over 8-byte words (the same idea as rustc's FxHash).
