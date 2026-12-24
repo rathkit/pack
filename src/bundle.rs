@@ -1051,6 +1051,39 @@ struct Mark {
     end: u32,
 }
 
+/// Statements written side by side: the text of each part, and where in it each statement ends (after its line break).
+struct Rendered {
+    parts: Vec<(String, Vec<usize>)>,
+    /// The part and the statement in it that come next.
+    part: usize,
+    next: usize,
+}
+
+impl Rendered {
+    /// Appends the next `count` statements to `out`, with a cut after each.
+    fn write(&mut self, mut count: usize, out: &mut String, cuts: &mut Vec<usize>) {
+        while count > 0 {
+            let (text, ends) = &self.parts[self.part];
+            let last = (self.next + count).min(ends.len());
+            let from = if self.next == 0 { 0 } else { ends[self.next - 1] };
+            let base = out.len();
+            out.push_str(&text[from..ends[last - 1]]);
+            cuts.extend(ends[self.next..last].iter().map(|&end| base + end - from));
+            count -= last - self.next;
+            self.next = last;
+            if last == ends.len() {
+                (self.part, self.next) = (self.part + 1, 0);
+            }
+        }
+    }
+}
+
+/// The least source in bytes that one thread takes of the statements of a chunk to write (`RATHKIT_RENDER_BYTES`: another, for checking small programs).
+fn render_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("RATHKIT_RENDER_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(16 << 10).max(1))
+}
+
 /// The marks of a build, numbered in the order they are made. Modules are written side by side, so a mark goes into one of several lists
 /// (by its number) where one lock would have the threads wait for each other.
 struct Marks {
@@ -5448,6 +5481,50 @@ impl Bundler<'_> {
         }
     }
 
+    /// The statements of the ES modules that run in `chunk`, written by several threads, when that is worth it. Not for a build that keeps the text
+    /// of its modules for the next one.
+    fn render_side_by_side(&self, chunk: usize, order: &[Item], names: &Names) -> Option<Rendered> {
+        if self.keep_scans {
+            return None;
+        }
+        let mut all: Vec<(ModuleId, &Stmt)> = Vec::new();
+        for item in order {
+            let Item::Run(id) = item else { continue };
+            if let (true, Some(Code::Esm(code))) = (self.in_chunk(*id, chunk), self.code.get(id)) {
+                all.extend(code.stmts.iter().map(|stmt| (*id, stmt)));
+            }
+        }
+        let size = |i: usize| (all[i].1.end - all[i].1.start) as usize;
+        let total: usize = (0..all.len()).map(size).sum();
+        let least = render_bytes();
+        if total < 4 * least || crate::par::workers() < 2 {
+            return None;
+        }
+        // Parts of about one size, a few for each thread: statements differ in what they take.
+        let most = least.max(total / (4 * crate::par::workers()));
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut from, mut held) = (0, 0);
+        for i in 0..all.len() {
+            held += size(i);
+            if held >= most || i + 1 == all.len() {
+                parts.push(from..i + 1);
+                (from, held) = (i + 1, 0);
+            }
+        }
+        let parts = crate::par::map(parts.len(), |k| {
+            let list = &all[parts[k].clone()];
+            let mut text = String::with_capacity(parts[k].clone().map(size).sum::<usize>() + 32 * list.len());
+            let mut ends = Vec::with_capacity(list.len());
+            for (id, stmt) in list {
+                text.push_str(&self.render_stmt(*id, stmt, names));
+                text.push('\n');
+                ends.push(text.len());
+            }
+            (text, ends)
+        });
+        Some(Rendered { parts, part: 0, next: 0 })
+    }
+
     /// What is known of the statements of one CommonJS module that is cut: the functions among them that are used once, and where. That is all that
     /// is moved there, so the uses of other names are not told.
     fn tell_body(&self, statements: &[BodyStatement], told: &mut crate::minify::Told) {
@@ -6041,6 +6118,10 @@ impl Bundler<'_> {
             let _ = writeln!(out, "await {}();", self.text_of(pieces, names));
             cuts.push(out.len());
         }
+        let mut made = self.render_side_by_side(chunk, order, names);
+        if let Some(made) = &made {
+            out.reserve(made.parts.iter().map(|(text, _)| text.len()).sum::<usize>() + 4096);
+        }
         for item in order {
             let (Item::Run(m) | Item::RunLazy(m) | Item::RunCommonJs(m)) = item;
             if !self.in_chunk(*m, chunk) {
@@ -6077,6 +6158,10 @@ impl Bundler<'_> {
                     }
                     let first = cuts.len();
                     ran.push((*id, first));
+                    if let Some(made) = &mut made {
+                        made.write(code.stmts.len(), &mut out, &mut cuts);
+                        continue;
+                    }
                     for stmt in &code.stmts {
                         out.push_str(&self.render_stmt(*id, stmt, names));
                         out.push('\n');
