@@ -424,14 +424,28 @@ fn digits(text: &mut [u8; 1 + 5 * MOST_DIGITS], mut at: usize, value: i64) -> us
     at + 1
 }
 
-/// Reads one quantity written by `vlq`, for tests.
+/// What each byte stands for in base64, or 0xFF.
+const VALUES: [u8; 256] = {
+    let mut values = [0xFF; 256];
+    let mut i = 0;
+    while i < 64 {
+        values[BASE64[i] as usize] = i as u8;
+        i += 1;
+    }
+    values
+};
+
+/// Reads one quantity written by `vlq`. `None`: that is not one, or one too big for any map.
 pub fn read_vlq(text: &[u8], at: &mut usize) -> Option<i64> {
     let mut result = 0u64;
     let mut shift = 0;
     loop {
         let c = *text.get(*at)?;
         *at += 1;
-        let digit = BASE64.iter().position(|&b| b == c)? as u64;
+        let digit = VALUES[c as usize] as u64;
+        if digit > 63 || shift > 55 {
+            return None;
+        }
         result |= (digit & 31) << shift;
         shift += 5;
         if digit & 32 == 0 {
@@ -600,7 +614,9 @@ fn escape_one(out: &mut Vec<u8>, bytes: &[u8], at: usize) -> usize {
 /// A source map that came with a file, read so that positions in that file can be traced
 /// further back to what it was made from.
 pub struct Input {
-    lines: Vec<Vec<InputSegment>>,
+    segments: Vec<InputSegment>,
+    /// Where the segments of each line end; a line begins where the one before ends.
+    ends: Vec<u32>,
     /// Absolute-ish path and text (when the map or the disk has it) of each original file.
     pub sources: Vec<(String, Option<String>)>,
     pub names: Vec<String>,
@@ -653,9 +669,10 @@ impl Input {
         let names = map.get("names").and_then(|n| n.as_array()).map(|n| n.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
         let mappings = map.get("mappings")?.as_str()?;
         let (mut source, mut line, mut column, mut name) = (0i64, 0i64, 0i64, 0i64);
-        let mut lines = Vec::new();
+        // Most segments are about six characters with their comma.
+        let mut segments = Vec::with_capacity(mappings.len() / 5);
+        let mut ends = Vec::new();
         for group in mappings.split(';') {
-            let mut segments = Vec::new();
             let mut generated = 0i64;
             for segment in group.split(',').filter(|g| !g.is_empty()) {
                 let bytes = segment.as_bytes();
@@ -682,14 +699,16 @@ impl Input {
                 };
                 segments.push(InputSegment { column: generated as u32, source: source as u32, line: line as u32, origin_column: column as u32, name: named });
             }
-            lines.push(segments);
+            ends.push(segments.len() as u32);
         }
-        Some(Input { lines, sources, names })
+        Some(Input { segments, ends, sources, names })
     }
 
     /// The segment that starts at or before (`line`, `column`) on its line.
     pub fn lookup(&self, line: u32, column: u32) -> Option<InputSegment> {
-        let segments = self.lines.get(line as usize)?;
+        let end = *self.ends.get(line as usize)? as usize;
+        let start = if line == 0 { 0 } else { self.ends[line as usize - 1] as usize };
+        let segments = &self.segments[start..end];
         let i = segments.partition_point(|s| s.column <= column);
         segments.get(i.checked_sub(1)?).copied()
     }
@@ -716,7 +735,10 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
         if b == b'=' || b.is_ascii_whitespace() {
             continue;
         }
-        let d = BASE64.iter().position(|&x| x == b)? as u32;
+        let d = VALUES[b as usize] as u32;
+        if d > 63 {
+            return None;
+        }
         acc = acc << 6 | d;
         bits += 6;
         if bits >= 8 {
