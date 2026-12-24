@@ -188,15 +188,13 @@ impl<'a> Builder<'a> {
     /// The map as JSON up to its mappings, which the caller appends (`mappings` is about how long they are) with a closing `"}`: it takes
     /// what the sources and names are, and can be written while the mappings are.
     pub fn head(&self, file: &str, mappings: usize) -> String {
-        let mut out = self.sources_part(file, mappings, |_| None).0;
+        let mut out = self.sources_part(file, mappings);
         self.names_part(&mut out);
         out
     }
 
-    /// The first part of `head`: the sources and their texts, which is most of a map, and where in it each text stands (with its quotes).
-    /// `room` is about how much is to follow. `made` gives the texts that were escaped before.
-    pub fn sources_part<'t>(&self, file: &str, room: usize, made: impl Fn(usize) -> Option<&'t str>) -> (String, Vec<std::ops::Range<usize>>) {
-        let mut places = Vec::with_capacity(self.sources.len());
+    /// The first part of `head`: the sources and their texts, which is most of a map. `room` is about how much is to follow.
+    pub fn sources_part(&self, file: &str, room: usize) -> String {
         let size = self.contents.iter().flatten().map(|c| c.len() + 16).sum::<usize>() + self.ready.iter().flatten().map(|c| c.len() + 1).sum::<usize>() + room + 4096;
         let mut out = String::with_capacity(size);
         // Most of the time this takes is the system's, for memory that is written to for the first time.
@@ -225,13 +223,11 @@ impl<'a> Builder<'a> {
                     if i > 0 {
                         out.push(',');
                     }
-                    let start = out.len();
-                    match (made(i).or(self.ready[i].as_deref()), text) {
+                    match (self.ready[i].as_deref(), text) {
                         (Some(ready), _) => out.push_str(ready),
                         (None, Some(text)) => escape_into(&mut out, text),
                         (None, None) => out.push_str("null"),
                     }
-                    places.push(start..out.len());
                 }
             } else {
                 let escaped = escape_all(&texts);
@@ -246,7 +242,52 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        (out, places)
+        out
+    }
+
+    /// The same bytes as `sources_part`, given to `write` in parts of about `FULL` bytes that all use one buffer: it stays in the processor's cache,
+    /// where megabytes in one text are memory the program has never touched.
+    pub fn stream_sources<E>(&self, file: &str, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        const FULL: usize = 128 << 10;
+        const PART: usize = 32 << 10;
+        let mut out = String::with_capacity(FULL + 3 * PART);
+        out.push_str("{\"version\":3,\"file\":");
+        out.push_str(&json_string(file));
+        out.push_str(",\"sources\":[");
+        for (i, s) in self.sources.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            escape_into(&mut out, s);
+        }
+        if self.contents.iter().any(Option::is_some) {
+            out.push_str("],\"sourcesContent\":[");
+            for (i, text) in self.contents.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let Some(text) = text else {
+                    out.push_str("null");
+                    continue;
+                };
+                out.push('"');
+                let mut rest: &str = text;
+                while !rest.is_empty() {
+                    let mut to = rest.len().min(PART);
+                    while !rest.is_char_boundary(to) {
+                        to += 1;
+                    }
+                    escape_text(&mut out, &rest[..to]);
+                    rest = &rest[to..];
+                    if out.len() >= FULL {
+                        write(out.as_bytes())?;
+                        out.clear();
+                    }
+                }
+                out.push('"');
+            }
+        }
+        write(out.as_bytes())
     }
 
     /// The rest of `head`, after `sources_part` of the same sources.
@@ -417,8 +458,14 @@ unsafe fn copy_step(from: *const u8, to: *mut u8) -> usize {
 
 /// `text` as a JSON string (with its quotes), appended to `out`.
 fn escape_into(out: &mut String, text: &str) {
-    out.reserve(text.len() + text.len() / 16 + 2);
     out.push('"');
+    escape_text(out, text);
+    out.push('"');
+}
+
+/// What is between the quotes of `text` as a JSON string, appended to `out`.
+fn escape_text(out: &mut String, text: &str) {
+    out.reserve(text.len() + text.len() / 16 + 2);
     let bytes = text.as_bytes();
     // SAFETY: what is appended is `text`, whole, with some of its characters replaced by ASCII.
     let out = unsafe { out.as_mut_vec() };
@@ -443,7 +490,6 @@ fn escape_into(out: &mut String, text: &str) {
     while i < bytes.len() {
         i += escape_one(out, bytes, i);
     }
-    out.push(b'"');
 }
 
 /// Appends what stands for the character at `at` in a JSON string, and says how many bytes that character has. (One of a character that stands for
@@ -887,6 +933,22 @@ mod tests {
                 let column = text[starts[line] as usize..at].encode_utf16().count() as u32;
                 assert_eq!(positions.at(at as u32), (line as u32, column), "{at} of {text:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_map_written_in_parts_is_the_same_map() {
+        // Long enough for several parts, with characters of two to four bytes on the edges.
+        let long: String = (0..60_000).map(|i| ["a", "\u{e9}", "\n", "\u{1f600}", "\"", "\u{20ac}", "word "][i * 31 % 7]).collect();
+        for texts in [vec![], vec![Some(long.clone())], vec![Some(String::new()), None, Some(long.clone()), Some(long[..7].to_string())], vec![None, None]] {
+            let mut builder = Builder::default();
+            for (i, text) in texts.iter().enumerate() {
+                builder.add_source(format!("src/{i}.js"), text.as_deref().map(std::borrow::Cow::Borrowed));
+            }
+            let mut parts = Vec::new();
+            builder.stream_sources("out.js", |part| { parts.push(part.to_vec()); Ok::<_, ()>(()) }).unwrap();
+            assert_eq!(String::from_utf8(parts.concat()).unwrap(), builder.sources_part("out.js", 0));
+            assert!(parts.len() > 1 || texts.iter().flatten().all(|t| t.len() < 1000));
         }
     }
 

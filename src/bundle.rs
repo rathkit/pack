@@ -275,6 +275,9 @@ pub struct Options {
     pub sources_content: bool,
     /// The directory the output goes to, which the map's `sources` are relative to.
     pub map_base: Option<std::path::PathBuf>,
+    /// Where the map of the one output file goes, when nothing but that file needs it: it is written there while the code is minified, and the output
+    /// has no map (`MapFile::keep` puts it in place). When it cannot be, the output has the map as ever.
+    pub map_file: Option<std::sync::Arc<crate::mapfile::MapFile>>,
     /// The name of the one output file without splitting, which a linked map is named after.
     pub file_name: Option<String>,
     /// Serve mode: `import.meta.hot` is the page's hot API (`globalThis.__rathkit_hot`) instead of nothing.
@@ -380,7 +383,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, on_files: None, sourcemap: SourceMapMode::None, sources_content: true, map_base: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, on_files: None, sourcemap: SourceMapMode::None, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -878,34 +881,34 @@ struct BodyStatement {
 /// What is made about the sources of a chunk while its text is minified: their JSON-escaped texts for the
 /// map, and where their lines begin. Both are by module number.
 #[derive(Default)]
-struct SourcePrep {
+struct SourcePrep<'a> {
     escaped: crate::fxhash::FastMap<u32, String>,
     lines: crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>,
     /// The maps that came with the modules (`//# sourceMappingURL=`), for those that have one.
     inputs: crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>,
-    /// The first part of the map with the texts of the sources, which are most of a map, and the sources in it. They are in the order of the
-    /// modules in the chunk, which is nearly always the order the map needs; when the tracing finds another one the texts are copied from here.
-    written: Option<Ahead>,
+    /// The first part of the map with the texts of the sources, which are most of a map, when it was written beside the minifier. The map has the
+    /// sources in that order.
+    written: Option<Ahead<'a>>,
     /// The path the map shows for each module.
     shown: crate::fxhash::FastMap<u32, String>,
 }
 
-/// The first part of a map, written before its positions are traced.
-struct Ahead {
+/// The first part of a map, written before its positions are traced: the sources are the modules of the chunk in the order they come.
+struct Ahead<'a> {
     /// The sources in it, as `Traced::sources` says it.
     keys: Vec<(u32, u32)>,
-    json: String,
-    /// Where in `json` the text of each source stands.
-    places: Vec<std::ops::Range<usize>>,
+    builder: crate::sourcemap::Builder<'a>,
+    /// `None`: it is in the file of `Options::map_file`.
+    json: Option<String>,
 }
 
 /// What a chunk's map is made from, kept when the map is made after the chunk is written.
-struct DeferredMap {
+struct DeferredMap<'a> {
     file: String,
     code: String,
     anchors: crate::minify::Anchors,
     spans: Vec<Span>,
-    prep: SourcePrep,
+    prep: SourcePrep<'a>,
     options: Options,
 }
 
@@ -1991,7 +1994,7 @@ impl<'a> Bundler<'a> {
     /// `finish_chunk`; with `defer`, a linked source map is not built yet: the file comes back without it, and what the map needs comes
     /// with it, to be made by `complete_map` (the development server answers the first page while it is made).
     #[allow(clippy::too_many_arguments)]
-    fn finish_chunk_with(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark], defer: bool) -> Result<(OutputFile, Option<DeferredMap>), Vec<Diagnostic>> {
+    fn finish_chunk_with(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark], defer: bool) -> Result<(OutputFile, Option<DeferredMap<'a>>), Vec<Diagnostic>> {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
@@ -2024,7 +2027,8 @@ impl<'a> Bundler<'a> {
         let preparing = std::time::Instant::now();
         // About how long the segments of a map are: they are made later.
         let room = text.len();
-        let much = options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
+        let to_file = options.map_file.as_ref().filter(|to| self.plan.chunks.len() == 1 && !defer && matches!(options.sourcemap, SourceMapMode::Linked | SourceMapMode::External) && options.sources_content && options.banner_js.is_none() && to.begin());
+        let much = to_file.is_none() && options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
         let escape = || {
             let started = std::time::Instant::now();
             let escaped = if much { self.escape_sources(marks) } else { Default::default() };
@@ -2036,7 +2040,12 @@ impl<'a> Bundler<'a> {
         let index = || {
             let started = std::time::Instant::now();
             let index = self.index_sources(marks, options, !settings.any());
-            let written = (options.sources_content && !much).then(|| self.sources_in_order(&file, &spans, marks, options, room));
+            // Modules that came with maps of their own are not sources of this map: what those maps lead to is, and that is found by tracing.
+            let own = index.1.values().all(Option::is_none);
+            if let (Some(to), false) = (to_file, own) {
+                to.discard();
+            }
+            let written = (options.sources_content && !much && own).then(|| self.sources_in_order(&file, &spans, marks, options, room, to_file.map(|to| &**to)));
             if timing {
                 eprintln!("  index and write sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
             }
@@ -2080,12 +2089,14 @@ impl<'a> Bundler<'a> {
             }
             _ => map_file = Some(map),
         }
+        // An empty one is on the disk.
+        let map_file = map_file.filter(|map| !map.is_empty());
         Ok((OutputFile { name: file, code, map: map_file, data: None, original: None }, pending))
     }
 
     /// The map of a chunk: where its tokens went, with the lines moved down by a banner.
     #[allow(clippy::too_many_arguments)]
-    fn map_of(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn map_of(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep<'a>) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let mapping = std::time::Instant::now();
         let mut map = self.build_map(file, code, anchors, spans, marks, options, prep);
@@ -2100,7 +2111,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// The map that `finish_chunk_with` left for later.
-    fn complete_map(&self, pending: DeferredMap, marks: &[Mark]) -> String {
+    fn complete_map(&self, pending: DeferredMap<'a>, marks: &[Mark]) -> String {
         let DeferredMap { file, code, anchors, spans, mut prep, options } = pending;
         self.map_of(&file, &code, &anchors, &spans, marks, &options, &mut prep)
     }
@@ -2225,7 +2236,7 @@ impl<'a> Bundler<'a> {
     /// The map for one output file, from where its tokens went and which pieces of its text
     /// came from which source. Ranges of anchors are traced side by side; numbering sources and
     /// names and writing the segments (which depend on what came before) is one pass after.
-    fn build_map(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep) -> String {
+    fn build_map(&self, file: &str, code: &str, anchors: &crate::minify::Anchors, spans: &[Span], marks: &[Mark], options: &Options, prep: &mut SourcePrep<'a>) -> String {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let tracing = std::time::Instant::now();
         let generated = crate::sourcemap::Positions::new(code);
@@ -2237,28 +2248,25 @@ impl<'a> Bundler<'a> {
         let ranges = anchors.ranges(size);
         let lines = (&prep.lines, &prep.inputs);
         let room = anchors.len() * 12 + (64 << 10);
-        let guess = prep.written.take();
-        let numbering = Numbering { escaped: &mut prep.escaped, shown: &prep.shown, builder: Default::default(), source_index: Default::default(), last_replacement: NONE, encoder: Default::default() };
-        let head = |mut done: Numbering| {
-            let mut found: Vec<((u32, u32), u32)> = done.source_index.drain().collect();
-            found.sort_unstable_by_key(|&(_, at)| at);
-            let Some(ahead) = guess else { return done.builder.head(file, room) };
-            let same = ahead.keys.iter().eq(found.iter().map(|(key, _)| key));
-            if timing {
-                eprintln!("  source texts: {}", if same { "in the order written" } else { "copied in another order" });
-            }
-            let mut text = if same {
-                ahead.json
-            } else {
-                let place: crate::fxhash::FastMap<(u32, u32), usize> = ahead.keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
-                done.builder.sources_part(file, room, |i| place.get(&found[i].0).map(|&at| &ahead.json[ahead.places[at].clone()])).0
-            };
-            done.builder.names_part(&mut text);
-            text
+        let (builder, source_index, ahead) = match prep.written.take() {
+            Some(Ahead { keys, builder, json }) => (builder, keys.into_iter().zip(0..).collect(), Some(json)),
+            None => Default::default(),
         };
+        let numbering = Numbering { escaped: &mut prep.escaped, shown: &prep.shown, builder, source_index, last_replacement: NONE, encoder: Default::default() };
+        // Up to the segments: what is to be written, and the sources when they are in the file already.
+        fn head<'m>(done: Numbering<'m, '_>, ahead: Option<Option<String>>, file: &str, room: usize) -> (String, Option<crate::sourcemap::Builder<'m>>) {
+            if std::env::var_os("RATHKIT_TIMING").is_some() {
+                eprintln!("  source texts: {}", if ahead.is_some() { "written beside the minifier" } else { "written last" });
+            }
+            let Some(ahead) = ahead else { return (done.builder.head(file, room), None) };
+            let in_file = ahead.is_none();
+            let mut text = ahead.unwrap_or_default();
+            done.builder.names_part(&mut text);
+            (text, in_file.then_some(done.builder))
+        }
         // The ranges are traced side by side. What the segments of each are written relative to (the numbers of the sources and names, and where the
         // range before leaves off) takes them in order, but little time; then all of them are written side by side.
-        let (mut json, written): (String, Vec<String>) = if ranges.len() <= 1 {
+        let ((mut json, in_file), written): ((String, Option<crate::sourcemap::Builder>), Vec<String>) = if ranges.len() <= 1 {
             let mut numbering = numbering;
             let written = ranges.iter().map(|r| {
                 let mut part = self.trace(r, code, spans, marks, options, generated.clone(), lines);
@@ -2266,7 +2274,7 @@ impl<'a> Bundler<'a> {
                 part.write(start)
             });
             let written = written.collect();
-            (head(numbering), written)
+            (head(numbering, ahead, file, room), written)
         } else {
             let mut numbering = numbering;
             let traced = crate::par::map(ranges.len(), |i| self.trace(&ranges[i], code, spans, marks, options, generated.clone(), lines));
@@ -2281,13 +2289,23 @@ impl<'a> Bundler<'a> {
                 let (part, start) = starts[i].lock().expect("a range").take().expect("each range is written once");
                 part.write(start)
             };
-            let (head, written) = crate::par::join(move || head(numbering), || crate::par::map(starts.len(), write));
+            let (head, written) = crate::par::join(move || head(numbering, ahead, file, room), || crate::par::map(starts.len(), write));
             (head, written)
         };
         for text in written {
             json.push_str(&text);
         }
         json.push_str("\"}");
+        if let Some(builder) = in_file {
+            let to = options.map_file.as_ref().expect("a map file");
+            if to.write(json.as_bytes()).is_ok() {
+                to.done();
+                json = String::new();
+            } else {
+                // The disk is full, or the like: whoever writes the map says so.
+                json.insert_str(0, &builder.sources_part(file, 0));
+            }
+        }
         if timing {
             eprintln!("  trace and write segments: {:.1} ms", tracing.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2505,7 +2523,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// The first part of a map whose sources are the modules of `spans` in the order they come, and which those are (as `Traced::sources` says it).
-    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize) -> Ahead {
+    fn sources_in_order(&self, file: &str, spans: &[Span], marks: &[Mark], options: &Options, room: usize, to_file: Option<&crate::mapfile::MapFile>) -> Ahead<'a> {
         let mut builder = crate::sourcemap::Builder::default();
         let (mut keys, mut met) = (Vec::new(), vec![false; self.graph.modules.len()]);
         for span in spans {
@@ -2516,8 +2534,9 @@ impl<'a> Bundler<'a> {
                 keys.push((id.index() as u32, u32::MAX));
             }
         }
-        let (json, places) = builder.sources_part(file, room, |_| None);
-        Ahead { keys, json, places }
+        let in_file = to_file.is_some_and(|to| builder.stream_sources(file, |part| to.write(part)).is_ok());
+        let json = (!in_file).then(|| builder.sources_part(file, room));
+        Ahead { keys, builder, json }
     }
 
     /// Where each anchor of one range came from, without numbering anything yet.
