@@ -87,7 +87,7 @@ Performance bars met: time, size and memory at or beyond the other benchmarked t
 
 - [x] [3.7](https://github.com/rathkit/pack/issues/21) Size: constant folding and inlining across modules `P0`
 - [x] [3.8](https://github.com/rathkit/pack/issues/22) Size: a stronger minifier and frequency-ordered name mangling `P0`
-- [ ] [3.9](https://github.com/rathkit/pack/issues/23) Size: CSS minification (shorthand and rule merging) `P1`
+- [x] [3.9](https://github.com/rathkit/pack/issues/23) Size: CSS minification (shorthand and rule merging) `P1`
 - [x] [3.10](https://github.com/rathkit/pack/issues/24) Time: parallel code generation and per-chunk minify `P1`
 - [x] [3.11](https://github.com/rathkit/pack/issues/25) Time: cheaper source maps `P1`
 - [x] [3.2](https://github.com/rathkit/pack/issues/26) Persistent cache and a faster dev server start `P0`
@@ -136,6 +136,12 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 - [ ] [2.5](https://github.com/rathkit/pack/issues/41) Plugin host on Node versions older than 24 where possible `P1`
 - [ ] [1.7](https://github.com/rathkit/pack/issues/42) Dev server and HMR parity checklist: proxy, https, middleware, overlay, framework refresh `P1`
 - [ ] [4.10](https://github.com/rathkit/pack/issues/202) Make Pack easy for coding agents to pick up and use `P1`
+- [ ] [3.26](https://github.com/rathkit/pack/issues/361) Memory: the development server of the 1,500-module app takes less than every other tool's `P1`
+- [ ] [3.27](https://github.com/rathkit/pack/issues/362) Memory: the development server on three.js takes less than every other tool's `P1`
+- [ ] [3.28](https://github.com/rathkit/pack/issues/363) Size: React without minifying is smaller than every other tool's `P1`
+- [ ] [3.29](https://github.com/rathkit/pack/issues/364) Size: Preact and the monorepo without minifying are first with gzip and brotli too `P1`
+- [ ] [3.30](https://github.com/rathkit/pack/issues/365) Size: first with brotli on every workload, minified `P1`
+- [ ] [3.31](https://github.com/rathkit/pack/issues/366) Size: every style sheet is as small as the smallest other tool's `P1`
 
 ### 0.8.0-beta.0
 
