@@ -396,7 +396,7 @@ macro_rules! borrow_again {
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
         emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
-        module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, keep_scans, scan_salt, reach,
+        module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
     };
@@ -753,6 +753,8 @@ struct Bundler<'a> {
     cuts: Vec<std::sync::Arc<Vec<(u32, u32, &'static str)>>>,
     /// The output is minified, so the bodies of big CommonJS modules may be cut for the minifier (see `nest_plan`).
     nesting: bool,
+    /// Of a condition with a known value, only the part that runs is written: in output that is read as it is.
+    only_living: bool,
     /// Scans of modules that are kept from one build to the next are kept with them (`Options::keep_scans`).
     keep_scans: bool,
     /// What goes into every scan's validity that is the same for all modules of the build.
@@ -1190,6 +1192,7 @@ impl<'a> Bundler<'a> {
             markable: Vec::new(),
             cuts: Vec::new(),
             nesting: false,
+            only_living: false,
             keep_scans: false,
             scan_salt: 0,
             reach: Vec::new(),
@@ -1236,6 +1239,7 @@ impl<'a> Bundler<'a> {
         // The development server's output is not read for its layout, and each cut is one more mark in its source map.
         let layout = !options.hmr && !options.hot;
         let written_as_read = !options.minify.any();
+        self.only_living = written_as_read && layout;
         if self.mapping {
             self.markable = graph.modules.iter().map(|m| !has_tag(m.source.as_bytes())).collect();
         }
@@ -3416,6 +3420,7 @@ impl<'a> Bundler<'a> {
         fork.single_given = self.single_given;
         fork.mapping = self.mapping;
         fork.nesting = self.nesting;
+        fork.only_living = self.only_living;
         fork
     }
 
@@ -3589,7 +3594,7 @@ impl<'a> Bundler<'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let graph = self.graph;
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
-        (self.preserve, self.preserve_entries, self.splitting, self.mapping, self.tla_possible, self.nesting).hash(&mut h);
+        (self.preserve, self.preserve_entries, self.splitting, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
         format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
         h.finish()
@@ -3638,6 +3643,8 @@ impl<'a> Bundler<'a> {
 
 struct Scanner<'b, 'a> {
     bundler: &'b mut Bundler<'a>,
+    /// What is written of conditions with a known value (see `Bundler::only_living`).
+    living: crate::living::Folder,
     module: &'a Module,
     /// The module's lines, for the place of a JSX element (`--jsx-dev`), made when first needed.
     places: Option<crate::sourcemap::Positions<'a>>,
@@ -3693,7 +3700,7 @@ struct Scanner<'b, 'a> {
 
 impl<'b, 'a> Scanner<'b, 'a> {
     fn new(bundler: &'b mut Bundler<'a>, module: &'a Module, ast: &'a Ast, semantic: &'a Semantic, defines: crate::define::Defines) -> Scanner<'b, 'a> {
-        Scanner { hoisted: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
+        Scanner { hoisted: Default::default(), living: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
     }
 }
 
@@ -4441,6 +4448,18 @@ impl<'a> Scanner<'_, 'a> {
                 if let Some(define) = self.defines.lookup(ast, self.semantic, node) {
                     let text = define.replacement();
                     self.push_ident_edit(node, vec![Piece::Text(text)]);
+                    return;
+                }
+            }
+            if self.bundler.only_living {
+                if let Some(living) = self.living.fold(&self.module.source, ast, self.semantic, &self.defines, node) {
+                    for (start, end, text) in living.cuts.into_iter().filter(|c| c.0 < c.1) {
+                        let pieces = if text.is_empty() { Vec::new() } else { vec![Piece::Text(text)] };
+                        self.edits.push(Edit { start, end, pieces, shorthand: None, transparent: false });
+                    }
+                    if let Some(stays) = living.stays {
+                        self.walk_in(stays, wrapped, this_bound);
+                    }
                     return;
                 }
             }

@@ -9,7 +9,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
   they `require()` or `import()`: React DOM's server renderer goes from 600 KB to 234 KB minified
   with `--define process.env.NODE_ENV='"production"'`. Assignments to a defined expression and
   `const { NODE_ENV } = process.env` are left alone, as in other bundlers. Imports used only in a
-  dead branch are dropped with it.
+  dead branch are dropped with it. Without `--minify` the condition goes too: `NODE_ENV === "production" ? a : b` is written as `a`.
 - Emits one ES module with all modules' top-level code in a single scope (scope hoisting).
   Names are deconflicted; ES modules loaded by `import()` or `require()` start lazily;
   CommonJS modules run on first use.
