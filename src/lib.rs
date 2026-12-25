@@ -24,6 +24,7 @@ pub mod graph;
 pub mod html;
 pub mod json;
 pub mod link;
+mod living;
 pub mod literal;
 pub mod loader;
 pub mod analyze;
