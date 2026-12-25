@@ -9,6 +9,8 @@
 //!   faster and took more memory, three quarters more with blocks up to 1 MB.
 //! - A freed block goes to the list of the thread that frees it. A list that holds `KEEP` is handed to all threads, so what one thread
 //!   allocates and another frees, again and again while a server rebuilds, comes back to the first.
+//! - With musl, blocks up to `MIDDLE` are cut from the region too, and freed ones are kept in one list for each size (`middle_of`). Its
+//!   allocator has one lock for all threads, which eight of them spend more time waiting for than working.
 //! - What a thread holds, its lists and the rest of its chunk, is handed over when it ends.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -32,6 +34,12 @@ const LARGEST: usize = 512;
 const CLASSES: usize = LARGEST / 16;
 /// A list of freed blocks is handed to all threads when it holds this much.
 const KEEP: usize = 4 << 10;
+
+/// The largest block that is not left to the system: with glibc no other than the small ones. (1 MB was no faster and took up to 60% more
+/// memory.)
+const MIDDLE: usize = if cfg!(target_env = "musl") { 128 << 10 } else { LARGEST };
+/// Four sizes from each power of two to the next, from `LARGEST` on.
+const MIDDLES: usize = 32;
 
 /// A freed block. Every block has at least 16 bytes.
 struct Free {
@@ -73,6 +81,8 @@ static RESTS: Shared = Shared { busy: AtomicBool::new(false), top: AtomicPtr::ne
 static OPENING: AtomicBool = AtomicBool::new(false);
 static SHARED: [Shared; CLASSES] = [const { Shared { busy: AtomicBool::new(false), top: AtomicPtr::new(null_mut()) } }; CLASSES];
 
+static MIDDLE_ONES: [Shared; MIDDLES] = [const { Shared { busy: AtomicBool::new(false), top: AtomicPtr::new(null_mut()) } }; MIDDLES];
+
 thread_local! {
     static LOCAL: UnsafeCell<Local> = const { UnsafeCell::new(Local { at: 0, end: 0, lists: [null_mut(); CLASSES], held: [FULL; CLASSES], known: false, gone: false }) };
     /// Apart from `LOCAL`, which has nothing to drop: so using that costs no check whether it is still there.
@@ -111,6 +121,51 @@ fn size_of(class: usize) -> usize {
 #[inline(always)]
 fn is_small(layout: &Layout) -> bool {
     layout.size() <= LARGEST && layout.align() <= 16
+}
+
+#[inline(always)]
+fn is_middle(layout: &Layout) -> bool {
+    layout.size() > LARGEST && layout.size() <= MIDDLE && layout.align() <= 16
+}
+
+/// The class of a size above `LARGEST` and up to `MIDDLE`, and the size of its blocks.
+#[inline(always)]
+fn middle_of(size: usize) -> (usize, usize) {
+    let power = (size - 1).ilog2() as usize;
+    let step = (size - 1) >> (power - 2) & 3;
+    ((power - LARGEST.ilog2() as usize) * 4 + step, (5 + step) << (power - 2))
+}
+
+/// A block for a middle size (null: there is none) and whether it is fresh, that is, all zero.
+#[inline(never)]
+fn take_middle(size: usize) -> (*mut u8, bool) {
+    let (class, size) = middle_of(size);
+    let shared = &MIDDLE_ONES[class];
+    if !shared.top.load(Ordering::Relaxed).is_null() {
+        let first = locked(&shared.busy, || {
+            let first = shared.top.load(Ordering::Relaxed);
+            if !first.is_null() {
+                // SAFETY: a freed block; under the lock it is ours alone.
+                shared.top.store(unsafe { (*first).next }, Ordering::Relaxed);
+            }
+            first
+        });
+        if !first.is_null() {
+            return (first.cast(), false);
+        }
+    }
+    (cut(size).map_or(null_mut(), |at| at as *mut u8), true)
+}
+
+#[inline(never)]
+fn free_middle(block: *mut u8, size: usize) {
+    let shared = &MIDDLE_ONES[middle_of(size).0];
+    let block: *mut Free = block.cast();
+    locked(&shared.busy, || {
+        // SAFETY: the block was cut for this class and is not in use any more.
+        unsafe { (*block).next = shared.top.load(Ordering::Relaxed) };
+        shared.top.store(block, Ordering::Relaxed);
+    });
 }
 
 fn locked<R>(busy: &AtomicBool, work: impl FnOnce() -> R) -> R {
@@ -239,8 +294,8 @@ fn open_region() -> usize {
     })
 }
 
-/// The start of a new chunk, all zero; `None` when there is no region or no room in it.
-fn new_chunk() -> Option<usize> {
+/// The start of the next `size` bytes of the region, all zero; `None` when there is no region or no room in it.
+fn cut(size: usize) -> Option<usize> {
     let start = match START.load(Ordering::Acquire) {
         0 => open_region(),
         start => start,
@@ -248,12 +303,12 @@ fn new_chunk() -> Option<usize> {
     if start == NONE || NEXT.load(Ordering::Relaxed) >= start + REGION {
         return None;
     }
-    let at = NEXT.fetch_add(CHUNK, Ordering::Relaxed);
-    if at + CHUNK > start + REGION {
+    let at = NEXT.fetch_add(size, Ordering::Relaxed);
+    if at + size > start + REGION {
         return None;
     }
     let mut asked = ASKED.load(Ordering::Relaxed);
-    while asked < at + CHUNK {
+    while asked < at + size {
         match ASKED.compare_exchange_weak(asked, asked + STEP, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => {
                 const POPULATE_WRITE: i32 = 23;
@@ -293,7 +348,7 @@ fn refill(local: &mut Local, class: usize) -> (*mut u8, bool) {
         local.at += size;
         return (block as *mut u8, true);
     }
-    let Some((at, end)) = take_rest().or_else(|| new_chunk().map(|at| (at, at + CHUNK))) else { return (null_mut(), false) };
+    let Some((at, end)) = take_rest().or_else(|| cut(CHUNK).map(|at| (at, at + CHUNK))) else { return (null_mut(), false) };
     if local.end != at {
         free_rest(local);
         local.at = at;
@@ -373,6 +428,11 @@ unsafe impl GlobalAlloc for Blocks {
             if !block.is_null() {
                 return block;
             }
+        } else if is_middle(&layout) {
+            let (block, _) = take_middle(layout.size());
+            if !block.is_null() {
+                return block;
+            }
         }
         unsafe { System.alloc(layout) }
     }
@@ -387,6 +447,14 @@ unsafe impl GlobalAlloc for Blocks {
                 }
                 return block;
             }
+        } else if is_middle(&layout) {
+            let (block, fresh) = take_middle(layout.size());
+            if !block.is_null() {
+                if !fresh {
+                    unsafe { block.write_bytes(0, layout.size()) };
+                }
+                return block;
+            }
         }
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -395,6 +463,9 @@ unsafe impl GlobalAlloc for Blocks {
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if !is_ours(block) {
             return unsafe { System.dealloc(block, layout) };
+        }
+        if is_middle(&layout) {
+            return free_middle(block, layout.size());
         }
         let class = class_of(layout.size());
         let full = with_local(|local| {
@@ -415,7 +486,11 @@ unsafe impl GlobalAlloc for Blocks {
             // It stays with the system, also when it becomes small.
             return unsafe { System.realloc(block, layout, size) };
         }
-        if size <= LARGEST {
+        if is_middle(&layout) {
+            if size > LARGEST && size <= MIDDLE && middle_of(size) == middle_of(layout.size()) {
+                return block;
+            }
+        } else if size <= LARGEST {
             let (old, new) = (class_of(layout.size()), class_of(size));
             if new == old {
                 return block;
@@ -463,14 +538,26 @@ mod tests {
     }
 
     #[test]
+    fn a_middle_class_is_the_smallest_that_holds_the_size() {
+        let mut last = (0, LARGEST);
+        for size in LARGEST + 1..=128 << 10 {
+            let (class, bytes) = middle_of(size);
+            assert!(class < MIDDLES && bytes >= size && bytes % 16 == 0, "{size}");
+            assert!((class, bytes) == last || last.1 == size - 1 && (class == last.0 + 1 || class == 0), "{size}");
+            last = (class, bytes);
+        }
+        assert_eq!(last, (MIDDLES - 1, 128 << 10));
+    }
+
+    #[test]
     fn a_block_that_grows_and_shrinks_keeps_its_bytes() {
-        for start in [1usize, 16, 17, 250, 256, 257, 511, 512, 513, 5000] {
+        for start in [1usize, 16, 17, 250, 256, 257, 511, 512, 513, 5000, 900_000] {
             let mut layout = Layout::from_size_align(start, 8).unwrap();
             unsafe {
                 let mut block = Blocks.alloc(layout);
                 (0..start).for_each(|i| block.add(i).write(i as u8));
                 let mut good = start;
-                for size in [start + 1, start * 2, 3000, 40, 512, 513, 7] {
+                for size in [start + 1, start * 2, 3000, 40, 512, 513, 640, 641, 100_000, 128 << 10, (128 << 10) + 1, 7] {
                     block = Blocks.realloc(block, layout, size);
                     layout = Layout::from_size_align(size, 8).unwrap();
                     good = good.min(size);
@@ -483,16 +570,18 @@ mod tests {
 
     #[test]
     fn a_used_block_is_zeroed_when_that_is_asked_for() {
-        let layout = Layout::from_size_align(208, 16).unwrap();
-        unsafe {
-            let blocks: Vec<*mut u8> = (0..300).map(|_| Blocks.alloc(layout)).collect();
-            for &block in &blocks {
-                block.write_bytes(0xff, 208);
-                Blocks.dealloc(block, layout);
-            }
-            for _ in 0..300 {
-                let block = Blocks.alloc_zeroed(layout);
-                assert!((0..208).all(|i| block.add(i).read() == 0));
+        for size in [208, 5000] {
+            let layout = Layout::from_size_align(size, 16).unwrap();
+            unsafe {
+                let blocks: Vec<*mut u8> = (0..300).map(|_| Blocks.alloc(layout)).collect();
+                for &block in &blocks {
+                    block.write_bytes(0xff, size);
+                    Blocks.dealloc(block, layout);
+                }
+                for _ in 0..300 {
+                    let block = Blocks.alloc_zeroed(layout);
+                    assert!((0..size).all(|i| block.add(i).read() == 0));
+                }
             }
         }
     }
