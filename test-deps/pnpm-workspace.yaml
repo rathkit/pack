@@ -26,6 +26,8 @@ overrides:
   "ws@<8.23.0": ">=8.23.0"
   # Advisory (GitHub Dependabot, 2026-12-22), same rule.
   "parse5@>=7 <8.1.1": ">=8.1.1"
+  # Advisories (GitHub Dependabot, 2026-12-24), same rule.
+  "axios@<1.22.0": ">=1.22.0 <2"
 
 # Our own packages skip the release-age wait, so we can move to a release of ours the day it is made. Everything else still waits.
 minimumReleaseAgeExclude:
