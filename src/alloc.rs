@@ -418,10 +418,12 @@ fn is_ours(block: *mut u8) -> bool {
 
 pub struct Blocks;
 
+// Not inlined: copied to every place that takes or gives back memory, these were a sixth of the program, and no build got faster for it.
+//
 // SAFETY: a block is cut once and then either in use or on one list, so blocks do not overlap. It has the size of its class, which is at least
 // what was asked for, and starts at a multiple of 16, as chunks and all sizes are multiples of 16. A block outside of the region is the system's.
 unsafe impl GlobalAlloc for Blocks {
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_small(&layout) {
             let (block, _) = take(layout.size());
@@ -437,7 +439,7 @@ unsafe impl GlobalAlloc for Blocks {
         unsafe { System.alloc(layout) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if is_small(&layout) {
             let (block, fresh) = take(layout.size());
@@ -459,7 +461,7 @@ unsafe impl GlobalAlloc for Blocks {
         unsafe { System.alloc_zeroed(layout) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if !is_ours(block) {
             return unsafe { System.dealloc(block, layout) };
@@ -480,7 +482,7 @@ unsafe impl GlobalAlloc for Blocks {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         if !is_ours(block) {
             // It stays with the system, also when it becomes small.
