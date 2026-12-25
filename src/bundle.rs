@@ -146,7 +146,8 @@ struct Stmt {
     drop_binding: Option<((u32, u32), bool)>,
     /// It is an expression.
     expression: bool,
-    /// It is `const x = ...` of a value that is the same wherever it is made (`crate::minify::relocate::plain`).
+    /// It is `const x = ...` or `let x = ...` of a value that is the same wherever it is made
+    /// (`crate::minify::relocate::plain`).
     constant: bool,
 }
 
@@ -1397,7 +1398,7 @@ impl<'a> Bundler<'a> {
         // Frameworks that use decorators read class names at run time (Nest builds its module
         // tokens from them), so shortening them breaks those programs unless asked for.
         let keep_names = options.minify.keep_names.unwrap_or(graph.decorator_metadata || graph.experimental_decorators);
-        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife, keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
+        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife, keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), old_assign: !self.target.supports(crate::target::Feature::LogicalAssignment), old_null: !self.target.supports(crate::target::Feature::OptionalChain) || !self.target.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
@@ -1799,7 +1800,7 @@ impl<'a> Bundler<'a> {
                         }
                     }
                     body.push_str(&block);
-                    if !tight || !block.ends_with('}') {
+                    if !tight || !block.ends_with(['}', ';']) {
                         body.push('\n');
                     }
                 }
@@ -3890,7 +3891,7 @@ impl<'a> Scanner<'_, 'a> {
         let drop_binding = self.unused_binding(id, decl, &form, &shape);
         let expression = matches!(ast[decl].kind, NodeKind::ExprStmt(_));
         let constant = match ast[decl].kind {
-            NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } if ast.list(decls).len() == 1 => {
+            NodeKind::VarDecl { kind: crate::ast::VarKind::Const | crate::ast::VarKind::Let, decls } if ast.list(decls).len() == 1 => {
                 matches!(ast[ast.list(decls)[0]].kind, NodeKind::VarDeclarator { target, init: Some(init) } if matches!(ast[target].kind, NodeKind::BindingIdent(_)) && crate::minify::relocate::plain(ast, init))
             }
             NodeKind::Class { .. } => crate::minify::relocate::plain_class(ast, decl),
@@ -5269,7 +5270,7 @@ impl Bundler<'_> {
                 // A module has few such stretches: the edits that divide it are the same from build to build.
                 let mut kept = parsed.written_text.lock().expect("written text");
                 if let Some((.., text)) = kept.iter().find(|(start, end, _)| (*start, *end) == (from, to)) {
-                    out.push_str(text);
+                    crate::par::push_str(out, text);
                     return;
                 }
                 if kept.len() < KEPT_TEXTS {
@@ -6093,7 +6094,9 @@ impl Bundler<'_> {
             }
             match require_cases {
                 None => {
-                    let _ = write!(out, "var {name} = __cjs(function (exports, module) {{\n{body}\n}});\n");
+                    out.push_str(&format!("var {name} = __cjs(function (exports, module) {{\n"));
+                    crate::par::push_str(&mut out, &body);
+                    out.push_str("\n});\n");
                 }
                 Some(cases) => {
                     let mut table = format!("__req({} {{ switch (id) {{ ", self.arrow_head_with("id, r"));
@@ -6103,7 +6106,9 @@ impl Bundler<'_> {
                     // Anything else is looked up like Node would from the module's own place.
                     let url = if format != Format::Esm { "0".to_string() } else if self.original_paths { file_url(&module.path) } else { "import.meta.url".to_string() };
                     let _ = write!(table, "}} return r(id); }}, {url})");
-                    let _ = write!(out, "var {name} = __cjs(function (exports, module, require) {{\n{body}\n}}, {table});\n");
+                    out.push_str(&format!("var {name} = __cjs(function (exports, module, require) {{\n"));
+                    crate::par::push_str(&mut out, &body);
+                    let _ = write!(out, "\n}}, {table});\n");
                 }
             }
             cuts.push(out.len());

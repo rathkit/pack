@@ -73,6 +73,33 @@ pub fn map_on<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) 
     done.into_inner().expect("results").into_iter().map(|r| r.expect("every item ran")).collect()
 }
 
+/// `out.push_str(text)`, by several threads when the text is long: copying megabytes takes as long as the rest of a rebuild.
+pub fn push_str(out: &mut String, text: &str) {
+    const PART: usize = 1 << 20;
+    if text.len() < 2 * PART || workers() < 2 {
+        return out.push_str(text);
+    }
+    struct Room(*mut u8);
+    // SAFETY: the threads write to parts that do not overlap (see below).
+    unsafe impl Sync for Room {}
+    impl Room {
+        fn part(&self, at: usize) -> *mut u8 {
+            // SAFETY: `at` is within the room reserved below.
+            unsafe { self.0.add(at) }
+        }
+    }
+    out.reserve(text.len());
+    let from = out.len();
+    let room = Room(out.as_mut_ptr().wrapping_add(from));
+    map(text.len().div_ceil(PART), |i| {
+        let part = &text.as_bytes()[i * PART..text.len().min((i + 1) * PART)];
+        // SAFETY: there is room for all of `text` after `from`; part `i` goes to its own place in it; `text` is borrowed, so it is not in `out`.
+        unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), room.part(i * PART), part.len()) };
+    });
+    // SAFETY: `map` returns when every part is written, and together they are `text`, which is UTF-8.
+    unsafe { out.as_mut_vec().set_len(from + text.len()) };
+}
+
 /// What `a` and `b` return. They run side by side when a thread is free, else one after the other.
 pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
     if workers() < 2 {
@@ -445,6 +472,19 @@ mod tests {
             assert_eq!((a, b, c), (text.len(), (0..9).map(|k| k + i).collect(), text.clone()));
         }
         assert!(catch_unwind(|| join(|| 1, || -> usize { panic!("second") })).is_err());
+    }
+
+    #[test]
+    fn a_long_text_is_appended_whole() {
+        for len in [0, 1, (2 << 20) - 1, 2 << 20, (2 << 20) + 1, (5 << 20) + 12345] {
+            let text: String = (0..).map(|i| char::from(b'a' + (i % 23) as u8)).take(len).collect();
+            for before in ["", "before\u{e9}"] {
+                let mut out = before.to_string();
+                push_str(&mut out, &text);
+                out.push('.');
+                assert!(out == format!("{before}{text}."), "{len} bytes");
+            }
+        }
     }
 
     #[test]

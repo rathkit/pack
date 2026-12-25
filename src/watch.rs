@@ -58,6 +58,69 @@ pub fn return_freed_memory() {
     }
 }
 
+/// As `std::fs::write`. A watching run writes a big output over what it wrote before: only from the first byte that is not the same on, so
+/// that the write is short and someone who reads the file meanwhile (a browser, a server) is less likely to get half of it.
+pub fn write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    const BIG: usize = 64 << 10;
+    if bytes.len() >= BIG && KEPT.load(std::sync::atomic::Ordering::Relaxed) && write_what_differs(path, bytes).is_ok() {
+        return Ok(());
+    }
+    std::fs::write(path, bytes)
+}
+
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, to: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, to, at)
+}
+
+/// On Windows this moves the position of the file too: it is set before the write.
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, to: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, to, at)
+}
+
+/// Not known how to here: the file is written as a whole.
+#[cfg(not(any(unix, windows)))]
+fn read_at(_file: &std::fs::File, _to: &mut [u8], _at: u64) -> std::io::Result<usize> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn write_what_differs(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let length = bytes.len().min(usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX));
+    // Parts are compared side by side. Those after the first that differs are not looked at, where that is known in time.
+    const PART: usize = 1 << 20;
+    let first = std::sync::atomic::AtomicUsize::new(length);
+    let compared = crate::par::map(length.div_ceil(PART), |i| {
+        let mut old = vec![0u8; length.min(256 << 10)];
+        let mut at = i * PART;
+        let end = length.min(at + PART);
+        while at < end && at < first.load(std::sync::atomic::Ordering::Relaxed) {
+            let room = old.len().min(end - at);
+            let n = read_at(&file, &mut old[..room], at as u64)?;
+            let new = &bytes[at..at + n];
+            if n == 0 || old[..n] != *new {
+                at += old[..n].iter().zip(new).take_while(|(a, b)| a == b).count();
+                first.fetch_min(at, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            at += n;
+        }
+        Ok(())
+    });
+    compared.into_iter().collect::<std::io::Result<()>>()?;
+    let same = first.into_inner();
+    // At least one byte is written: the time of the file says when it was built.
+    let from = same.min(bytes.len().saturating_sub(1));
+    file.seek(SeekFrom::Start(from as u64))?;
+    file.write_all(&bytes[from..])?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        file.set_len(bytes.len() as u64)?;
+    }
+    Ok(())
+}
+
 /// What a wait ended with.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wake {
@@ -416,5 +479,40 @@ mod tests {
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         writer.join().unwrap();
         assert!(t.elapsed().as_millis() < 1000, "took {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::write_what_differs;
+
+    #[test]
+    fn what_is_written_over_another_text_is_all_there_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("rkp-write-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.js");
+        assert!(write_what_differs(&file, b"a").is_err(), "no file to write over");
+        let step = 256 << 10;
+        let text = |len: usize| -> Vec<u8> { (0..len).map(|i| b'a' + (i % 23) as u8).collect() };
+        for old in [0, 1, step - 1, step, step + 1, 2 * step + 7, 9 * step] {
+            for new in [0, 1, step - 1, step, step + 1, 2 * step + 7, 9 * step + 1] {
+                for change in [None, Some(0), Some(step - 1), Some(step), Some(5 * step + 3), Some(new.max(1) - 1)] {
+                    std::fs::write(&file, text(old)).unwrap();
+                    let mut wanted = text(new);
+                    if let Some(byte) = change.and_then(|at| wanted.get_mut(at)) {
+                        *byte = b'!';
+                    }
+                    write_what_differs(&file, &wanted).unwrap();
+                    assert!(std::fs::read(&file).unwrap() == wanted, "{old} bytes, then {new}, changed at {change:?}");
+                }
+            }
+        }
+        // The same text again still changes the time of the file.
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(long_ago).unwrap();
+        let same = std::fs::read(&file).unwrap();
+        write_what_differs(&file, &same).unwrap();
+        assert!(std::fs::metadata(&file).unwrap().modified().unwrap() > long_ago);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -116,6 +116,8 @@ pub mod symbol_flags {
     /// Some reference reached this symbol through a `with` statement, so the name may in
     /// fact have been captured by the `with` object at run time.
     pub const DYNAMIC: u8 = 1 << 1;
+    /// A `var` that more than one declaration makes, or that a function in a block is hoisted to.
+    pub const DECLARED_AGAIN: u8 = 1 << 2;
 }
 
 pub mod scope_flags {
@@ -184,6 +186,12 @@ pub struct Semantic {
 }
 
 impl Semantic {
+    /// Gives back the room for more scopes and symbols.
+    pub(crate) fn shrink(&mut self) {
+        self.scopes.shrink_to_fit();
+        self.symbols.shrink_to_fit();
+    }
+
     pub fn root_scope(&self) -> ScopeId {
         ScopeId(0)
     }
@@ -506,6 +514,7 @@ impl ScopeBuilder {
                     k if k.is_lexical() => return Err(Redeclared { name, node }),
                     _ if is_var_scope => {
                         self.map_ident(node, existing);
+                        self.symbols[existing.index()].flags |= symbol_flags::DECLARED_AGAIN;
                         self.note_caught(existing, caught);
                         return Ok(existing);
                     }
@@ -628,6 +637,7 @@ impl ScopeBuilder {
                     SymbolKind::Var | SymbolKind::Function | SymbolKind::Arguments if scope.kind.is_var_scope() => {
                         // The declaration sets it, where it stands.
                         self.symbols[existing.index()].writes += 1;
+                        self.symbols[existing.index()].flags |= symbol_flags::DECLARED_AGAIN;
                         self.symbols[block_symbol.index()].alias = Some(existing);
                         return;
                     }
@@ -639,6 +649,7 @@ impl ScopeBuilder {
                 let var = self.add_symbol(id, name, SymbolKind::Var, None);
                 self.symbols[var.index()].decl = Some(node);
                 self.symbols[var.index()].writes += 1;
+                self.symbols[var.index()].flags |= symbol_flags::DECLARED_AGAIN;
                 self.symbols[block_symbol.index()].alias = Some(var);
                 return;
             }
@@ -690,7 +701,10 @@ impl ScopeBuilder {
             let name = name_of(s.name);
             if s.scope.0 == 0 {
                 let id = match self.meets(s.kind, name) {
-                    Ok(Some(there)) => there,
+                    Ok(Some(there)) => {
+                        self.symbols[there.index()].flags |= symbol_flags::DECLARED_AGAIN;
+                        there
+                    }
                     _ => {
                         let id = self.add_symbol(current, name, s.kind, None);
                         self.symbols[id.index()].decl = s.decl.map(|n| nodes.of(n));
@@ -701,6 +715,7 @@ impl ScopeBuilder {
                 let symbol = &mut self.symbols[id.index()];
                 symbol.reads += s.reads;
                 symbol.writes += s.writes;
+                symbol.flags |= s.flags;
                 ids.push(id);
             } else {
                 ids.push(SymbolId(NonZeroU32::new(self.symbols.len() as u32 + 1).expect("symbol table overflow")));

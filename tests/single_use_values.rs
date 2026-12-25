@@ -84,7 +84,7 @@ fn a_function_called_once_is_written_where_it_is_called_with_its_names_kept_apar
     assert!(out.contains("(()=>(r+=1,r+i))()"), "{out}");
     // At the start of a statement it needs parentheses.
     let out = small("export function g(x) { function f(a) { a.k = 2; return a } f(x); }");
-    assert!(out.contains("(e=>"), "{out}");
+    assert!(out.contains("{(()=>"), "{out}");
     // Two that call each other stay.
     let out = small("function a(x) { return b(x) } function b(x) { return a(x) } export const z = () => 1; export const y = [a];");
     assert!(out.contains("function"), "{out}");

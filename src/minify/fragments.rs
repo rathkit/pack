@@ -256,7 +256,6 @@ struct Unit<'s> {
     parsed: parser::Parsed,
     facts: Facts,
     prep: Option<Prep>,
-    asi: Vec<bool>,
     /// The text of the `else` branches taken out of the tree (see `drop_silent_else`).
     gone: Vec<(u32, u32)>,
     /// Identifiers nothing in the piece declares, with how often each stands (an `export { a }`
@@ -445,7 +444,7 @@ fn piece_key(text: &str, options: &Options) -> PieceKey {
     for &b in bytes.iter().step_by(61) {
         sample = (sample ^ b as u64).wrapping_mul(0x0100_0000_01b3);
     }
-    let flags = options.whitespace as u64 | (options.identifiers as u64) << 1 | (options.syntax as u64) << 2 | (options.legacy as u64) << 3 | (options.keep_names.unwrap_or(false) as u64) << 4 | (options.keep_names.is_some() as u64) << 5 | (options.strict as u64) << 6 | (options.sloppy as u64) << 7;
+    let flags = options.whitespace as u64 | (options.identifiers as u64) << 1 | (options.syntax as u64) << 2 | (options.legacy as u64) << 3 | (options.keep_names.unwrap_or(false) as u64) << 4 | (options.keep_names.is_some() as u64) << 5 | (options.strict as u64) << 6 | (options.sloppy as u64) << 7 | (options.old_assign as u64) << 8 | (options.old_null as u64) << 9;
     (bytes.len(), h.finish(), sample ^ flags.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
@@ -517,15 +516,13 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
         Some(parsed) => parsed,
         None => parser::parse(text, super::relocate::piece(options.sloppy)).map_err(|e| format!("cannot minify: {e}"))?,
     };
+    // All pieces are held at once, and there is room for more than twice the tokens they have: what follows goes there.
+    parsed.tokens.shrink_to_fit();
+    parsed.semantic.shrink();
     let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
-    let tokens = &parsed.tokens;
-    let mut asi = vec![false; tokens.len() + 1];
-    for &i in &parsed.asi {
-        asi[i] = true;
-    }
-    asi[tokens.len()] = parsed.eof_asi;
     let mut facts = Facts::default();
     facts.collect(&parsed.ast, &parsed.semantic, text);
+    facts.occurrences.shrink_to_fit();
     let prep = options.identifiers.then(|| facts.prepare(&parsed.ast, &parsed.semantic, options));
     let mut counts: HashMap<Atom, u32> = HashMap::default();
     for &(node, _) in &facts.unresolved {
@@ -541,7 +538,7 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
     }
     let unresolved = counts.into_iter().collect();
     let group = layout.scope_at(range);
-    Ok(Unit { source: text, group, parsed, facts, prep, asi, gone, unresolved })
+    Ok(Unit { source: text, group, parsed, facts, prep, gone, unresolved })
 }
 
 fn second_round(options: &Options) -> bool {
@@ -736,26 +733,34 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         }
         let list = if before[i].is_none() { &units } else { &again };
         let unit = list[i].lock().expect("unit").take().expect("a piece that is not reused was parsed");
-        let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect(), inside: false, small: false };
-        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&known), &unit.gone, options.unnames_classes(), options.strict, options.identifiers));
+        let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect(), inside: false, small: false, naming: unit.prep.is_some() && shared.is_some() };
+        let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&known), &unit.gone, options.unnames_classes(), options.strict, options.identifiers, options.lacks()));
         crate::par::between();
         let tokens = &unit.parsed.tokens;
         let mut renames = Renames::new(tokens.len());
         if let (Some(prep), Some(top)) = (&unit.prep, &shared) {
             let called = plan.as_ref().map(|p| p.called.as_slice()).unwrap_or_default();
             let collapsed = plan.as_ref().map(|p| p.collapsed.as_slice()).unwrap_or_default();
-            unit.facts.plan_renames(&unit.parsed.ast, &unit.parsed.semantic, tokens, unit.source, prep, &top.avoid, Some(&top.names[unit.group]), called, collapsed, &mut renames);
+            let collapsed_outer = plan.as_ref().map(|p| p.collapsed_outer.as_slice()).unwrap_or_default();
+            unit.facts.plan_renames(&unit.parsed.ast, &unit.parsed.semantic, tokens, unit.source, prep, &top.avoid, Some(&top.names[unit.group]), called, collapsed, collapsed_outer, &mut renames);
         }
         plan_private_names(tokens, unit.source, &unit.parsed.semantic, &options, &mut renames);
         crate::par::between();
         let mut notes = second_round(&options).then(|| super::leftover::Notes::with_capacity(tokens.len()));
         let mut found = anchors.is_some().then(Vec::new);
-        let out = emit(unit.source, tokens, &renames, &unit.asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], notes.as_mut());
+        // One for each token: made here, where only the pieces being written have theirs.
+        let mut asi = vec![false; tokens.len() + 1];
+        for &i in &unit.parsed.asi {
+            asi[i] = true;
+        }
+        asi[tokens.len()] = unit.parsed.eof_asi;
+        let out = emit(unit.source, tokens, &renames, &asi, &unit.facts, &options, plan.as_ref(), found.as_mut(), follows[i], notes.as_mut());
         if let Some(notes) = &mut notes {
             notes.whole = super::leftover::seen_by_name(&unit.parsed.semantic);
+            notes.old_null = options.old_null;
         }
         let group = unit.group;
-        drop((plan, renames));
+        drop((plan, renames, asi));
         drop(unit);
         crate::par::between();
         let out = match notes {
@@ -763,7 +768,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
                 // The names of other pieces as they were written.
                 let names = shared.as_ref().map(|top| &top.names[group]);
                 let settled = settled[i].iter().map(|&n| names.and_then(|names| names.get(n)).map_or_else(|| n.to_string(), |new| new.clone())).collect();
-                second_look_where_needed(out, &notes, &options, found.as_mut(), follows[i], Some(&crate::compress::Outside { own: Default::default(), settled, inside: false, small: false }))
+                second_look_where_needed(out, &notes, &options, found.as_mut(), follows[i], Some(&crate::compress::Outside { own: Default::default(), settled, inside: false, small: false, naming: false }))
             }
             None => out,
         };
@@ -889,8 +894,9 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     }
     out.push_str(&tail);
     drop(shared);
-    // Only a big bundle has enough to give back for it to be worth the time.
-    if source.len() >= 2 << 20 {
+    // Only much text parsed and written leaves enough to give back for it to be worth the time. A rebuild that writes one piece again
+    // would only have to ask for the same memory at the next edit.
+    if (0..ranges.len()).filter(|&i| !reused[i]).map(|i| sizes[i]).sum::<usize>() >= 2 << 20 {
         release_free_memory();
     }
     Ok(out)
@@ -1454,17 +1460,17 @@ export { counter as total, bump };
 
     #[test]
     fn pieces_write_what_one_pass_writes() {
-        compare(Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false });
-        compare(Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false, sloppy: false });
-        compare(Options { whitespace: false, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false });
-        compare(Options { whitespace: true, identifiers: false, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false });
+        compare(Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false });
+        compare(Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false });
+        compare(Options { whitespace: false, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false });
+        compare(Options { whitespace: true, identifiers: false, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false });
     }
 
     #[test]
     fn a_constant_read_once_here_and_in_another_piece_stays_declared() {
         // `K` has one read in the piece that declares it (in `M`'s initializer) and one in the next piece. Written at its one local read and
         // dropped, it would leave the other read with no declaration.
-        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "var K = 16, M = K | 2;\nfunction f(x) { return x & K }\nconsole.log(f(16), M);\n";
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
@@ -1478,7 +1484,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_constant_only_its_own_piece_reads_is_written_where_it_is_read() {
-        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         // Two pieces: the first two statements, and the rest.
         let pieces = |source: &str| {
             let c = cuts(source);
@@ -1498,7 +1504,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_name_read_in_another_piece_is_renamed_the_same_everywhere() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "function helper(x) { return x + 1; }\nvar r = helper(2);\nconsole.log(r, helper(3));\n";
         let layout = Layout { head: 0, tail: source.len(), cuts: cuts(source), reserved: Vec::new(), ..Layout::default() };
         let c = cuts(source);
@@ -1509,7 +1515,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_function_named_by_an_assignment_in_another_piece_keeps_its_name() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: Some(true), legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "var loose, other;\nloose = function () { return 1; };\nother = () => loose();\nconsole.log(loose.name, other.name);\n";
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
@@ -1521,7 +1527,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_top_level_undefined_sends_the_bundle_to_one_pass() {
-        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "var undefined = 5;\nconsole.log(undefined);\n";
         let c = cuts(source);
         let layout = Layout { head: 0, tail: source.len(), cuts: c.clone(), reserved: Vec::new(), ..Layout::default() };
@@ -1530,7 +1536,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_wrapper_is_written_around_the_pieces() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: true, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: true, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "var Lib = (() => {\n\"use strict\";\nvar one = 1;\nvar two = one + 1;\nreturn { two };\n})();\n";
         let head = source.find("\"use").unwrap();
         let tail = source.find("})();").unwrap();
@@ -1603,7 +1609,7 @@ export { counter as total, bump };
 
     #[test]
     fn a_body_is_written_between_text_that_is_kept() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let layout = wrapped(WRAPPED);
         let out = in_bundle_pieces(WRAPPED, &layout, &options);
         // The wrapper's own name and parameters are named with the rest (`exports` is `r` inside, where `module` is `i`); the body reuses
@@ -1614,7 +1620,7 @@ export { counter as total, bump };
 
     #[test]
     fn the_var_chain_runs_through_the_wrapper_and_the_anchors_follow() {
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "var go = 1;\nvar mod = __cjs(function (exports, module) {\nvar a = 1;\nfunction f(x) { return x + a + go; }\nexports.f = f;\n});\nvar after = mod;\nvar more = after + go;\nconsole.log(more, after);\n";
         let layout = wrapped(source);
         let mut found = Anchors::default();
@@ -1645,7 +1651,7 @@ export { counter as total, bump };
     fn names_in_text_that_is_kept_stay_as_written() {
         // `a` is written in the kept text (a property name there, but nothing tells that from a binding), so what a piece declares as `a` keeps it,
         // while the wrapper's own name and parameters are still named with the rest.
-        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false };
+        let options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
         let source = "var mod = __cjs(function (exports, module) {\nvar a = 1;\nexports.a = a;\n}, { a: 1 });\n";
         let open_at = 0;
         let body_at = source.find("var a").unwrap();

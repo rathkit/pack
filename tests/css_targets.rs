@@ -41,3 +41,18 @@ fn one_older_browser_keeps_back_what_it_lacks() {
     assert_eq!(build("safari14", Some("safari14")), build("old", Some("chrome100,safari13.1")));
     assert_eq!(build("safari141", Some("safari14.1")), ".a{inset:0;gap:1px;margin-inline:2px;overflow:hidden}");
 }
+
+/// No line break after a statement, at the end and before the next sheet.
+#[test]
+fn a_sheet_that_ends_with_a_statement_has_no_line_break_after_it() {
+    let dir = std::env::temp_dir().join(format!("rkp-cssend-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("one.css"), "@tailwind utilities;\n").unwrap();
+    std::fs::write(dir.join("two.css"), "@import './one.css';\n.a { color: red }\n").unwrap();
+    for (entry, wanted) in [("one.css", "@tailwind utilities;"), ("two.css", "@tailwind utilities;.a{color:red}")] {
+        let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", entry, "--minify", "--no-config", "--outfile", "out.css"]).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(std::fs::read_to_string(dir.join("out.css")).unwrap(), wanted);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -24,6 +24,13 @@ about stability.
 - The segments of a source map are written while they are traced, without a second pass over them, and where the lines of the sources begin is found before the minifier starts: three.js builds 3% faster with a map.
 - Source maps that come with modules are read in fewer steps: rxjs builds 2% faster with a map.
 - The text of big CommonJS modules is written by several threads: TypeScript builds 2% faster with a map.
+- A big minified build takes a little less memory (3% for the TypeScript compiler).
+- A big minified build takes another 6% less memory (the TypeScript compiler).
+- Minified output is smaller: a function called once with a body of several statements is written where it is called in more places, `a || (a = b)` is `a ||= b` where the target has it, `typeof a === "string"` is `"string"==typeof a`, guards with the same jump are one, and a `var` that means the same as a `let` is one where most are. Over 200 npm packages, gzip is 0.16% smaller for the browser and 0.1% for Node.js.
+- Minified output is smaller: `a == null ? void 0 : a.b` is `a?.b`, and `a != null ? a : b` is `a ?? b`, for a target that has both (es2020). The minified TypeScript compiler is 24 KB smaller.
+- The minifier's second look at its own text reads less around what it looks for: TypeScript builds about 3% faster.
+- Watch mode: a rebuild of a big minified bundle that writes one piece again no longer gives memory back that the next edit needs.
+- Watch mode: a rebuild writes a big output only from the first byte that changed, so a page or server that reads it meanwhile does not get half a file, and long texts are copied by several threads: an unminified TypeScript rebuild takes 3 ms instead of 4.5.
 - Minified style sheets are smaller: zero lengths of single sides without a unit, `grid-area` and `grid-template` from their longhands, prefixed spellings and `@-webkit-keyframes` left out where the plain one follows, neighboring blocks with one condition joined, shorter selectors (`:first-child`, `:hover` for `*:hover`), times, `flex` and `transform-origin`, a `calc()` of plain numbers worked out, four sides made one shorthand with other declarations between them, `inset` and the like inside `@layer`, and no line breaks between sheets or at the end.
 - Large style sheets build faster: the time no longer grows with the square of the number of parentheses in a sheet.
 - The Alpine (musl) build takes about half the time or less it did on several processors: threads no longer wait for one lock to get memory.
