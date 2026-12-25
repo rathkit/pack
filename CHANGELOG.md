@@ -113,6 +113,7 @@ about stability.
 
 ### Fixed
 
+- Watch mode and the development server on Linux could miss the content of a new file when it was written while the build ran that the file's appearance had started: the output kept what the file had held before, until the next change. A new file now also takes one rebuild in most cases, where it often took two.
 - CommonJS modules without a `"use strict"` of their own: a function declared in a block and called outside it (`if (a) { function f() {} } f()`) is there in every bundle. It was missing in ES module output, in any bundle that also holds an ES module, and in every minified bundle. `if (a) function f() {}` without braces is written with them; without, ES module output did not parse.
 - Minified `cjs` and `iife` bundles of such modules: a function in a block no longer gets the short name of a variable that the function around it reads.
 - Minified: `catch (e) { var e = 1; use(e) }` keeps the assignment, which sets the parameter `e`.

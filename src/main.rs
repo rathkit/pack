@@ -2781,9 +2781,14 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         let read: std::collections::HashSet<_> = if outcome.optional.is_empty() { Default::default() } else { outcome.watched.iter().collect() };
         let optional = outcome.optional.iter().chain(job.restart_files.iter()).filter(|p| !read.contains(p)).collect();
         let paths = outcome.watched.iter().chain(outcome.optional.iter()).chain(config_path.iter()).chain(job.restart_files.iter());
-        *stamps = carry_stamps(paths, stamps, &optional, began);
+        let mut fresh = std::collections::HashSet::new();
+        *stamps = carry_stamps(paths, stamps, &optional, began, &mut fresh);
         eprintln!("watching {} files (Ctrl-C to stop)", stamps.len());
+        fresh
     };
+    // The files the last rebuild saw for the first time. Whether one was written to after the build read it cannot be told from its time: the
+    // system's clock for files is up to some milliseconds behind. An event that comes in after the build can tell.
+    let mut fresh: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     remember(&outcome, &mut stamps, began);
     if let Some(file) = &job.ready_file {
         if let Err(message) = write_ready(&job.cwd.join(file), listening.as_ref(), stamps.len(), outcome.ok) {
@@ -2848,6 +2853,12 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                             _ => break,
                         }
                     }
+                    for path in paths.iter().filter(|p| fresh.contains(*p)) {
+                        if let Some(stamp) = stamps.get_mut(path).filter(|s| s.is_some()) {
+                            *stamp = Some(NO_FILES);
+                        }
+                    }
+                    fresh.clear();
                     // A path is a file that is watched, or a folder that is (a glob's) whose contents changed.
                     let mut set = std::collections::HashSet::new();
                     for path in paths {
@@ -3001,7 +3012,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             }
         }
         eprintln!("rebuilt in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
-        remember(&outcome, &mut stamps, began);
+        fresh = remember(&outcome, &mut stamps, began);
     }
     if let Some(host) = &job.host {
         let _ = host.close_watcher();
@@ -3021,14 +3032,17 @@ const NO_FILES: (std::time::SystemTime, u64) = (std::time::UNIX_EPOCH, u64::MAX)
 /// The stamps to keep after a build: those already known stay; a file seen for the first time gets the stamp it has now, unless
 /// it was written after the build began (the build may have read it before), in which case it gets one no real file has,
 /// so the next look finds it changed. So does a file that is gone by now: the build read it. Only the `optional` ones may be missing from the
-/// start (a file a plugin waits for, a folder a glob names).
-fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, optional: &std::collections::HashSet<&std::path::PathBuf>, began: std::time::SystemTime) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
+/// start (a file a plugin waits for, a folder a glob names). `fresh` gets the files seen for the first time.
+fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, optional: &std::collections::HashSet<&std::path::PathBuf>, began: std::time::SystemTime, fresh: &mut std::collections::HashSet<std::path::PathBuf>) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
     let mut next = std::collections::HashMap::new();
     for path in paths {
-        let kept = known.get(path).cloned().unwrap_or_else(|| match stamp(path) {
-            Some((modified, _)) if modified > began => Some(NO_FILES),
-            None if !optional.contains(path) => Some(NO_FILES),
-            now => now,
+        let kept = known.get(path).cloned().unwrap_or_else(|| {
+            fresh.insert(path.clone());
+            match stamp(path) {
+                Some((modified, _)) if modified > began => Some(NO_FILES),
+                None if !optional.contains(path) => Some(NO_FILES),
+                now => now,
+            }
         });
         next.insert(path.clone(), kept);
     }
@@ -3061,11 +3075,11 @@ mod tests {
         // The build began after `before` was written and before `during` was.
         let began = std::fs::metadata(&before).unwrap().modified().unwrap();
         std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(5)).unwrap();
-        let next = carry_stamps(paths.iter(), &known, &none, began);
+        let next = carry_stamps(paths.iter(), &known, &none, began, &mut Default::default());
         assert_eq!(next[&before], stamp(&before));
         assert_ne!(next[&during], stamp(&during), "a file changed during the build must look changed");
         // A build that began later sees both as they are.
-        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(60));
+        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(60), &mut Default::default());
         assert_eq!(later[&during], stamp(&during));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -3077,12 +3091,12 @@ mod tests {
         let (read, asked) = (dir.join("read.js"), dir.join("asked.js"));
         let paths = [read.clone(), asked.clone()];
         let optional = std::collections::HashSet::from([&asked]);
-        let next = carry_stamps(paths.iter(), &std::collections::HashMap::new(), &optional, SystemTime::now());
+        let next = carry_stamps(paths.iter(), &std::collections::HashMap::new(), &optional, SystemTime::now(), &mut Default::default());
         assert_ne!(next[&read], stamp(&read), "a file that is gone since the build must look changed");
         assert_eq!(next[&asked], None);
         // Once the watcher knows that it is gone, it is no change any more.
         let known = std::collections::HashMap::from([(read.clone(), None)]);
-        assert_eq!(carry_stamps(paths.iter(), &known, &optional, SystemTime::now())[&read], None);
+        assert_eq!(carry_stamps(paths.iter(), &known, &optional, SystemTime::now(), &mut Default::default())[&read], None);
     }
 }
 

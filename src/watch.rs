@@ -315,7 +315,8 @@ mod imp {
                     } else {
                         let path = dir.join(std::ffi::OsString::from_vec(raw[..end].to_vec()));
                         if mask & IN_ISDIR == 0 {
-                            if mask & IN_MODIFY != 0 {
+                            // A new file is written to next: a build that starts before that reads an empty one.
+                            if mask & (IN_MODIFY | IN_CREATE) != 0 {
                                 self.open.insert(path.clone());
                             } else if mask & (IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE) != 0 {
                                 self.open.remove(&path);

@@ -2,7 +2,7 @@
 // watchChange, closeWatcher), a changed config starts everything again, and Ctrl-C ends it cleanly.
 //   node tools/run-watch.mjs
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, openSync, writeSync, closeSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -78,6 +78,16 @@ try {
   await settled();
   write('items/b.js', 'export default "g2";\n');
   await until('a rebuild with a file added to the glob', () => output().includes('g2'));
+  await settled();
+  // A file whose content comes a moment after the file: while the build runs that its appearance started, or before.
+  for (let i = 0; i < 12; i++) {
+    const fd = openSync(join(dir, `items/late${i}.js`), 'w');
+    const from = performance.now();
+    while (performance.now() - from < i * 0.5);
+    writeSync(fd, `export default "late ${i}";\n`);
+    closeSync(fd);
+    await until(`a rebuild with what was written to a new file ${i * 0.5} ms after it was made`, () => output().includes(`"late ${i}"`));
+  }
   await settled();
 
   // The config is read again, so the new plugin's banner shows.
