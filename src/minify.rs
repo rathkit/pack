@@ -1480,7 +1480,7 @@ fn emit_stretch(source: &str, tokens: &[Token], range: std::ops::Range<usize>, r
         };
         if let (Some(&last), Some(&first)) = (out.as_bytes().last(), bytes.first()) {
             // A `;` is not needed before the `}` that ends a block.
-            if pending_asi && !matches!(last, b';' | b'{' | b':' | b'?' | b'(' | b'[' | b',' | b'=' | b'&' | b'|' | b'^' | b'*' | b'%' | b'<' | b'>' | b'!' | b'~') && first != b'}' && !(last == b'}' && facts.braced_ends.contains(&last_start)) && !matches!(action, Action::Semi | Action::KeptSemi) {
+            if pending_asi && !matches!(last, b';' | b'{' | b':' | b'?' | b'(' | b'[' | b',' | b'=' | b'&' | b'|' | b'^' | b'*' | b'%' | b'<' | b'>' | b'!' | b'~') && first != b'}' && !(last == b'}' && (facts.braced_ends.contains(&last_start) || moves.is_some_and(|m| m.blocks.contains(&last_written)))) && !matches!(action, Action::Semi | Action::KeptSemi) {
                 if let Some(notes) = notes.as_deref_mut() {
                     notes.push(out.len(), leftover::K::Semi);
                 }

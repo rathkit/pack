@@ -138,6 +138,8 @@ pub(crate) struct Moves {
     pub keyed: crate::fxhash::FastSet<usize>,
     /// By the token that is written as a value: the node of the name that read it.
     pub sites: crate::fxhash::FastMap<usize, NodeId>,
+    /// The `}` of function bodies that are statements where they are written: no `;` comes after one (`if(a){..};else` is an error).
+    pub blocks: crate::fxhash::FastSet<usize>,
 }
 
 /// `barriers` are source offsets (in order) where declarations on either side are not merged.
@@ -2309,6 +2311,10 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     if let Some(h) = shared.collapse {
         h.put(collapsed.clone());
     }
+    // The rewrites below look for the last token of a statement that is written.
+    for (from, to) in ctx.dead.clone() {
+        ctx.gone.fill(from..to.min(tokens.len()), true);
+    }
     ctx.visit_all(&shared.tree.order);
     // A `,` right before the `}`, `]` or `)` that closes a list is not needed. Not after a hole (`[a,,]` has two elements) or in `[,]`.
     for i in 1..tokens.len().saturating_sub(1) {
@@ -3363,15 +3369,9 @@ impl Ctx<'_> {
             return false;
         }
         if keeps_left {
-            // The right operand, in the parentheses it has, goes.
-            let mut end = self.last_tok(ast[right].span.end);
-            let mut opens = 0;
-            let mut j = at + 1;
-            while self.is(j, Punct::LParen) {
-                opens += 1;
-                j += 1;
-            }
-            end += opens;
+            // The right operand, in the parentheses it has, goes. (Those in front of it: the first `(` of `(f)(x)` is its own.)
+            let opens = self.first_tok(ast[right].span.start).saturating_sub(at + 1);
+            let end = self.last_tok(ast[right].span.end) + opens;
             if end >= tokens.len() {
                 return false;
             }
@@ -3925,7 +3925,7 @@ impl Ctx<'_> {
             if (from..to).any(|i| self.actions[i] != Action::Keep || self.locked[i]) || self.removed.contains(&s) || self.done.contains(&s) {
                 continue;
             }
-            self.dead.push((from, to));
+            self.leave_out(from, to);
             self.removed.insert(s);
             self.dropped.push(s);
         }
@@ -3959,7 +3959,7 @@ impl Ctx<'_> {
         if (from..to).any(|i| self.actions[i] != Action::Keep || self.locked[i]) {
             return;
         }
-        self.dead.push((from, to));
+        self.leave_out(from, to);
         self.removed.insert(last);
         self.dropped.push(last);
     }
@@ -4036,7 +4036,8 @@ impl Ctx<'_> {
             _ => {
                 let start = self.first_tok(self.ast[s].span.start);
                 let mut i = self.last_tok(self.ast[s].span.end);
-                while i > start && self.actions[i] == Action::Skip {
+                // (`else { a(); const unused = 1; }` ends at `a();`: what is written at a token that is left out later goes with it.)
+                while i > start && (self.actions[i] == Action::Skip || self.gone.get(i) == Some(&true)) {
                     i -= 1;
                 }
                 let ends = (self.is(i, Punct::Semi) && self.actions[i] == Action::Keep) || (self.is(i, Punct::RBrace) && self.actions[i] == Action::Semi);
@@ -6587,12 +6588,28 @@ impl Ctx<'_> {
             if let Some(semi) = semi {
                 self.force(semi, Action::Skip);
             }
-            // A block around it that is written without braces: its `}` stood for the `;`, unless that is the one of a statement after this.
-            if let NodeKind::Block(_) = ast[parent].kind {
-                let outer = self.last_tok(ast[parent].span.end);
-                if self.actions[outer] == Action::Semi && (end + 1..outer).all(|i| self.actions[i] == Action::Skip) {
-                    self.force(outer, Action::Skip);
+            if !arrow {
+                moves.blocks.insert(close);
+            }
+            // What ends with it, up to a block that is written without braces: that one's `}` stood for the `;`, unless that is the one of a statement
+            // after this.
+            let (mut ends_at, mut around) = (semi.unwrap_or(end), Some(parent));
+            while let Some(n) = around.filter(|_| !arrow) {
+                let last = self.last_tok(ast[n].span.end);
+                match ast[n].kind {
+                    NodeKind::Block(_) if (ends_at + 1..last).all(|i| self.actions[i] == Action::Skip) => match self.actions[last] {
+                        Action::Semi => {
+                            self.force(last, Action::Skip);
+                            break;
+                        }
+                        Action::Skip => ends_at = last,
+                        _ => break,
+                    },
+                    NodeKind::Function { .. } | NodeKind::Block(_) => break,
+                    _ if last == ends_at => {}
+                    _ => break,
                 }
+                around = self.parent[n.index()];
             }
         }
         if elsewhere {

@@ -155,3 +155,33 @@ fn every_body_in_every_place() {
     }
     bundle("every", &(source + &runs));
 }
+
+#[test]
+fn a_body_that_is_a_statement_takes_no_semicolon() {
+    // A `;` after its `}` is a statement of its own, and an `else` after that belongs to nothing.
+    let bodies = [
+        "(function(x){r+=String(x);if(x)r+='i'\nreturn undefined\n})(a)",
+        "(function(){let q=r+b;r+=q;r+=q+a;if(b)r+='i'})()",
+        "(()=>{for(const c of 'ab'){r+=c;if(b)r+=a}})()",
+        "(()=>{if(b)r+='p';else for(const c of 'ab')r+=c})()",
+        "(()=>{try{r+=a.b.c}catch{r+='t'}})()",
+    ];
+    let around = ["@", "while(n-- >0)@", "if(b)@", "for(const z of [1,2])@", "do @\nwhile(n-- >0)"];
+    let after = ["\n", ";", "\nvar w\n", ";var w;", "\nvar w=typeof a\nvar v=(true?b:a)\n", "\n;;\n", "\nif(false)r+='no'\n", "\nr+='after'\n"];
+    let outer = ["if(a){$}else if(b)r+='k'", "if(a){{$}}else r+='k'", "if(a)if(b){$}else r+='j';else r+='k'", "if(a)for(let y=0;y<2;y++){$}else r+='k'", "if(false){$}else r+='k'", "a:{$}r+='k'", "switch(a){case 1:$;default:r+='k'}"];
+    let mut source = String::from("const all = [];\n");
+    for body in bodies {
+        for place in around {
+            for end in after {
+                for all in outer {
+                    let statement = all.replace('$', &format!("var n=2;{}{end}", place.replace('@', body)));
+                    let one = format!("function(a,b){{var r='';{statement}\nreturn r}}");
+                    small(&format!("export const f = {one}"));
+                    source.push_str(&format!("all.push({one});\n"));
+                }
+            }
+        }
+    }
+    source.push_str("for (const f of all) for (const a of [0, 1, 'x']) for (const b of [0, 2]) console.log(f(a, b));\n");
+    bundle("semicolon", &source);
+}
