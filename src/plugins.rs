@@ -23,6 +23,15 @@ use crate::loader::quote;
 
 const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"));
 
+/// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
+#[derive(Debug, Default, Clone)]
+pub struct JsxSettings {
+    pub automatic: Option<bool>,
+    pub import_source: Option<String>,
+    pub factory: Option<String>,
+    pub fragment: Option<String>,
+}
+
 /// What the host found out when it loaded the configuration.
 #[derive(Debug, Default, Clone)]
 pub struct HostInfo {
@@ -39,6 +48,8 @@ pub struct HostInfo {
     /// `resolve.conditions` and `resolve.mainFields` the plugins ask for (Vite's `config` and `configEnvironment` hooks).
     pub conditions: Vec<String>,
     pub main_fields: Vec<String>,
+    /// How a Vite config has JSX compiled.
+    pub jsx: JsxSettings,
     /// webpack's `resolve.extensions` (`"..."` stands for the default list), `devtool` as a source map mode (`linked`, `inline`, `external`)
     /// and `output.publicPath`, when the config has them.
     pub extensions: Vec<String>,
@@ -339,6 +350,10 @@ impl PluginHost {
         host.info.input = strings("input");
         host.info.conditions = strings("conditions");
         host.info.main_fields = strings("mainFields");
+        if let Some(jsx) = result.get("jsx") {
+            let text = |key: &str| jsx.get(key).and_then(Json::as_str).map(str::to_string);
+            host.info.jsx = JsxSettings { automatic: text("mode").map(|m| m == "automatic"), import_source: text("importSource"), factory: text("factory"), fragment: text("fragment") };
+        }
         host.info.extensions = strings("extensions");
         host.info.sourcemap = result.get("sourcemap").and_then(Json::as_str).map(str::to_string);
         host.info.public_path = result.get("publicPath").and_then(Json::as_str).map(str::to_string);

@@ -18,7 +18,8 @@ rkp migrate [DIR] [--write] [--no-run]
 
 `tsconfig.json` is found automatically and supplies `paths`, `baseUrl`, `jsx`,
 `jsxImportSource`, `jsxFactory`, `jsxFragmentFactory`, `experimentalDecorators`,
-`emitDecoratorMetadata` and `strictNullChecks`, following `extends`.
+`emitDecoratorMetadata` and `strictNullChecks`, following `extends`. A name that `baseUrl` finds in the project comes before an installed
+package of that name, except in the files of installed packages themselves and with a `vite.config` (Vite does not read `baseUrl`).
 
 Development commands (`--estree FILE`, which prints a file as ESTree JSON, `--globals FILE`, `--graph`, `--parse-check`, `--ts-verdicts`, `--resolve-dump`,
 `--link-dump`, ...) are listed by running the binary with no arguments.

@@ -277,6 +277,27 @@ fn aliases_and_base_url() {
 
 #[test]
 #[cfg(unix)] // in-memory files at /p/...: not absolute paths on Windows
+fn a_file_under_base_url_does_not_hide_a_package_from_other_packages() {
+    let fs = || {
+        MemFs::new()
+            .with("/p/mobx.jsx", "")
+            .with("/p/local.js", "")
+            .with("/p/node_modules/mobx/index.js", "")
+            .with("/p/node_modules/tree/index.js", "")
+    };
+    let options = ResolveOptions { base_url: Some(PathBuf::from("/p")), ..ResolveOptions::default() };
+    let r = Resolver::with_fs(Box::new(fs()), options.clone());
+    assert_eq!(resolve(&r, "/p/node_modules/tree", "mobx").unwrap(), "/p/node_modules/mobx/index.js", "a package means the package");
+    assert_eq!(resolve(&r, "/p/node_modules/tree", "local").unwrap(), "/p/local.js", "baseUrl is still tried after the packages");
+    assert_eq!(resolve(&r, "/p/x", "mobx").unwrap(), "/p/mobx.jsx", "the project's own files: baseUrl first, as TypeScript has it");
+    // Vite does not read baseUrl: its projects mean the package.
+    let r = Resolver::with_fs(Box::new(fs()), ResolveOptions { base_url_last: true, ..options });
+    assert_eq!(resolve(&r, "/p/x", "mobx").unwrap(), "/p/node_modules/mobx/index.js");
+    assert_eq!(resolve(&r, "/p/x", "local").unwrap(), "/p/local.js");
+}
+
+#[test]
+#[cfg(unix)] // in-memory files at /p/...: not absolute paths on Windows
 fn typescript_extension_aliases() {
     let r = resolver(MemFs::new().with("/p/a.ts", "").with("/p/b.tsx", "").with("/p/c.js", "").with("/p/c.ts", "").with("/p/d.mts", ""));
     assert_eq!(resolve(&r, "/p", "./a.js").unwrap(), "/p/a.ts", "a.js that does not exist is a.ts");

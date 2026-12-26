@@ -1161,9 +1161,13 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
         }
     }
+    let mut tsconfig_has_jsx = false;
     if let Some(text) = &tsconfig_raw {
         match rathkit_pack::tsconfig::TsConfig::raw(&rathkit_pack::resolve::RealFs::new(), text, &cwd) {
-            Ok(config) => config.apply(&mut options),
+            Ok(config) => {
+                tsconfig_has_jsx = config.jsx.is_some();
+                config.apply(&mut options);
+            }
             Err(message) => {
                 eprintln!("error: --tsconfig-raw: {message}");
                 return Done::Exit(ExitCode::from(2));
@@ -1181,6 +1185,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             None => rathkit_pack::tsconfig::TsConfig::find(&fs, &cwd),
         };
         if let Some(config) = config {
+            tsconfig_has_jsx = config.jsx.is_some();
             config.apply(&mut options);
         }
     }
@@ -1190,6 +1195,12 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         (None, true) => ["rathkit.config.mjs", "rathkit.config.js", "rathkit.config.cjs", ".parcelrc"].iter().find(|f| rathkit_pack::reads::is_file(&cwd.join(f))).map(|f| f.to_string()),
         (None, false) => None,
     };
+    // Vite reads `paths` and `baseUrl` of a tsconfig.json only when told to (`resolve.tsconfigPaths`, or the plugin vite-tsconfig-paths). They
+    // work here either way, but a file that `baseUrl` finds does not take the place of an installed package.
+    if let Some(file) = config_file.as_ref().filter(|_| options.resolve.base_url.is_some()) {
+        let is_vite = std::path::Path::new(file).file_name().is_some_and(|n| n.to_string_lossy().starts_with("vite.config."));
+        options.resolve.base_url_last = is_vite && !std::fs::read_to_string(cwd.join(file)).is_ok_and(|t| t.contains("tsconfigPaths") || t.contains("tsconfig-paths"));
+    }
     // No config, but a PostCSS configuration or a Sass, Less or Stylus compiler in the project: the host runs for the style sheets.
     let implicit_host = config_file.is_none() && use_config && rathkit_pack::plugins::needs_style_host(&cwd);
     let plugin_host = match (&config_file, implicit_host) {
@@ -1240,6 +1251,19 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         for define in &cli_defines {
             options.defines.add(define.clone());
+        }
+        // The JSX settings of a Vite config win over tsconfig.json, as in Vite, and those of the command line over both.
+        if !std::env::args().any(|a| a.starts_with("--jsx")) {
+            let jsx = &host.info.jsx;
+            // A factory alone means the classic form, unless tsconfig.json says which form it is.
+            if let Some(automatic) = jsx.automatic.or((jsx.factory.is_some() && !tsconfig_has_jsx).then_some(false)) {
+                options.jsx.automatic = automatic;
+            }
+            for (to, from) in [(&mut options.jsx.import_source, &jsx.import_source), (&mut options.jsx.factory, &jsx.factory), (&mut options.jsx.fragment, &jsx.fragment)] {
+                if let Some(value) = from {
+                    to.clone_from(value);
+                }
+            }
         }
         // Where plugins have the resolver look: conditions and package.json fields (a `svelte` field, a `svelte` condition).
         for condition in &host.info.conditions {
