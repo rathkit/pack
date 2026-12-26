@@ -149,12 +149,19 @@ fn what_fits_on_one_line_is_written_on_one() {
         ("g.x = {\n  a: 1,\n  f() {\n    g.b();\n  }\n};", "g.x = {\n\ta: 1,\n\tf() {\n\t\tg.b();\n\t}\n};"),
         ("g.x = {\n  a: 1, /*! kept */\n  b: 2\n};", "g.x = {\n\ta: 1, /*! kept */\n\tb: 2\n};"),
         ("g.x = {\n  a: `1\n2`,\n  b: 2\n};", "g.x = {\n\ta: `1\n2`,\n\tb: 2\n};"),
+        // (And parentheses beside a line break that stays go, both of them.)
+        ("g.x = {\n  a: (function () {\n    g.b();\n  }())\n};", "g.x = {\n\ta: function () {\n\t\tg.b();\n\t}()\n};"),
+        ("g.x = {\n  a: (g.a = 1),\n  b: (g.b = 2),\n  f() {\n    g.b();\n  }\n};", "g.x = {\n\ta: g.a = 1,\n\tb: g.b = 2,\n\tf() {\n\t\tg.b();\n\t}\n};"),
+        ("var p = 1,\n  q = (\n    g.a = 2\n  ),\n  r = (function () {\n    g.b();\n  }());\ng.x = p + q + r;", ""),
+        ("g.x = {\n  a: (g.a = 1),\n  b: (\n    g.b = 2\n  )\n};", "g.x = { a: g.a = 1, b: g.b = 2 };"),
         ("g.x = {\n  y: { a: 1,\n    b: 2 },\n  f() {\n    g.b();\n  }\n};", "g.x = {\n\ty: { a: 1, b: 2 },\n\tf() {\n\t\tg.b();\n\t}\n};"),
     ]
     .into_iter()
     .enumerate()
     {
-        assert_eq!(written(&format!("line{n}"), source), expected, "{source}");
+        let out = written(&format!("line{n}"), source);
+        // (`written` has checked that it parses.)
+        assert!(expected.is_empty() || out == expected, "{source}\n -> {out}");
     }
 }
 
@@ -195,4 +202,20 @@ fn types_leave_no_white_space_behind() {
     let ran = Command::new("node").current_dir(&dir).arg("out.mjs").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "3 1 { '0': 'A', '2': 'B', A: 0, B: 2 }", "{text}{}", String::from_utf8_lossy(&ran.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parentheses_at_the_end_of_a_file_go_in_pairs() {
+    for (n, end) in ["", "\n", "\n// end", ";", "\n;\n"].into_iter().enumerate() {
+        let out = bundled(&format!("end{n}"), &format!("export const a =\n  /** @type {{const}} */\n  (\n    globalThis.f({{\n      b: 1\n    }})\n  ){end}"), &[]);
+        assert!(out.contains("const a = globalThis.f({ b: 1 })") && !out.contains("\t)"), "{out}");
+    }
+}
+
+/// The end of a stretch is the end of a statement, which may be such a parenthesis (see `a_long_file_is_laid_out_as_a_short_one`).
+#[test]
+fn parentheses_at_the_end_of_a_stretch_go_in_pairs() {
+    let source = "g.x = (\n  g.a\n)\ng.y = (function () {\n  g.b()\n}())\n".repeat(6000);
+    let out = written("stretches", &source);
+    assert!(out == "g.x = g.a;\ng.y = function () {\n\tg.b()\n}();\n".repeat(6000).trim_end(), "{}", &out[..400]);
 }

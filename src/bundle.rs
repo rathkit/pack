@@ -7294,6 +7294,11 @@ fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts, whole: 
     // Where the text is content: a line that starts inside one of these keeps its white space, and nothing in it is read as code.
     let mut spans: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_) | NodeKind::Regex)).map(|n| (n.span.start, n.span.end)).collect();
     spans.sort_unstable();
+    // `RATHKIT_LAYOUT=off` leaves the rest as it was read: what `tools/check-plain.mjs` compares with.
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("RATHKIT_LAYOUT").is_some_and(|v| v == "off")) {
+        return indentation(source, &spans, cuts);
+    }
     let joins = || {
         let (parens, groups) = side_by_side(source.len(), || redundant_parens(source, &parsed.ast), || Groups::of(source, &parsed.ast, whole));
         line_joins(source, &parsed.ast, &spans, &parsed.droppable, &parens, &groups)
@@ -7523,6 +7528,8 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
     let (mut left_out, mut broken_first) = (Vec::<u32>::new(), false);
     let mut spans = spans[spans.partition_point(|s| s.1 as usize <= from)..].iter().copied().peekable();
     let word = |b: u8| WORD[b as usize];
+    // Parentheses that only close go with the white space before them: `(a\n)\nb` is `a\nb`.
+    let closing = |left_out: &[u32]| !left_out.is_empty() && left_out.iter().all(|&p| bytes[p as usize] == b')');
     let mut i = from;
     while i < to {
         while spans.peek().is_some_and(|s| (s.1 as usize) <= i) {
@@ -7622,7 +7629,29 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
                     unsure.push((joins_before, (start as u32, i as u32, written), i as u32, closed));
                 }
                 if let Some(group) = group.filter(|&g| g != ALWAYS && out.len() > joins_before) {
-                    depends.push((joins_before, group));
+                    if left_out.is_empty() {
+                        depends.push((joins_before, group));
+                    } else {
+                        // The parentheses go whether the join stays or not, so only the white space around them is the join.
+                        let written = out.pop().map_or("", |join| join.2);
+                        let edges = left_out.iter().map(|&p| p as usize).chain([i]);
+                        let mut at = end;
+                        let mut last = None;
+                        for p in edges {
+                            if p > at {
+                                last = Some(out.len());
+                                depends.push((out.len(), group));
+                                out.push((at as u32, p as u32, ""));
+                            }
+                            if p < i {
+                                out.push((p as u32, p as u32 + 1, ""));
+                            }
+                            at = p + 1;
+                        }
+                        if let Some(last) = last {
+                            out[last].2 = written;
+                        }
+                    }
                 }
             }
             if out.len() == joins_before {
@@ -7632,7 +7661,9 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
         } else if end == 0 && word(b) {
             line_word = token;
         }
-        if out.len() == joins_before {
+        if out.len() == joins_before && closing(&left_out) && !kept_comment && end > 0 {
+            out.push((end as u32, left_out[left_out.len() - 1] + 1, ""));
+        } else if out.len() == joins_before {
             for (n, &p) in left_out.iter().enumerate() {
                 // `return(a = b)`
                 let apart = n == 0 && p as usize == end && end > 0 && word(bytes[end - 1]) && word(b) && left_out.last().is_some_and(|&l| l as usize + 1 == i);
@@ -7652,6 +7683,12 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
         (start, end) = (i, next.min(bytes.len()));
         (broken, kept_comment) = (false, false);
         i = next.max(i + 1);
+    }
+    // Those after the last token: nothing followed that they could have been joined to.
+    if closing(&left_out) && !kept_comment && end > 0 {
+        out.push((end as u32, left_out[left_out.len() - 1] + 1, ""));
+    } else {
+        out.extend(left_out.iter().map(|&p| (p, p + 1, "")));
     }
     Joins { out, depends, stays, open, closed, unsure, put_in: 0 }
 }
