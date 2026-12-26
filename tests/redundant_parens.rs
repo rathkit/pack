@@ -1,4 +1,4 @@
-//! Output that is not minified leaves out parentheses that change nothing.
+//! Output that is not minified leaves out what changes nothing: parentheses, second names and line breaks.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -113,4 +113,26 @@ fn a_property_whose_value_has_another_name_in_the_bundle_keeps_its_own() {
     let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "{\"a\":2,\"other\":1,\"mode\":\"on\"}", "{text}{}", String::from_utf8_lossy(&ran.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_fits_on_one_line_is_written_on_one() {
+    for (n, (source, expected)) in [
+        ("g.x = {\n  a: 1,\n  b: {\n    c: 2\n  }\n};", "g.x = { a: 1, b: { c: 2 } };"),
+        ("g.x = {\n  a: 1,\n};", "g.x = { a: 1, };"),
+        ("var p = 1,\n  q = 2;\ng.x = p + q;", "var p = 1, q = 2;\ng.x = p + q;"),
+        ("if (g.a)\n  g.b();\nelse\n  g.c();", "if (g.a) g.b();\nelse\n\tg.c();"),
+        ("for (;g.a();)\n  g.b();", "for (;g.a();) g.b();"),
+        ("g.f = function ({\n  a,\n  b\n}) { return a + b; };", "g.f = function ({ a, b }) { return a + b; };"),
+        // A line of its own that has to stay keeps those around it.
+        ("g.x = {\n  a: 1,\n  f() {\n    g.b();\n  }\n};", "g.x = {\n\ta: 1,\n\tf() {\n\t\tg.b();\n\t}\n};"),
+        ("g.x = {\n  a: 1, /*! kept */\n  b: 2\n};", "g.x = {\n\ta: 1, /*! kept */\n\tb: 2\n};"),
+        ("g.x = {\n  a: `1\n2`,\n  b: 2\n};", "g.x = {\n\ta: `1\n2`,\n\tb: 2\n};"),
+        ("g.x = {\n  y: { a: 1,\n    b: 2 },\n  f() {\n    g.b();\n  }\n};", "g.x = {\n\ty: { a: 1, b: 2 },\n\tf() {\n\t\tg.b();\n\t}\n};"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(written(&format!("line{n}"), source), expected, "{source}");
+    }
 }

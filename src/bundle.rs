@@ -7269,7 +7269,7 @@ fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts
     // Where the text is content: a line that starts inside one of these keeps its white space, and nothing in it is read as code.
     let mut spans: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_) | NodeKind::Regex)).map(|n| (n.span.start, n.span.end)).collect();
     spans.sort_unstable();
-    let joins = line_joins(bytes, &spans, &parsed.droppable, &redundant_parens(source, &parsed.ast), &sequence_commas(source, &parsed.ast));
+    let joins = line_joins(bytes, &spans, &parsed.droppable, &redundant_parens(source, &parsed.ast), &Groups::of(source, &parsed.ast));
     let inside: Vec<(u32, u32)> = spans.iter().copied().filter(|&(start, end)| bytes.get(start as usize..end as usize).is_some_and(|t| t.contains(&b'\n'))).collect();
     let mut out = Cuts::with_capacity(cuts.len());
     let (mut comments, mut strings) = (cuts.into_iter().peekable(), 0);
@@ -7347,12 +7347,14 @@ fn with_joins(cuts: Cuts, joins: Cuts) -> Cuts {
 /// and before a `)`, `]`, `.`, `?`, `:` or an operator that continues what came before. A break after a word (`return`, a name), next
 /// to a comment that stays, or between the properties of an object is kept. Each entry that starts with a punctuator writes it again,
 /// so that it is left alone when the punctuator was written some other way (`copy` sees that the entry starts before what it copies).
-fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], parens: &[u32], sequences: &[u32]) -> Cuts {
+fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], parens: &[u32], groups: &Groups) -> Cuts {
     // Longest first, so that `++` is not read as `+`.
     const PUNCT: [&str; 38] = [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>", "//", "/*", "+", "-", "="];
     // What a line may end with when the next is joined to it, and what is written for it.
     const AFTER: [(&str, &str); 19] = [("(", "("), ("[", "["), (",", ", "), ("&&", "&& "), ("||", "|| "), ("??", "?? "), ("=", "= "), ("+=", "+= "), ("-=", "-= "), ("===", "=== "), ("!==", "!== "), ("==", "== "), ("!=", "!= "), ("+", "+ "), ("-", "- "), ("?", "? "), (":", ": "), ("=>", "=> "), ("||=", "||= ")];
     let mut out = Cuts::new();
+    // The joins that depend on their group being free of other line breaks (the number in `out`, the group), and where such other breaks are.
+    let (mut depends, mut stays) = (Vec::<(usize, u32)>::new(), Vec::<u32>::new());
     let mut open: Vec<u8> = Vec::new();
     // The token before this one, whether it is a number, the first word of its line, and what of the line breaks and comments lies between.
     let (mut start, mut end, mut number) = (0usize, 0usize, false);
@@ -7426,8 +7428,9 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], pare
         if broken {
             if !kept_comment && end > 0 {
                 let previous = &bytes[start..end];
+                let mut group = groups.at(start as u32);
                 let after = AFTER.iter().find(|a| a.0.as_bytes() == previous).filter(|a| match a.0 {
-                    "," => matches!(open.last(), Some(b'(' | b'[')) || sequences.binary_search(&(start as u32)).is_ok(),
+                    "," => matches!(open.last(), Some(b'(' | b'[')) || group.is_some(),
                     ":" => line_word != b"case" && line_word != b"default",
                     _ => true,
                 });
@@ -7444,7 +7447,20 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], pare
                     out.push((end as u32, i as u32, ""));
                 } else if matches!(token, b"&&" | b"||" | b"??" | b"?" | b":") {
                     out.push((end as u32, i as u32, " "));
+                } else if previous == b"{" && group.is_some() {
+                    out.push((start as u32, i as u32, "{ "));
+                } else if let Some(own) = groups.at(i as u32).filter(|_| token != b"{") {
+                    group = Some(own);
+                    out.push((end as u32, i as u32, " "));
+                } else if groups.bodies.binary_search(&(i as u32)).is_ok() {
+                    out.push((end as u32, i as u32, " "));
                 }
+                if let Some(group) = group.filter(|&g| g != ALWAYS && out.len() > joins_before) {
+                    depends.push((joins_before, group));
+                }
+            }
+            if out.len() == joins_before {
+                stays.push(i as u32);
             }
             line_word = if word(b) { token } else { b"" };
         } else if end == 0 && word(b) {
@@ -7458,6 +7474,9 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], pare
             }
         }
         left_out.clear();
+        if token.contains(&b'\n') {
+            stays.push(i as u32);
+        }
         match token {
             b"(" | b"[" | b"{" => open.push(token[0]),
             b")" | b"]" | b"}" => {
@@ -7470,23 +7489,78 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], pare
         (broken, kept_comment) = (false, false);
         i = next.max(i + 1);
     }
+    let whole = |group: u32| {
+        let (start, end) = groups.spans[group as usize];
+        stays.get(stays.partition_point(|&at| at <= start)).is_none_or(|&at| at >= end)
+    };
+    let mut depends = depends.into_iter().peekable();
+    let mut n = 0;
+    out.retain(|_| {
+        n += 1;
+        depends.next_if(|d| d.0 == n - 1).is_none_or(|d| whole(d.1))
+    });
     out
 }
 
-/// Where the commas between the expressions of a sequence are, in the order of the source.
-fn sequence_commas(source: &str, ast: &crate::ast::Ast) -> Vec<u32> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::new();
-    for node in ast.all() {
-        let NodeKind::Sequence(list) = node.kind else { continue };
-        for &n in ast.list(list).iter().skip(1) {
-            // Before it are only white space and its own parentheses (or a comment: then the line break stays).
-            let before = bytes[..ast[n].span.start as usize].iter().rposition(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'('));
-            out.extend(before.filter(|&i| bytes[i] == b',').map(|i| i as u32));
-        }
+/// The group of a comma that is joined to what follows whatever else is in its group.
+const ALWAYS: u32 = u32::MAX;
+
+/// What is written on one line when nothing in it has to have a line of its own: the properties of an object and the variables of a
+/// declaration. The parts of a sequence are, in any case, and so is what an `if` or a loop does without braces, which follows its head.
+#[derive(Default)]
+struct Groups {
+    spans: Vec<(u32, u32)>,
+    /// The commas and braces that belong to a group (its number in `spans`, or `ALWAYS`), in the order of the source.
+    marks: Vec<(u32, u32)>,
+    /// Where the bodies without braces begin.
+    bodies: Vec<u32>,
+}
+
+impl Groups {
+    fn at(&self, position: u32) -> Option<u32> {
+        self.marks.binary_search_by_key(&position, |m| m.0).ok().map(|i| self.marks[i].1)
     }
-    out.sort_unstable();
-    out
+
+    fn of(source: &str, ast: &crate::ast::Ast) -> Groups {
+        let bytes = source.as_bytes();
+        let mut groups = Groups::default();
+        // The comma before a part: between them are only white space and the part's own parentheses (or a comment: then the line break stays).
+        let comma = |n: crate::ast::NodeId| {
+            let before = bytes[..ast[n].span.start as usize].iter().rposition(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'('));
+            before.filter(|&i| bytes[i] == b',').map(|i| i as u32)
+        };
+        for node in ast.all() {
+            let (list, braces) = match node.kind {
+                NodeKind::Sequence(list) => {
+                    groups.marks.extend(ast.list(list).iter().skip(1).filter_map(|&n| Some((comma(n)?, ALWAYS))));
+                    continue;
+                }
+                NodeKind::If { cons: body, .. } | NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } => {
+                    if !matches!(ast[body].kind, NodeKind::Block(_)) {
+                        groups.bodies.push(ast[body].span.start);
+                    }
+                    continue;
+                }
+                NodeKind::Object(list) | NodeKind::ObjectPattern(list) => (list, true),
+                NodeKind::VarDecl { decls, .. } => (decls, false),
+                _ => continue,
+            };
+            let (start, end) = (node.span.start, node.span.end);
+            if !bytes.get(start as usize..end as usize).is_some_and(|text| text.contains(&b'\n')) {
+                continue;
+            }
+            let group = groups.spans.len() as u32;
+            groups.spans.push((start, end));
+            groups.marks.extend(ast.list(list).iter().skip(1).filter_map(|&n| Some((comma(n)?, group))));
+            if braces && bytes[start as usize] == b'{' && bytes[end as usize - 1] == b'}' {
+                groups.marks.extend([(start, group), (end - 1, group)]);
+            }
+        }
+        groups.marks.sort_unstable();
+        groups.marks.dedup_by_key(|m| m.0);
+        groups.bodies.sort_unstable();
+        groups
+    }
 }
 
 /// The parentheses of `source` that change nothing: around an assignment or anything that binds tighter where such an expression may
