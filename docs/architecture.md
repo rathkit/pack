@@ -90,14 +90,12 @@ bytes for each thread shows only in a long watch session.
 
 ## Where Pack trails its goals
 
-The goal of the 0.6.0 milestones is to be first on every workload of every chart on the site. Today:
+In the published run of 0.6.0-beta.0 Pack is first on every workload of the site's charts of time, memory, minified size, gzip size, rebuilds and the
+development server. What is left:
 
-- Build time: another bundler is faster on part of the workloads, in a minified build. The syntax rewrites of the minifier (`src/compress.rs`) are
-  most of what minifying adds, and on the large single-file workloads the parse of one big file adds to that. Plan: [#223](https://github.com/rathkit/pack/issues/223) and [#224](https://github.com/rathkit/pack/issues/224).
-- Output size: a few cases are within one percent of the smallest, in raw bytes and gzip. Plan: [#190](https://github.com/rathkit/pack/issues/190),
-  [#126](https://github.com/rathkit/pack/issues/126) and [#127](https://github.com/rathkit/pack/issues/127).
-- Rebuild, development server start and hot update: [#225](https://github.com/rathkit/pack/issues/225), [#226](https://github.com/rathkit/pack/issues/226),
-  [#227](https://github.com/rathkit/pack/issues/227) and [#228](https://github.com/rathkit/pack/issues/228).
-- Source maps cost more build time than the goal of 15%: [#189](https://github.com/rathkit/pack/issues/189) and [#25](https://github.com/rathkit/pack/issues/25).
-- CSS minification (shorthand and rule merging): [#23](https://github.com/rathkit/pack/issues/23).
-- The one list of every loss, each with a reason: [#28](https://github.com/rathkit/pack/issues/28).
+- Size: brotli on four minified workloads, and React and Preact without minifying: [#363](https://github.com/rathkit/pack/issues/363),
+  [#364](https://github.com/rathkit/pack/issues/364) and [#365](https://github.com/rathkit/pack/issues/365). A few style sheets: [#366](https://github.com/rathkit/pack/issues/366).
+- Memory of the development server and of watch mode on the largest inputs: [#361](https://github.com/rathkit/pack/issues/361),
+  [#362](https://github.com/rathkit/pack/issues/362) and [#372](https://github.com/rathkit/pack/issues/372).
+
+Every loss, with its figures, is listed in [benchmarks.md](benchmarks.md#where-another-tool-wins).
