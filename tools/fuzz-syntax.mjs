@@ -142,6 +142,18 @@ function statement(scope, depth, inLoop) {
       const body = `r += String(x)${pick([";\n  ", "\n  "])}${pick(["", "if (x) r += 'i'\n  "])}return${pick([";", "\n  ", " undefined;", " void 0\n  ", " undefined\n  "])}`;
       return call.replace("BODY", body) + pick([";", "\n"]);
     },
+    // Guards with one jump, and returns after them: the guards become one, or the returns do, and not both of the same `if`.
+    () => {
+      const guard = () => `if (${pick(["a", "!b", "a === 1", "b > a", "(a, b)"])}) ${pick(["return R;", "{ return R\n }"]).replace("R", pick(["0", "0", "r", "b"]))}`;
+      const end = pick(["return r;", "if (b) return r; else return a;", "if (b > 1) { return a } else { return r + 1 }", "if (a) return r;"]);
+      return `r += String((() => { ${Array.from({ length: 1 + rand(3) }, guard).join(" ")} ${end} })());`;
+    },
+    // What a known condition leaves, where a statement or an arrow's body starts.
+    () => {
+      const left = pick(["false || ", "(false) || ", "true && ", "null ?? ", "(void 0 && (void 0).k) || "]);
+      const right = pick(["function () { return r += 'f'; }", "{ k: (r += 'k') }", "{ k: (r += 'k') }.k.length", "class { static n = (r += 's'); }", "function () { return b; }.length", "(r += 'p')"]);
+      return pick([`${left}${right};`, `r += typeof (() => ${left}${right})();`, `var ${name()} = ${left}${right};`]);
+    },
     // A block arrow whose statements end at a line break and that becomes an expression, as an argument, in brackets, or in a list.
     () => {
       const body = `{\n    if (n > 1) {\n      return ${pick(["n * 2", "a", "n"])}\n    } else {\n      return ${pick(["n", "b", "[n]"])}\n    }\n  }`;

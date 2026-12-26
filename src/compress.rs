@@ -2276,7 +2276,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), null_forms: Vec::new(), lacks: shared.lacks, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), null_forms: Vec::new(), lacks: shared.lacks, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), merged_guards: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -2577,6 +2577,8 @@ struct Ctx<'a> {
     listed: crate::fxhash::FastSet<NodeId>,
     /// `if` statements that were joined into a `return` of a conditional.
     joined_ifs: crate::fxhash::FastSet<NodeId>,
+    /// The guards that `merge_guards` made one with the one beside them.
+    merged_guards: crate::fxhash::FastSet<NodeId>,
     /// Statements that a rewrite wrote as part of the one before them (the `return` an `if` was joined with).
     consumed: crate::fxhash::FastSet<NodeId>,
     /// Statements that are all declarations of names written at their one use (see `inlinable_constants`).
@@ -2654,6 +2656,7 @@ impl<'a> Ctx<'a> {
             bodies: self.bodies.stretch(own),
             listed: self.listed.clone(),
             joined_ifs: self.joined_ifs.clone(),
+            merged_guards: self.merged_guards.clone(),
             consumed: self.consumed.clone(),
             removed: self.removed.clone(),
             dropped: Vec::new(),
@@ -3381,6 +3384,10 @@ impl Ctx<'_> {
             if first > at {
                 return false;
             }
+            // What starts a statement or an arrow's body would be read as a declaration or a block: `false || { a: 1 }` stays.
+            if self.is_bad_start(at + 1) && self.starts(n, self.is(at + 1, Punct::LBrace)) {
+                return false;
+            }
             self.dead.push((first, at + 1));
         }
         true
@@ -3507,6 +3514,7 @@ impl Ctx<'_> {
             self.seq_returns.extend(part.seq_returns);
             self.listed.extend(part.listed);
             self.joined_ifs.extend(part.joined_ifs);
+            self.merged_guards.extend(part.merged_guards);
             self.consumed.extend(part.consumed);
             self.removed.extend(part.removed);
         }
@@ -3905,6 +3913,7 @@ impl Ctx<'_> {
                 self.force(k, Action::Skip);
             }
             self.done.insert(a);
+            self.merged_guards.extend([a, b]);
         }
     }
 
@@ -4258,11 +4267,7 @@ impl Ctx<'_> {
     }
 
     fn starts_statement_badly(&self, n: NodeId) -> bool {
-        let first = self.first_written(n);
-        match self.tokens.get(first) {
-            Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
-            None => true,
-        }
+        self.is_bad_start(self.first_written(n))
     }
 
     /// For a body that becomes the right side of `&&` or `||`: `Some(None)` when it stands there as it is (`tight`), and `Some(Some(semi))` when it goes in
@@ -4640,7 +4645,7 @@ impl Ctx<'_> {
         let ast = self.ast;
         let s = list[i];
         let NodeKind::If { test, cons, alt: None } = ast[s].kind else { return false };
-        if self.constant(test).is_some() || ast[s].has(flags::PARENTHESIZED) {
+        if self.constant(test).is_some() || ast[s].has(flags::PARENTHESIZED) || self.merged_guards.contains(&s) {
             return false;
         }
         let mut j = i + 1;
@@ -4719,7 +4724,8 @@ impl Ctx<'_> {
     fn join_returns(&mut self, s: NodeId, next: Option<NodeId>, joined: &mut Vec<NodeId>) -> bool {
         let ast = self.ast;
         let NodeKind::If { test, cons, alt } = ast[s].kind else { return false };
-        if self.constant(test).is_some() || ast[s].has(flags::PARENTHESIZED) {
+        // Two guards that were made one are one `if` over the tokens of both.
+        if self.constant(test).is_some() || ast[s].has(flags::PARENTHESIZED) || self.merged_guards.contains(&s) {
             return false;
         }
         // The braces of a one-statement body are about to go (the `if` is visited after its list).
@@ -5270,14 +5276,18 @@ impl Ctx<'_> {
         self.set(close, Action::Skip);
     }
 
-    /// Whether the expression `n` is written with `{`, `function`, `class`, `async` or `let` first, which is read as something else where a
-    /// statement or an arrow's body starts.
-    fn begins_badly(&self, n: NodeId) -> bool {
-        let first = self.first_written(n);
+    /// Whether the token at `first` is one that a statement or an arrow's body cannot start with and still be an expression.
+    fn is_bad_start(&self, first: usize) -> bool {
         match self.tokens.get(first) {
             Some(t) => matches!(t.kind, Kind::Punct(Punct::LBrace) | Kind::Keyword(Kw::Function | Kw::Class)) || (t.kind == Kind::Ident && matches!(self.text(first), "async" | "let")),
             None => true,
         }
+    }
+
+    /// Whether the expression `n` is written with `{`, `function`, `class`, `async` or `let` first, which is read as something else where a
+    /// statement or an arrow's body starts.
+    fn begins_badly(&self, n: NodeId) -> bool {
+        self.is_bad_start(self.first_written(n))
     }
 
     /// Whether `n` is the condition of an `if`, a loop or a `switch`, or what is returned or thrown: written with parentheses of its own, so that a
@@ -5312,12 +5322,18 @@ impl Ctx<'_> {
     /// `{` would be read as a declaration or a block. The tree from `n` up is followed while `n` is at the left of it, or where a rewrite
     /// can put it there by leaving out what is written in front: `false||f` is `f`, `if(!f)g()` is `f||g()`.
     fn starts_statement(&self, n: NodeId) -> bool {
+        self.starts(n, false)
+    }
+
+    /// `starts_statement`, and with `returned` also whether `n` begins what a `return` gives, which an arrow's body may be made of.
+    fn starts(&self, n: NodeId, returned: bool) -> bool {
         use crate::ast::{BinOp, UnaryOp};
         let mut at = n;
         loop {
             let Some(p) = self.parent[at.index()] else { return true };
             let left = match self.ast[p].kind {
                 NodeKind::ExprStmt(_) => return true,
+                NodeKind::Return(_) => return returned,
                 NodeKind::If { test, .. } => return test == at,
                 NodeKind::ExportDefault(value) => return value == at,
                 NodeKind::Function { body, .. } => return self.ast[p].has(flags::ARROW) && body == at,

@@ -388,6 +388,10 @@ fn reads<'a>(module: &'a Module, looked: &Looked<'a>, cut: &dyn Fn(u32) -> bool)
             all(&mut out, i);
         }
     }
+    // JSX turns into calls of the runtime's functions, which the source never names.
+    if let Some(i) = record.jsx_runtime {
+        merge(&mut out, i, Read::Names(["jsx", "jsxs", "jsxDEV", "Fragment"].map(String::from).to_vec()));
+    }
     // The parts of `export ... from` and `export *`.
     for e in &record.exports {
         if let ExportSource::Indirect { request, .. } = &e.source {
