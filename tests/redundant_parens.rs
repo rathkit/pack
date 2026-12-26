@@ -86,6 +86,8 @@ fn parentheses_that_mean_something_stay() {
         "(g.f || g.h)(1);",
         "for (var i = (\"a\" in g); i;) i = 0;",
         "for (g.i = 0, (g.j = \"a\" in g); g.i;) g.i = 0;",
+        "for ((\"a\" in g), g.i = 0; g.i;) g.i = 0;",
+        "for ((g.j = \"a\" in g), g.i = 0; g.i;) g.i = 0;",
         "g.f = function () { return ( /*! kept */\n g.a = 1 ); };",
         "g.x = (function () { g.a = 1; });",
         "g.f((() => 1), 2);",
@@ -155,7 +157,7 @@ fn an_attribute_that_says_its_name_twice_is_written_once() {
     let dir = project("jsx", "");
     std::fs::write(dir.join("other.js"), "const todo = globalThis.f();\nexport const first = todo;\n").unwrap();
     std::fs::write(dir.join("main.jsx"), "import { first } from \"./other.js\";\nconst h = (tag, props) => props, todo = first + 1, done = 3;\nconsole.log(JSON.stringify(<p todo={todo} done={done} also={done} />));\n").unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.jsx", "--format=esm", "--no-config", "--jsx=react", "--jsx-factory=h", "--outfile", "out.mjs"]).output().unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.jsx", "--format=esm", "--no-config", "--jsx=classic", "--jsx-factory=h", "--outfile", "out.mjs"]).output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
     assert!(text.contains(" done, also: done }"), "{text}");
@@ -163,4 +165,15 @@ fn an_attribute_that_says_its_name_twice_is_written_once() {
     let ran = Command::new("node").current_dir(&dir).arg("run.mjs").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "{\"todo\":2,\"done\":3,\"also\":3}", "{text}{}", String::from_utf8_lossy(&ran.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long file is worked through in stretches that begin with a statement; what is around them has to come out as if it were not.
+#[test]
+fn a_long_file_is_laid_out_as_a_short_one() {
+    let part = "  g.x = {\n    a: 1,\n    b: [\n      2,\n      3,\n    ],\n  };\n  if (g.x)\n    (g.a = 1), (g.b = 2);\n";
+    let source = |n: usize| format!("g.f(function () {{\n{}}},\n  g.a,\n  {{\n    c: 1,\n    d() {{\n      g.b();\n    }}\n  }},\n  g.c);", part.repeat(n));
+    let (short, long) = (written("short", &source(1)), written("long", &source(3000)));
+    let one = "\tg.x = { a: 1, b: [2, 3] };\n\tif (g.x) g.a = 1, g.b = 2;\n";
+    assert!(short.contains(one) && short.contains("}, g.a, {\n"), "{short}");
+    assert!(long == short.replace(one, &one.repeat(3000)), "{}", &long[long.len() - 300..]);
 }
