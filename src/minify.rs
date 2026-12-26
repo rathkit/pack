@@ -1090,8 +1090,9 @@ pub(crate) const TOP_LEVEL_SKIP: usize = 3;
 /// The same for the top level of a function body that holds a module (a wrapper of the bundle's modules): its names are read from the functions of one module,
 /// which are many, and the next module's wrapper starts again from the shortest names.
 pub(crate) const BODY_SKIP: usize = 14;
-const FIRST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$";
-const REST: &[u8] = b"etnrisouaflchpdvmgybwkxqjzETNRISOUAFLCHPDVMGYBWKXQJZ_$0123456789";
+/// The letters of names, about in the order in which they are common in minified code, so that names and the text around them share their codes.
+const FIRST: &[u8] = b"etnriaoslcufdphmgvybwxkjqzETNRIAOSLCUFDPHMGVYBWXKJQZ_$";
+const REST: &[u8] = b"etnriaoslcufdphmgvybwxkjqzETNRIAOSLCUFDPHMGVYBWXKJQZ_$0123456789";
 
 /// Names `#field` and `#method()` of classes: the same name everywhere in the text is written the same short way (most used first), which
 /// keeps what each use refers to, as every private name is looked up in the class that declares it. Left alone where the name can be seen

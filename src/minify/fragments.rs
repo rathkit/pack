@@ -938,6 +938,27 @@ fn in_declaration_order_by_length(list: &mut [usize], names: &[String]) {
     }
 }
 
+/// The order in which the declarations of a body (`list`, by the names they have in the source) take the names `chosen`, when what a body before it
+/// declares under the same name has one of those: the declaration takes that one. Two builds of one library in a bundle (React has two
+/// of its renderer for the server) have many functions in common, which are then the same text in both, and compress to almost nothing.
+/// No name gets longer: a declaration only changes places with another whose name is as long.
+fn names_of_twins(list: &[&str], chosen: &[String], before: &[HashMap<&str, String>]) -> Vec<usize> {
+    let at: HashMap<&str, usize> = chosen.iter().enumerate().map(|(i, name)| (name.as_str(), i)).collect();
+    let mut order: Vec<Option<usize>> = vec![None; list.len()];
+    let mut rest = Vec::new();
+    for (k, name) in list.iter().enumerate() {
+        // (The nearest body first.)
+        let place = before.iter().rev().filter_map(|names| at.get(names.get(name)?.as_str()).copied()).find(|&i| chosen[i].len() == chosen[k].len() && order[i].is_none());
+        match place {
+            Some(i) => order[i] = Some(k),
+            None => rest.push(k),
+        }
+    }
+    // The others keep their order. As many of each length are left as there were, and `rest` is still by length.
+    let mut rest = rest.into_iter();
+    order.into_iter().map(|k| k.or_else(|| rest.next()).expect("one declaration for each name")).collect()
+}
+
 /// Chooses the names of the bundle's top level: the most used get the shortest, and names of one length follow declaration order.
 /// The names of a function body (a group of pieces) and of the bundle are chosen together, so that none is given twice.
 fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: &'a Layout, source: &'a str) -> Result<TopLevel<'a>, String> {
@@ -1094,6 +1115,11 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
             })
             .collect();
         in_declaration_order_by_length(&mut list, &chosen);
+        if scope > 1 {
+            let list_names: Vec<&str> = list.iter().map(|&i| groups[i].name).collect();
+            let twins = names_of_twins(&list_names, &chosen, &names[1..scope]);
+            list = twins.into_iter().map(|k| list[k]).collect();
+        }
         names[scope].reserve(list.len());
         for (i, name) in list.into_iter().zip(chosen) {
             names[scope].insert(groups[i].name, name);
@@ -1615,7 +1641,7 @@ export { counter as total, bump };
         // The wrapper's own name and parameters are named with the rest (`exports` is `r` inside, where `module` is `i`); the body reuses
         // a name of the bundle it does not read (`mod` is `t` outside and `a` is `t` inside) but not one it reads (`go` is `e`).
         // Outside the function `exports` and `f` mean globals, and stay. The wrapper's `var` joins the declaration before it.
-        assert_eq!(out, "var r=1,i=__cjs(function(m,g){var d=1;function v(e){return e+d+r}m.f=v});console.log(r,i,exports,f)");
+        assert_eq!(out, "var r=1,i=__cjs(function(g,v){var h=1;function m(e){return e+h+r}g.f=m});console.log(r,i,exports,f)");
     }
 
     #[test]
@@ -1636,7 +1662,7 @@ export { counter as total, bump };
         let out = in_pieces(source, &layout, &ranges, &options, Some(&mut found), None, &[]).unwrap();
         let found: Vec<Anchor> = found.iter().collect();
         // One declaration from `go` to `more`, though the wrapper and several cuts are in it.
-        assert_eq!(out, "var r=1,o=__cjs(function(m,g){var d=1;function v(e){return e+d+r}m.f=v}),i=o,s=i+r;console.log(s,i)");
+        assert_eq!(out, "var r=1,o=__cjs(function(g,v){var h=1;function m(e){return e+h+r}g.f=m}),i=o,a=i+r;console.log(a,i)");
         assert_eq!(out.matches("var ").count(), 2, "{out}");
         // Every anchor names text that is there, in order.
         assert!(found.windows(2).all(|w| w[0].out <= w[1].out && w[0].inp <= w[1].inp), "anchors in order");
@@ -1644,7 +1670,7 @@ export { counter as total, bump };
             assert!((a.out + a.out_len) as usize <= out.len() && (a.inp + a.in_len) as usize <= source.len());
         }
         let r = found.iter().find(|a| &source[a.inp as usize..(a.inp + a.in_len) as usize] == "more" && a.out_len > 0).unwrap();
-        assert_eq!(&out[r.out as usize..(r.out + r.out_len) as usize], "s", "{out}");
+        assert_eq!(&out[r.out as usize..(r.out + r.out_len) as usize], "a", "{out}");
     }
 
     #[test]
@@ -1671,7 +1697,7 @@ export { counter as total, bump };
         };
         let ranges = vec![body_at..body_at + "var a = 1;\n".len(), body_at + "var a = 1;\n".len()..close_at];
         let out = in_pieces(source, &layout, &ranges, &options, None, None, &[]).unwrap();
-        assert_eq!(out, "var r=__cjs(function(d,v){var a=1;d.a=a},{a:1});");
+        assert_eq!(out, "var r=__cjs(function(h,m){var a=1;h.a=a},{a:1});");
     }
 
     #[test]
@@ -1697,6 +1723,19 @@ export { counter as total, bump };
         assert!(!plain_text("x = `a ${b}`"));
         assert!(!plain_text("x = /ab+c/.test(y)"));
         assert!(!plain_text("x = a / b"));
+    }
+
+    #[test]
+    fn a_declaration_takes_the_name_of_its_twin_in_a_body_before() {
+        let name = |s: &str| s.to_string();
+        let chosen = [name("a"), name("b"), name("aa"), name("ba"), name("ca")];
+        let before = |pairs: &[(&'static str, &str)]| pairs.iter().map(|&(k, v)| (k, v.to_string())).collect::<HashMap<&str, String>>();
+        let list = ["one", "two", "three", "four", "five"];
+        // `five` had `aa`, which is as long as what it would get; `two` had one that is longer, and `four` one that is not there.
+        assert_eq!(names_of_twins(&list, &chosen, &[before(&[("five", "aa"), ("two", "ba"), ("four", "zz")])]), [0, 1, 4, 2, 3]);
+        // The nearest body counts, and of two that ask for one name the first gets it.
+        assert_eq!(names_of_twins(&list, &chosen, &[before(&[("one", "a")]), before(&[("one", "b"), ("two", "b")])]), [1, 0, 2, 3, 4]);
+        assert_eq!(names_of_twins(&list, &chosen, &[]), [0, 1, 2, 3, 4]);
     }
 
     #[test]

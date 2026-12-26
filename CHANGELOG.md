@@ -24,6 +24,9 @@ about stability.
   and the line breaks inside objects, lists of variables and short bodies of an `if` or a loop when nothing in them needs a line of its own (a function of several lines and a comment that stays do). The program is the same. React is
   2.2% smaller (2.8% with gzip and with brotli), date-fns and tsapp500 2.1%, zod 1.9%, monorepo 1.2%, three.js 1.0%; no measured workload has more bytes.
 - The layout of long files is worked out by several threads, and that of modules that are not in the output not at all: a plain build of TypeScript is 22% faster, three.js 13%, Vue 12%, React 6%. That of Preact takes 0.2 ms longer (4%).
+- A function that is in a minified bundle twice, because two builds of one library are in it, gets the same names in both, so that it compresses to almost nothing the second time: React with its server renderers is 6.2% smaller with brotli
+  (36,182 bytes instead of 38,592; gzip and bytes are the same).
+- Short names are handed out with the letters in a better order: 125 of 200 packages are smaller with gzip and 33 are larger, by 0.02% on average.
 
 ### Fixed
 
