@@ -39,7 +39,7 @@ rkp serve src/main.js --config vite.config.js --hmr
 
 ## What is read from `vite.config`, and what is not
 
-Read: `define`, `resolve.alias`, `plugins`, and what plugins' `config` hooks set. Not read, so give them on the command line:
+Read: `define`, `resolve.alias`, the JSX settings (`esbuild.jsx`, `jsxImportSource`, `jsxFactory` and `jsxFragment`, or `oxc.jsx`), `plugins`, and what plugins' `config` hooks set. Not read, so give them on the command line:
 
 | Vite | `rkp` |
 | --- | --- |
@@ -50,6 +50,9 @@ Read: `define`, `resolve.alias`, `plugins`, and what plugins' `config` hooks set
 | `base` | `--public-path=/app/` (also `import.meta.env.BASE_URL`). `rkp migrate` takes the value when the config writes it, or names a constant of the config or of a file it imports, or a variable (`process.env.NAME`, `import.meta.env.NAME`, `loadEnv`) that a `.env`, `.env.local`, `.env.production` or `.env.production.local` file of the project sets; when it cannot know, its note names the variable and asks for the value. A `base` of `/` is kept as `--public-path=/`; without a `base`, nothing is added |
 | `build.lib` | one `rkp bundle ENTRY --outfile OUTDIR/FILE` for each format, with the file name Vite gives (`fileName`, or the package name; `.js` or `.mjs`, `.cjs`, `.umd.cjs`, `.iife.js`), `--external` for `rollupOptions.external` and `--global` for `output.globals`. `umd` is an iife with `--global-name` (no wrapper that `require` reads). Several entries are one `--format esm,cjs --outdir` command, named after the entries |
 | `build.rollupOptions.input` (several pages) | `rkp bundle index.html about.html ... --outdir dist`. Pages in different folders keep their folders in the output (`dist/nested/index.html`). |
+| `build.rollupOptions.input` (scripts) | `rkp bundle src/popup.tsx src/panel.tsx --splitting --outdir dist`. The files are named after the scripts, not by the names in the config. |
+| a config in a folder of its own (`demo/vite.config.js`) | `cd demo && rkp bundle index.html --config vite.config.js --outdir dist`: Vite runs in that folder, and `/main.js` in the page is a path of it. |
+| `resolve.tsconfigPaths` | `paths` and `baseUrl` of `tsconfig.json` are always read. With a `vite.config` that does not ask for them, an installed package wins over a file that `baseUrl` finds. |
 | `mode`, `--mode staging` | `--mode staging` |
 | `envDir`, `envPrefix` | `--env-dir DIR`, `--env-prefix PREFIX` |
 | `build.lib` | `--format esm,cjs`, see [library mode](../building.md) |

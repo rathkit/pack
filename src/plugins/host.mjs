@@ -1694,11 +1694,25 @@ async function init(params) {
       .filter((a) => typeof a?.find === 'string' && typeof a.replacement === 'string' && path.isAbsolute(a.replacement)).map((a) => [a.find, a.replacement]),
     conditions: resolveExtras.conditions,
     mainFields: resolveExtras.mainFields,
+    jsx: jsxSettings(config),
     extensions: Array.isArray(config.resolve?.extensions) ? config.resolve.extensions.filter((e) => typeof e === 'string') : [],
     sourcemap: devtoolMode(config.devtool),
     splitGroups: readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
+  };
+}
+
+/** How a Vite config has JSX compiled: `esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc: { jsx: { runtime, importSource, pragma, pragmaFrag } }`. */
+function jsxSettings(config) {
+  const esbuild = config.esbuild || {};
+  const oxc = typeof config.oxc?.jsx === 'object' ? config.oxc.jsx ?? {} : {};
+  const text = (...values) => values.find((v) => typeof v === 'string' && v) ?? null;
+  return {
+    mode: { automatic: 'automatic', transform: 'classic', classic: 'classic' }[text(oxc.runtime, esbuild.jsx)] ?? null,
+    importSource: text(oxc.importSource, esbuild.jsxImportSource),
+    factory: text(oxc.pragma, esbuild.jsxFactory),
+    fragment: text(oxc.pragmaFrag, esbuild.jsxFragment),
   };
 }
 

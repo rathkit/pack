@@ -342,6 +342,8 @@ pub struct ResolveOptions {
     pub alias: Vec<Alias>,
     /// Bare specifiers are also tried relative to this directory (`baseUrl`).
     pub base_url: Option<PathBuf>,
+    /// Packages win over `base_url`: for a project of Vite, which does not read `baseUrl`.
+    pub base_url_last: bool,
     /// Extensions tried, in order, for a path without one (with the dot).
     pub extensions: Vec<String>,
     /// `./a.js` may name `a.ts`: TypeScript writes the extension the output will have. Each
@@ -366,6 +368,7 @@ impl Default for ResolveOptions {
         ResolveOptions {
             alias: Vec::new(),
             base_url: None,
+            base_url_last: false,
             extensions: [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs", ".mts", ".cts", ".json"].map(String::from).to_vec(),
             extension_alias: vec![
                 (".js".to_string(), vec![".ts".to_string(), ".tsx".to_string()]),
@@ -792,10 +795,17 @@ impl Resolver {
         if let Some(found) = self.resolve_alias(from_dir, specifier, kind)? {
             return Ok(Some(found));
         }
-        if let Some(base) = &self.options.base_url {
-            if let Some(found) = self.load_path(&normalize(&base.join(specifier)), specifier.ends_with('/'))? {
-                return Ok(Some(found));
-            }
+        let Some(base) = &self.options.base_url else { return self.resolve_package(from_dir, specifier, kind) };
+        let under_base = || self.load_path(&normalize(&base.join(specifier)), specifier.ends_with('/'));
+        // An installed package was not written with the project's `baseUrl` in mind: its `mobx` is the package, not a `mobx.jsx` of the project.
+        if self.options.base_url_last || from_dir.components().any(|c| c.as_os_str() == "node_modules") {
+            return match self.resolve_package(from_dir, specifier, kind)? {
+                Some(found) => Ok(Some(found)),
+                None => under_base(),
+            };
+        }
+        if let Some(found) = under_base()? {
+            return Ok(Some(found));
         }
         self.resolve_package(from_dir, specifier, kind)
     }

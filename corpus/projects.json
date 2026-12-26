@@ -1366,6 +1366,9 @@
         "--outfile",
         "out/signals.mjs"
       ],
+      "migrateCopies": {
+        "packages/devtools-ui/dist/styles.css": "packages/devtools-ui/src/styles.css"
+      },
       "expect": {
         "files": [
           "out/signals.mjs"

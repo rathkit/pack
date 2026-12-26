@@ -377,8 +377,29 @@ fn rewrite_esbuild_commands(script: &str) -> (String, bool) {
     (out, changed)
 }
 
+/// The folder Vite runs in when that is the one of a config in a subfolder: an app of its own there (a package.json, or a page that the
+/// project itself does not have), unless a script of the project names the config (`vite --config demo/vite.config.js`), which runs from the project.
+fn vite_folder<'c>(dir: &Path, package: Option<&Json>, config: &'c str) -> Option<&'c str> {
+    let (folder, _) = config.rsplit_once('/')?;
+    let named = package.and_then(|p| p.get("scripts")).and_then(Json::as_object).unwrap_or(&[]).iter().any(|(_, script)| script.as_str().is_some_and(|s| s.contains(config)));
+    let has = |file: &str| dir.join(folder).join(file).is_file();
+    (!named && (has("package.json") || (has("index.html") && !dir.join("index.html").is_file()))).then_some(folder)
+}
+
 fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
     let mut config = config_file(dir, "vite.config", package);
+    if let Some((c, folder)) = config.as_deref().and_then(|c| Some((c, vite_folder(dir, package, c)?))) {
+        let inside = dir.join(folder);
+        let own = std::fs::read_to_string(inside.join("package.json")).ok().and_then(|t| Json::parse(&t).ok());
+        let mut finding = vite(&inside, own.as_ref().or(package))?;
+        finding.evidence[0] = c.to_string();
+        let to = if folder.contains(char::is_whitespace) { format!("\"{folder}\"") } else { folder.to_string() };
+        for (_, command) in &mut finding.commands {
+            command.insert_str(0, &format!("cd {to} && "));
+        }
+        finding.notes.insert(0, format!("the config is {c}: Vite runs in {folder}, so the commands do too, and the paths in them start there"));
+        return Some(finding);
+    }
     // A vite.config that only configures Vitest (`from 'vitest/config'`) is a test setup, not a build.
     if config.as_ref().and_then(|c| std::fs::read_to_string(dir.join(c)).ok()).is_some_and(|t| imports_of(&t).iter().any(|m| m == "vitest/config") && !t.contains("build:") && !t.contains("plugins:")) {
         config = None;
@@ -413,16 +434,29 @@ fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
             pages = html;
         } else if let Some(one) = html.first().filter(|h| h.as_str() != "index.html") {
             pages = vec![one.clone()];
-        } else if html.is_empty() && input.starts_with(['{', '[']) {
-            finding.notes.push("build.rollupOptions.input is not made of plain .html paths: give every page to `rkp bundle PAGE...`".to_string());
+        } else if html.is_empty() {
+            // Scripts (`{ popup: resolve(__dirname, 'src/popup.tsx') }`), when every one of them is a file: a path put together from
+            // several strings is not one.
+            let scripts: Vec<String> = string_literals(&input).into_iter().filter(|l| is_source(l)).map(|l| l.trim_start_matches("./").to_string()).collect();
+            if !scripts.is_empty() && scripts.iter().all(|f| dir.join(f).is_file()) {
+                finding.notes.push("the inputs are scripts: the files written are named after them, not by the names or `entryFileNames` of the config".to_string());
+                pages = scripts;
+            } else if input.starts_with(['{', '[']) {
+                finding.notes.push("build.rollupOptions.input is not made of plain paths: give every page or script to `rkp bundle ENTRY...`".to_string());
+            }
         }
     }
+    let scripts = pages.iter().filter(|p| is_source(p)).count();
     let mut build = format!("rkp bundle {}", pages.join(" "));
     if let Some(c) = &config {
         build.push_str(&format!(" --config {c}"));
     }
     let out_dir = literal_after(&text, "outDir").unwrap_or_else(|| "dist".to_string());
     build.push_str(&format!(" --outdir {out_dir}"));
+    // Rollup shares what several inputs have in common.
+    if scripts > 1 {
+        build.push_str(" --splitting");
+    }
     build.push_str(" --minify");
     if flag_after(&text, "sourcemap") {
         build.push_str(" --sourcemap");
@@ -430,7 +464,7 @@ fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
     if let Some(base) = literal_after(&text, "base").map(Some).unwrap_or_else(|| vite_base(dir, &text, &mut finding.notes)) {
         build.push_str(&format!(" --public-path={base}"));
     }
-    if page.is_none() && lib.is_none() {
+    if page.is_none() && lib.is_none() && scripts == 0 {
         finding.notes.push("there is no index.html here: give the page (or the script) that Vite was given".to_string());
     }
     // A library (`build.lib`) is not a page: its entries and formats are the commands.
@@ -442,7 +476,10 @@ fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
         finding.notes.push("build.outDir and build.lib are read from the config as plain strings only; minify is not on these commands (Vite minifies cjs and umd output with esbuild: add --minify for those)".to_string());
         return Some(finding);
     }
-    finding.commands.push(("build:rkp".to_string(), build));
+    // `index.html` is a guess when the config names no input: a command for a page that is not there would only fail, and the notes say what to give.
+    if pages.iter().any(|p| p != "index.html" || dir.join(p).is_file()) {
+        finding.commands.push(("build:rkp".to_string(), build));
+    }
     // `rkp serve` takes the script, and serves index.html with it pointed at the build.
     if let Some(script) = page.as_deref().and_then(first_module_script) {
         let mut serve = format!("rkp serve {script}");
@@ -459,6 +496,11 @@ fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
     }
     finding.notes.push("build.outDir, base, minify and sourcemap are not read from the config: they are on the command above (docs/migrate/vite.md)".to_string());
     Some(finding)
+}
+
+/// Whether a path has the extension of a script.
+fn is_source(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, e)| CONFIG_EXTENSIONS.contains(&e) || matches!(e, "jsx" | "tsx"))
 }
 
 /// Every string written in the text between quotes (a template with `${` is not one).

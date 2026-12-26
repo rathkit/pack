@@ -2,7 +2,7 @@
 //! adds them to package.json without touching what is there, and the commands build the project.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/migrate").join(name)
@@ -448,4 +448,46 @@ fn a_package_with_a_source_field_gets_a_command_for_each_file_it_names() {
     // The built files are the same as what the commands say: run one.
     let built = rkp(&dir, &["bundle", "packages/core/src/index.ts", "--outfile", "packages/core/dist/core.module.js"]);
     assert!(built.status.success() && dir.join("packages/core/dist/core.module.js").is_file());
+}
+
+/// Runs the `cd FOLDER && rkp ...` command a report has under `name`, and gives what the run says.
+fn run_in_folder(dir: &Path, out: &str, name: &str) -> Output {
+    let command = out.lines().find_map(|l| l.trim_start().strip_prefix(&format!("{name}: "))).unwrap_or_else(|| panic!("{out}"));
+    let (folder, rest) = command.strip_prefix("cd ").and_then(|c| c.split_once(" && ")).unwrap_or_else(|| panic!("{command}"));
+    let args = words(rest);
+    rkp(&dir.join(folder.trim_matches('"')), &args[1..].iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+#[test]
+fn a_vite_app_in_a_folder_is_built_from_that_folder() {
+    // `/main.js` of the page is a path of the folder Vite runs in.
+    let app = [("package.json", "{\"name\":\"lib\"}"), ("demo/index.html", "<script type=\"module\" src=\"/main.js\"></script>"), ("demo/main.js", "console.log('demo');\n"), ("demo/vite.config.js", "export default {};\n")];
+    let dir = project("vite-app-folder", &app);
+    let out = stdout(&rkp(&dir, &["migrate"]));
+    assert!(out.starts_with("vite (demo/vite.config.js)"), "{out}");
+    assert!(out.contains("build:rkp: cd demo && rkp bundle index.html --config vite.config.js --outdir dist --minify\n"), "{out}");
+    assert!(out.contains("dev:rkp: cd demo && rkp serve main.js --config vite.config.js --hmr\n"), "{out}");
+    let built = run_in_folder(&dir, &out, "build:rkp");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(dir.join("demo/dist/index.html").is_file());
+    // Written to package.json as it is printed.
+    stdout(&rkp(&dir, &["migrate", "--write"]));
+    assert_eq!(script(&dir, "build:rkp"), "cd demo && rkp bundle index.html --config vite.config.js --outdir dist --minify");
+}
+
+#[test]
+fn scripts_as_the_inputs_of_vite_are_the_entries() {
+    let config = "import { resolve } from 'path';\nexport default { build: { rollupOptions: { input: { popup: resolve(__dirname, 'src/popup.ts'), panel: resolve(__dirname, 'src/panel.ts') } } } };\n";
+    let files = [("package.json", "{}"), ("my ext/package.json", "{\"name\":\"ext\"}"), ("my ext/vite.config.js", config), ("my ext/src/popup.ts", "import './shared';\n"), ("my ext/src/panel.ts", "import './shared';\n"), ("my ext/src/shared.ts", "console.log(1);\n")];
+    let dir = project("vite-script-inputs", &files);
+    let out = stdout(&rkp(&dir, &["migrate"]));
+    assert!(out.contains("build:rkp: cd \"my ext\" && rkp bundle src/popup.ts src/panel.ts --config vite.config.js --outdir dist --splitting --minify\n"), "{out}");
+    assert!(!out.contains("no index.html"), "{out}");
+    let built = run_in_folder(&dir, &out, "build:rkp");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(dir.join("my ext/dist/popup.js").is_file() && dir.join("my ext/dist/panel.js").is_file());
+    // A path in pieces cannot be read from the text: no command rather than one that fails.
+    std::fs::write(dir.join("my ext/vite.config.js"), config.replace("'src/popup.ts'", "'src', 'popup.ts'")).unwrap();
+    let out = stdout(&rkp(&dir, &["migrate"]));
+    assert!(!out.contains("build:rkp") && out.contains("give every page or script"), "{out}");
 }

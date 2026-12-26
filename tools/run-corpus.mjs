@@ -52,21 +52,31 @@ const words = (text) => [...text.matchAll(/(?:[^\s']|'[^']*')+/g)].map((m) => m[
  * loaded in the browser like the one of the project's own command (with --minify and without --public-path, as the guides print them).
  * A project it finds nothing to say about, or prints no command for, is skipped. `migrateArgs` of a project are
  * added to each command: what the printed note tells the person to add (a `--public-path` for a Vite `base` read from the environment).
+ * `migrateCopies` ({ to: from }) are files that the project's own build of its packages copies, done before the commands of an app in a folder.
  */
 async function migrated(p, where, ms) {
   const found = spawnSync(rkp, ['migrate', where], { encoding: 'utf8', timeout: 60000 });
   if (found.status !== 0) return { ok: true, skipped: 'not detected' };
-  const commands = [...found.stdout.matchAll(/^ {2}build:rkp[^:\s]*: (rkp bundle .*)$/gm)].map((m) => m[1]);
+  // A config in a folder of its own gives `cd FOLDER && rkp bundle ...`. Those come last: an app in a workspace imports what the commands of
+  // the packages write.
+  const commands = [...found.stdout.matchAll(/^ {2}build:rkp[^:\s]*: ((?:cd .+? && )?rkp bundle .*)$/gm)].map((m) => m[1]).sort((a, b) => a.startsWith('cd ') - b.startsWith('cd '));
   if (!commands.length) return { ok: true, skipped: 'no command' };
+  let copies = p.migrateCopies;
   for (const command of commands) {
-    const argv = words(command).slice(1);
+    const [, folder, rkpCommand] = /^(?:cd (.+?) && )?(rkp .*)$/.exec(command);
+    const at = folder ? path.join(where, folder.replace(/^"|"$/g, '')) : where;
+    if (folder && copies) {
+      for (const [to, from] of Object.entries(copies)) fs.cpSync(path.join(where, from), path.join(where, to));
+      copies = null;
+    }
+    const argv = words(rkpCommand).slice(1);
     const outdir = argv.includes('--outdir') ? argv[argv.indexOf('--outdir') + 1] : null;
     // An output folder of an earlier build would hide a page that this command does not write.
-    if (outdir) fs.rmSync(path.join(where, outdir), { recursive: true, force: true });
-    const r = run(rkp, [...argv, ...(p.migrateArgs || [])], where, 300);
+    if (outdir) fs.rmSync(path.join(at, outdir), { recursive: true, force: true });
+    const r = run(rkp, [...argv, ...(p.migrateArgs || [])], at, 300);
     if (!r.ok) return { ok: false, step: 'migrate-build', detail: `${command}\n${tail(r.out)}`, ms };
-    if (p.kind === 'app' && browser && outdir && fs.existsSync(path.join(where, outdir, 'index.html'))) {
-      const page = await checkPage(path.join(where, outdir), p.expect?.page, browser);
+    if (p.kind === 'app' && browser && outdir && fs.existsSync(path.join(at, outdir, 'index.html'))) {
+      const page = await checkPage(path.join(at, outdir), p.expect?.page, browser);
       if (!page.ok) return { ok: false, step: 'migrate-page', detail: `${command}\n${page.problems.join('\n')}\nbody: ${page.html}${page.log.length ? '\nlog: ' + page.log.join('\n     ') : ''}`, ms };
     }
   }
