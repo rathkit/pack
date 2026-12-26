@@ -80,3 +80,36 @@ fn an_es_module_marker_keeps_the_exports_a_default_import_reads() {
     let text = run(&[("lib.cjs", "Object.defineProperty(exports, '__esModule', { value: true });\nexports.default = { go: function () { return 'GOMARK'; }, other: 'OTHERMARK' };\nexports.named = 'NAMEDMARK';\n"), ("main.mjs", "import lib from './lib.cjs';\nconsole.log(lib.go());\n")]);
     assert!(text.contains("GOMARK") && text.contains("OTHERMARK"), "{text}");
 }
+
+#[test]
+fn what_jsx_calls_is_kept_though_no_import_names_it() {
+    let runtime = "'use strict';\nif (process.env.NODE_ENV === 'production') {\n  module.exports = require('./cjs/production.js');\n} else {\n  module.exports = require('./cjs/production.js');\n}\n";
+    let made = "function make(type, props) { return type + ':' + JSON.stringify(props); }\nexports.Fragment = 'FRAGMENT';\nexports.jsx = make;\nexports.jsxs = make;\nexports.unread = 'UNREADMARK';\n";
+    let dir = std::env::temp_dir().join(format!("rkp-cjs-jsx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("node_modules/react/cjs")).unwrap();
+    for (name, text) in [("node_modules/react/package.json", "{\"name\":\"react\",\"version\":\"19.0.0\"}"), ("node_modules/react/jsx-runtime.js", runtime), ("node_modules/react/cjs/production.js", made)] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    // With an import of its own, and with a default import beside it (they are looked at in different ways).
+    std::fs::write(dir.join("other.cjs"), "exports.name = 'n';\n").unwrap();
+    for source in ["console.log(<><a b=\"1\">x</a><i /></>, <p>t</p>);\n", "import other from './other.cjs';\nconsole.log(<><a b=\"1\">x</a><i /></>, <p>t</p>, other.name);\n"] {
+        std::fs::write(dir.join("main.jsx"), source).unwrap();
+        let mut said = Vec::new();
+        for minify in [false, true] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rkp"));
+            command.current_dir(&dir).args(["bundle", "main.jsx", "--format=esm", "--define", "process.env.NODE_ENV=\"production\"", "--outfile", "o.mjs"]).env("RATHKIT_CACHE", "off");
+            if minify {
+                command.arg("--minify");
+            }
+            let out = command.output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let ran = Command::new("node").current_dir(&dir).arg("o.mjs").output().unwrap();
+            assert!(ran.status.success(), "{source}: {}", String::from_utf8_lossy(&ran.stderr));
+            said.push(String::from_utf8_lossy(&ran.stdout).into_owned());
+        }
+        assert!(said[0].contains("FRAGMENT") && said[0] == said[1], "{said:?}");
+        assert!(!std::fs::read_to_string(dir.join("o.mjs")).unwrap().contains("UNREADMARK"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
