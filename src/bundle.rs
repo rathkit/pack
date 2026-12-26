@@ -4107,6 +4107,22 @@ impl<'a> Scanner<'_, 'a> {
         self.semantic.symbols().any(|(_, symbol)| self.ast.atom(symbol.name) == "undefined")
     }
 
+    /// `{ a: a }`, which output that is not minified has as `{ a }`. (`{ __proto__: __proto__ }` sets the prototype, and `{ __proto__ }` does not.)
+    fn says_its_name_twice(&self, node: NodeId, key: NodeId, value: NodeId) -> bool {
+        use crate::target::Feature;
+        let ast = self.ast;
+        let (NodeKind::PropName(name), NodeKind::Ident(used) | NodeKind::BindingIdent(used)) = (&ast[key].kind, &ast[value].kind) else { return false };
+        self.bundler.only_living
+            && ast.atom(*name) == ast.atom(*used)
+            && ast.atom(*name) != "__proto__"
+            && !matches!(ast[node].kind, NodeKind::Property { kind, .. } if kind != crate::ast::PropKind::Init)
+            && !ast[node].has(flags::COMPUTED)
+            && !ast[value].has(flags::PARENTHESIZED)
+            // Only as `a: a` to the letter: not with a comment or an escape in it.
+            && self.module.source[ast[key].span.start as usize..ast[value].span.end as usize].split(':').map(str::trim).eq([ast.atom(*name); 2])
+            && ![Feature::ObjectLiteral, Feature::Destructuring, Feature::ObjectSpread, Feature::ObjectRest].into_iter().any(|f| self.lowers(f))
+    }
+
     fn push_ident_edit(&mut self, node: NodeId, pieces: Vec<Piece>) {
         let (start, end) = self.span(node);
         let shorthand = self.shorthand.contains(&node).then(|| self.module.source[start as usize..end as usize].to_string());
@@ -4696,6 +4712,11 @@ impl<'a> Scanner<'_, 'a> {
                 if !rewritten {
                     self.shorthand.insert(target);
                 }
+            }
+            NodeKind::Property { key, value, .. } | NodeKind::PatternProp { key, value } if self.says_its_name_twice(node, key, value) => {
+                let (start, end) = (self.span(key).0, self.span(value).0);
+                self.edits.push(Edit { start, end, pieces: Vec::new(), shorthand: None, transparent: false });
+                self.shorthand.insert(value);
             }
             NodeKind::JsxElement(_) | NodeKind::JsxFragment { .. } => self.jsx_edit(node),
             NodeKind::ImportMeta if !wrapped && self.bundler.format != Format::Esm => {
@@ -7248,7 +7269,7 @@ fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts
     // Where the text is content: a line that starts inside one of these keeps its white space, and nothing in it is read as code.
     let mut spans: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_) | NodeKind::Regex)).map(|n| (n.span.start, n.span.end)).collect();
     spans.sort_unstable();
-    let joins = line_joins(bytes, &spans, &parsed.droppable);
+    let joins = line_joins(bytes, &spans, &parsed.droppable, &redundant_parens(source, &parsed.ast), &sequence_commas(source, &parsed.ast));
     let inside: Vec<(u32, u32)> = spans.iter().copied().filter(|&(start, end)| bytes.get(start as usize..end as usize).is_some_and(|t| t.contains(&b'\n'))).collect();
     let mut out = Cuts::with_capacity(cuts.len());
     let (mut comments, mut strings) = (cuts.into_iter().peekable(), 0);
@@ -7326,7 +7347,7 @@ fn with_joins(cuts: Cuts, joins: Cuts) -> Cuts {
 /// and before a `)`, `]`, `.`, `?`, `:` or an operator that continues what came before. A break after a word (`return`, a name), next
 /// to a comment that stays, or between the properties of an object is kept. Each entry that starts with a punctuator writes it again,
 /// so that it is left alone when the punctuator was written some other way (`copy` sees that the entry starts before what it copies).
-fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> Cuts {
+fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], parens: &[u32], sequences: &[u32]) -> Cuts {
     // Longest first, so that `++` is not read as `+`.
     const PUNCT: [&str; 38] = [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>", "//", "/*", "+", "-", "="];
     // What a line may end with when the next is joined to it, and what is written for it.
@@ -7337,6 +7358,9 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> C
     let (mut start, mut end, mut number) = (0usize, 0usize, false);
     let mut line_word: &[u8] = b"";
     let (mut broken, mut kept_comment) = (false, false);
+    // The parentheses left out since that token, and whether a line break came before the first of them.
+    let mut parens = parens.iter().copied().peekable();
+    let (mut left_out, mut broken_first) = (Vec::<u32>::new(), false);
     let mut spans = spans.iter().copied().peekable();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
     let mut i = 0;
@@ -7370,6 +7394,17 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> C
                 continue;
             }
         }
+        while parens.peek().is_some_and(|&p| (p as usize) < i) {
+            parens.next();
+        }
+        if parens.peek() == Some(&(i as u32)) {
+            if left_out.is_empty() {
+                broken_first = broken;
+            }
+            left_out.push(i as u32);
+            i += 1;
+            continue;
+        }
         let next = if let Some(span_end) = span {
             span_end
         } else if b == b'\'' || b == b'"' {
@@ -7387,16 +7422,22 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> C
             i + PUNCT.iter().find(|p| bytes[i..].starts_with(p.as_bytes())).map_or(1, |p| p.len())
         };
         let token = &bytes[i..next.max(i + 1).min(bytes.len())];
+        let joins_before = out.len();
         if broken {
             if !kept_comment && end > 0 {
                 let previous = &bytes[start..end];
                 let after = AFTER.iter().find(|a| a.0.as_bytes() == previous).filter(|a| match a.0 {
-                    "," => matches!(open.last(), Some(b'(' | b'[')),
+                    "," => matches!(open.last(), Some(b'(' | b'[')) || sequences.binary_search(&(start as u32)).is_ok(),
                     ":" => line_word != b"case" && line_word != b"default",
                     _ => true,
                 });
-                if let Some(&(_, written)) = after {
-                    out.push((start as u32, i as u32, written));
+                if let Some(&(token, written)) = after {
+                    // (With a parenthesis in it, the entry is not one to be left alone: the other parenthesis goes as well.)
+                    if left_out.is_empty() { out.push((start as u32, i as u32, written)) } else { out.push((end as u32, i as u32, &written[token.len()..])) }
+                } else if !left_out.is_empty() && matches!(token, b"," | b";") {
+                    out.push((end as u32, i as u32, ""));
+                } else if !left_out.is_empty() && !broken_first && bytes[left_out[0] as usize] == b'(' {
+                    out.push((end as u32, i as u32, " "));
                 } else if matches!(token, b")" | b"]") {
                     out.push((end as u32, i as u32, ""));
                 } else if (token == b"." && !number) || token == b"?." {
@@ -7409,6 +7450,14 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> C
         } else if end == 0 && word(b) {
             line_word = token;
         }
+        if out.len() == joins_before {
+            for (n, &p) in left_out.iter().enumerate() {
+                // `return(a = b)`
+                let apart = n == 0 && p as usize == end && end > 0 && word(bytes[end - 1]) && word(b) && left_out.last().is_some_and(|&l| l as usize + 1 == i);
+                out.push((p, p + 1, if apart { " " } else { "" }));
+            }
+        }
+        left_out.clear();
         match token {
             b"(" | b"[" | b"{" => open.push(token[0]),
             b")" | b"]" | b"}" => {
@@ -7421,6 +7470,114 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)]) -> C
         (broken, kept_comment) = (false, false);
         i = next.max(i + 1);
     }
+    out
+}
+
+/// Where the commas between the expressions of a sequence are, in the order of the source.
+fn sequence_commas(source: &str, ast: &crate::ast::Ast) -> Vec<u32> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    for node in ast.all() {
+        let NodeKind::Sequence(list) = node.kind else { continue };
+        for &n in ast.list(list).iter().skip(1) {
+            // Before it are only white space and its own parentheses (or a comment: then the line break stays).
+            let before = bytes[..ast[n].span.start as usize].iter().rposition(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'('));
+            out.extend(before.filter(|&i| bytes[i] == b',').map(|i| i as u32));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// The parentheses of `source` that change nothing: around an assignment or anything that binds tighter where such an expression may
+/// stand without them (`(a = b), (c = d)`, `x = (a = b)`), and around any expression that is already in the ones of an
+/// `if`, or that a `return` gives back. The parser says which expressions have parentheses of their own. Both of a pair are in the list, which is
+/// in the order of the source.
+fn redundant_parens(source: &str, ast: &crate::ast::Ast) -> Vec<u32> {
+    use crate::ast::{NodeId, flags};
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    // How loosely an expression binds: a sequence, an assignment (and what else has the same place), a `?:`, everything else.
+    let level = |n: NodeId| match ast[n].kind {
+        NodeKind::Sequence(_) => 0,
+        NodeKind::Assign { .. } | NodeKind::Yield(_) => 1,
+        NodeKind::Conditional { .. } => 2,
+        _ => 3,
+    };
+    // An `in` in the head of a `for` needs the parentheses it has.
+    let mut heads: Vec<(u32, u32)> = ast.all().iter().filter_map(|n| if let NodeKind::For { init: Some(init), .. } = n.kind { Some((ast[init].span.start, ast[init].span.end)) } else { None }).collect();
+    heads.sort_unstable();
+    // `keep`: how many of the pairs around the expression belong to what it stands in (`if (..)`, `f(..)` with one argument).
+    let mut at = |n: NodeId, least: u8, keep: usize| {
+        let node = &ast[n];
+        // (Around a function they ask the engine to compile it right away.)
+        if !node.has(flags::PARENTHESIZED) || level(n) < least || matches!(node.kind, NodeKind::Function { .. }) {
+            return;
+        }
+        let (start, end) = (node.span.start as usize, node.span.end as usize);
+        let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        let mut before = bytes[..start].iter().enumerate().rev().filter(|(_, b)| !space(b)).take_while(|(_, b)| **b == b'(').map(|(i, _)| i as u32);
+        let mut after = bytes[end..].iter().enumerate().filter(|(_, b)| !space(b)).take_while(|(_, b)| **b == b')').map(|(i, _)| (end + i) as u32);
+        let mut pairs = Vec::new();
+        while let (Some(open), Some(close)) = (before.next(), after.next()) {
+            pairs.push((open, close));
+            if pairs.len() > 8 {
+                return;
+            }
+        }
+        if pairs.len() <= keep {
+            return;
+        }
+        let i = heads.partition_point(|h| h.0 <= node.span.start);
+        if heads[..i].iter().rev().take(8).any(|h| node.span.start < h.1) {
+            return;
+        }
+        for &(open, close) in &pairs[..pairs.len() - keep] {
+            out.extend([open, close]);
+        }
+    };
+    // What may stand at the start of a statement: not what would be read as a declaration, a block or a directive there, nor what may be
+    // written as one of its parts when the answer to a condition is known (`(true ? {} : a), b`).
+    let starts_well = |n: NodeId| {
+        let text = &source[ast[n].span.start as usize..];
+        !matches!(ast[n].kind, NodeKind::Conditional { .. } | NodeKind::Binary { .. } | NodeKind::Unary { .. } | NodeKind::Str(_)) && !["{", "function", "class", "let", "async", "(", "["].iter().any(|w| text.starts_with(w))
+    };
+    for node in ast.all() {
+        match node.kind {
+            NodeKind::Sequence(list) => {
+                for (i, &n) in ast.list(list).iter().enumerate() {
+                    if i > 0 || starts_well(n) {
+                        at(n, 1, 0);
+                    }
+                }
+            }
+            NodeKind::ExprStmt(n) if starts_well(n) => at(n, 0, 0),
+            NodeKind::Assign { value, .. } => at(value, 1, 0),
+            NodeKind::VarDeclarator { init: Some(init), .. } => at(init, 1, 0),
+            NodeKind::Property { value, .. } => at(value, 1, 0),
+            NodeKind::Array(list) => ast.list(list).iter().for_each(|&n| at(n, 1, 0)),
+            NodeKind::Call { args, .. } | NodeKind::New { args, .. } => {
+                let args = ast.list(args);
+                args.iter().for_each(|&n| at(n, 1, usize::from(args.len() == 1)));
+            }
+            NodeKind::Conditional { test, cons, alt } => {
+                at(test, 3, 0);
+                at(cons, 1, 0);
+                at(alt, 1, 0);
+            }
+            NodeKind::If { test: n, .. } | NodeKind::While { test: n, .. } | NodeKind::DoWhile { test: n, .. } | NodeKind::Switch { disc: n, .. } => at(n, 0, 1),
+            // A line break after `return` would end the statement. The one after its parenthesis is left out as well, unless a comment is there.
+            NodeKind::Return(Some(n)) | NodeKind::Throw(n) => {
+                let between = &source[node.span.start as usize..ast[n].span.start as usize];
+                if !between.contains(['\u{2028}', '\u{2029}']) && !(between.contains('/') && between.contains(['\n', '\r'])) {
+                    at(n, 0, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 

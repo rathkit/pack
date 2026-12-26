@@ -1,31 +1,116 @@
-//! Parentheses that only repeat what the syntax around them says are not written, and an if/else whose branch is a sequence is a conditional.
+//! Output that is not minified leaves out parentheses that change nothing.
 
-use rathkit_pack::minify::{Options, minify, verify};
+use std::path::PathBuf;
+use std::process::Command;
 
-fn small(source: &str) -> String {
-    let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
-    verify(source, &options).unwrap_or_else(|e| panic!("{source}: {e}"));
-    minify(source, &options).unwrap().trim_end().to_string()
+fn project(name: &str, main: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rkp-parens-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), main).unwrap();
+    dir
+}
+
+/// The bundle of `main`, without the line breaks at its ends.
+fn bundled(name: &str, main: &str, arguments: &[&str]) -> String {
+    let dir = project(name, main);
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--no-config", "--outfile", "out.mjs"]).args(arguments).output().unwrap();
+    assert!(run.status.success(), "{main}: {}", String::from_utf8_lossy(&run.stderr));
+    let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+    let check = Command::new("node").current_dir(&dir).args(["--check", "out.mjs"]).output().unwrap();
+    assert!(check.status.success(), "{main} -> {text}: {}", String::from_utf8_lossy(&check.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    text.trim().to_string()
+}
+
+/// What the bundle has for `statements`, which use the global object as `g`.
+fn written(name: &str, statements: &str) -> String {
+    let out = bundled(name, &format!("const g = globalThis;\n{statements}\nexport {{ g }};\n"), &[]);
+    let body = out.split_once("const g = globalThis;").unwrap_or_else(|| panic!("{out}")).1;
+    body.rsplit_once("export {").unwrap_or_else(|| panic!("{out}")).0.trim().to_string()
 }
 
 #[test]
-fn a_condition_in_extra_parentheses_loses_them() {
-    assert_eq!(small("export function f(a, g) { if ((a.b?.c)) g(1); while ((a)) a--; do { a-- } while ((a)); switch ((a)) { case 1: g() } }"), "export function f(e,t){if(e.b?.c)t(1);while(e)e--;do e--;while(e);switch(e){case 1:t()}}");
-    // The parentheses of a chain that is followed by a member stay: `(a?.b).c` is not `a?.b.c`.
-    assert_eq!(small("export function f(a, g) { if ((a?.b).c) g() }"), "export function f(e,t){(e?.b).c&&t()}");
+fn parentheses_that_change_nothing_are_left_out() {
+    for (n, (source, expected)) in [
+        ("(g.a = 1), (g.b = 2);", "g.a = 1, g.b = 2;"),
+        ("g.a = (g.b = 2);", "g.a = g.b = 2;"),
+        ("var x = (g.a = 1);\ng.x = x;", "var x = g.a = 1;\ng.x = x;"),
+        ("if ((g.a = 1)) g.b();", "if (g.a = 1) g.b();"),
+        ("if (((g.a = 1), g.b)) g.b();", "if (g.a = 1, g.b) g.b();"),
+        ("while ((g.a = g.b())) g.c();", "while (g.a = g.b()) g.c();"),
+        ("g.f((g.a = 1), (g.b = 2));", "g.f(g.a = 1, g.b = 2);"),
+        ("g.f((g.a = 1));", "g.f(g.a = 1);"),
+        ("g.f((g.a, g.b));", "g.f((g.a, g.b));"),
+        ("g.x = g.a ? (g.b = 1) : (g.c = 2);", "g.x = g.a ? g.b = 1 : g.c = 2;"),
+        ("g.x = (g.a === 1) ? 2 : 3;", "g.x = g.a === 1 ? 2 : 3;"),
+        ("g.x = [(g.a = 1)], g.y = { z: (g.b = 2) };", "g.x = [g.a = 1], g.y = { z: g.b = 2 };"),
+        ("g.f = function (a) { return(a = 1); };", "g.f = function (a) { return a = 1; };"),
+        ("g.f = function (a) { return (a = 1), a; };", "g.f = function (a) { return a = 1, a; };"),
+        ("g.f = function (a) { throw ((a = 1), a); };", "g.f = function (a) { throw a = 1, a; };"),
+        ("g.f = function (a) {\n  return (\n    g.h(a)\n  );\n};", "g.f = function (a) { return g.h(a); };"),
+        ("g.f = function (a) {\n  return ( // why\n    g.h(a)\n  )\n};", "g.f = function (a) { return (g.h(a)) };"),
+        ("(g.a =\n  1),\n  (g.b = 2);", "g.a = 1, g.b = 2;"),
+        ("g.x = (\n  g.a = 1\n);", "g.x = g.a = 1;"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = written(&format!("out{n}"), source);
+        assert_eq!(body.split_whitespace().collect::<Vec<_>>().join(" "), expected.split_whitespace().collect::<Vec<_>>().join(" "), "{source}");
+    }
 }
 
 #[test]
-fn a_returned_value_in_parentheses_loses_them_unless_it_starts_like_a_block() {
-    assert_eq!(small("export function f(a) { return (a.b && a.c) }"), "export function f(e){return e.b&&e.c}");
-    assert_eq!(small("export function f(a) { return ({ k: a }) }"), "export function f(e){return({k:e})}");
-    assert_eq!(small("export function f(a) { return ((a) => { return ({ k: a, 'x-y': a }) })(1) }"), "export function f(e){return(e=>({k:e,\"x-y\":e}))(1)}");
-    assert_eq!(small("export function f(a, g) { return (a, g()) }"), "export function f(e,t){return(e,t())}");
+fn parentheses_that_mean_something_stay() {
+    for (n, source) in [
+        "g.x = (g.a, g.b);",
+        "g.x = (g.a = 1) + 2;",
+        "g.x = (g.a) + (g.b = 1);",
+        "g.x = (g.a = 1) ? 2 : 3;",
+        "g.x = (() => 1) ? 2 : 3;",
+        "g.a && (g.b = 1);",
+        "(function () { g.a = 1; }), g.b = 2;",
+        "({ a: g.a } = g), g.b = 2;",
+        "(g.f || g.h)(1);",
+        "for (var i = (\"a\" in g); i;) i = 0;",
+        "for (g.i = 0, (g.j = \"a\" in g); g.i;) g.i = 0;",
+        "g.f = function () { return ( /*! kept */\n g.a = 1 ); };",
+        "g.x = (function () { g.a = 1; });",
+        "g.f((() => 1), 2);",
+        "g.f = function () { (\"use strict\"); return g.a; };",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = written(&format!("stay{n}"), source);
+        assert_eq!(out.matches('(').count(), source.matches('(').count(), "{source} -> {out}");
+    }
 }
 
 #[test]
-fn an_if_else_with_a_sequence_in_a_branch_is_a_conditional() {
-    assert_eq!(small("export function f(a, b, c, d) { if (a) b(), c(); else d() }"), "export function f(e,t,n,r){e?(t(),n()):r()}");
-    assert_eq!(small("export function f(a, b, c, d) { if (a) b(); else c(), d(); }"), "export function f(e,t,n,r){e?t():(n(),r())}");
-    assert_eq!(small("export function f(a, b, c, d) { if (a) b(), c(); else if (c) d(), b(); else b.x = 1 }"), "export function f(e,t,n,r){e?(t(),n()):n?(r(),t()):t.x=1}");
+fn a_condition_with_a_known_answer_does_not_start_a_statement_badly() {
+    let out = bundled("known", "const g = globalThis;\n(process.env.NODE_ENV === \"production\" ? { a: 1 }.a : 2), (g.b = 2);\n(process.env.NODE_ENV === \"production\" && function () {}), (g.c = 3);\nconsole.log(g.b, g.c);\n", &["--platform=browser"]);
+    assert!(out.contains("console.log(g.b, g.c)"), "{out}");
+}
+
+#[test]
+fn a_property_that_says_its_name_twice_is_written_once() {
+    assert_eq!(written("twice", "const a = g.f(), b = g.h();\ng.x = { a: a, b: b, c: a, \"b\": b, [a]: a };"), "const a = g.f(), b = g.h();\ng.x = { a, b, c: a, \"b\": b, [a]: a };");
+    assert_eq!(written("proto", "g.f = function (__proto__) { return { __proto__: __proto__ }; };"), "g.f = function (__proto__) { return { __proto__: __proto__ }; };");
+    assert_eq!(written("comment", "const a = g.f();\ng.x = { a: /*! kept */ a };"), "const a = g.f();\ng.x = { a: /*! kept */ a };");
+    assert_eq!(written("pattern", "g.f = function ({ a: a, b: { c: c } }) { return a + c; };"), "g.f = function ({ a, b: { c } }) { return a + c; };");
+}
+
+#[test]
+fn a_property_whose_value_has_another_name_in_the_bundle_keeps_its_own() {
+    let dir = project("renamed", "import { a as other } from \"./other.js\";\nconst a = globalThis.f();\nconst mode = process.env.MODE;\nexport default { a: a, other: other, mode: mode };\n");
+    std::fs::write(dir.join("other.js"), "const a = globalThis.h();\nconst other = { a: a };\nexport { a, other };\n").unwrap();
+    std::fs::write(dir.join("run.mjs"), "let n = 0;\nglobalThis.f = () => ++n; globalThis.h = () => ++n;\nconsole.log(JSON.stringify((await import(\"./out.mjs\")).default));\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--format=esm", "--no-config", "--outfile", "out.mjs", "--define", "process.env.MODE=\"on\""]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let ran = Command::new("node").current_dir(&dir).arg("run.mjs").output().unwrap();
+    let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "{\"a\":2,\"other\":1,\"mode\":\"on\"}", "{text}{}", String::from_utf8_lossy(&ran.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }
