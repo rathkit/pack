@@ -7428,13 +7428,17 @@ fn line_joins(bytes: &[u8], spans: &[(u32, u32)], droppable: &[(u32, u32)], pare
         if broken {
             if !kept_comment && end > 0 {
                 let previous = &bytes[start..end];
-                let mut group = groups.at(start as u32);
+                let mut group = groups.at(start as u32).or_else(|| groups.at(i as u32).filter(|_| previous == b"," && token == b"}"));
                 let after = AFTER.iter().find(|a| a.0.as_bytes() == previous).filter(|a| match a.0 {
                     "," => matches!(open.last(), Some(b'(' | b'[')) || group.is_some(),
                     ":" => line_word != b"case" && line_word != b"default",
                     _ => true,
                 });
-                if let Some(&(token, written)) = after {
+                // The comma after the last one of a list goes as well, unless it stands for an empty place (`[a, ,]`).
+                let last = previous == b"," && matches!(token, b")" | b"]" | b"}") && start > 0 && !matches!(bytes[start - 1], b',' | b'[' | b'/' | b' ' | b'\t' | b'\n' | b'\r');
+                if last && after.is_some() && left_out.is_empty() {
+                    out.push((start as u32, i as u32, if token == b"}" { " " } else { "" }));
+                } else if let Some(&(token, written)) = after {
                     // (With a parenthesis in it, the entry is not one to be left alone: the other parenthesis goes as well.)
                     if left_out.is_empty() { out.push((start as u32, i as u32, written)) } else { out.push((end as u32, i as u32, &written[token.len()..])) }
                 } else if !left_out.is_empty() && matches!(token, b"," | b";") {

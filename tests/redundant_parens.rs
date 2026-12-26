@@ -119,7 +119,9 @@ fn a_property_whose_value_has_another_name_in_the_bundle_keeps_its_own() {
 fn what_fits_on_one_line_is_written_on_one() {
     for (n, (source, expected)) in [
         ("g.x = {\n  a: 1,\n  b: {\n    c: 2\n  }\n};", "g.x = { a: 1, b: { c: 2 } };"),
-        ("g.x = {\n  a: 1,\n};", "g.x = { a: 1, };"),
+        ("g.x = {\n  a: 1,\n};", "g.x = { a: 1 };"),
+        ("g.x = [\n  1,\n  ,\n];", "g.x = [1, , ];"),
+        ("g.x = [\n  g.f(\n    1,\n  ),\n];", "g.x = [g.f(1)];"),
         ("var p = 1,\n  q = 2;\ng.x = p + q;", "var p = 1, q = 2;\ng.x = p + q;"),
         ("if (g.a)\n  g.b();\nelse\n  g.c();", "if (g.a) g.b();\nelse\n\tg.c();"),
         ("for (;g.a();)\n  g.b();", "for (;g.a();) g.b();"),
