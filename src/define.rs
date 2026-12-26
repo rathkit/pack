@@ -17,7 +17,7 @@ pub enum Const {
 }
 
 /// `ToInt32`: the number as a 32-bit integer, wrapping.
-fn to_int32(n: f64) -> i32 {
+pub(crate) fn to_int32(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }
@@ -25,7 +25,7 @@ fn to_int32(n: f64) -> i32 {
 }
 
 /// The value of `left op right` for two constants, when JavaScript's answer is the plain one: numbers, and `+` on two strings or a string and an integer.
-fn arithmetic(op: BinOp, l: &Const, r: &Const) -> Option<Const> {
+pub(crate) fn arithmetic(op: BinOp, l: &Const, r: &Const) -> Option<Const> {
     if let (BinOp::Add, Const::Str(_), _) | (BinOp::Add, _, Const::Str(_)) = (op, l, r) {
         let (a, b) = (l.to_text()?, r.to_text()?);
         return Some(Const::Str(a + &b));

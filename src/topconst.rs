@@ -7,8 +7,8 @@
 //! of a read, and the declaration goes when nothing reads the name any more (the minifier leaves out a name that one piece declares and
 //! no other reads).
 //!
-//! A constant is a top-level `var`, `let` or `const` of an ES module that is written once, by a declaration whose value is a number, a
-//! string, `true`, `false` or `null`, and that does not leave the bundle. The text of the value is written for each read, when that is
+//! A constant is a top-level `var`, `let` or `const` of an ES module that is written once, by a declaration whose value is a number (or
+//! arithmetic on numbers and earlier constants), a string, `true`, `false` or `null`, and that does not leave the bundle. The text of the value is written for each read, when that is
 //! not longer than the name and the declaration (see `worth`).
 //!
 //! What makes a read unsafe is that it may run before the declaration does. `var` and function declarations are hoisted: a function
@@ -17,7 +17,7 @@
 //! the function, or to anything whose code does, and the module is not in a cycle of imports (a module of the cycle may run first). A read
 //! anywhere else must be after the declaration in the text.
 
-use crate::ast::{Ast, NodeId, NodeKind, flags};
+use crate::ast::{Ast, NodeId, NodeKind, UnaryOp, flags};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked};
 use crate::module::RequestKind;
@@ -46,6 +46,8 @@ struct Candidate {
     symbol: SymbolId,
     /// The value as the module writes it.
     text: String,
+    /// The value, when it is a number.
+    number: Option<f64>,
     /// The reads in the module itself.
     reads: u32,
     /// Its declarator.
@@ -195,16 +197,59 @@ fn literal(ast: &Ast, source: &str, n: NodeId) -> Option<String> {
     (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
 }
 
-/// Arithmetic on literals that has one value (`1 << 4`), as that value is written. Only whole numbers from zero up, and booleans: a
-/// negative number would need parentheses in some places, and a fraction can be long.
-fn folded(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<String> {
+/// Arithmetic that has one value (`1 << 4`, `-1`, `0 / 0`), as that value is written, and the value when it is a number. Names of earlier
+/// number constants may be in it (`MAX - 1`): one is declared before this value and written once, so it is the same wherever this is read.
+/// A fraction can be long and is left alone.
+fn folded(ast: &Ast, sem: &Semantic, n: NodeId, candidates: &[Candidate], by_symbol: &HashMap<SymbolId, usize>) -> Option<(String, Option<f64>)> {
+    fn number(ast: &Ast, sem: &Semantic, n: NodeId, start: u32, candidates: &[Candidate], by_symbol: &HashMap<SymbolId, usize>, depth: u8) -> Option<f64> {
+        let inner = |n: NodeId| if depth < 20 { number(ast, sem, n, start, candidates, by_symbol, depth + 1) } else { None };
+        match ast[n].kind {
+            NodeKind::Num(v) => Some(v.get()),
+            NodeKind::Ident(_) => {
+                let c = candidates.get(*by_symbol.get(&sem.symbol_of(n)?)?)?;
+                c.number.filter(|_| ast[c.declarator].span.end <= start)
+            }
+            NodeKind::Unary { op: UnaryOp::Neg, arg } => inner(arg).map(|v| -v),
+            NodeKind::Unary { op: UnaryOp::BitNot, arg } => inner(arg).map(|v| !crate::define::to_int32(v) as f64),
+            NodeKind::Binary { op, left, right } => match crate::define::arithmetic(op, &Const::Num(inner(left)?), &Const::Num(inner(right)?))? {
+                Const::Num(v) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     if !matches!(ast[n].kind, NodeKind::Binary { .. } | NodeKind::Unary { .. }) {
         return None;
     }
+    if let Some(v) = number(ast, sem, n, ast[n].span.start, candidates, by_symbol, 0) {
+        // (In parentheses what is an operation: it may be read beside another. The minifier leaves them out where they mean nothing.)
+        let text = if v.is_nan() {
+            "(0 / 0)".to_string()
+        } else if v.is_infinite() {
+            if v > 0.0 { "(1 / 0)" } else { "(-1 / 0)" }.to_string()
+        } else if v.fract() != 0.0 || v.abs() >= 1e15 || (v == 0.0 && v.is_sign_negative()) {
+            return None;
+        } else if v < 0.0 {
+            format!("({v})")
+        } else {
+            format!("{v}")
+        };
+        return Some((text, Some(v)));
+    }
     match crate::define::Defines::default().fold(ast, sem, n)? {
-        Const::Num(v) if v.is_sign_positive() && v.fract() == 0.0 && v < 1e15 => Some(format!("{v}")),
-        Const::Bool(v) => Some(v.to_string()),
+        Const::Bool(v) => Some((v.to_string(), None)),
         _ => None,
+    }
+}
+
+/// How long a value is where it is written: `true` as `!0`, and an operation without the parentheses and spaces.
+fn length(text: &str) -> usize {
+    match text {
+        "true" | "false" => 2,
+        "(0 / 0)" | "(1 / 0)" => 3,
+        "(-1 / 0)" => 4,
+        _ if text.starts_with('(') => text.len() - 2,
+        _ => text.len(),
     }
 }
 
@@ -295,12 +340,14 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
             if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes - removed_writes.get(&sym).copied().unwrap_or(0) != 1 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
                 continue;
             }
-            let single = literal(ast, &module.source, init).or_else(|| folded(ast, sem, init));
+            let written = literal(ast, &module.source, init).map(|text| (text, if let NodeKind::Num(v) = ast[init].kind { Some(v.get()) } else { None }));
+            let (single, number) = written.or_else(|| folded(ast, sem, init, &candidates, &by_symbol)).unzip();
+            let number = number.flatten();
             let joined = if single.is_none() { joined_strings(ast, sem, &module.source, init, &candidates, &by_symbol) } else { None };
             let is_joined = joined.is_some();
             let Some(text) = single.or(joined) else { continue };
             by_symbol.insert(sym, candidates.len());
-            candidates.push(Candidate { symbol: sym, text, reads: symbol.reads, declarator: d, joined: is_joined.then_some(init), shared: matches!(ast[stmt].kind, NodeKind::ExportNamed(_)) || symbol.flags & symbol_flags::EXPORTED != 0 });
+            candidates.push(Candidate { symbol: sym, text, number, reads: symbol.reads, declarator: d, joined: is_joined.then_some(init), shared: matches!(ast[stmt].kind, NodeKind::ExportNamed(_)) || symbol.flags & symbol_flags::EXPORTED != 0 });
         }
     }
     if candidates.is_empty() {
@@ -607,7 +654,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         if reads == 0 {
             continue;
         }
-        if !worth(reads, if matches!(candidate.text.as_str(), "true" | "false") { 2 } else { candidate.text.len() }) {
+        if !worth(reads, length(&candidate.text)) {
             continue;
         }
         table.values.insert((at, symbol), candidate.text.clone());
@@ -618,7 +665,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     }
     for (text, imports) in defaults.into_values() {
         let reads = imports.iter().map(|r| r.2).sum::<u32>();
-        if reads > 0 && worth(reads, if matches!(text.as_str(), "true" | "false") { 2 } else { text.len() }) {
+        if reads > 0 && worth(reads, length(&text)) {
             for (m, s, _) in imports {
                 table.values.insert((m, s), text.clone());
             }

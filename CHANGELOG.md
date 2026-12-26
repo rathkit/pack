@@ -27,6 +27,7 @@ about stability.
 - A function that is in a minified bundle twice, because two builds of one library are in it, gets the same names in both, so that it compresses to almost nothing the second time: React with its server renderers is 6.2% smaller with brotli
   (36,182 bytes instead of 38,592; gzip and bytes are the same).
 - Short names are handed out with the letters in a better order: 125 of 200 packages are smaller with gzip and 33 are larger, by 0.02% on average.
+- `--minify` writes more constants of the top level where they are read: `-1`, `0 / 0` (`NaN`), `1 / 0` and what is worked out from another constant (`MAX - 1`), as it did for `7` and `1 << 4`. lodash is 84 bytes smaller with gzip.
 
 ### Fixed
 
