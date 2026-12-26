@@ -45,9 +45,9 @@ fn parentheses_that_change_nothing_are_left_out() {
         ("g.x = g.a ? (g.b = 1) : (g.c = 2);", "g.x = g.a ? g.b = 1 : g.c = 2;"),
         ("g.x = (g.a === 1) ? 2 : 3;", "g.x = g.a === 1 ? 2 : 3;"),
         ("g.x = [(g.a = 1)], g.y = { z: (g.b = 2) };", "g.x = [g.a = 1], g.y = { z: g.b = 2 };"),
-        ("g.f = function (a) { return(a = 1); };", "g.f = function (a) { return a = 1; };"),
-        ("g.f = function (a) { return (a = 1), a; };", "g.f = function (a) { return a = 1, a; };"),
-        ("g.f = function (a) { throw ((a = 1), a); };", "g.f = function (a) { throw a = 1, a; };"),
+        ("g.f = function (a) { return(a = 1); };", "g.f = function (a) { return a = 1 };"),
+        ("g.f = function (a) { return (a = 1), a; };", "g.f = function (a) { return a = 1, a };"),
+        ("g.f = function (a) { throw ((a = 1), a); };", "g.f = function (a) { throw a = 1, a };"),
         ("g.f = function (a) {\n  return (\n    g.h(a)\n  );\n};", "g.f = function (a) { return g.h(a); };"),
         ("g.f = function (a) {\n  return ( // why\n    g.h(a)\n  )\n};", "g.f = function (a) { return (g.h(a)) };"),
         ("g.f = (a) => (g.h(a));", "g.f = (a) => g.h(a);"),
@@ -110,9 +110,9 @@ fn a_condition_with_a_known_answer_does_not_start_a_statement_badly() {
 #[test]
 fn a_property_that_says_its_name_twice_is_written_once() {
     assert_eq!(written("twice", "const a = g.f(), b = g.h();\ng.x = { a: a, b: b, c: a, \"b\": b, [a]: a };"), "const a = g.f(), b = g.h();\ng.x = { a, b, c: a, \"b\": b, [a]: a };");
-    assert_eq!(written("proto", "g.f = function (__proto__) { return { __proto__: __proto__ }; };"), "g.f = function (__proto__) { return { __proto__: __proto__ }; };");
+    assert_eq!(written("proto", "g.f = function (__proto__) { return { __proto__: __proto__ }; };"), "g.f = function (__proto__) { return { __proto__: __proto__ } };");
     assert_eq!(written("comment", "const a = g.f();\ng.x = { a: /*! kept */ a };"), "const a = g.f();\ng.x = { a: /*! kept */ a };");
-    assert_eq!(written("pattern", "g.f = function ({ a: a, b: { c: c } }) { return a + c; };"), "g.f = function ({ a, b: { c } }) { return a + c; };");
+    assert_eq!(written("pattern", "g.f = function ({ a: a, b: { c: c } }) { return a + c; };"), "g.f = function ({ a, b: { c } }) { return a + c };");
 }
 
 #[test]
@@ -138,7 +138,13 @@ fn what_fits_on_one_line_is_written_on_one() {
         ("var p = 1,\n  q = 2;\ng.x = p + q;", "var p = 1, q = 2;\ng.x = p + q;"),
         ("if (g.a)\n  g.b();\nelse\n  g.c();", "if (g.a) g.b();\nelse\n\tg.c();"),
         ("for (;g.a();)\n  g.b();", "for (;g.a();) g.b();"),
-        ("g.f = function ({\n  a,\n  b\n}) { return a + b; };", "g.f = function ({ a, b }) { return a + b; };"),
+        ("g.f = function ({\n  a,\n  b\n}) { return a + b; };", "g.f = function ({ a, b }) { return a + b };"),
+        ("g.f = function (a) { return a; };", "g.f = function (a) { return a };"),
+        ("g.f = (a) => { g.b(); throw a; };", "g.f = (a) => { g.b(); throw a };"),
+        ("g.f = function (a) { g.b(); };", "g.f = function (a) { g.b(); };"),
+        ("g.f = function (a) { if (a) { return a; } g.b(); };", "g.f = function (a) { if (a) { return a; } g.b(); };"),
+        ("g.f = function (a) { return a;\n};", "g.f = function (a) { return a;\n};"),
+        ("g.f = function (a) { return a; /*! kept */ };", "g.f = function (a) { return a; /*! kept */ };"),
         // A line of its own that has to stay keeps those around it.
         ("g.x = {\n  a: 1,\n  f() {\n    g.b();\n  }\n};", "g.x = {\n\ta: 1,\n\tf() {\n\t\tg.b();\n\t}\n};"),
         ("g.x = {\n  a: 1, /*! kept */\n  b: 2\n};", "g.x = {\n\ta: 1, /*! kept */\n\tb: 2\n};"),
@@ -176,4 +182,17 @@ fn a_long_file_is_laid_out_as_a_short_one() {
     let one = "\tg.x = { a: 1, b: [2, 3] };\n\tif (g.x) g.a = 1, g.b = 2;\n";
     assert!(short.contains(one) && short.contains("}, g.a, {\n"), "{short}");
     assert!(long == short.replace(one, &one.repeat(3000)), "{}", &long[long.len() - 300..]);
+}
+
+#[test]
+fn types_leave_no_white_space_behind() {
+    let dir = project("types", "");
+    std::fs::write(dir.join("main.ts"), "interface I { a: number }\nenum E { A, B = 2 }\nclass C<T> implements I {\n  constructor(private readonly x: T, public  a: number = 1) {}\n  get(): T { return this.x as T; }\n}\nconsole.log(new C(3).get(), new C(3).a, E);\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.ts", "--format=esm", "--no-config", "--outfile", "out.mjs"]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+    assert!(text.contains("constructor(x, a = 1) {") && text.contains("class C {") && text.contains("\n\tE[E[\"A\"] = 0] = \"A\";\n"), "{text}");
+    let ran = Command::new("node").current_dir(&dir).arg("out.mjs").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "3 1 { '0': 'A', '2': 'B', A: 0, B: 2 }", "{text}{}", String::from_utf8_lossy(&ran.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }

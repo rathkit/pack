@@ -1266,6 +1266,7 @@ impl<'a> Bundler<'a> {
         let mut written = vec![false; graph.modules.len()];
         included.iter().for_each(|id| written[id.index()] = true);
         let beside = written_as_read && crate::par::worth_it(graph.modules.len(), uncut_bytes(graph, layout, &written));
+        let target = self.target;
         let scan = || {
             if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
                 self.scan_in_parallel(&included);
@@ -1275,7 +1276,7 @@ impl<'a> Bundler<'a> {
                 }
             }
         };
-        let cuts = || if written_as_read { written_cuts(graph, layout, &written) } else { Vec::new() };
+        let cuts = || if written_as_read { written_cuts(graph, layout, target, &written) } else { Vec::new() };
         self.cuts = if beside { crate::par::join(scan, cuts).1 } else { (scan(), cuts()).1 };
         if std::env::var_os("RATHKIT_TIMING").is_some() {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
@@ -4021,7 +4022,13 @@ impl<'a> Scanner<'_, 'a> {
     /// TypeScript-only text in `start..end` is deleted.
     fn add_erasures(&mut self, start: u32, end: u32) {
         for span in self.ast.erased_within(start, end) {
-            self.edits.push(Edit { start: span.start, end: span.end, pieces: Vec::new(), shorthand: None, transparent: false });
+            let bytes = self.module.source.as_bytes();
+            // `(private a, public b)`: of the white space on both sides of what goes, one is left (minifying takes care of it itself).
+            let mut to = span.end;
+            if self.bundler.only_living && span.start > 0 && matches!(bytes[span.start as usize - 1], b' ' | b'(') {
+                to += bytes[to as usize..].iter().take_while(|b| **b == b' ').count() as u32;
+            }
+            self.edits.push(Edit { start: span.start, end: to, pieces: Vec::new(), shorthand: None, transparent: false });
         }
         for (span, text) in self.ast.rewrites_within(start, end) {
             self.edits.push(Edit { start: span.start, end: span.end, pieces: vec![Piece::Text((*text).to_string())], shorthand: None, transparent: false });
@@ -6546,7 +6553,7 @@ impl Scanner<'_, '_> {
                 values.insert(a, v);
             }
             let key = json_string(&member_text);
-            pieces.push(text("  "));
+            pieces.push(text("\t"));
             pieces.extend(target.iter().cloned());
             if numeric {
                 pieces.push(text("["));
@@ -6562,7 +6569,7 @@ impl Scanner<'_, '_> {
             previous = Some(member_text);
         }
         if alone {
-            pieces.push(text("  return "));
+            pieces.push(text("\treturn "));
             pieces.extend(target.iter().cloned());
             pieces.push(text(";\n})({});"));
         } else {
@@ -7261,14 +7268,16 @@ const KEPT_MODULE_BYTES: usize = 64 * 1024;
 
 /// What each module's text leaves out or changes when it is written as it was read: its comments and, with `layout`, its indentation. The
 /// lists are worked out on all cores and kept with the parsed module, so a rebuild makes them only for what changed.
-fn written_cuts(graph: &Graph, layout: bool, written: &[bool]) -> Vec<std::sync::Arc<Cuts>> {
+fn written_cuts(graph: &Graph, layout: bool, target: crate::target::Target, written: &[bool]) -> Vec<std::sync::Arc<Cuts>> {
+    // Where functions are written another way, so may be what follows their last statement.
+    let whole = [crate::target::Feature::AsyncFunction, crate::target::Feature::Generator].into_iter().all(|f| target.supports(f));
     let made = |i: usize| {
         let module = &graph.modules[i];
         let Some(parsed) = module.parsed.as_ref().filter(|_| written[i]) else { return Default::default() };
         if !layout {
             return std::sync::Arc::new(comment_cuts(&module.source, &parsed.droppable));
         }
-        parsed.written_cuts.get_or_init(|| std::sync::Arc::new(with_layout(&module.source, parsed, comment_cuts(&module.source, &parsed.droppable)))).clone()
+        parsed.written_cuts.get_or_init(|| std::sync::Arc::new(with_layout(&module.source, parsed, comment_cuts(&module.source, &parsed.droppable), whole))).clone()
     };
     let bytes = uncut_bytes(graph, layout, written);
     if crate::par::worth_it(graph.modules.len(), bytes) { crate::par::map_big_first(graph.modules.len(), |i| if written[i] { graph.modules[i].source.len() } else { 0 }, made) } else { (0..graph.modules.len()).map(made).collect() }
@@ -7281,12 +7290,12 @@ fn uncut_bytes(graph: &Graph, layout: bool, written: &[bool]) -> usize {
 
 /// Adds to `cuts` what makes the indentation of `source` one tab for each level: each run of white space at the start of a line is
 /// replaced by as many tabs as there are lines around it that are indented less. Lines that start inside a string are left as they are.
-fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts {
+fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts, whole: bool) -> Cuts {
     // Where the text is content: a line that starts inside one of these keeps its white space, and nothing in it is read as code.
     let mut spans: Vec<(u32, u32)> = parsed.ast.all().iter().filter(|n| matches!(n.kind, NodeKind::TemplateElement { .. } | NodeKind::Str(_) | NodeKind::JsxText(_) | NodeKind::Regex)).map(|n| (n.span.start, n.span.end)).collect();
     spans.sort_unstable();
     let joins = || {
-        let (parens, groups) = side_by_side(source.len(), || redundant_parens(source, &parsed.ast), || Groups::of(source, &parsed.ast));
+        let (parens, groups) = side_by_side(source.len(), || redundant_parens(source, &parsed.ast), || Groups::of(source, &parsed.ast, whole));
         line_joins(source, &parsed.ast, &spans, &parsed.droppable, &parens, &groups)
     };
     let (joins, out) = side_by_side(source.len(), joins, || indentation(source, &spans, cuts));
@@ -7570,6 +7579,9 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
             i + operator_len(bytes, i)
         };
         let token = &bytes[i..next.max(i + 1).min(bytes.len())];
+        if b == b'}' && end > start && bytes[start] == b';' && groups.ends.binary_search(&(start as u32)).is_ok() {
+            out.push((start as u32, start as u32 + 1, ""));
+        }
         let joins_before = out.len();
         if broken {
             if !kept_comment && end > 0 {
@@ -7656,6 +7668,8 @@ struct Groups {
     marks: Vec<(u32, u32)>,
     /// Where the bodies without braces begin.
     bodies: Vec<u32>,
+    /// The semicolons after a `return` or `throw` that ends the body of a function on the same line: `{ return a; }`.
+    ends: Vec<u32>,
 }
 
 impl Groups {
@@ -7663,7 +7677,8 @@ impl Groups {
         self.marks.binary_search_by_key(&position, |m| m.0).ok().map(|i| self.marks[i].1)
     }
 
-    fn of(source: &str, ast: &crate::ast::Ast) -> Groups {
+    /// `whole`: functions are written as they are.
+    fn of(source: &str, ast: &crate::ast::Ast, whole: bool) -> Groups {
         let bytes = source.as_bytes();
         let mut groups = Groups::default();
         // The comma before a part: between them are only white space and the part's own parentheses (or a comment: then the line break stays).
@@ -7677,6 +7692,7 @@ impl Groups {
             Mark(u32),
             Always(u32),
             Body(u32),
+            End(u32),
         }
         let found = crate::par::gather(ast.all().len(), MANY_NODES, |range| {
         let mut found = Vec::new();
@@ -7689,6 +7705,14 @@ impl Groups {
                 NodeKind::If { cons: body, .. } | NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } => {
                     if !matches!(ast[body].kind, NodeKind::Block(_)) {
                         found.push(Found::Body(ast[body].span.start));
+                    }
+                    continue;
+                }
+                NodeKind::Function { body, .. } => {
+                    if let (true, NodeKind::Block(list)) = (whole, ast[body].kind) {
+                        let last = ast.list(list).last().filter(|&&n| matches!(ast[n].kind, NodeKind::Return(_) | NodeKind::Throw(_)));
+                        let end = last.map(|&n| ast[n].span.end as usize).filter(|&end| bytes[end - 1] == b';');
+                        found.extend(end.filter(|&end| bytes[end..].iter().find(|b| !matches!(b, b' ' | b'\t')) == Some(&b'}')).map(|end| Found::End(end as u32 - 1)));
                     }
                     continue;
                 }
@@ -7714,11 +7738,13 @@ impl Groups {
                 Found::Mark(at) => groups.marks.push((at, groups.spans.len() as u32 - 1)),
                 Found::Always(at) => groups.marks.push((at, ALWAYS)),
                 Found::Body(at) => groups.bodies.push(at),
+                Found::End(at) => groups.ends.push(at),
             }
         }
         groups.marks.sort_unstable();
         groups.marks.dedup_by_key(|m| m.0);
         groups.bodies.sort_unstable();
+        groups.ends.sort_unstable();
         groups
     }
 }
