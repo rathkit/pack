@@ -64,7 +64,7 @@ const dir = mkdtempSync(join(tmpdir(), "check-plain-"));
 const build = (file, out, layout) =>
   new Promise((done) => {
     const env = { ...process.env, RATHKIT_CACHE: "off", ...(layout ? {} : { RATHKIT_LAYOUT: "off" }) };
-    execFile(bin, ["bundle", file, "--outfile", out, "--format=esm", "--platform=node", "--no-config", "--external", "*"], { cwd: dir, env, timeout: 60_000 }, (error) => done(error ? null : readFileSync(out, "utf8")));
+    execFile(bin, ["bundle", file, "--outfile", out, "--format=esm", "--platform=node", "--no-config", "--external", "*", "--define", 'process.env.NODE_ENV="production"'], { cwd: dir, env, timeout: 60_000 }, (error) => done(error ? null : readFileSync(out, "utf8")));
   });
 // Where a node stands and how it is spelled is not the program.
 const tree = (text) =>

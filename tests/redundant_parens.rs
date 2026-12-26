@@ -219,3 +219,17 @@ fn parentheses_at_the_end_of_a_stretch_go_in_pairs() {
     let out = written("stretches", &source);
     assert!(out == "g.x = g.a;\ng.y = function () {\n\tg.b()\n}();\n".repeat(6000).trim_end(), "{}", &out[..400]);
 }
+
+/// The half of a condition that does not run is left out by an edit of its own, which may end between two parentheses.
+#[test]
+fn parentheses_beside_the_dropped_half_of_a_condition_go_in_pairs() {
+    let (yes, no) = ("process.env.NODE_ENV === 'production'", "process.env.NODE_ENV !== 'production'");
+    let folds = [format!("{no} ? g.dead() : (g.b)"), format!("{yes} ? (g.b) : g.dead()"), format!("{yes} && ((g.b))"), format!("{no}\n  ? g.dead()\n  : (\n    g.b\n  )")];
+    let uses = ["g.f = () => { return (@) }", "g.f = () => { return (@)\n}", "g.f = () => { return (\n@\n)\n}", "g.x = (@)\ng.y = 1", "g.x = { a: (@),\n b: ((@)) }", "g.f((@),\n(@))", "g.x = [(@)\n]"];
+    for (n, fold) in folds.iter().enumerate() {
+        for (m, place) in uses.iter().enumerate() {
+            let out = bundled(&format!("half{n}-{m}"), &place.replace('@', fold), &["--define", "process.env.NODE_ENV=\"production\""]);
+            assert!(!out.contains("dead"), "{out}");
+        }
+    }
+}

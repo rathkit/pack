@@ -7515,6 +7515,27 @@ fn operator_len(bytes: &[u8], i: usize) -> usize {
     }
 }
 
+/// Leaves out the white space from `from` to `to` and the parentheses in it, each in an entry of its own. One entry for both would be skipped
+/// when something else that is left out (the part of a condition that does not run) ends or begins inside it, and the other parenthesis of the
+/// pair would not be. What is `written` for the white space goes last, and the white space alone depends on the group.
+fn apart(out: &mut Cuts, depends: &mut Vec<(usize, u32)>, from: usize, parens: &[u32], to: usize, written: &'static str, group: Option<u32>) {
+    let (mut at, mut last) = (from, None);
+    for p in parens.iter().map(|&p| p as usize).chain([to]) {
+        if p > at {
+            last = Some(out.len());
+            depends.extend(group.map(|group| (out.len(), group)));
+            out.push((at as u32, p as u32, ""));
+        }
+        if p < to {
+            out.push((p as u32, p as u32 + 1, ""));
+        }
+        at = p + 1;
+    }
+    if let Some(last) = last {
+        out[last].2 = written;
+    }
+}
+
 fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppable: &[(u32, u32)], parens: &[u32], groups: &Groups) -> Joins {
     // What a line may end with when the next is joined to it, and what is written for it.
     const AFTER: [(&str, &str); 19] = [("(", "("), ("[", "["), (",", ", "), ("&&", "&& "), ("||", "|| "), ("??", "?? "), ("=", "= "), ("+=", "+= "), ("-=", "-= "), ("===", "=== "), ("!==", "!== "), ("==", "== "), ("!=", "!= "), ("+", "+ "), ("-", "- "), ("?", "? "), (":", ": "), ("=>", "=> "), ("||=", "||= ")];
@@ -7616,7 +7637,7 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
                     out.push((end as u32, i as u32, ""));
                 } else if matches!(token, b"&&" | b"||" | b"??" | b"?" | b":") {
                     out.push((end as u32, i as u32, " "));
-                } else if previous == b"{" && group.is_some() {
+                } else if previous == b"{" && group.is_some() && left_out.is_empty() {
                     out.push((start as u32, i as u32, "{ "));
                 } else if let Some(own) = groups.at(i as u32).filter(|_| token != b"{") {
                     group = Some(own);
@@ -7628,30 +7649,12 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
                     let written = if !last { ", " } else if token == b"}" { " " } else { "" };
                     unsure.push((joins_before, (start as u32, i as u32, written), i as u32, closed));
                 }
-                if let Some(group) = group.filter(|&g| g != ALWAYS && out.len() > joins_before) {
-                    if left_out.is_empty() {
-                        depends.push((joins_before, group));
-                    } else {
-                        // The parentheses go whether the join stays or not, so only the white space around them is the join.
-                        let written = out.pop().map_or("", |join| join.2);
-                        let edges = left_out.iter().map(|&p| p as usize).chain([i]);
-                        let mut at = end;
-                        let mut last = None;
-                        for p in edges {
-                            if p > at {
-                                last = Some(out.len());
-                                depends.push((out.len(), group));
-                                out.push((at as u32, p as u32, ""));
-                            }
-                            if p < i {
-                                out.push((p as u32, p as u32 + 1, ""));
-                            }
-                            at = p + 1;
-                        }
-                        if let Some(last) = last {
-                            out[last].2 = written;
-                        }
-                    }
+                let group = group.filter(|&g| g != ALWAYS);
+                if out.len() > joins_before && !left_out.is_empty() {
+                    let written = out.pop().map_or("", |join| join.2);
+                    apart(&mut out, &mut depends, end, &left_out, i, written, group);
+                } else if let Some(group) = group.filter(|_| out.len() > joins_before) {
+                    depends.push((joins_before, group));
                 }
             }
             if out.len() == joins_before {
@@ -7662,12 +7665,12 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
             line_word = token;
         }
         if out.len() == joins_before && closing(&left_out) && !kept_comment && end > 0 {
-            out.push((end as u32, left_out[left_out.len() - 1] + 1, ""));
+            apart(&mut out, &mut depends, end, &left_out, left_out[left_out.len() - 1] as usize + 1, "", None);
         } else if out.len() == joins_before {
             for (n, &p) in left_out.iter().enumerate() {
                 // `return(a = b)`
-                let apart = n == 0 && p as usize == end && end > 0 && word(bytes[end - 1]) && word(b) && left_out.last().is_some_and(|&l| l as usize + 1 == i);
-                out.push((p, p + 1, if apart { " " } else { "" }));
+                let space = n == 0 && p as usize == end && end > 0 && word(bytes[end - 1]) && word(b) && left_out.last().is_some_and(|&l| l as usize + 1 == i);
+                out.push((p, p + 1, if space { " " } else { "" }));
             }
         }
         left_out.clear();
@@ -7686,7 +7689,7 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
     }
     // Those after the last token: nothing followed that they could have been joined to.
     if closing(&left_out) && !kept_comment && end > 0 {
-        out.push((end as u32, left_out[left_out.len() - 1] + 1, ""));
+        apart(&mut out, &mut depends, end, &left_out, left_out[left_out.len() - 1] as usize + 1, "", None);
     } else {
         out.extend(left_out.iter().map(|&p| (p, p + 1, "")));
     }
