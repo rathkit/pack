@@ -6,14 +6,16 @@ run the container recipe in [rathkit/pack-bench](https://github.com/rathkit/pack
 ## Method
 
 - **What is timed:** the whole command from start to exit, start-up included (`/usr/bin/time`), after one warm-up run;
-  the median of 7 runs is shown. Peak memory is the largest resident size of the process.
+  the median of the timed runs is shown (21 in this run; the line above the tables says how many). Peak memory is the largest
+  resident size of the process. Pack's disk cache is off for these builds, so they are cold builds. Each measurement is made by a new
+  process of the benchmark program, because one that had been running for hours started every tool more slowly.
 - **What is compared:** the same entry, producing one ES module file for Node, with `process.env.NODE_ENV` defined as
   `"production"` in every tool, in three modes: plain, minified, and minified with a source map.
 - **Do the outputs work:** each output that can run is run, and what it prints is compared with the first tool's output
   ("same" / "fails" / "DIFFERENT"; a program that prints nothing counts as failed; lodash-es is a library that prints nothing, so
   the names its output exports are compared instead, and an output that exports nothing has failed). esbuild is run with `--platform=node` and is
   given a banner that defines `require`, `__filename` and `__dirname`, so its ES module output can run the CommonJS TypeScript
-  compiler and React. Where another bundler "fails" the same way (rolldown, Vite, Rollup and Parcel 2 on the TypeScript compiler,
+  compiler and React. Where another bundler "fails" the same way (Vite, Rollup and Parcel 2 on the TypeScript compiler,
   Vite on React, Parcel 2 and 3 on lodash-es; Rollup's Solid output differs) or does not finish (Parcel 2 on the 1,500-module app:
   an internal assertion error in all three modes), its figures for that case are not compared.
 - **Parcel:** Parcel 2 and Parcel 3 are built from the `targets` in pack-bench's `package.json` (Node, ES module, node_modules
@@ -40,7 +42,7 @@ run the container recipe in [rathkit/pack-bench](https://github.com/rathkit/pack
   resolve packages that only have `exports`.
 - **Warm rebuild:** each tool is run in its own watch mode on a writable copy of the project, in plain and in minified mode. The
   first build is waited for, then one project file is changed 7 times and the time from writing the file to the output holding
-  the change is taken (the output file is polled every 2 ms). The output must then stay unchanged for 50 ms, and the time is that of
+  the change is taken (the output file's time and size are looked at about every 0.1 ms). The output must then stay unchanged for 50 ms, and the time is that of
   its last change, so a tool that writes its output in pieces is timed to the last piece. The last output is run and compared as in
   the build table, and a time whose output does not do what the others do is marked and not compared. The median is shown. Parcel 3
   minifies in watch mode only when it is given `--optimize`, so the minified rebuild is run with it; its watch builds still use
@@ -77,177 +79,177 @@ run the container recipe in [rathkit/pack-bench](https://github.com/rathkit/pack
   Rathkit Pack's own checker (`rkp check`, stage 1) is not measured here, so its row has no figure. Each plugin setup was first tried on a deliberate type error to
   confirm that it reports it.
 <!-- pack-bench:begin -->
-- **Machine:** 11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz (8 logical CPUs available to the container, cpuset 2-9), memory limit 12 GB, Linux 6.18.58.1-microsoft-standard-WSL2; WSL2, Docker Desktop 29.9.3, laptop on AC. The machine was not idle: the load average was 1.63, 0.74, 0.32 before the run, so every figure is slower than on a quiet machine and the small gaps are noisy. Node 26.13.0; Rathkit Pack 0.5.0-beta.1 at commit `d628460` (release build, sha256 `bef184993a38`); esbuild 0.28.2, rolldown 1.3.4, @rspack/core 2.3.4, Vite 8.4.0, webpack 5.113.0 (webpack-cli 7.3.1, swc-loader 0.2.7, @swc/core 1.16.22), Rollup 4.68.9 (node-resolve 16.0.3, commonjs 29.0.3, replace 6.0.3, typescript 12.3.1, terser 1.0.2), Parcel 2 2.16.4, Parcel 3 3.0.0-alpha.4 (an alpha), webpack-dev-server 6.1.0, @rspack/dev-server 2.2.2, TypeScript 5.9.3 (tsc), ts-checker-rspack-plugin 1.9.0, fork-ts-checker-webpack-plugin 9.2.0. Run on 2026-12-07 in the pack-bench container, bench commit `924530d`, image `813dfab5984b`; tools started through their own executables; 7 timed runs, outputs on a RAM disk.
+- **Machine:** 11th Gen Intel(R) Core(TM) i7-11850H @ 2.50GHz (8 logical CPUs available to the container, cpuset 2-9), memory limit 12 GB, Linux 6.18.58.1-microsoft-standard-WSL2; WSL2, Docker Desktop 29.10.1, laptop on AC. The machine was idle: the load average was 0.65, 0.96, 0.94 before the run and 1.41, 1.48, 1.79 after it. Node 26.13.0; Rathkit Pack 0.6.0-beta.0 at commit `bba5eb3` (release build, sha256 `63dbe71bbf51`); esbuild 0.28.2, rolldown 1.3.4, @rspack/core 2.3.4, Vite 8.4.0, webpack 5.113.0 (webpack-cli 7.3.1, swc-loader 0.2.7, @swc/core 1.16.22), Bun 1.5.0, Rollup 4.68.9 (node-resolve 16.0.3, commonjs 29.0.3, replace 6.0.3, typescript 12.3.1, terser 1.0.2), Parcel 2 2.16.4, Parcel 3 3.0.0-alpha.4 (an alpha), webpack-dev-server 6.1.0, @rspack/dev-server 2.2.2, TypeScript 5.9.3 (tsc), ts-checker-rspack-plugin 1.9.0, fork-ts-checker-webpack-plugin 9.2.0. Run on 2026-12-26 in the pack-bench container, bench commit `bac3431`, image `beb78e0647b2`; tools started through their own executables; 21 timed runs, outputs on a RAM disk.
 
-Reproduce: in [rathkit/pack-bench](https://github.com/rathkit/pack-bench) at commit `924530d`, build Pack at commit `d628460` with `container/build-pack.sh`, then run `container/run.sh --pack-bin <that binary> -- --work /work --results /results/20261207T122228Z.json --tools rathkit,esbuild,rolldown,rspack,vite,webpack,rollup,parcel2,parcel3 --rebuild --rebuild-modes plain,minify --dev --typecheck`.
+Reproduce: in [rathkit/pack-bench](https://github.com/rathkit/pack-bench) at commit `bac3431`, build Pack at commit `bba5eb3` with `container/build-pack.sh`, then run `container/run.sh --pack-bin <that binary> -- --work /work --results /results/20261225T223453Z.json --tools rathkit,bun,esbuild,rolldown,rspack,vite,webpack,rollup,parcel2,parcel3 --runs 21 --rebuild --rebuild-modes plain,minify --dev --typecheck`.
 
 ## Time (median ms, lower is better)
 
 Plain:
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 187 | 346 | 633 | 236 | 695 | 1217 | 7809 | 2269 | 604 |
-| three.js | 39 | 60 | 137 | 123 | 196 | 567 | 2321 | 721 | 83 |
-| lodash-es | 19 | 33 | 117 | 125 | 178 | 756 | 3550 | 1065 | 8 |
-| React + react-dom/server | 11 | 18 | 104 | 99 | 165 | 403 | 2109 | 603 | 32 |
-| rxjs | 10 | 22 | 109 | 106 | 160 | 570 | 2873 | 754 | 20 |
-| 1,500-module app | 67 | 485 | 218 | 552 | 289 | 1880 | 5411 | failed | 180 |
-| 500-module TypeScript app | 23 | 55 | 140 | 318 | 218 | 973 | 2135 | 1184 | 71 |
-| Preact app (TSX) | 5 | 9 | 90 | 93 | 151 | 353 | 1865 | 563 | 12 |
-| Vue app (render functions) | 16 | 42 | 147 | 118 | 169 | 603 | 2128 | 683 | 51 |
-| Solid app (no JSX) | 9 | 24 | 94 | 98 | 151 | 377 | 1853 | 546 | 17 |
-| Svelte app (precompiled) | 10 | 15 | 105 | 109 | 159 | 488 | 2187 | 611 | 20 |
-| Monorepo-style TypeScript app | 13 | 20 | 98 | 141 | 164 | 676 | 1957 | 825 | 20 |
-| date-fns | 12 | 27 | 103 | 114 | 164 | 488 | 4065 | 781 | 28 |
-| Zod | 12 | 17 | 111 | 111 | 169 | 516 | 2284 | 618 | 25 |
-| D3 | 13 | 23 | 111 | 104 | 173 | 500 | 2137 | 604 | 26 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 102 | 174 | 360 | 641 | 239 | 700 | 1226 | 7648 | 2253 | 597 |
+| three.js | 19 | 30 | 60 | 136 | 124 | 193 | 570 | 2347 | 722 | 81 |
+| lodash-es | 10 | 16 | 31 | 117 | 118 | 177 | 772 | 3575 | 1063 | 6 |
+| React + react-dom/server | 8 | 12 | 17 | 103 | 91 | 164 | 408 | 2154 | 604 | 29 |
+| rxjs | 6 | 12 | 19 | 109 | 101 | 160 | 582 | 2882 | 770 | 18 |
+| 1,500-module app | 54 | 128 | 482 | 222 | 545 | 293 | 1863 | 5404 | failed | 176 |
+| 500-module TypeScript app | 14 | 40 | 51 | 142 | 319 | 217 | 974 | 2151 | 1188 | 65 |
+| Preact app (TSX) | 5 | 7 | 8 | 88 | 90 | 149 | 355 | 1886 | 560 | 10 |
+| Vue app (render functions) | 9 | 24 | 40 | 149 | 114 | 168 | 610 | 2137 | 683 | 50 |
+| Solid app (no JSX) | 6 | 9 | 13 | 91 | 95 | 150 | 378 | 1874 | 542 | 17 |
+| Svelte app (precompiled) | 6 | 10 | 13 | 99 | 105 | 159 | 490 | 2219 | 610 | 16 |
+| Monorepo-style TypeScript app | 6 | 11 | 18 | 97 | 136 | 163 | 692 | 2006 | 815 | 18 |
+| date-fns | 8 | 12 | 25 | 100 | 111 | 164 | 491 | 4034 | 782 | 25 |
+| Zod | 8 | 12 | 16 | 107 | 106 | 168 | 527 | 2298 | 628 | 23 |
+| D3 | 9 | 13 | 21 | 110 | 99 | 172 | 505 | 2167 | 592 | 23 |
 
 Minified:
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 270 | 368 | 866 | 1597 | 943 | 18451 | 27200 | 3670 | 1409 |
-| three.js | 45 | 68 | 151 | 277 | 203 | 2513 | 3500 | 849 | 129 |
-| lodash-es | 22 | 36 | 119 | 161 | 185 | 1501 | 4046 | 1125 | 7 |
-| React + react-dom/server | 15 | 19 | 111 | 168 | 174 | 1465 | 2868 | 755 | 63 |
-| rxjs | 13 | 22 | 116 | 153 | 162 | 1471 | 3102 | 824 | 26 |
-| 1,500-module app | 72 | 484 | 217 | 749 | 291 | 4057 | 5466 | failed | 173 |
-| 500-module TypeScript app | 27 | 54 | 148 | 460 | 221 | 3820 | 2887 | 1262 | 67 |
-| Preact app (TSX) | 7 | 9 | 92 | 109 | 158 | 645 | 2079 | 562 | 15 |
-| Vue app (render functions) | 21 | 45 | 169 | 338 | 187 | 3199 | 2653 | 885 | 92 |
-| Solid app (no JSX) | 11 | 15 | 100 | 126 | 153 | 913 | 1980 | 580 | 30 |
-| Svelte app (precompiled) | 11 | 15 | 101 | 131 | 159 | 951 | 2445 | 644 | 21 |
-| Monorepo-style TypeScript app | 18 | 21 | 101 | 229 | 168 | 2584 | 2295 | 827 | 23 |
-| date-fns | 14 | 27 | 101 | 127 | 167 | 776 | 4499 | 813 | 29 |
-| Zod | 15 | 19 | 110 | 144 | 170 | 1254 | 2773 | 681 | 33 |
-| D3 | 17 | 24 | 115 | 148 | 177 | 1289 | 2641 | 659 | 45 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 152 | 158 | 366 | 863 | 1544 | 942 | 18680 | 27126 | 3617 | 1413 |
+| three.js | 24 | 31 | 68 | 146 | 276 | 202 | 2531 | 3504 | 869 | 132 |
+| lodash-es | 14 | 16 | 32 | 118 | 158 | 181 | 1506 | 4069 | 1108 | 6 |
+| React + react-dom/server | 11 | 12 | 17 | 110 | 163 | 169 | 1484 | 2895 | 760 | 61 |
+| rxjs | 8 | 12 | 19 | 114 | 150 | 161 | 1460 | 3120 | 808 | 24 |
+| 1,500-module app | 58 | 124 | 491 | 223 | 749 | 295 | 4049 | 5475 | failed | 175 |
+| 500-module TypeScript app | 18 | 40 | 53 | 143 | 457 | 218 | 3799 | 2899 | 1242 | 67 |
+| Preact app (TSX) | 6 | 7 | 8 | 88 | 107 | 149 | 653 | 2100 | 577 | 13 |
+| Vue app (render functions) | 14 | 24 | 43 | 168 | 329 | 176 | 3219 | 2683 | 891 | 90 |
+| Solid app (no JSX) | 8 | 10 | 14 | 94 | 121 | 152 | 911 | 1990 | 579 | 28 |
+| Svelte app (precompiled) | 8 | 10 | 13 | 100 | 128 | 160 | 956 | 2457 | 641 | 20 |
+| Monorepo-style TypeScript app | 8 | 11 | 18 | 100 | 224 | 164 | 2606 | 2295 | 829 | 21 |
+| date-fns | 10 | 13 | 25 | 102 | 124 | 163 | 777 | 4552 | 800 | 26 |
+| Zod | 11 | 12 | 16 | 109 | 141 | 171 | 1243 | 2799 | 677 | 31 |
+| D3 | 11 | 13 | 22 | 111 | 143 | 172 | 1295 | 2637 | 664 | 41 |
 
 Minified with a source map:
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 321 | 535 | 949 | 1770 | 1028 | 19750 | 27957 | 4795 | 1490 |
-| three.js | 56 | 87 | 158 | 314 | 214 | 2705 | 3607 | 1055 | 142 |
-| lodash-es | 29 | 39 | 129 | 175 | 187 | 1551 | 4086 | 1168 | 7 |
-| React + react-dom/server | 21 | 24 | 114 | 181 | 172 | 1527 | 2954 | 871 | 72 |
-| rxjs | 16 | 28 | 122 | 165 | 163 | 1516 | 3142 | 833 | 27 |
-| 1,500-module app | 87 | 518 | 227 | 775 | 300 | 4231 | 5503 | failed | 179 |
-| 500-module TypeScript app | 33 | 56 | 147 | 501 | 219 | 3941 | 2995 | 1438 | 71 |
-| Preact app (TSX) | 8 | 11 | 92 | 110 | 147 | 675 | 2090 | 581 | 16 |
-| Vue app (render functions) | 25 | 87 | 182 | 372 | 186 | 3380 | 2750 | 1066 | 99 |
-| Solid app (no JSX) | 13 | 16 | 98 | 129 | 161 | 960 | 1989 | 599 | 32 |
-| Svelte app (precompiled) | 12 | 16 | 107 | 137 | 170 | 989 | 2464 | 668 | 24 |
-| Monorepo-style TypeScript app | 17 | 22 | 122 | 266 | 170 | 2663 | 2334 | 888 | 24 |
-| date-fns | 15 | 29 | 107 | 128 | 167 | 813 | 4527 | 825 | 29 |
-| Zod | 19 | 20 | 113 | 151 | 169 | 1299 | 2823 | 729 | 38 |
-| D3 | 20 | 26 | 119 | 154 | 175 | 1338 | 2669 | 685 | 48 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 169 | 192 | 529 | 957 | 1795 | 1031 | 19901 | 28170 | 4727 | 1501 |
+| three.js | 27 | 34 | 84 | 157 | 316 | 213 | 2706 | 3619 | 1048 | 142 |
+| lodash-es | 15 | 18 | 35 | 123 | 168 | 183 | 1573 | 4109 | 1160 | 6 |
+| React + react-dom/server | 12 | 13 | 22 | 115 | 177 | 171 | 1566 | 2982 | 871 | 68 |
+| rxjs | 8 | 13 | 26 | 120 | 162 | 159 | 1515 | 3126 | 849 | 25 |
+| 1,500-module app | 58 | 130 | 498 | 231 | 770 | 305 | 4314 | 5506 | failed | 182 |
+| 500-module TypeScript app | 20 | 42 | 56 | 147 | 504 | 219 | 3964 | 2985 | 1404 | 69 |
+| Preact app (TSX) | 7 | 7 | 10 | 90 | 108 | 144 | 674 | 2115 | 591 | 15 |
+| Vue app (render functions) | 15 | 27 | 86 | 181 | 374 | 184 | 3403 | 2770 | 1065 | 97 |
+| Solid app (no JSX) | 9 | 10 | 15 | 98 | 126 | 155 | 960 | 2004 | 600 | 30 |
+| Svelte app (precompiled) | 8 | 11 | 14 | 105 | 133 | 164 | 992 | 2455 | 668 | 20 |
+| Monorepo-style TypeScript app | 9 | 11 | 20 | 98 | 244 | 161 | 2675 | 2315 | 891 | 22 |
+| date-fns | 10 | 13 | 26 | 105 | 127 | 167 | 810 | 4537 | 827 | 27 |
+| Zod | 12 | 13 | 19 | 112 | 149 | 168 | 1314 | 2834 | 725 | 36 |
+| D3 | 12 | 14 | 23 | 117 | 149 | 173 | 1346 | 2678 | 711 | 46 |
 
-Geometric mean of each tool's time relative to Rathkit Pack, over the workloads each tool built: plain, esbuild 2.1x, rolldown 7.5x, rspack 8.0x, Vite 11.1x, webpack 35.5x, Rollup 154.5x, Parcel 2 49.1x, Parcel 3 2.1x;
-minified, esbuild 1.7x, rolldown 6.4x, rspack 10.5x, Vite 9.3x, webpack 86.9x, Rollup 158.4x, Parcel 2 44.0x, Parcel 3 2.2x;
-minified with a map, esbuild 1.7x, rolldown 5.6x, rspack 9.5x, Vite 7.9x, webpack 76.3x, Rollup 135.4x, Parcel 2 40.6x, Parcel 3 2.0x.
+Geometric mean of each tool's time relative to Rathkit Pack, over the workloads each tool built: plain, Bun 1.8x, esbuild 2.9x, rolldown 11.8x, rspack 12.3x, Vite 17.5x, webpack 56.9x, Rollup 247.1x, Parcel 2 79.2x, Parcel 3 3.0x;
+minified, Bun 1.3x, esbuild 2.3x, rolldown 9.5x, rspack 15.6x, Vite 13.9x, webpack 132.0x, Rollup 241.0x, Parcel 2 67.4x, Parcel 3 3.2x;
+minified with a map, Bun 1.3x, esbuild 2.5x, rolldown 9.1x, rspack 15.3x, Vite 12.9x, webpack 126.8x, Rollup 224.1x, Parcel 2 67.4x, Parcel 3 3.1x.
 
 ## Peak memory (MB, minified with a map)
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 192 | 265 | 416 | 398 | 395 | 2019 | 3068 | 1403 | 393 |
-| three.js | 43 | 60 | 172 | 177 | 185 | 531 | 708 | 566 | 169 |
-| lodash-es | 22 | 56 | 216 | 145 | 231 | 358 | 564 | 539 | 29 |
-| React + react-dom/server | 21 | 29 | 149 | 128 | 171 | 334 | 584 | 505 | 170 |
-| rxjs | 12 | 49 | 195 | 133 | 190 | 337 | 483 | 488 | 76 |
-| 1,500-module app | 96 | 381 | 411 | 344 | 438 | 1102 | 805 | failed | 224 |
-| 500-module TypeScript app | 27 | 55 | 152 | 178 | 176 | 562 | 585 | 571 | 71 |
-| Preact app (TSX) | 9 | 20 | 135 | 115 | 154 | 208 | 436 | 347 | 58 |
-| Vue app (render functions) | 18 | 88 | 239 | 174 | 172 | 560 | 570 | 588 | 205 |
-| Solid app (no JSX) | 12 | 22 | 137 | 120 | 156 | 252 | 418 | 377 | 87 |
-| Svelte app (precompiled) | 11 | 27 | 183 | 124 | 202 | 235 | 464 | 421 | 84 |
-| Monorepo-style TypeScript app | 14 | 34 | 155 | 155 | 178 | 520 | 503 | 524 | 57 |
-| date-fns | 13 | 41 | 177 | 124 | 198 | 205 | 735 | 515 | 75 |
-| Zod | 20 | 42 | 201 | 135 | 218 | 295 | 546 | 451 | 129 |
-| D3 | 20 | 42 | 198 | 133 | 222 | 293 | 553 | 452 | 145 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 114 | 145 | 265 | 422 | 397 | 416 | 2028 | 3053 | 1402 | 398 |
+| three.js | 28 | 42 | 60 | 171 | 179 | 187 | 562 | 706 | 569 | 166 |
+| lodash-es | 21 | 36 | 57 | 213 | 145 | 232 | 354 | 567 | 533 | 30 |
+| React + react-dom/server | 19 | 26 | 29 | 152 | 128 | 172 | 335 | 586 | 507 | 178 |
+| rxjs | 14 | 27 | 49 | 205 | 133 | 194 | 336 | 487 | 489 | 78 |
+| 1,500-module app | 84 | 211 | 380 | 417 | 345 | 438 | 1098 | 806 | failed | 224 |
+| 500-module TypeScript app | 26 | 35 | 55 | 154 | 178 | 179 | 563 | 585 | 580 | 75 |
+| Preact app (TSX) | 11 | 18 | 20 | 132 | 115 | 152 | 208 | 438 | 348 | 59 |
+| Vue app (render functions) | 18 | 42 | 88 | 239 | 174 | 174 | 560 | 576 | 596 | 213 |
+| Solid app (no JSX) | 13 | 21 | 22 | 136 | 120 | 158 | 253 | 418 | 379 | 89 |
+| Svelte app (precompiled) | 13 | 23 | 27 | 190 | 125 | 206 | 234 | 463 | 426 | 84 |
+| Monorepo-style TypeScript app | 15 | 26 | 34 | 156 | 156 | 181 | 522 | 503 | 529 | 59 |
+| date-fns | 15 | 28 | 42 | 181 | 124 | 199 | 204 | 735 | 547 | 77 |
+| Zod | 20 | 32 | 42 | 199 | 135 | 220 | 295 | 548 | 460 | 133 |
+| D3 | 19 | 32 | 42 | 212 | 134 | 226 | 290 | 552 | 451 | 153 |
 
-## Output size (KB / gzip KB, minified)
+## Output size (KB / gzip KB / brotli KB, minified)
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 3466 / 975 | 3515 / 1012 | 3470 / 969 | 3405 / 965 | 4381 / 1051 | 3467 / 959 | 3458 / 959 | 3406 / 965 | 3425 / 969 |
-| three.js | 514 / 128 | 517 / 130 | 513 / 126 | 519 / 128 | 600 / 134 | 524 / 126 | 506 / 123 | 519 / 128 | 617 / 152 |
-| lodash-es | 75 / 26 | 81 / 30 | 72 / 26 | 78 / 29 | 130 / 32 | 72 / 25 | 71 / 24 | 85 / 29 | 3 / 1 |
-| React + react-dom/server | 227 / 68 | 229 / 69 | 228 / 68 | 225 / 68 | 275 / 71 | 226 / 68 | 227 / 67 | 583 / 175 | 585 / 176 |
-| rxjs | 24 / 7 | 157 / 34 | 150 / 27 | 140 / 28 | 35 / 8 | 143 / 28 | 22 / 7 | 142 / 27 | 175 / 39 |
-| 1,500-module app | 80 / 20 | 92 / 25 | 77 / 19 | 1 / 0 | 151 / 24 | 80 / 17 | 3 / 1 | failed | 406 / 67 |
-| 500-module TypeScript app | 172 / 20 | 187 / 23 | 198 / 20 | 512 / 41 | 263 / 22 | 541 / 32 | 185 / 21 | 173 / 30 | 271 / 29 |
-| Preact app (TSX) | 22 / 9 | 23 / 9 | 23 / 9 | 25 / 10 | 30 / 10 | 25 / 10 | 22 / 9 | 23 / 9 | 28 / 11 |
-| Vue app (render functions) | 94 / 36 | 639 / 206 | 629 / 200 | 620 / 197 | 114 / 37 | 631 / 198 | 86 / 33 | 630 / 200 | 635 / 201 |
-| Solid app (no JSX) | 48 / 15 | 49 / 15 | 49 / 15 | 44 / 14 | 63 / 16 | 48 / 15 | 3 / 1 | 44 / 14 | 66 / 20 |
-| Svelte app (precompiled) | 27 / 10 | 27 / 10 | 24 / 9 | 25 / 9 | 32 / 10 | 25 / 9 | 24 / 9 | 24 / 9 | 98 / 31 |
-| Monorepo-style TypeScript app | 59 / 5 | 60 / 5 | 63 / 5 | 340 / 13 | 99 / 6 | 348 / 13 | 59 / 5 | 62 / 5 | 142 / 16 |
-| date-fns | 27 / 9 | 28 / 9 | 27 / 8 | 26 / 8 | 40 / 10 | 27 / 8 | 26 / 8 | 26 / 8 | 47 / 13 |
-| Zod | 93 / 26 | 99 / 29 | 96 / 26 | 89 / 25 | 120 / 29 | 94 / 26 | 92 / 26 | 141 / 37 | 501 / 102 |
-| D3 | 94 / 31 | 98 / 34 | 89 / 30 | 90 / 31 | 114 / 33 | 93 / 32 | 88 / 30 | 122 / 41 | 292 / 94 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 3357 / 944 / 716 | 3576 / 1016 / 788 | 3515 / 1012 / 786 | 3470 / 969 / 729 | 3405 / 965 / 731 | 4381 / 1051 / 774 | 3467 / 959 / 724 | 3458 / 959 / 725 | 3406 / 965 / 731 | 3425 / 969 / 734 |
+| three.js | 492 / 121 / 99 | 521 / 130 / 107 | 517 / 130 / 107 | 513 / 126 / 103 | 519 / 128 / 104 | 600 / 134 / 108 | 524 / 126 / 103 | 506 / 123 / 99 | 519 / 128 / 104 | 617 / 152 / 124 |
+| lodash-es | 71 / 24 / 22 | 80 / 29 / 26 | 81 / 30 / 26 | 72 / 26 / 23 | 78 / 29 / 24 | 130 / 32 / 27 | 72 / 25 / 22 | 71 / 24 / 21 | 85 / 29 / 25 | 3 / 1 / 1 |
+| React + react-dom/server | 218 / 65 / 38 | 220 / 66 / 37 | 229 / 69 / 39 | 228 / 68 / 40 | 225 / 68 / 39 | 275 / 71 / 40 | 226 / 68 / 40 | 227 / 67 / 40 | 583 / 175 / 78 | 585 / 176 / 80 |
+| rxjs | 21 / 6 / 6 | 158 / 34 / 28 | 157 / 34 / 28 | 150 / 27 / 23 | 140 / 28 / 23 | 35 / 8 / 8 | 143 / 28 / 23 | 22 / 7 / 6 | 142 / 27 / 23 | 175 / 39 / 29 |
+| 1,500-module app | 0 / 0 / 0 | 92 / 25 / 12 | 92 / 25 / 12 | 77 / 19 / 9 | 1 / 0 / 0 | 151 / 24 / 11 | 80 / 17 / 8 | 3 / 1 / 1 | failed | 406 / 67 / 45 |
+| 500-module TypeScript app | 172 / 19 / 10 | 187 / 23 / 11 | 187 / 23 / 12 | 198 / 20 / 10 | 512 / 41 / 19 | 263 / 22 / 11 | 541 / 32 / 16 | 185 / 21 / 10 | 173 / 30 / 14 | 271 / 29 / 18 |
+| Preact app (TSX) | 22 / 9 / 8 | 22 / 9 / 8 | 23 / 9 / 9 | 23 / 9 / 8 | 25 / 10 / 9 | 30 / 10 / 9 | 25 / 10 / 9 | 22 / 9 / 8 | 23 / 9 / 9 | 28 / 11 / 10 |
+| Vue app (render functions) | 85 / 33 / 30 | 646 / 207 / 174 | 639 / 206 / 174 | 629 / 200 / 167 | 620 / 197 / 166 | 114 / 37 / 33 | 631 / 198 / 167 | 86 / 33 / 30 | 630 / 200 / 168 | 635 / 201 / 170 |
+| Solid app (no JSX) | 43 / 14 / 13 | 50 / 15 / 14 | 49 / 15 / 14 | 49 / 15 / 13 | 44 / 14 / 13 | 63 / 16 / 15 | 48 / 15 / 13 | 3 / 1 / 1 | 44 / 14 / 13 | 66 / 20 / 17 |
+| Svelte app (precompiled) | 23 / 9 / 8 | 27 / 10 / 9 | 27 / 10 / 9 | 24 / 9 / 8 | 25 / 9 / 9 | 32 / 10 / 9 | 25 / 9 / 8 | 24 / 9 / 8 | 24 / 9 / 8 | 98 / 31 / 27 |
+| Monorepo-style TypeScript app | 59 / 5 / 3 | 59 / 5 / 3 | 60 / 5 / 3 | 63 / 5 / 3 | 340 / 13 / 7 | 99 / 6 / 4 | 348 / 13 / 7 | 59 / 5 / 3 | 62 / 5 / 3 | 142 / 16 / 10 |
+| date-fns | 25 / 8 / 7 | 28 / 9 / 8 | 28 / 9 / 8 | 27 / 8 / 7 | 26 / 8 / 7 | 40 / 10 / 9 | 27 / 8 / 7 | 26 / 8 / 7 | 26 / 8 / 7 | 47 / 13 / 12 |
+| Zod | 88 / 25 / 22 | 94 / 27 / 24 | 99 / 29 / 26 | 96 / 26 / 23 | 89 / 25 / 22 | 120 / 29 / 25 | 94 / 26 / 23 | 92 / 26 / 23 | 141 / 37 / 32 | 501 / 102 / 82 |
+| D3 | 79 / 29 / 24 | 99 / 34 / 29 | 98 / 34 / 29 | 89 / 30 / 26 | 90 / 31 / 26 | 114 / 33 / 28 | 93 / 32 / 27 | 88 / 30 / 25 | 122 / 41 / 34 | 292 / 94 / 79 |
 
 ## Does the output run and print the same? (plain)
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | same | same | same | same | fails | same | fails | fails | same |
-| three.js | - | - | - | - | - | - | - | - | - |
-| lodash-es | same | same | same | same | same | same | same | fails | fails |
-| React + react-dom/server | same | same | same | same | fails | same | same | same | same |
-| rxjs | same | same | same | same | same | same | same | same | same |
-| 1,500-module app | same | same | same | same | same | same | same | failed | same |
-| 500-module TypeScript app | same | same | same | same | same | same | same | same | same |
-| Preact app (TSX) | same | same | same | same | same | same | same | same | same |
-| Vue app (render functions) | same | same | same | same | same | same | same | same | same |
-| Solid app (no JSX) | same | same | same | same | same | same | DIFFERENT | same | same |
-| Svelte app (precompiled) | same | same | same | same | same | same | same | same | same |
-| Monorepo-style TypeScript app | same | same | same | same | same | same | same | same | same |
-| date-fns | same | same | same | same | same | same | same | same | same |
-| Zod | same | same | same | same | same | same | same | same | same |
-| D3 | same | same | same | same | same | same | same | same | same |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | same | same | same | same | same | fails | same | fails | fails | same |
+| three.js | - | - | - | - | - | - | - | - | - | - |
+| lodash-es | same | same | same | same | same | same | same | same | fails | fails |
+| React + react-dom/server | same | same | same | same | same | fails | same | same | same | same |
+| rxjs | same | same | same | same | same | same | same | same | same | same |
+| 1,500-module app | same | same | same | same | same | same | same | same | failed | same |
+| 500-module TypeScript app | same | same | same | same | same | same | same | same | same | same |
+| Preact app (TSX) | same | same | same | same | same | same | same | same | same | same |
+| Vue app (render functions) | same | same | same | same | same | same | same | same | same | same |
+| Solid app (no JSX) | same | same | same | same | same | same | same | DIFFERENT | same | same |
+| Svelte app (precompiled) | same | same | same | same | same | same | same | same | same | same |
+| Monorepo-style TypeScript app | same | same | same | same | same | same | same | same | same | same |
+| date-fns | same | same | same | same | same | same | same | same | same | same |
+| Zod | same | same | same | same | same | same | same | same | same | same |
+| D3 | same | same | same | same | same | same | same | same | same | same |
 
 ## Warm rebuild in watch mode (median ms, lower is better)
 
 Plain:
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 69.9 | 169 | 567 | 184 | 588 † | 699 | 3699 † | 66.2 | 25.2 |
-| three.js | 12.5 | 109 | 66.8 | 62.8 | 72.3 | 175 | 391 | 22.3 | 6.7 |
-| lodash-es | 14.3 | 91.9 | 37.8 | 58.5 | 48.0 | 240 | 201 | 47.8 † | 3.3 † |
-| React + react-dom/server | 8.5 | 65.9 | 36.1 | 29.8 | 37.0 † | 85.6 | 146 | 17.8 | 4.2 |
-| rxjs | 6.9 | 72.1 | 36.2 | 39.3 | 28.1 | 144 | 97.8 | 19.6 | 5.4 |
-| 1,500-module app | 39.9 | 517 | 163 | 499 | 184 | 1162 | 1135 | failed | 17.3 |
-| 500-module TypeScript app | 15.6 | 102 | 79.3 | 256 | 99.4 | 448 | 512 | 30.9 | 6.3 |
-| Preact app (TSX) | 3.0 | 65.1 | 18.9 | 28.1 | 22.1 | 55.9 | 310 | 12.5 | 2.7 |
-| Vue app (render functions) | 8.7 | 88.1 | 78.3 | 50.0 | 45.1 | 185 | 164 | 21.7 | 6.1 |
-| Solid app (no JSX) | 5.2 | 71.5 | 23.3 | 32.3 | 29.7 | 70.9 | 47.6 † | 14.3 | 3.0 |
-| Svelte app (precompiled) | 5.4 | 69.1 | 24.8 | 40.8 | 29.5 | 103 | 87.4 | 19.8 | 3.3 |
-| Monorepo-style TypeScript app | 8.3 | 75.5 | 27.2 | 81.2 | 32.0 | 220 | 413 | 25.2 | 3.1 |
-| date-fns | 9.3 | 78.1 | 28.5 | 50.1 | 30.6 | 104 | 95.8 | 19.6 | 5.3 |
-| Zod | 9.3 | 73.0 | 32.7 | 40.7 | 33.3 | 134 | 216 | 19.9 | 6.4 |
-| D3 | 9.3 | 70.3 | 38.3 | 37.6 | 38.9 | 117 | 210 | 17.5 | 4.8 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 3.3 | 176 | 164 | 568 | 175 | 591 † | 696 | 3921 † | 52.5 | 5.8 |
+| three.js | 2.4 | 48.1 | 109 | 71.0 | 62.4 | 77.3 | 163 | 395 | 19.1 | 4.7 |
+| lodash-es | 2.9 | 19.1 | 90.4 | 37.7 | 62.8 | 47.4 | 228 | 213 | 46.5 † | 1.3 † |
+| React + react-dom/server | 1.0 | 12.3 | 64.6 | 33.6 | 29.8 | 38.6 † | 86.0 | 147 | 16.9 | 5.4 |
+| rxjs | 1.3 | 25.2 | 71.2 | 35.3 | 36.7 | 26.3 | 144 | 100 | 19.3 | 5.0 |
+| 1,500-module app | 6.6 | 124 | 511 | 163 | 505 | 187 | 1135 | 1160 | failed | 18.0 |
+| 500-module TypeScript app | 2.3 | 56.9 | 102 | 80.6 | 265 | 100 | 459 | 513 | 28.7 | 6.1 |
+| Preact app (TSX) | 0.7 | 7.7 | 64.7 | 18.6 | 26.1 | 21.6 | 54.2 | 315 | 10.9 | 2.2 |
+| Vue app (render functions) | 2.0 | 28.8 | 87.2 | 79.2 | 49.1 | 45.2 | 176 | 162 | 17.4 | 5.5 |
+| Solid app (no JSX) | 1.2 | 10.8 | 70.3 | 22.2 | 30.0 | 25.0 | 75.2 | 42.4 † | 11.7 | 2.3 |
+| Svelte app (precompiled) | 0.9 | 11.5 | 70.2 | 26.7 | 40.9 | 26.9 | 111 | 86.2 | 16.1 | 4.9 |
+| Monorepo-style TypeScript app | 1.4 | 23.8 | 76.1 | 24.6 | 78.8 | 32.9 | 224 | 397 | 19.8 | 2.8 |
+| date-fns | 1.3 | 28.7 | 76.7 | 26.5 | 45.8 | 30.5 | 111 | 99.6 | 16.4 | 3.9 |
+| Zod | 1.5 | 27.9 | 74.1 | 31.3 | 40.6 | 33.1 | 140 | 205 | 17.1 | 5.0 |
+| D3 | 1.4 | 28.0 | 72.2 | 32.5 | 35.3 | 35.6 | 112 | 199 | 13.0 | 5.5 |
 
 Minified:
 
-| | Rathkit Pack | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
-|---|---|---|---|---|---|---|---|---|---|
-| TypeScript compiler | 67.5 | 125 | 796 | 1485 | 816 † | 18090 | 23187 † | n/a | 1113 |
-| three.js | 16.2 | 116 | 74.4 | 202 | 82.4 | 1981 | 1490 | n/a | 78.4 |
-| lodash-es | 17.2 | 90.9 | 43.5 | 94.2 | 47.5 | 907 | 667 | n/a | 2.4 † |
-| React + react-dom/server | 9.4 | 64.0 | 42.9 | 98.8 | 46.2 † | 1080 | 821 | n/a | 40.6 |
-| rxjs | 7.7 | 70.9 | 41.6 | 87.3 | 29.2 | 948 | 293 | n/a | 10.6 |
-| 1,500-module app | 42.6 | 535 | 162 | 659 | 183 | 3242 | 1174 | n/a | 44.6 |
-| 500-module TypeScript app | 19.3 | 105 | 82.1 | 391 | 100 | 3180 | 1223 | n/a | 15.6 |
-| Preact app (TSX) | 4.4 | 65.0 | 19.5 | 39.7 | 21.9 | 298 | 491 | n/a | 7.6 |
-| Vue app (render functions) | 9.7 | 89.1 | 99.7 | 266 | 57.5 | 2696 | 666 | n/a | 55.2 |
-| Solid app (no JSX) | 6.8 | 72.0 | 26.2 | 56.5 | 29.4 | 537 | 121 † | n/a | 17.5 |
-| Svelte app (precompiled) | 8.9 | 71.2 | 27.7 | 61.7 | 30.7 | 517 | 283 | n/a | 9.5 |
-| Monorepo-style TypeScript app | 10.1 | 76.2 | 30.1 | 166 | 35.5 | 2026 | 661 | n/a | 10.2 |
-| date-fns | 9.5 | 79.5 | 28.9 | 59.5 | 31.7 | 360 | 301 | n/a | 9.0 |
-| Zod | 11.1 | 74.1 | 35.6 | 77.5 | 38.0 | 785 | 666 | n/a | 19.5 |
-| D3 | 9.6 | 71.0 | 38.8 | 79.6 | 43.4 | 829 | 640 | n/a | 24.8 |
+| | Rathkit Pack | Bun | esbuild | rolldown | rspack | Vite | webpack | Rollup | Parcel 2 | Parcel 3 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TypeScript compiler | 19.3 | 156 | 126 | 798 | 1467 | 833 † | 18551 | 23736 † | n/a | 1147 |
+| three.js | 12.2 | 31.0 | 118 | 74.2 | 206 | 83.5 | 2070 | 1527 | n/a | 82.0 |
+| lodash-es | 4.6 | 19.8 | 89.9 | 41.9 | 96.5 | 49.8 | 917 | 684 | n/a | 1.5 † |
+| React + react-dom/server | 2.1 | 11.9 | 64.6 | 40.1 | 97.9 | 44.4 † | 1092 | 847 | n/a | 39.6 |
+| rxjs | 2.6 | 27.1 | 72.1 | 42.8 | 83.5 | 28.0 | 958 | 309 | n/a | 10.8 |
+| 1,500-module app | 16.7 | 121 | 543 | 163 | 663 | 189 | 3337 | 1215 | n/a | 44.8 |
+| 500-module TypeScript app | 3.8 | 56.4 | 104 | 82.8 | 394 | 104 | 3171 | 1230 | n/a | 16.3 |
+| Preact app (TSX) | 1.9 | 7.6 | 64.8 | 18.2 | 38.6 | 20.3 | 314 | 495 | n/a | 5.8 |
+| Vue app (render functions) | 5.1 | 26.9 | 88.5 | 100 | 259 | 54.8 | 2739 | 696 | n/a | 55.5 |
+| Solid app (no JSX) | 3.3 | 23.9 | 72.0 | 25.4 | 54.4 | 28.4 | 547 | 121 † | n/a | 15.4 |
+| Svelte app (precompiled) | 2.6 | 25.0 | 72.3 | 24.7 | 61.1 | 27.0 | 529 | 288 | n/a | 7.0 |
+| Monorepo-style TypeScript app | 2.3 | 23.7 | 76.4 | 26.6 | 166 | 33.1 | 2042 | 663 | n/a | 7.1 |
+| date-fns | 3.7 | 27.2 | 75.7 | 27.7 | 57.6 | 30.4 | 356 | 308 | n/a | 5.9 |
+| Zod | 3.0 | 27.1 | 73.8 | 33.2 | 75.0 | 34.4 | 785 | 659 | n/a | 17.4 |
+| D3 | 5.0 | 28.2 | 72.1 | 36.7 | 75.4 | 39.9 | 840 | 642 | n/a | 23.6 |
 
 Each tool runs in its own watch mode on a writable copy of the project, the first build is waited for, then one file of the project is changed 7 times (each change appends one statement), and the time from writing the file to the output file holding the statement is taken; the median of the 7 is shown.
 
@@ -260,40 +262,40 @@ Start, until the page and every module it imports have been answered:
 | | Rathkit Pack | esbuild | rspack | Vite | webpack | Parcel 2 | Parcel 3 |
 |---|---|---|---|---|---|---|---|
 | TypeScript compiler | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
-| three.js | 73.6 | 121 | 205 | 193 | 684 | 851 | 114 |
-| lodash-es | 45.5 | 99.2 | 196 | 205 | 888 | 1179 † | 10.2 † |
-| React + react-dom/server | 30.7 | 82.8 | 170 | 275 | 540 | 698 | 37.7 |
-| rxjs | 37.1 | 81.9 | 158 | 264 | 566 | 830 | 18.2 |
-| 1,500-module app | 306 | 566 | 439 | 1540 | 1792 | failed | 213 |
-| 500-module TypeScript app | 46.3 | 117 | 341 | 727 | 1136 | 1307 | 74.4 |
-| Preact app (TSX) | 18.0 | 67.4 | 159 | 267 | 519 | 648 | 17.3 |
-| Vue app (render functions) | 30.4 | 89.0 | 173 | 268 | 590 | 674 | 47.8 |
-| Solid app (no JSX) | 18.3 | 67.9 | 157 | 263 | 496 | 636 | 18.3 |
-| Svelte app (precompiled) | 29.9 | 79.2 | 170 | 266 | 635 | failed | failed |
-| Monorepo-style TypeScript app | 28.3 | 89.0 | 209 | 442 | 811 | 942 | 24.0 |
-| date-fns | 29.9 | 91.1 | 180 | 202 | 676 | 941 | 30.9 |
-| Zod | 41.8 | 85.4 | 172 | 205 | 650 | 773 | 34.0 |
-| D3 | 41.2 | 91.1 | 170 | 212 | 656 | 731 | 33.0 |
+| three.js | 33.1 | 123 | 206 | 200 | 682 | 880 | 113 |
+| lodash-es | 6.9 | 97.9 | 196 | 206 | 897 | 1207 † | 8.1 † |
+| React + react-dom/server | 19.0 | 83.1 | 168 | 282 | 545 | 705 | 36.8 |
+| rxjs | 8.5 | 82.0 | 155 | 272 | 567 | 829 | 17.3 |
+| 1,500-module app | 114 | 557 | 433 | 1545 | 1788 | failed | 209 |
+| 500-module TypeScript app | 20.4 | 116 | 337 | 713 | 1139 | 1313 | 74.8 |
+| Preact app (TSX) | 8.0 | 66.1 | 156 | 272 | 524 | 650 | 14.9 |
+| Vue app (render functions) | 18.0 | 86.6 | 173 | 271 | 591 | 669 | 45.6 |
+| Solid app (no JSX) | 8.3 | 66.3 | 155 | 261 | 498 | 633 | 15.6 |
+| Svelte app (precompiled) | 11.9 | 75.1 | 164 | 269 | 633 | failed | failed |
+| Monorepo-style TypeScript app | 11.2 | 82.4 | 198 | 441 | 813 | 905 | 22.6 |
+| date-fns | 14.3 | 85.6 | 171 | 204 | 671 | 933 | 29.9 |
+| Zod | 19.4 | 81.3 | 167 | 208 | 649 | 805 | 31.9 |
+| D3 | 18.8 | 86.2 | 162 | 211 | 652 | 694 | 32.1 |
 
 HMR latency, from writing a change to a module that accepts it to the update notice (the kind of notice is in the second table):
 
 | | Rathkit Pack | esbuild | rspack | Vite | webpack | Parcel 2 | Parcel 3 |
 |---|---|---|---|---|---|---|---|
 | TypeScript compiler | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
-| three.js | 19.4 | 55.6 | 28.6 | 1.8 | 39.6 | 6.9 | 3.9 |
-| lodash-es | 21.2 | 38.1 | 30.0 | 2.1 | 78.2 | 10.2 † | 2.2 † |
-| React + react-dom/server | 8.5 | 13.9 | 23.4 | 2.1 | 36.8 | 7.0 | 3.0 |
-| rxjs | 9.8 | 18.3 | 22.2 | 1.9 | 40.2 | 8.0 | 2.9 |
-| 1,500-module app | 134 | 468 | 47.8 | 3.0 | 198 | none | 12.1 |
-| 500-module TypeScript app | 18.4 | 51.2 | 30.1 | 16.5 | 73.5 | 9.0 | 4.5 |
-| Preact app (TSX) | 2.4 | 12.1 | 22.1 | 1.7 | 38.7 | 7.5 | 2.9 |
-| Vue app (render functions) | 8.9 | 13.6 | 23.8 | 1.4 | 40.1 | 9.0 | 3.8 |
-| Solid app (no JSX) | 3.1 | 14.7 | 22.0 | 1.4 | 39.3 | 8.5 | 4.2 |
-| Svelte app (precompiled) | 7.7 | 18.0 | 23.8 | 1.6 | 40.8 | none | none |
-| Monorepo-style TypeScript app | 9.6 | 25.2 | 29.5 | 4.4 | 67.5 | 9.6 | 4.8 |
-| date-fns | 10.1 | 26.6 | 26.4 | 3.6 | 49.9 | 8.7 | 4.2 |
-| Zod | 12.8 | 22.8 | 22.8 | 3.8 | 46.3 | 9.0 | 6.6 |
-| D3 | 13.1 | 19.7 | 23.0 | 1.8 | 38.0 | 9.4 | 6.5 |
+| three.js | 0.9 | 56.5 | 28.9 | 1.9 | 41.8 | 6.9 | 3.9 |
+| lodash-es | 0.8 | 40.0 | 28.9 | 2.0 | 74.9 | 9.3 † | 2.1 † |
+| React + react-dom/server | 0.9 | 13.7 | 23.6 | 2.1 | 36.0 | 6.7 | 3.2 |
+| rxjs | 0.9 | 18.4 | 22.4 | 2.5 | 39.9 | 8.0 | 3.2 |
+| 1,500-module app | 2.0 | 466 | 47.6 | 2.9 | 197 | none | 12.8 |
+| 500-module TypeScript app | 1.3 | 53.0 | 27.3 | 15.0 | 68.3 | 9.5 | 4.9 |
+| Preact app (TSX) | 0.9 | 12.8 | 21.8 | 1.7 | 38.7 | 7.6 | 2.7 |
+| Vue app (render functions) | 1.0 | 13.3 | 22.0 | 1.6 | 38.5 | 7.1 | 3.1 |
+| Solid app (no JSX) | 0.9 | 13.7 | 21.1 | 1.6 | 38.9 | 6.9 | 2.6 |
+| Svelte app (precompiled) | 1.0 | 18.0 | 22.8 | 1.7 | 41.4 | none | none |
+| Monorepo-style TypeScript app | 1.0 | 25.0 | 29.2 | 3.7 | 63.3 | 9.0 | 3.5 |
+| date-fns | 0.9 | 23.9 | 24.1 | 2.1 | 48.8 | 8.7 | 3.9 |
+| Zod | 1.0 | 22.2 | 23.8 | 2.1 | 44.7 | 7.2 | 4.0 |
+| D3 | 1.0 | 18.5 | 23.0 | 2.0 | 37.5 | 7.6 | 3.7 |
 
 Notice kinds: Rathkit Pack hmr; esbuild change; rspack ok/warnings; Vite update; webpack ok/warnings; Parcel 2 update; Parcel 3 update. Without a development server: rolldown (no development server (the rolldown command line has none)); Rollup (no development server).
 
@@ -309,107 +311,99 @@ Not measured: TypeScript compiler (the TypeScript compiler is a library for Node
 
 | Tool and setup | Build only (ms) | Build + check (ms) | The check adds (ms) | Memory build only (MB) | Memory build + check (MB) |
 |---|---|---|---|---|---|
-| `tsc --noEmit` alone | - | 731 | - | - | 240 |
+| `tsc --noEmit` alone | - | 723 | - | - | 239 |
 | Rathkit Pack: no type checker | not measured | not measured | - | - | - |
-| esbuild: esbuild, then `tsc --noEmit` | 65.0 | 800 | 735 | 52 | 232 |
-| rolldown: rolldown, then `tsc --noEmit` | 156 | 891 | 735 | 150 | 242 |
-| rspack: ts-checker-rspack-plugin (`async: false`) in the rspack build | 472 | 1038 | 566 | 159 | 460 |
-| Vite: `tsc --noEmit`, then `vite build` (the starter template runs `tsc -b && vite build`) | 237 | 979 | 742 | 177 | 239 |
-| webpack: fork-ts-checker-webpack-plugin (`async: false`) in the webpack build | 3839 | 4060 | 221 | 532 | 920 |
-| Rollup: @rollup/plugin-typescript with checking on (its default), reading the project tsconfig | 2224 | 2416 | 192 | 522 | 523 |
-| Parcel 2: Parcel 2, then `tsc --noEmit` | 1286 | 2026 | 740 | 539 | 538 |
-| Parcel 3: Parcel 3, then `tsc --noEmit` | 81.1 | 816 | 735 | 69 | 237 |
+| esbuild: esbuild, then `tsc --noEmit` | 52.6 | 775 | 723 | 52 | 238 |
+| rolldown: rolldown, then `tsc --noEmit` | 143 | 854 | 711 | 149 | 242 |
+| rspack: ts-checker-rspack-plugin (`async: false`) in the rspack build | 457 | 1019 | 561 | 159 | 467 |
+| Vite: `tsc --noEmit`, then `vite build` (the starter template runs `tsc -b && vite build`) | 219 | 932 | 713 | 176 | 241 |
+| webpack: fork-ts-checker-webpack-plugin (`async: false`) in the webpack build | 3797 | 4037 | 241 | 532 | 923 |
+| Rollup: @rollup/plugin-typescript with checking on (its default), reading the project tsconfig | 2229 | 2405 | 176 | 523 | 524 |
+| Parcel 2: Parcel 2, then `tsc --noEmit` | 1238 | 1972 | 735 | 550 | 549 |
+| Parcel 3: Parcel 3, then `tsc --noEmit` | 66.7 | 786 | 720 | 71 | 237 |
 
 Preact app (TSX):
 
 | Tool and setup | Build only (ms) | Build + check (ms) | The check adds (ms) | Memory build only (MB) | Memory build + check (MB) |
 |---|---|---|---|---|---|
-| `tsc --noEmit` alone | - | 494 | - | - | 208 |
+| `tsc --noEmit` alone | - | 484 | - | - | 208 |
 | Rathkit Pack: no type checker | not measured | not measured | - | - | - |
-| esbuild: esbuild, then `tsc --noEmit` | 21.4 | 515 | 493 | 17 | 209 |
-| rolldown: rolldown, then `tsc --noEmit` | 101 | 600 | 498 | 130 | 208 |
-| rspack: ts-checker-rspack-plugin (`async: false`) in the rspack build | 121 | 781 | 660 | 116 | 393 |
-| Vite: `tsc --noEmit`, then `vite build` (the starter template runs `tsc -b && vite build`) | 163 | 667 | 504 | 153 | 208 |
-| webpack: fork-ts-checker-webpack-plugin (`async: false`) in the webpack build | 672 | 991 | 319 | 205 | 567 |
-| Rollup: @rollup/plugin-typescript with checking on (its default), reading the project tsconfig | 932 | 1071 | 139 | 297 | 311 |
-| Parcel 2: Parcel 2, then `tsc --noEmit` | 596 | 1101 | 505 | 335 | 335 |
-| Parcel 3: Parcel 3, then `tsc --noEmit` | 27.9 | 526 | 498 | 48 | 209 |
+| esbuild: esbuild, then `tsc --noEmit` | 8.5 | 493 | 485 | 17 | 208 |
+| rolldown: rolldown, then `tsc --noEmit` | 88.8 | 573 | 484 | 130 | 209 |
+| rspack: ts-checker-rspack-plugin (`async: false`) in the rspack build | 105 | 763 | 658 | 116 | 395 |
+| Vite: `tsc --noEmit`, then `vite build` (the starter template runs `tsc -b && vite build`) | 149 | 636 | 486 | 149 | 208 |
+| webpack: fork-ts-checker-webpack-plugin (`async: false`) in the webpack build | 651 | 971 | 320 | 206 | 571 |
+| Rollup: @rollup/plugin-typescript with checking on (its default), reading the project tsconfig | 898 | 1056 | 158 | 297 | 314 |
+| Parcel 2: Parcel 2, then `tsc --noEmit` | 568 | 1042 | 474 | 338 | 337 |
+| Parcel 3: Parcel 3, then `tsc --noEmit` | 13.9 | 498 | 484 | 48 | 208 |
 
 Monorepo-style TypeScript app:
 
 | Tool and setup | Build only (ms) | Build + check (ms) | The check adds (ms) | Memory build only (MB) | Memory build + check (MB) |
 |---|---|---|---|---|---|
-| `tsc --noEmit` alone | - | 735 | - | - | 231 |
+| `tsc --noEmit` alone | - | 719 | - | - | 232 |
 | Rathkit Pack: no type checker | not measured | not measured | - | - | - |
-| esbuild: esbuild, then `tsc --noEmit` | 40.0 | 781 | 741 | 32 | 231 |
-| rolldown: rolldown, then `tsc --noEmit` | 118 | 861 | 743 | 149 | 231 |
-| rspack: ts-checker-rspack-plugin (`async: false`) in the rspack build | 247 | 1041 | 793 | 145 | 448 |
-| Vite: `tsc --noEmit`, then `vite build` (the starter template runs `tsc -b && vite build`) | 187 | 926 | 740 | 172 | 232 |
-| webpack: fork-ts-checker-webpack-plugin (`async: false`) in the webpack build | 2655 | 2839 | 184 | 502 | 892 |
-| Rollup: @rollup/plugin-typescript with checking on (its default), reading the project tsconfig | 1380 | 1663 | 283 | 387 | 425 |
-| Parcel 2: Parcel 2, then `tsc --noEmit` | 874 | 1622 | 748 | 497 | 489 |
-| Parcel 3: Parcel 3, then `tsc --noEmit` | 45.0 | 795 | 750 | 57 | 232 |
+| esbuild: esbuild, then `tsc --noEmit` | 19.1 | 740 | 721 | 33 | 232 |
+| rolldown: rolldown, then `tsc --noEmit` | 97.9 | 820 | 722 | 150 | 232 |
+| rspack: ts-checker-rspack-plugin (`async: false`) in the rspack build | 226 | 1009 | 783 | 146 | 448 |
+| Vite: `tsc --noEmit`, then `vite build` (the starter template runs `tsc -b && vite build`) | 163 | 880 | 717 | 176 | 232 |
+| webpack: fork-ts-checker-webpack-plugin (`async: false`) in the webpack build | 2594 | 2813 | 219 | 502 | 892 |
+| Rollup: @rollup/plugin-typescript with checking on (its default), reading the project tsconfig | 1345 | 1612 | 267 | 388 | 420 |
+| Parcel 2: Parcel 2, then `tsc --noEmit` | 852 | 1562 | 709 | 494 | 502 |
+| Parcel 3: Parcel 3, then `tsc --noEmit` | 23.3 | 735 | 711 | 61 | 232 |
 <!-- pack-bench:end -->
 
-**About this run.** The load reading in the line above the tables (1.62 over one minute) was taken just before measuring, and
-pack-bench builds its container image right before that. A log taken once a minute on the host showed no other container,
-compiler or headless browser while the run went. The generated warning stays as the harness wrote it.
+**About this run.** An earlier full run on the same day was not published. The benchmark had three faults that grew with the length of
+a run: its own process became slower at starting programs, dead processes slowed the memory sampler beside the development servers,
+and some servers were given ports that Node's `fetch` refuses to open. All three were fixed for every tool (pack-bench `bac3431`), and the whole
+benchmark was run again.
 
-**Earlier published runs.** Runs made before pack-bench `0e16149` timed Parcel 3's minified rebuild without minifying, timed a
-rebuild at the first sight of the change (before a tool that writes in pieces had finished), did not run rebuilt outputs, and
-started Pack's development server on the Preact app without its `tsconfig.json`. Their rebuild and development-server figures
-for those cases should not be used.
+**Earlier published runs** cannot be compared with this one case by case. Builds before 2026-12-24 used Pack's disk cache, which
+made Pack look faster than a cold build is; rebuilds were looked at every 2 ms and included the time to read the output; and a server's
+start was tried every 5 ms, not every 1 ms. Runs made before pack-bench `0e16149` also timed Parcel 3's minified rebuild without
+minifying and a rebuild at the first sight of the change, and did not run rebuilt outputs.
 
-The 1,500-module app is mostly values that nothing reads. rspack and Rollup remove nearly all of it (1 to 3 KB written, and the
-output prints the same), where Pack writes 80 KB minified: that is dead code Pack keeps
-([#190](https://github.com/rathkit/pack/issues/190)). Different tools pick different package entry points (rxjs has an ES and a
-CommonJS build), which also moves sizes.
+Different tools pick different package entry points (rxjs has an ES and a CommonJS build), which moves sizes. A case is compared only
+where the other tool's output did what the others do.
 
-**Build time and memory:** in every comparable case (15 workloads, three modes, every tool whose output did what the others do),
-Rathkit Pack took less time and less peak memory than each other tool.
+**Build time and memory:** in every comparable case (15 workloads, three modes) Rathkit Pack took less time and less peak memory than
+each other tool. The closest minified cases are the TypeScript compiler against Bun (151.7 against 157.6 ms, 101.7 against 104.5 MB)
+and, with a source map, the Preact app against Bun (6.9 against 7.1 ms).
 
-**Output size:** against esbuild, Pack's output is no larger, in raw bytes and in gzip, in 43 of the 45 cases, including every
-minified case; esbuild is smaller on plain React by gzip (105 against 108 KB) and on plain Zod by size (199 against 204 KB).
-Against all the tools together Pack is behind in more cases than it leads: another tool is more than 1% smaller, in raw bytes or
-gzip, in 7 of the 15 plain cases and 13 of the 15 minified cases. Leaving the 1,500-module app aside, the largest minified gap is
-14% (Svelte app, Rollup, gzip) and the largest plain gap 20% (Vue app, Vite).
+**Output size, minified:** Pack's output is the smallest on all 15 workloads, in bytes and with gzip. Many of the margins are small: with
+gzip the next tool is within 1% on six workloads (23 bytes on Zod, 7 on the monorepo-style app). With brotli Pack is the smallest on
+11 of 15. The 1,500-module app is mostly code that nothing reads: Pack writes only its result (22 bytes), rspack 860 bytes, Rollup 2.7 KB and the others 79 KB or
+more, so it weighs heavily in any average over the workloads. Without it, Rollup's minified output is on average 3.5% larger than
+Pack's (2.1% with gzip), and Bun's and esbuild's 44 to 45% (39 to 41%).
 
-**Rebuild:** Pack's warm rebuild is 3.0 to 69.9 ms plain and 4.4 to 67.5 ms minified, and is faster than esbuild's, rolldown's,
-rspack's, Vite's, webpack's and Rollup's in every comparable case, and than Parcel 2's in every one but the plain TypeScript
-compiler (Parcel 2 66.2 against Pack's 69.9 ms). Against Parcel 3, plain, Parcel 3 is faster on all 14 comparable workloads
-(2.7 to 25.2 ms against Pack's 3.0 to 69.9); its plain output is not optimized or scope-hoisted and
-is 1.2 to 55 times the size of Pack's on those workloads. Minified, Pack is faster on 12 of the 14; Parcel 3 is faster on the
-500-module TypeScript app (15.6 against 19.3 ms) and on date-fns (9.0 against 9.5 ms). Some minified leads are small (the
-monorepo-style app 10.1 against 10.2 ms, the 1,500-module app 42.6 against 44.6 ms). On Linux Pack hears of a change through the kernel's file events; on macOS and Windows it
+**Output size, plain:** Pack's output is the smallest in bytes on 14 of 15 workloads, with gzip on 13 and with brotli on 12.
+
+**Rebuild:** Pack's warm rebuild is 0.7 to 6.6 ms plain and 1.9 to 19.4 ms minified, and faster than every other tool's in every
+comparable case. Parcel 3's plain output is not optimized or scope-hoisted, so its plain rebuild does less work. On Linux Pack hears of a change through the kernel's file events; on macOS and Windows it
 polls, so these figures say nothing about those systems.
 
-**Development server:** Pack started fastest on 7 of the 14 served workloads; on the Solid app it tied with Parcel 3 (18.3 ms
-each, which is not a first place), and Parcel 3 was faster on rxjs, the 1,500-module app, the Preact app, the monorepo-style app,
-Zod and D3. Its HMR latency is 2.4 to 134.3 ms. It is
-lower than esbuild's (a live-reload signal, not HMR) and webpack's on all 14, and than rspack's on 13 (rspack is faster on the
-1,500-module app). It is higher than Vite's on all 14 (Vite 1.4 to 16.5 ms), than Parcel 3's on 10 of the 12 comparable ones and
-than Parcel 2's on 8 of 11. Vite does not bundle, so its start covers the modules of the page only because the measurement asks
-for all of them. None of this was run in a browser. The TypeScript compiler has no development-server figure for any tool, for the
-reason in the method.
+**Development server:** Pack started fastest on all 14 served workloads (7 to 114 ms) and its HMR latency is the lowest on all 14 (0.8 to
+2.0 ms). The notices differ in kind (see the method). Vite does not bundle, so its start covers the modules of the page only because
+the measurement asks for all of them. None of this was run in a browser. The TypeScript compiler has no development-server figure for
+any tool, for the reason in the method.
 
 **Build plus type check:** Rathkit Pack's own checker (`rkp check`, stage 1) is not measured in this table, so its row has no
-figure. `tsc --noEmit` alone takes 0.50 to 0.74 s on these three workloads and 209 to 236 MB. Where a checker runs in the build,
+figure. `tsc --noEmit` alone takes 0.48 to 0.72 s on these three workloads and 208 to 239 MB. Where a checker runs in the build,
 the check adds time on top of the build for every tool; the rows show how much.
 
 ## Where another tool wins
 
-Every kind of case in the run above in which another tool took less time or memory than Pack (by more than 3%) or wrote less (by
-more than 1%), with what is known about the reason and the issue that follows it.
+Every kind of case in the run above in which another tool took less time or memory than Pack or wrote less, however small the difference (a tie
+counts), with what is known about the reason and the issue that follows it.
 
 | Where | Who is better | By how much | Reason | Issue |
 |---|---|---|---|---|
-| Build time and peak memory, all 45 cases | none | Pack is first in every comparable case | | |
-| Output size, the 1,500-module app, all three modes | rspack and Rollup; rolldown by 4% minified | minified: 0.9 and 2.7 KB against 80 KB | dead code is kept: values and calls that nothing reads | [#190](https://github.com/rathkit/pack/issues/190) |
-| Output size, other workloads: 6 of 14 plain and 12 of 14 minified | Rollup, rolldown, rspack, webpack, Vite, Parcel 2 and 3, esbuild, by workload | minified up to 14%, plain up to 20% | not confirmed per case; likely dead code kept, functions inlined across modules and unused parameters removed | [#190](https://github.com/rathkit/pack/issues/190), [#126](https://github.com/rathkit/pack/issues/126), [#127](https://github.com/rathkit/pack/issues/127) |
-| Style sheets, minified alone (not in the tables above; 156 real files) | lightningcss on 2 files and esbuild on 2; with gzip lightningcss on 28 and esbuild on 3 | 5 and 13 bytes in all; with gzip 102 and 14 bytes in all (Pack is smaller on 127 and 152 files, by 160 and 22 KB) | part of a `transition` list is dropped there, and values of custom properties are rewritten: both can be seen by a page or a script. With gzip the order of the declarations, which no one order wins | [#23](https://github.com/rathkit/pack/issues/23) |
-| Warm rebuild, plain, 14 of 14 workloads | Parcel 3 | 0.3 to 44.7 ms less | partly different work (no optimizing or scope hoisting); not profiled | [#177](https://github.com/rathkit/pack/issues/177) |
-| Warm rebuild, plain, the TypeScript compiler | Parcel 2 | 66.2 against 69.9 ms | not established | [#177](https://github.com/rathkit/pack/issues/177) |
-| Warm rebuild, minified, the 500-module TypeScript app and date-fns | Parcel 3 | 15.6 against 19.3 ms and 9.0 against 9.5 ms | not established | [#177](https://github.com/rathkit/pack/issues/177) |
-| HMR latency, all 14 served workloads | Vite (14), Parcel 3 (10), Parcel 2 (8), rspack (the 1,500-module app) | Vite 1.4 to 16.5 ms against Pack's 2.4 to 134.3 | not established | [#178](https://github.com/rathkit/pack/issues/178) |
-| Development server start, 6 of the 14 workloads | Parcel 3 | 0.7 to 92.6 ms less (most on the 1,500-module app: 213 against 306 ms); a tie on the Solid app | not established; Parcel 3 has a persistent cache | [#179](https://github.com/rathkit/pack/issues/179) |
-| Development server memory, the 1,500-module app | Parcel 3 | 113 against 253 MB (the other 13 workloads: Pack uses less than every tool but esbuild on three.js, 50 against 48 MB) | by design: the server keeps what the next change is rebuilt from. Measured by phase with `RATHKIT_TIMING=1 rkp serve ... --hmr` on the 1,501 modules (3.3 MB of source): the parsed modules 68 MB, their scans 76 MB (kept for the rebuild), the HMR script of 8.1 MB of text 50 MB, and its source map 52 MB: 246 MB at the first page. Not changed: a smaller resident size would mean parsing again at every change, which is what the 4 ms rebuilds avoid | [#204](https://github.com/rathkit/pack/issues/204) |
+| Output size, React, plain | rolldown | 1,305 bytes (0.3%); with gzip 2,184 (2.3%); with brotli 1,023 (2.1%) | not known | [#363](https://github.com/rathkit/pack/issues/363) |
+| Output size, the Preact app, plain, compressed | Rollup | with gzip 14 bytes; with brotli 3 | not known | [#364](https://github.com/rathkit/pack/issues/364) |
+| Output size, the monorepo-style app, plain, brotli | Rollup | a tie at 2,762 bytes | not known | [#364](https://github.com/rathkit/pack/issues/364) |
+| Output size, minified, brotli: React, lodash-es, the monorepo-style app and Zod; with a source map also the Svelte app | Bun (React), Rollup (lodash-es, the monorepo-style app, Svelte), rspack (Zod); on the monorepo-style app Bun and Parcel 2 as well | 759, 191, 148 and 5 bytes; Svelte 6 bytes | Pack's rewrites are chosen by gzip size first | [#365](https://github.com/rathkit/pack/issues/365) |
+| Style sheets, minified alone (not in the tables above; 156 real files, measured on 2026-12-24) | lightningcss on 2 files and esbuild on 2; with gzip lightningcss on 28 and esbuild on 3 | 5 and 13 bytes in all; with gzip 102 and 14 bytes in all | part of a `transition` list is dropped there, and values of custom properties are rewritten: both can be seen by a page or a script. With gzip the order of the declarations, which no one order wins | [#366](https://github.com/rathkit/pack/issues/366) |
+| Memory in watch mode, the TypeScript compiler | Bun | plain 123 against 147 MB, minified 105 against 180 MB | Pack keeps modules, scans and minified pieces for the next rebuild; not measured by part | [#372](https://github.com/rathkit/pack/issues/372) |
+| Memory in watch mode, three.js, minified | Bun | 34 against 45 MB | the same | [#372](https://github.com/rathkit/pack/issues/372) |
+| Development server memory, the 1,500-module app | Parcel 3 | 119 against 230 MB | the server keeps what the next change is rebuilt from ([#204](https://github.com/rathkit/pack/issues/204) has the parts) | [#361](https://github.com/rathkit/pack/issues/361) |
+| Development server memory, three.js | esbuild | 47.6 against 49.7 MB | not known | [#362](https://github.com/rathkit/pack/issues/362) |

@@ -18,6 +18,11 @@ about stability.
 
 ## Unreleased
 
+In the container benchmark of this release (pack-bench `published/2026-12-25-bba5eb3-bac3431.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on
+every workload in minified build time and memory, minified size in bytes and with gzip, rebuild time (plain and minified), development server start and hot
+update. Another tool is ahead with brotli on 4 of 15 minified workloads, on the plain size of React and (compressed) Preact, and on memory in watch mode or the
+development server on three of the biggest inputs; each has an issue in the list there.
+
 ### Changed
 
 - The texts of the sources of a source map are written to disk while the bundle is minified, in a build with `--outfile` that no plugin, metafile or banner needs the map of. They go to a file beside the map, which takes the place of the old one when the build has succeeded.

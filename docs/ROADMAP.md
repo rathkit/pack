@@ -92,7 +92,7 @@ Performance bars met: time, size and memory at or beyond the other benchmarked t
 - [x] [3.11](https://github.com/rathkit/pack/issues/25) Time: cheaper source maps `P1`
 - [x] [3.2](https://github.com/rathkit/pack/issues/26) Persistent cache and a faster dev server start `P0`
 - [x] [3.4](https://github.com/rathkit/pack/issues/27) Memory: free per-module data after emit; worst-case inputs `P0`
-- [ ] [3.12](https://github.com/rathkit/pack/issues/28) Every workload where another tool wins is listed, with a reason and an issue `P1`
+- [x] [3.12](https://github.com/rathkit/pack/issues/28) Every workload where another tool wins is listed, with a reason and an issue `P1`
 - [x] [3.16](https://github.com/rathkit/pack/issues/86) Where esbuild is ahead on the 15-workload benchmark: time, size and warm rebuild `P1`
 
 ### 0.6.0-beta.0
@@ -101,13 +101,13 @@ Best on every measure the site shows: Pack is first on every workload of every c
 
 - [x] [3.17](https://github.com/rathkit/pack/issues/189) Time: a source map adds under 15% to a minified build on every workload `P1`
 - [x] [3.18](https://github.com/rathkit/pack/issues/190) Size: no dead code is left in the output (function-level shaking, never-written objects, no-op calls) `P1`
-- [ ] [3.19](https://github.com/rathkit/pack/issues/223) Size: first on every workload, minified and gzip `P0`
-- [ ] [3.20](https://github.com/rathkit/pack/issues/224) Size: a statement optimizer (inline single-use functions, track variable values, conditional forms) `P0`
-- [ ] [3.21](https://github.com/rathkit/pack/issues/225) Rebuild, plain: first on every workload `P0`
-- [ ] [3.22](https://github.com/rathkit/pack/issues/226) Rebuild, minified: first on tsapp500 `P0`
-- [ ] [3.23](https://github.com/rathkit/pack/issues/227) Dev server start: first on every workload `P0`
-- [ ] [3.24](https://github.com/rathkit/pack/issues/228) Hot update: first on every workload `P0`
-- [ ] [3.25](https://github.com/rathkit/pack/issues/229) Every chart on the site: Pack first on every workload, from one published run `P0`
+- [x] [3.19](https://github.com/rathkit/pack/issues/223) Size: first on every workload, minified and gzip `P0`
+- [x] [3.20](https://github.com/rathkit/pack/issues/224) Size: a statement optimizer (inline single-use functions, track variable values, conditional forms) `P0`
+- [x] [3.21](https://github.com/rathkit/pack/issues/225) Rebuild, plain: first on every workload `P0`
+- [x] [3.22](https://github.com/rathkit/pack/issues/226) Rebuild, minified: first on tsapp500 `P0`
+- [x] [3.23](https://github.com/rathkit/pack/issues/227) Dev server start: first on every workload `P0`
+- [x] [3.24](https://github.com/rathkit/pack/issues/228) Hot update: first on every workload `P0`
+- [x] [3.25](https://github.com/rathkit/pack/issues/229) Every chart on the site: Pack first on every workload, from one published run `P0`
 
 ### 0.6.0-beta.1
 
@@ -122,7 +122,7 @@ The Nx plugin and the docs for the site: inferred tasks, executors, init, librar
 - [x] [9.10](https://github.com/rathkit/pack/issues/35) Nx version matrix in CI and cache-correctness tests `P0`
 - [x] [4.7](https://github.com/rathkit/pack/issues/199) A short README, with the detail in pages under docs/ `P1`
 - [x] [4.8](https://github.com/rathkit/pack/issues/200) An architecture page on how Pack gets its speed, memory use and size `P1`
-- [ ] [4.9](https://github.com/rathkit/pack/issues/201) Charts of the published benchmark results for the site `P1`
+- [x] [4.9](https://github.com/rathkit/pack/issues/201) Charts of the published benchmark results for the site `P1`
 
 ### 0.7.0-beta.0
 
@@ -142,6 +142,7 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 - [ ] [3.29](https://github.com/rathkit/pack/issues/364) Size: Preact and the monorepo without minifying are first with gzip and brotli too `P1`
 - [ ] [3.30](https://github.com/rathkit/pack/issues/365) Size: first with brotli on every workload, minified `P1`
 - [ ] [3.31](https://github.com/rathkit/pack/issues/366) Size: every style sheet is as small as the smallest other tool's `P1`
+- [ ] [3.32](https://github.com/rathkit/pack/issues/372) Memory: watch mode takes less than every other tool's on the TypeScript compiler and three.js `P1`
 
 ### 0.8.0-beta.0
 
