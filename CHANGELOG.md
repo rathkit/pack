@@ -16,12 +16,14 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
-## Unreleased
+## 0.6.0-beta.0 - 2026-12-26
 
 In the container benchmark of this release (pack-bench `published/2026-12-25-bba5eb3-bac3431.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on
 every workload in minified build time and memory, minified size in bytes and with gzip, rebuild time (plain and minified), development server start and hot
 update. Another tool is ahead with brotli on 4 of 15 minified workloads, on the plain size of React and (compressed) Preact, and on memory in watch mode or the
 development server on three of the biggest inputs; each has an issue in the list there.
+
+The corpus run of this version (run 51907147114) builds and checks 61 of the 63 projects. The other two, `preact` and `signals`, fail in the step that builds from what `rkp migrate` wrote.
 
 ### Changed
 
