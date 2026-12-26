@@ -30,7 +30,7 @@ permissions:
 jobs:
   build:
     # A hung test must fail the job, not hold it for six hours.
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       # One platform failing must not hide what the others do.
       fail-fast: false
@@ -74,7 +74,11 @@ jobs:
           flags=""
           if [ -n "$TRIPLE" ]; then rustup target add "$TRIPLE"; flags="--target $TRIPLE"; fi
           cargo build --release --locked $flags
-          cargo test --release --locked $flags
+          # The Macs need half an hour to link the test files with the release profile, so theirs are built as in ci.yml. What is
+          # packaged is the build above on every platform.
+          profile=--release
+          if [ "$RUNNER_OS" = macOS ]; then profile="--profile release-test"; fi
+          cargo test $profile --locked $flags
       - name: The build for glibc needs only the C library
         if: endsWith(matrix.target, '-gnu')
         run: tools/libgcc.sh check target/release/rkp
