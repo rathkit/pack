@@ -6749,6 +6749,24 @@ impl Scanner<'_, '_> {
         }
     }
 
+    /// An attribute as a property: `name: value`, or `{ name }` for `name={name}` in output that is not minified.
+    fn attr_pieces(&mut self, name: crate::ast::Atom, value: Option<NodeId>) -> Vec<Piece> {
+        let ast = self.ast;
+        let same = value.filter(|&v| {
+            matches!(ast[v].kind, NodeKind::Ident(used) if ast.atom(used) == ast.atom(name) && self.module.source[ast[v].span.start as usize..ast[v].span.end as usize] == *ast.atom(name))
+                && self.bundler.only_living
+                && ast.atom(name) != "__proto__"
+                && !self.lowers(crate::target::Feature::ObjectLiteral)
+        });
+        if let Some(value) = same {
+            self.shorthand.insert(value);
+            return self.attr_value(Some(value));
+        }
+        let mut pieces = vec![Piece::Text(format!("{}: ", self.attr_name(name)))];
+        pieces.extend(self.attr_value(value));
+        pieces
+    }
+
     fn child_pieces(&self, child: NodeId) -> Vec<Piece> {
         match self.ast[child].kind {
             NodeKind::JsxText(a) => vec![Piece::Text(json_string(self.ast.atom(a)))],
@@ -6803,9 +6821,7 @@ impl Scanner<'_, '_> {
                             key = Some(self.attr_value(value));
                             continue;
                         }
-                        let mut entry = vec![Piece::Text(format!("{}: ", self.attr_name(name)))];
-                        entry.extend(self.attr_value(value));
-                        entries.push(entry);
+                        entries.push(self.attr_pieces(name, value));
                     }
                     NodeKind::JsxSpreadAttr(expr) => {
                         after_spread = true;
@@ -6887,8 +6903,7 @@ impl Scanner<'_, '_> {
                     }
                     match ast[a].kind {
                         NodeKind::JsxAttr { name, value } => {
-                            pieces.push(Piece::Text(format!("{}: ", self.attr_name(name))));
-                            pieces.extend(self.attr_value(value));
+                            pieces.extend(self.attr_pieces(name, value));
                         }
                         NodeKind::JsxSpreadAttr(expr) => {
                             let span = ast[expr].span;
@@ -7572,7 +7587,7 @@ impl Groups {
 /// `if`, or that a `return` gives back. The parser says which expressions have parentheses of their own. Both of a pair are in the list, which is
 /// in the order of the source.
 fn redundant_parens(source: &str, ast: &crate::ast::Ast) -> Vec<u32> {
-    use crate::ast::{NodeId, flags};
+    use crate::ast::{BinOp, NodeId, flags};
     let bytes = source.as_bytes();
     let mut out = Vec::new();
     // How loosely an expression binds: a sequence, an assignment (and what else has the same place), a `?:`, everything else.
@@ -7630,6 +7645,22 @@ fn redundant_parens(source: &str, ast: &crate::ast::Ast) -> Vec<u32> {
                 }
             }
             NodeKind::ExprStmt(n) if starts_well(n) => at(n, 0, 0),
+            // (A name may be written as the object it stands for.)
+            NodeKind::Function { body, .. } if node.has(flags::EXPR_BODY) && starts_well(body) && !matches!(ast[body].kind, NodeKind::Ident(_) | NodeKind::Member { .. }) => at(body, 1, 0),
+            NodeKind::Binary { op, left, right } if !matches!(op, BinOp::In | BinOp::InstanceOf | BinOp::Exp) => {
+                // What an `&&`, `||` or `??` leaves when the answer to its first part is known may need its parentheses.
+                let inner = |n: NodeId| match ast[n].kind {
+                    NodeKind::Binary { op, .. } if !matches!(op, BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish) => op.precedence(),
+                    _ => 0,
+                };
+                if inner(left) >= op.precedence() {
+                    at(left, 3, 0);
+                }
+                // `a-(-b*c)` is not `a--b*c`.
+                if inner(right) > op.precedence() && bytes[ast[right].span.start as usize].is_ascii_alphanumeric() {
+                    at(right, 3, 0);
+                }
+            }
             NodeKind::Assign { value, .. } => at(value, 1, 0),
             NodeKind::VarDeclarator { init: Some(init), .. } => at(init, 1, 0),
             NodeKind::Property { value, .. } => at(value, 1, 0),

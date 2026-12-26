@@ -143,6 +143,25 @@ pub enum BinOp {
 }
 
 impl BinOp {
+    /// How tightly the operator binds (higher is tighter), on the scale of all expressions: a sequence is 1, a member access 19.
+    pub fn precedence(self) -> u8 {
+        use BinOp::*;
+        match self {
+            Nullish => 4,
+            LogOr => 5,
+            LogAnd => 6,
+            BitOr => 7,
+            BitXor => 8,
+            BitAnd => 9,
+            Eq | Ne | StrictEq | StrictNe => 10,
+            Lt | Le | Gt | Ge | In | InstanceOf => 11,
+            Shl | Shr | UShr => 12,
+            Add | Sub => 13,
+            Mul | Div | Rem => 14,
+            Exp => 15,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         use BinOp::*;
         match self {

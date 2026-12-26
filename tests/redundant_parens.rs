@@ -50,6 +50,9 @@ fn parentheses_that_change_nothing_are_left_out() {
         ("g.f = function (a) { throw ((a = 1), a); };", "g.f = function (a) { throw a = 1, a; };"),
         ("g.f = function (a) {\n  return (\n    g.h(a)\n  );\n};", "g.f = function (a) { return g.h(a); };"),
         ("g.f = function (a) {\n  return ( // why\n    g.h(a)\n  )\n};", "g.f = function (a) { return (g.h(a)) };"),
+        ("g.f = (a) => (g.h(a));", "g.f = (a) => g.h(a);"),
+        ("g.x = (g.a === 1) === g.b;", "g.x = g.a === 1 === g.b;"),
+        ("g.x = (g.a + 1) - (g.b * 2);", "g.x = g.a + 1 - g.b * 2;"),
         ("(g.a =\n  1),\n  (g.b = 2);", "g.a = 1, g.b = 2;"),
         ("g.x = (\n  g.a = 1\n);", "g.x = g.a = 1;"),
     ]
@@ -70,6 +73,14 @@ fn parentheses_that_mean_something_stay() {
         "g.x = (g.a = 1) ? 2 : 3;",
         "g.x = (() => 1) ? 2 : 3;",
         "g.a && (g.b = 1);",
+        "g.f = (a) => ({ a });",
+        "g.f = (a) => (a, g.b);",
+        "g.f = (a) => (a ? { a } : g.b);",
+        "g.x = g.a - (g.b - 1);",
+        "g.x = g.a-(-g.b*2);",
+        "g.x = (g.a + 1) * 2;",
+        "g.x = (-g.a) ** 2;",
+        "g.x = (g.a === g.b)in g;",
         "(function () { g.a = 1; }), g.b = 2;",
         "({ a: g.a } = g), g.b = 2;",
         "(g.f || g.h)(1);",
@@ -137,4 +148,19 @@ fn what_fits_on_one_line_is_written_on_one() {
     {
         assert_eq!(written(&format!("line{n}"), source), expected, "{source}");
     }
+}
+
+#[test]
+fn an_attribute_that_says_its_name_twice_is_written_once() {
+    let dir = project("jsx", "");
+    std::fs::write(dir.join("other.js"), "const todo = globalThis.f();\nexport const first = todo;\n").unwrap();
+    std::fs::write(dir.join("main.jsx"), "import { first } from \"./other.js\";\nconst h = (tag, props) => props, todo = first + 1, done = 3;\nconsole.log(JSON.stringify(<p todo={todo} done={done} also={done} />));\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.jsx", "--format=esm", "--no-config", "--jsx=react", "--jsx-factory=h", "--outfile", "out.mjs"]).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+    assert!(text.contains(" done, also: done }"), "{text}");
+    std::fs::write(dir.join("run.mjs"), "globalThis.f = () => 1;\nawait import(\"./out.mjs\");\n").unwrap();
+    let ran = Command::new("node").current_dir(&dir).arg("run.mjs").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "{\"todo\":2,\"done\":3,\"also\":3}", "{text}{}", String::from_utf8_lossy(&ran.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }
