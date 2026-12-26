@@ -28,6 +28,8 @@ about stability.
   (36,182 bytes instead of 38,592; gzip and bytes are the same).
 - Short names are handed out with the letters in a better order: 125 of 200 packages are smaller with gzip and 33 are larger, by 0.02% on average.
 - `--minify` writes more constants of the top level where they are read: `-1`, `0 / 0` (`NaN`), `1 / 0` and what is worked out from another constant (`MAX - 1`), as it did for `7` and `1 << 4`. lodash is 84 bytes smaller with gzip.
+- `--minify` writes a string in brackets (`map['[object Array]']`) with double quotes like the others, so that equal strings are equal text: 33 of 200 packages are smaller with gzip and none is larger; lodash is 100 bytes smaller with
+  brotli.
 
 ### Fixed
 

@@ -3586,7 +3586,8 @@ impl Ctx<'_> {
                     }
                 }
             }
-            NodeKind::Str(_) if !self.parent[n.index()].is_some_and(|p| ast[p].has(flags::DIRECTIVE)) => {
+            // (The flag of a directive means something else on other nodes: `a["b"]` is a computed member.)
+            NodeKind::Str(_) if !self.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::ExprStmt(_)) && ast[p].has(flags::DIRECTIVE)) => {
                 let i = self.first_tok(node.span.start);
                 // A token something else has already written (a property name, `"u"` for `"undefined"`) is left as it is.
                 if self.tokens.get(i).is_some_and(|t| t.kind == Kind::String) && self.actions.get(i) == Some(&Action::Keep) {
