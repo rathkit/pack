@@ -7294,9 +7294,9 @@ fn with_layout(source: &str, parsed: &crate::parser::Parsed, cuts: Cuts) -> Cuts
 }
 
 /// From this length on the text of one module is worked through by several threads.
-const LONG_MODULE: usize = 48 * 1024;
+const LONG_MODULE: usize = 64 * 1024;
 /// And from this many nodes on its syntax tree.
-const MANY_NODES: usize = 8 * 1024;
+const MANY_NODES: usize = 32 * 1024;
 
 /// What `a` and `b` return, made at the same time for a long text.
 fn side_by_side<A: Send, B: Send>(bytes: usize, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
@@ -7470,9 +7470,38 @@ struct Joins {
     put_in: usize,
 }
 
+/// The bytes a name or a number is made of.
+const WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        table[b] = (b as u8).is_ascii_alphanumeric() || b == b'_' as usize || b == b'$' as usize || b >= 0x80;
+        b += 1;
+    }
+    table
+};
+
+/// How long the punctuator at `i` is: the longest one that is there, so that `++` is not read as `+`.
+fn operator_len(bytes: &[u8], i: usize) -> usize {
+    let at = |n: usize| bytes.get(i + n).copied().unwrap_or(0);
+    let (a, b) = (at(0), at(1));
+    let or_assign = |len: usize| len + usize::from(at(len) == b'=');
+    match a {
+        b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b':' => 1,
+        b'.' if b == b'.' && at(2) == b'.' => 3,
+        b'=' if b == b'>' => 2,
+        b'=' | b'!' if b == b'=' => or_assign(2),
+        b'?' if b == b'.' => 2,
+        b'>' if b == b'>' && at(2) == b'>' => or_assign(3),
+        b'?' | b'<' | b'>' | b'*' | b'&' | b'|' if b == a => or_assign(2),
+        b'+' | b'-' if b == a => 2,
+        b'/' if matches!(b, b'/' | b'*') => 2,
+        b'<' | b'>' | b'*' | b'&' | b'|' | b'+' | b'-' | b'/' | b'%' | b'^' => or_assign(1),
+        _ => 1,
+    }
+}
+
 fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppable: &[(u32, u32)], parens: &[u32], groups: &Groups) -> Joins {
-    // Longest first, so that `++` is not read as `+`.
-    const PUNCT: [&str; 38] = [">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "<<", ">>", "//", "/*", "+", "-", "="];
     // What a line may end with when the next is joined to it, and what is written for it.
     const AFTER: [(&str, &str); 19] = [("(", "("), ("[", "["), (",", ", "), ("&&", "&& "), ("||", "|| "), ("??", "?? "), ("=", "= "), ("+=", "+= "), ("-=", "-= "), ("===", "=== "), ("!==", "!== "), ("==", "== "), ("!=", "!= "), ("+", "+ "), ("-", "- "), ("?", "? "), (":", ": "), ("=>", "=> "), ("||=", "||= ")];
     let Joins { mut out, mut depends, mut stays, mut open, mut closed, mut unsure, .. } = Joins::default();
@@ -7484,7 +7513,7 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
     let mut parens = parens[parens.partition_point(|&p| (p as usize) < from)..].iter().copied().peekable();
     let (mut left_out, mut broken_first) = (Vec::<u32>::new(), false);
     let mut spans = spans[spans.partition_point(|s| s.1 as usize <= from)..].iter().copied().peekable();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    let word = |b: u8| WORD[b as usize];
     let mut i = from;
     while i < to {
         while spans.peek().is_some_and(|s| (s.1 as usize) <= i) {
@@ -7537,11 +7566,8 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
             (j + 1).min(bytes.len())
         } else if word(b) {
             i + bytes[i..].iter().take_while(|&&c| word(c)).count()
-        } else if matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b':') || !matches!(bytes.get(i + 1), Some(b'=' | b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'&' | b'|' | b'^' | b'?' | b'.')) {
-            // Most of the punctuation: one byte, as nothing after it could belong to it.
-            i + 1
         } else {
-            i + PUNCT.iter().find(|p| bytes[i..].starts_with(p.as_bytes())).map_or(1, |p| p.len())
+            i + operator_len(bytes, i)
         };
         let token = &bytes[i..next.max(i + 1).min(bytes.len())];
         let joins_before = out.len();
@@ -7602,7 +7628,7 @@ fn joins_in(bytes: &[u8], from: usize, to: usize, spans: &[(u32, u32)], droppabl
             }
         }
         left_out.clear();
-        if token.contains(&b'\n') {
+        if (span.is_some() || matches!(b, b'\'' | b'"')) && token.contains(&b'\n') {
             stays.push(i as u32);
         }
         match token {
