@@ -96,6 +96,32 @@ export const framework = () => {
   check('each build has plugins of its own, but for a shared one', built.log.filter((l) => l.startsWith('config ')).join() === 'config 1,config 2,config 3,config 4' && built.log.filter((l) => l.startsWith('end')).join() === 'end 1,end 2,end 3', built.log.join('|'));
 }
 
+// The names a config gives: the keys of its input, with folders, and patterns, of which one is a function (as SvelteKit's are).
+{
+  const config = (chunk) => `export default { environments: {
+    client: { build: { outDir: 'dist/client', rolldownOptions: { input: { 'entry/start': 'start.js', 'nodes/0': 'node.js' }, output: { entryFileNames: 'app/[name].[hash].js', chunkFileNames: ${chunk}, assetFileNames: 'app/assets/[name].[hash][extname]' } } } },
+    ssr: { build: { outDir: 'dist/server', rolldownOptions: { input: { index: 'node.js', 'entries/page': 'start.js' }, output: { entryFileNames: '[name].js', chunkFileNames: 'chunks/[name].js' } } } },
+  } };`;
+  const files = {
+    'start.js': "import { shared } from './shared.js';\nimport './start.css';\nconsole.log('start', shared);\nawait import('./special.js');\n",
+    'node.js': "import { shared } from './shared.js';\nconsole.log('node', shared);\n",
+    'shared.js': "export const shared = ['shared'].join();\n",
+    'special.js': "console.log('special');\n",
+    'start.css': 'p { background: url(./big.png) }\n',
+    'big.png': 'x'.repeat(9000),
+  };
+  const built = app('names', { ...files, 'vite.config.js': config("(chunk) => (chunk.name === 'special' ? 'app/fixed.js' : 'app/chunks/[hash].js')") });
+  const shape = built.files.map((f) => f.replace(/\b[0-9a-z]{8}(?=\.)/, 'HASH')).sort().join(' ');
+  check('files are named as the config says', built.status === 0 && shape === 'client/app/assets/big.HASH.png client/app/assets/start.HASH.css client/app/chunks/HASH.js client/app/entry/start.HASH.js client/app/fixed.js client/app/nodes/0.HASH.js server/chunks/shared.js server/chunks/special.js server/entries/page.js server/index.js', shape + built.stderr);
+  const start = built.files.find((f) => f.includes('entry/start'));
+  const said = node(built.dir, `await import('./dist/${start}'); await import('./dist/server/entries/page.js');`);
+  check('files with those names load one another', said.stdout === 'start shared\nspecial\nstart shared\nspecial\n', said.stdout + said.stderr);
+  const sheet = built.files.find((f) => f.endsWith('.css'));
+  check('a sheet finds its image from its folder', sheet && /url\(\.\/big\.[0-9a-z]{8}\.png\)/.test(readFileSync(join(built.dir, 'dist', sheet), 'utf8')), sheet && readFileSync(join(built.dir, 'dist', sheet), 'utf8'));
+  const outside = app('outside', { ...files, 'vite.config.js': config("() => '../../[name].js'") });
+  check('a name outside the output folder is refused', outside.status !== 0 && outside.stderr.includes('not one of a file in the output folder'), outside.stderr);
+}
+
 // What goes wrong is said, and the command fails.
 {
   const broken = app('broken', { ...sources, 'server.js': "import './nowhere.js';\n", 'framework.js': plugin.replace('BUILD', ''), 'vite.config.js': "import { framework } from './framework.js';\nexport default { plugins: [framework()] };\n" });

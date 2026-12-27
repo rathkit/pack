@@ -229,13 +229,33 @@ pub fn hash(data: &[u8], length: usize) -> String {
 
 /// Fills in `[name]`, `[hash]` and `[ext]` in an output name template; the extension is added when the
 /// template does not say where it goes.
+/// `template` with its `[hash]` (8 characters) or `[hash:N]` filled in.
+pub fn with_hash(template: &str, digits: impl Fn(usize) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find("[hash") {
+        let after = &rest[at + 5..];
+        let Some(end) = after.find(']') else { break };
+        let length = if end == 0 { Some(8) } else { after[..end].strip_prefix(':').and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=32).contains(n)) };
+        out.push_str(&rest[..at]);
+        match length {
+            Some(n) => out.push_str(&digits(n)),
+            None => out.push_str(&rest[at..at + 5 + end + 1]),
+        }
+        rest = &after[end + 1..];
+    }
+    out + rest
+}
+
 pub fn asset_name(template: &str, file_name: &str, data: &[u8]) -> String {
     let (stem, ext) = match file_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, e),
         _ => (file_name, ""),
     };
-    let mut name = template.replace("[name]", stem).replace("[hash]", &hash(data, 8)).replace("[ext]", ext);
-    if !template.contains("[ext]") && !ext.is_empty() {
+    // (Rollup's `[extname]` has the dot in it; `[hash:12]` is a longer hash.)
+    let extname = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+    let mut name = with_hash(&template.replace("[name]", stem), |n| hash(data, n)).replace("[extname]", &extname).replace("[ext]", ext);
+    if !template.contains("[ext]") && !template.contains("[extname]") && !ext.is_empty() {
         name.push('.');
         name.push_str(ext);
     }

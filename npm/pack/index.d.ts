@@ -5,7 +5,7 @@ export interface Options {
   /** Where relative paths are taken from. Default: the current directory. */
   cwd?: string;
   /** esbuild's names, for what `entries` and `cwd` are: file names only (not esbuild's object or `{ in, out }` forms). */
-  entryPoints?: string | string[];
+  entryPoints?: string | (string | { in: string; out: string })[] | Record<string, string>;
   absWorkingDir?: string;
   /** Accepted when `true`: this program always bundles. */
   bundle?: true;

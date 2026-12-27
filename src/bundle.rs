@@ -79,6 +79,8 @@ enum Piece {
     Range(u32, u32),
     /// `import("./chunk.js")` for the chunk that holds a module loaded dynamically.
     DynamicChunk(ModuleId),
+    /// The address of the file that was copied for a module, as a string: from the folder of the chunk it is written in.
+    FileAddress(ModuleId),
 }
 
 #[derive(Clone, Debug)]
@@ -183,7 +185,7 @@ fn names_written(id: ModuleId, stmts: &[Stmt]) -> Option<HashSet<Key>> {
             }
             // The edits inside a range are the statement's own.
             Piece::Text(_) | Piece::Range(..) => true,
-            Piece::Init(_) | Piece::DynamicChunk(_) => false,
+            Piece::Init(_) | Piece::DynamicChunk(_) | Piece::FileAddress(_) => false,
         })
     }
     let mut found = HashSet::default();
@@ -305,6 +307,16 @@ pub struct Options {
     /// other chunks have a template each; none means the names the build chooses (`name`, and `name-hash` or `chunk-hash` for the rest).
     pub entry_template: Option<String>,
     pub chunk_template: Option<String>,
+    /// How style sheets are named, in the same way (`[extname]` is `.css`); none: after their script.
+    pub css_template: Option<String>,
+    /// Asked for that template, with the sheet's name (`home.css`), when the config has a function for it.
+    pub css_namer: Option<CssNamer>,
+    /// The templates name whole files, with the extension (as a Rollup or Vite config writes them).
+    pub whole_names: bool,
+    /// Asked for the template of each chunk before the two above (a config may have functions for them).
+    pub namer: Option<Namer>,
+    /// What `[name]` stands for in the names of entries, by position, where it is not the entry file's own; may have folders (`pages/home`).
+    pub entry_bases: Vec<Option<String>>,
     /// The extension of each kind of output file, by the one it would have: `(".js", ".mjs")`.
     pub out_extensions: Vec<(String, String)>,
     /// What becomes of the legal comments (`/*! ... */`, `@license`, `@preserve`) of the modules when the output is minified.
@@ -386,7 +398,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -397,7 +409,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, entry_bases, format, global_name, globals, wrapped, splitting,
         module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -472,6 +484,40 @@ pub struct ChunkInfo {
     /// Chunks and external modules it may import later.
     pub dynamic_imports: Vec<String>,
     pub exports: Vec<String>,
+    /// The style sheet file with the rules of the chunk's modules.
+    pub css: Option<String>,
+}
+
+/// The template for the name of a chunk's file, asked with what is known of the chunk (its file name is not final yet).
+pub type Namer = std::sync::Arc<dyn Fn(&ChunkInfo) -> Result<Option<String>, String> + Send + Sync>;
+
+/// The same for the file of a style sheet, by its name.
+pub type CssNamer = std::sync::Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
+
+/// Whether a name made by a template is one of a file in the output folder, or in a folder under it.
+fn stays_inside(name: &str) -> bool {
+    !name.contains(['\\', '\0']) && name.split('/').all(|part| !matches!(part, "" | "." | "..")) && !name.split('/').next().is_some_and(|first| first.contains(':'))
+}
+
+/// The name of a module's file without its extension, as part of the name of an output file.
+fn file_stem(graph: &Graph, id: ModuleId) -> String {
+    let name = graph.module(id).path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "chunk".to_string());
+    name.chars().map(|c| if c.is_control() || "\"#$%&*+,:;<=>?[]^`{|}\\/".contains(c) { '_' } else { c }).collect()
+}
+
+/// `length` letters and digits for a hash.
+fn digits(mut hash: u64, length: usize) -> String {
+    let mut text = String::new();
+    let mut left = hash;
+    for i in 0..length {
+        if i > 0 && i % 8 == 0 {
+            hash = (hash ^ i as u64).wrapping_mul(0x100000001b3).rotate_left(23);
+            left = hash;
+        }
+        text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(left % 36) as usize] as char);
+        left /= 36;
+    }
+    text
 }
 
 /// Builds the bundle for `graph`, keeping what `shaken` says to keep.
@@ -763,6 +809,7 @@ struct Bundler<'a> {
     temps: Vec<(ModuleId, String)>,
     temp_count: u32,
     entry_names: Vec<Option<String>>,
+    entry_bases: Vec<Option<String>>,
     federation: Option<std::sync::Arc<crate::federation::Federation>>,
     /// Module federation: chunks whose code reads shared packages and remotes wait for the runtime to have loaded them
     /// before they run, and what they call to do it.
@@ -1202,6 +1249,7 @@ impl<'a> Bundler<'a> {
             temps: Vec::new(),
             temp_count: 0,
             entry_names: Vec::new(),
+            entry_bases: Vec::new(),
             federation: None,
             ready_calls: HashMap::default(),
             format: Format::Esm,
@@ -1238,6 +1286,7 @@ impl<'a> Bundler<'a> {
         self.original_paths = options.original_paths;
         self.browser = options.browser;
         self.entry_names = options.entry_names.clone();
+        self.entry_bases = options.entry_bases.clone();
         self.hot = options.hot;
         self.registry = options.hmr;
         self.react_refresh = options.hmr && options.react_refresh;
@@ -1421,7 +1470,18 @@ impl<'a> Bundler<'a> {
             }
             break (names, links);
         };
-        if let Err(message) = if self.preserve { Ok(()) } else { self.rename_chunks(&links, options) } {
+        if let Err(message) = if self.preserve { Ok(()) } else { {
+            // For the patterns of a Rollup or Vite config a chunk of shared code is named after its last module, as there.
+            if options.whole_names {
+                for chunk in self.plan.chunks.iter_mut().filter(|c| c.roots.is_empty() && c.group.is_none()) {
+                    if let Some(&last) = chunk.modules.last() {
+                        chunk.base = file_stem(self.graph, last);
+                    }
+                }
+            }
+            let infos = if options.namer.is_some() { self.chunk_infos(&roots, &root_exports, &links) } else { Vec::new() };
+            self.rename_chunks(&links, options, &infos)
+        } } {
             return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
         }
         let chunk_infos = self.chunk_infos(&roots, &root_exports, &links);
@@ -1458,7 +1518,7 @@ impl<'a> Bundler<'a> {
 
     /// Minifies the chunks and writes the files. No syntax tree of a module is read any more (see `bundle_once`).
     fn finish(&mut self, emitted: Emitted, options: &Options) -> Result<Output, Vec<Diagnostic>> {
-        let (raws, chunk_infos, settings) = match emitted {
+        let (raws, mut chunk_infos, settings) = match emitted {
             Emitted::Text { raws, chunk_infos, settings } => (raws, chunk_infos, settings),
             Emitted::Done(output) => return Ok(output),
         };
@@ -1482,7 +1542,7 @@ impl<'a> Bundler<'a> {
         }
         let legal = self.legal_files(&files, options, &settings);
         files.extend(legal);
-        files.extend(self.style_and_asset_files(&settings, options)?);
+        files.extend(self.style_and_asset_files(&settings, options, &mut chunk_infos)?);
         Ok(Output { files, chunks: chunk_infos, hmr: None })
     }
 
@@ -1569,9 +1629,9 @@ impl<'a> Bundler<'a> {
     /// Names the chunks by the templates, once it is known which chunks load which: `[hash]` is a hash of the text of the modules in a chunk
     /// and of the hashes of the chunks it loads (statically or with `import()`), so a name changes when anything it runs does, and a
     /// chunk is named after what it loads before it is. (A chunk that loads itself through others is hashed without them at that point.)
-    fn rename_chunks(&mut self, links: &ChunkLinks, options: &Options) -> Result<(), String> {
+    fn rename_chunks(&mut self, links: &ChunkLinks, options: &Options, infos: &[ChunkInfo]) -> Result<(), String> {
         let (entry_template, chunk_template) = (options.entry_template.as_deref(), options.chunk_template.as_deref());
-        if entry_template.is_none() && chunk_template.is_none() && self.out_extensions.is_empty() {
+        if entry_template.is_none() && chunk_template.is_none() && options.namer.is_none() && self.out_extensions.is_empty() {
             return Ok(());
         }
         let n = self.plan.chunks.len();
@@ -1638,29 +1698,33 @@ impl<'a> Bundler<'a> {
         let mut done = vec![None; n];
         let mut active = vec![false; n];
         let hashes: Vec<u64> = (0..n).map(|c| settle(c, &loads, &own, &mut done, &mut active)).collect();
-        let digits = |mut h: u64| {
-            let mut text = String::new();
-            for _ in 0..8 {
-                text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(h % 36) as usize] as char);
-                h /= 36;
-            }
-            text
-        };
         let mut used: HashSet<String> = HashSet::default();
         let ext = self.out_extension(".js");
         for c in 0..n {
             let chunk = &self.plan.chunks[c];
             let old_ext = if chunk.file.ends_with(".mjs") { ".mjs" } else { ".js" };
             let stem = chunk.file.strip_suffix(old_ext).unwrap_or(&chunk.file).to_string();
-            let template = if chunk.given { None } else if chunk.is_entry { entry_template } else { chunk_template };
+            let asked = match (&options.namer, chunk.given) {
+                (Some(namer), false) => namer(&infos[c])?,
+                _ => None,
+            };
+            let template = if chunk.given { None } else { asked.as_deref().or(if chunk.is_entry { entry_template } else { chunk_template }) };
+            // A template of a whole name has the extension in it.
+            let (template, own_ext) = match template {
+                Some(t) if options.whole_names => match t.rfind('.').filter(|&at| matches!(&t[at..], ".js" | ".mjs" | ".cjs")) {
+                    Some(at) => (Some(&t[..at]), Some(t[at..].to_string())),
+                    None => (Some(t), Some(String::new())),
+                },
+                other => (other, None),
+            };
             let base = match template {
-                Some(t) => t.replace("[name]", &chunk.base).replace("[hash]", &digits(hashes[c])),
+                Some(t) => crate::loader::with_hash(&t.replace("[name]", &chunk.base), |n| digits(hashes[c], n)),
                 None => stem,
             };
-            if base.contains('/') || base.contains('\\') || base.is_empty() {
-                return Err(format!("the name '{base}' made by a template is not a file name in the output folder (a directory in a name is not supported)"));
+            if !stays_inside(&base) {
+                return Err(format!("the name '{base}' made by a template is not one of a file in the output folder"));
             }
-            let ext = if chunk.given && old_ext == ".mjs" { ".mjs".to_string() } else { ext.clone() };
+            let ext = if let Some(own) = own_ext { own } else if chunk.given && old_ext == ".mjs" { ".mjs".to_string() } else { ext.clone() };
             let mut name = format!("{base}{ext}");
             let mut counter = 2;
             while !used.insert(name.clone()) {
@@ -1681,7 +1745,7 @@ impl<'a> Bundler<'a> {
         for (c, chunk) in self.plan.chunks.iter().enumerate() {
             let first_root = chunk.roots.first().copied();
             let is_entry = first_root.is_some_and(|r| order_of_root.get(&r).is_some_and(|&i| i < entry_count));
-            let mut info = ChunkInfo { file: chunk.file.clone(), name: chunk.file.rsplit_once('.').map_or(chunk.file.clone(), |(s, _)| s.to_string()), is_entry, is_dynamic_entry: !is_entry && first_root.is_some(), ..ChunkInfo::default() };
+            let mut info = ChunkInfo { file: chunk.file.clone(), name: if chunk.given { chunk.file.rsplit_once('.').map_or(chunk.file.clone(), |(s, _)| s.to_string()) } else { chunk.base.clone() }, is_entry, is_dynamic_entry: !is_entry && first_root.is_some(), ..ChunkInfo::default() };
             info.facade_module = first_root.map(|r| graph.module(r).path.to_string_lossy().into_owned());
             info.modules = chunk.modules.iter().map(|&m| (graph.module(m).path.to_string_lossy().into_owned(), graph.module(m).source.len())).collect();
             info.shaken_out = chunk.modules.iter().filter(|&&m| { let shake = &self.shaken.modules[m.index()]; !shake.live.is_empty() && !shake.live.iter().any(|&l| l) }).map(|&m| graph.module(m).path.to_string_lossy().into_owned()).collect();
@@ -1723,7 +1787,7 @@ impl<'a> Bundler<'a> {
     }
 
     /// The `.css` file of each chunk that holds style sheets, and the files the `file` loader copies.
-    fn style_and_asset_files(&self, settings: &crate::minify::Options, options: &Options) -> Result<Vec<OutputFile>, Vec<Diagnostic>> {
+    fn style_and_asset_files(&self, settings: &crate::minify::Options, options: &Options, infos: &mut [ChunkInfo]) -> Result<Vec<OutputFile>, Vec<Diagnostic>> {
         use crate::css::{self, RefKind, Replacement};
         let graph = self.graph;
         let mut files = Vec::new();
@@ -1765,7 +1829,8 @@ impl<'a> Bundler<'a> {
                     }
                 }
             }
-            for chunk in &self.plan.chunks {
+            let mut named: HashSet<String> = HashSet::default();
+            for (c, chunk) in self.plan.chunks.iter().enumerate() {
                 let mut sheets: Vec<ModuleId> = chunk.modules.iter().copied().filter(|&m| self.included(m) && graph.module(m).css.is_some()).collect();
                 if sheets.is_empty() {
                     continue;
@@ -1795,6 +1860,21 @@ impl<'a> Bundler<'a> {
                         }
                     }
                 }
+                // The name of the file but for its hash: what is in the file has addresses from the folder it is in.
+                let extension = self.out_extension(".css");
+                // (The folders of an entry's name are not those of its sheet, which the template has its own for.)
+                let own_base = chunk.base.rsplit('/').next().unwrap_or(&chunk.base);
+                let asked = match &options.css_namer {
+                    Some(namer) => namer(&format!("{own_base}{extension}")).map_err(|message| vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }])?,
+                    None => None,
+                };
+                let unhashed = match asked.as_ref().or(options.css_template.as_ref()) {
+                    Some(template) => template.replace("[name]", own_base).replace("[extname]", &extension).replace("[ext]", extension.trim_start_matches('.')),
+                    None => format!("{}{extension}", chunk.file.rsplit_once('.').map_or(chunk.file.as_str(), |(s, _)| s)),
+                };
+                if !stays_inside(&unhashed) {
+                    return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("the name '{unhashed}' made by a template is not one of a file in the output folder"), file: None, pos: None }]);
+                }
                 let mut hoisted: Vec<String> = Vec::new();
                 let mut body = String::new();
                 // Places in the body that stand for places in a sheet: (offset, sheet, byte in the sheet's text).
@@ -1816,7 +1896,7 @@ impl<'a> Bundler<'a> {
                                 (RefKind::Import, Some(Edge::Module(_))) => Replacement::Leave,
                                 (RefKind::Import, _) => Replacement::Keep,
                                 (RefKind::Url, Some(Edge::Module(target))) => match &graph.module(*target).asset {
-                                    Some(asset) => Replacement::Text(asset.url.clone()),
+                                    Some(asset) => Replacement::Text(address_from(&unhashed, asset)),
                                     None => Replacement::Leave,
                                 },
                                 (RefKind::Url, _) => Replacement::Leave,
@@ -1882,8 +1962,20 @@ impl<'a> Bundler<'a> {
                     out.push_str(footer);
                     out.push('\n');
                 }
-                let stem = chunk.file.rsplit_once('.').map_or(chunk.file.as_str(), |(s, _)| s);
-                let name = format!("{stem}{}", self.out_extension(".css"));
+                let hash = out.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                let wanted = crate::loader::with_hash(&unhashed, |n| digits(hash, n));
+                let mut name = wanted.clone();
+                let mut counter = 2;
+                while !named.insert(name.clone()) {
+                    // (The number goes before the extension.)
+                    let at = wanted.rfind('.').filter(|&at| !wanted[at..].contains('/')).unwrap_or(wanted.len());
+                    name = format!("{}-{counter}{}", &wanted[..at], &wanted[at..]);
+                    counter += 1;
+                }
+                if let Some(info) = infos.get_mut(c) {
+                    info.css = Some(name.clone());
+                }
+                let (folder, own_name) = name.rsplit_once('/').map_or((None, name.as_str()), |(folder, own)| (Some(folder), own));
                 let mut map = None;
                 if mapping {
                     let mut builder = crate::sourcemap::Builder::default();
@@ -1895,7 +1987,7 @@ impl<'a> Bundler<'a> {
                         let sheet = module.css.as_ref().expect("a sheet");
                         let slot = *slots.entry(id).or_insert_with(|| {
                             let shown = match &options.map_base {
-                                Some(base) => crate::sourcemap::relative(base, &module.path),
+                                Some(base) => crate::sourcemap::relative(&folder.map_or_else(|| base.clone(), |f| base.join(f)), &module.path),
                                 None => module.path.display().to_string(),
                             };
                             builder.add_source(shown, options.sources_content.then_some(std::borrow::Cow::Borrowed(sheet.text.as_str())))
@@ -1907,7 +1999,7 @@ impl<'a> Bundler<'a> {
                     let json = builder.finish(&name);
                     match options.sourcemap {
                         SourceMapMode::Linked => {
-                            let _ = write!(out, "/*# sourceMappingURL={name}.map */\n");
+                            let _ = write!(out, "/*# sourceMappingURL={own_name}.map */\n");
                             map = Some(json);
                         }
                         SourceMapMode::Inline => {
@@ -1917,7 +2009,7 @@ impl<'a> Bundler<'a> {
                     }
                 }
                 if options.map_later {
-                    let _ = write!(out, "/*# sourceMappingURL={name}.map */\n");
+                    let _ = write!(out, "/*# sourceMappingURL={own_name}.map */\n");
                 }
                 files.push(OutputFile { name, code: out, map, data: None, original: None });
             }
@@ -1975,7 +2067,7 @@ impl<'a> Bundler<'a> {
         }
         match options.legal_comments {
             LegalComments::Linked => {
-                let _ = writeln!(code, "/*! For license information please see {file}.LEGAL.txt */");
+                let _ = writeln!(code, "/*! For license information please see {}.LEGAL.txt */", file.rsplit_once('/').map_or(file, |(_, own)| own));
             }
             _ => {
                 code.push_str(&text);
@@ -2718,6 +2810,7 @@ impl<'a> Bundler<'a> {
         // Without a name of its own the file is `bundle.js`, and `--entry-names` names it as it names the entry's file with splitting: `[name]` is
         // the name of the one entry (several entries share the file, so there it stays `bundle`).
         let base = match graph.entries.as_slice() {
+            [_] if !self.single_given && self.entry_bases.first().is_some_and(Option::is_some) => self.entry_bases[0].clone().expect("a name"),
             [only] if !self.single_given => graph.module(*only).path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty() && !s.contains(['/', '\\'])).unwrap_or_else(|| "bundle".to_string()),
             _ => "bundle".to_string(),
         };
@@ -2892,10 +2985,7 @@ impl<'a> Bundler<'a> {
         for chunk_index in naming {
             let chunk = &mut chunks[chunk_index];
             // A virtual module's id (`\0virtual:x`) is not a file name; characters a file name cannot hold are replaced.
-            let stem = |id: ModuleId| {
-                let name = graph.module(id).path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "chunk".to_string());
-                name.chars().map(|c| if c.is_control() || "\"#$%&*+,:;<=>?[]^`{|}\\/".contains(c) { '_' } else { c }).collect::<String>()
-            };
+            let stem = |id: ModuleId| file_stem(graph, id);
             let mut hash: u64 = 0xcbf29ce484222325;
             let hashed: Vec<ModuleId> = if chunk.modules.is_empty() { chunk.roots.clone() } else { chunk.modules.clone() };
             for id in &hashed {
@@ -2935,7 +3025,7 @@ impl<'a> Bundler<'a> {
                         (b.clone(), b, true, true)
                     }
                     None => {
-                        let b = stem(root);
+                        let b = self.entry_bases.get(order_of_root[&root]).cloned().flatten().unwrap_or_else(|| stem(root));
                         (b.clone(), b, false, true)
                     }
                 },
@@ -3461,6 +3551,7 @@ impl<'a> Bundler<'a> {
         fork.preserve_root = self.preserve_root.clone();
         fork.preserve_entries = self.preserve_entries;
         fork.entry_names = self.entry_names.clone();
+        fork.entry_bases = self.entry_bases.clone();
         fork.format = self.format;
         fork.global_name = self.global_name.clone();
         fork.globals = self.globals.clone();
@@ -3653,7 +3744,7 @@ impl<'a> Bundler<'a> {
         let graph = self.graph;
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
         (self.preserve, self.preserve_entries, self.splitting, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
-        format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names)).hash(&mut h);
+        format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
         h.finish()
     }
@@ -4614,9 +4705,8 @@ impl<'a> Scanner<'_, 'a> {
                         // A script is only a copied file as a worker (a plain `new URL` of one stays as written), so the worker's edge is the one that has a file.
                         let edge = [RequestKind::WorkerUrl, RequestKind::AssetUrl].into_iter().filter_map(|k| self.module.record.request_index(&spec, k)).map(|i| &self.module.edges[i]).find(|e| matches!(e, Edge::Module(_)));
                         if let Some(Edge::Module(target)) = edge {
-                            if let Some(asset) = &self.bundler.graph.module(*target).asset {
-                                let text = json_string(&asset.url);
-                                self.push(*first, vec![Piece::Text(text)]);
+                            if self.bundler.graph.module(*target).asset.is_some() {
+                                self.push(*first, vec![Piece::FileAddress(*target)]);
                             }
                         }
                     }
@@ -5150,6 +5240,14 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// The way to write the import of the file `to` from the file `from`, both named from the output folder: `./b.js`, `../lib/c.js`.
+/// The address of a copied file in the text of the output file `from`: from its folder when addresses are relative (no `--public-path`).
+fn address_from(from: &str, asset: &crate::loader::Asset) -> String {
+    match asset.url.strip_suffix(asset.name.as_str()) {
+        Some("" | "./") if from.contains('/') => relative_specifier(from, &asset.name),
+        _ => asset.url.clone(),
+    }
+}
+
 fn relative_specifier(from: &str, to: &str) -> String {
     let from_dirs: Vec<&str> = from.split('/').collect::<Vec<_>>().split_last().map_or(Vec::new(), |(_, d)| d.to_vec());
     let to_parts: Vec<&str> = to.split('/').collect();
@@ -5300,6 +5398,11 @@ impl Bundler<'_> {
                 }
                 // Only `render` knows the edits to apply inside the range.
                 Piece::Range(..) => unreachable!("a source range is rendered with its module's edits"),
+                Piece::FileAddress(id) => {
+                    if let Some(asset) = &self.graph.module(*id).asset {
+                        out.push_str(&json_string(&address_from(&self.plan.chunks[self.emitting].file, asset)));
+                    }
+                }
                 Piece::DynamicChunk(id) => {
                     let file = self.plan.root_chunk.get(id).map(|&c| self.plan.chunks[c].file.as_str()).unwrap_or("");
                     out.push_str(&format!("import({})", json_string(&relative_specifier(&self.plan.chunks[self.emitting].file, file))));

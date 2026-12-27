@@ -43,6 +43,11 @@ pub struct HostInfo {
     pub aliases: Vec<(String, String)>,
     /// Entry points the config names (Rollup's `input`).
     pub input: Vec<String>,
+    /// The names of those entries, when the config of an environment names them.
+    pub input_names: Vec<String>,
+    /// The patterns that config has for file names: entries, other chunks, assets; and whether some are functions (`file_name`).
+    pub names: [Option<String>; 3],
+    pub asks_names: bool,
     /// The options of a module federation plugin in the config, as JSON.
     pub federation: Option<Json>,
     /// `resolve.conditions` and `resolve.mainFields` the plugins ask for (Vite's `config` and `configEnvironment` hooks).
@@ -388,6 +393,11 @@ impl PluginHost {
         let strings = |key: &str| -> Vec<String> { result.get(key).and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default() };
         host.info.plugins = strings("plugins");
         host.info.input = strings("input");
+        host.info.input_names = strings("inputNames");
+        if let Some(names) = result.get("names") {
+            host.info.names = ["entry", "chunk", "asset"].map(|kind| names.get(kind).and_then(Json::as_str).map(str::to_string));
+            host.info.asks_names = names.get("asks").and_then(Json::as_bool).unwrap_or(false);
+        }
         let flag = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
         (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
         host.info.conditions = strings("conditions");
@@ -529,6 +539,19 @@ impl PluginHost {
     /// `--app`: runs the plugins' `buildApp` hooks, which build the environments; done when they are.
     pub fn build_app(&self) -> Result<(), String> {
         self.call("buildApp", "{}").map(|_| ())
+    }
+
+    /// The pattern a function of the config gives the file of a chunk.
+    pub fn chunk_file_name(&self, info: &ChunkInfo) -> Result<Option<String>, String> {
+        let kind = if info.is_entry { "entry" } else { "chunk" };
+        let answer = self.call("fileName", &format!("{{\"kind\":\"{kind}\",\"file\":{}}}", chunk_json(&info.file, info.is_entry, Some(info))))?;
+        Ok(answer.as_str().map(str::to_string))
+    }
+
+    /// The same for a copied file, or a style sheet.
+    pub fn asset_file_name(&self, name: &str, original: Option<&str>) -> Result<Option<String>, String> {
+        let answer = self.call("fileName", &format!("{{\"kind\":\"asset\",\"file\":{{\"name\":{},\"original\":{}}}}}", quote(name), opt_str(original)))?;
+        Ok(answer.as_str().map(str::to_string))
     }
 
     pub fn build_start(&self) -> Result<(), String> {

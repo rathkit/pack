@@ -54,7 +54,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--sources-content=false` | supported | | `sources-content` |
 | `--source-root=`, `--sourcefile=` | gap | gap 8 | `gap-source-root`, `gap-sourcefile` |
 | `--splitting` | supported | ES modules only, as in esbuild | `splitting` |
-| `--chunk-names=`, `--entry-names=` | partly | `[name]` and `[hash]`; no folders (`[dir]`, a `/` in the template) (gap 3) | `chunk-names`, `entry-names`, `gap-chunk-names-folder` |
+| `--chunk-names=`, `--entry-names=` | partly | `[name]` and `[hash]`, with folders; no `[dir]` (gap 3): an entry's name (`pages/home=src/home.js`) has its folder | `chunk-names`, `chunk-names-folder`, `entry-names`, `entry-point-names` |
 | `--asset-names=` | supported | `[name]`, `[hash]`, `[ext]` | `asset-names` |
 | `--out-extension:.js=.mjs` | supported | also `.css` | `out-extension` |
 | `--public-path=` | supported | | `public-path` |
@@ -98,7 +98,7 @@ differ are listed. An option the API does not have is a `TypeError` (a typo is n
 
 | Option | Status | Note | Probe |
 | --- | --- | --- | --- |
-| `entryPoints` | partly | `entries` is the name; `entryPoints` is accepted as file names; esbuild's object form and `{ in, out }` are not (gap 2) | `api-entryPoints`, `gap-api-entryPoints-object` |
+| `entryPoints` | supported | `entries` is the name; `entryPoints` is accepted in all its forms (file names, `{ name: file }`, `{ in, out }`) | `api-entryPoints`, `api-entryPoints-object` |
 | `absWorkingDir` | supported | `cwd` is the name; this one is accepted | `api-absWorkingDir` |
 | `bundle` | supported | accepted when `true`; `false` is a `TypeError` | `api-bundle-true`, `gap-api-bundle-false` |
 | `outfile`, `outdir`, `format`, `globalName`, `platform`, `target`, `minify` (a boolean, or `{ whitespace, identifiers, syntax }`), `keepNames`, `sourcemap`, `sourcesContent`, `splitting`, `treeShaking`, `define`, `external`, `packages`, `alias`, `loader`, `inject`, `banner`, `footer`, `drop`, `pure`, `legalComments`, `entryNames`, `chunkNames`, `assetNames`, `outExtension`, `publicPath`, `jsx`, `jsxDev`, `jsxFactory`, `jsxFragment`, `jsxImportSource`, `tsconfig`, `tsconfigRaw`, `mainFields`, `conditions`, `resolveExtensions`, `preserveSymlinks` | supported | the same as the command line option of the rows above, with the notes there | `api-banner-footer`, and the command line probes |
@@ -152,8 +152,8 @@ option. Their effects are checked with small plugins in `tests/plugins/esbuild-p
 Each is a candidate for an issue. They are numbered as the rows above name them.
 
 1. `--loader` with `js`, `jsx`, `ts`, `tsx`, `json`, `copy`, `global-css`, `default`.
-2. Output naming: one file per entry without `--splitting`, a single entry's file named after it, `--outbase`, `entryPoints` objects.
-3. `[dir]` and folders in `--entry-names` and `--chunk-names`.
+2. Output naming: one file per entry without `--splitting`, a single entry's file named after it, `--outbase`.
+3. `[dir]` in `--entry-names` and `--chunk-names`.
 4. Property mangling: `--mangle-props`, `--reserve-props`, `--mangle-quoted`, `--mangle-cache`.
 5. Feature switches: `--supported:`, `--drop-labels`, `--ignore-annotations`, `--jsx-side-effects`, `--jsx=preserve`.
 6. A transform API and standard input as the entry.

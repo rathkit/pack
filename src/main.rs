@@ -969,8 +969,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     Some((_, v)) => v.to_string(),
                     None => it.next().cloned().unwrap_or_default(),
                 };
-                if value.is_empty() || value.contains("[dir]") || value.contains('/') {
-                    eprintln!("error: {} needs a template such as [name]-[hash] (a [dir] or a / in it is not supported: files go in one folder)", if entry { "--entry-names" } else { "--chunk-names" });
+                if value.is_empty() || value.contains("[dir]") {
+                    eprintln!("error: {} needs a template such as [name]-[hash] or js/[name] ([dir] is not supported: name the entry with its folder, as pages/home=src/home.js),", if entry { "--entry-names" } else { "--chunk-names" });
                     return Done::Exit(ExitCode::from(2));
                 }
                 if entry {
@@ -1107,7 +1107,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: unknown option {arg} (the options are listed in docs/options.md)");
                 return Done::Exit(ExitCode::from(2));
             }
-            _ => entries.push(arg.clone()),
+            // `pages/home=src/home.js`: the entry and the name its files get (a file whose own name has a `=` in it is that file).
+            _ => match arg.split_once('=').filter(|(name, file)| !name.is_empty() && !file.is_empty() && !std::path::Path::new(arg).exists()) {
+                Some((name, file)) => {
+                    bundle_options.entry_bases.resize(entries.len(), None);
+                    bundle_options.entry_bases.push(Some(name.to_string()));
+                    entries.push(file.to_string());
+                }
+                None => entries.push(arg.clone()),
+            },
         }
     }
     let cwd = working_dir();
@@ -1133,6 +1141,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: browserslist: {message}");
                 return Done::Exit(ExitCode::from(2));
             }
+        }
+    }
+    // Entries with names are files of their own, named so.
+    if !bundle_options.entry_bases.is_empty() && outfile.is_none() && !serve {
+        if bundle_options.entry_template.is_none() {
+            bundle_options.entry_template = Some("[name]".to_string());
+        }
+        if entries.len() > 1 && bundle_options.format == rathkit_pack::bundle::Format::Esm {
+            bundle_options.splitting = true;
         }
     }
     if app && (serve || watch || ssr || environment.is_some() || outfile.is_some() || !entries.is_empty()) {
@@ -1296,6 +1313,26 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         if entries.is_empty() {
             entries = host.info.input.clone();
+            if !host.info.input_names.is_empty() {
+                bundle_options.entry_bases = host.info.input_names.iter().cloned().map(Some).collect();
+            }
+        }
+        // The patterns of the config, where the command line has none.
+        let given = bundle_options.entry_template.is_some() || bundle_options.chunk_template.is_some();
+        if !given && (host.info.asks_names || host.info.names.iter().any(Option::is_some)) {
+            let [entry, chunk, asset] = host.info.names.clone();
+            bundle_options.whole_names = true;
+            bundle_options.entry_template = entry;
+            bundle_options.chunk_template = chunk;
+            if let Some(asset) = asset {
+                options.asset_names = asset.clone();
+                bundle_options.css_template = Some(asset);
+            }
+            if host.info.asks_names {
+                let (chunks, sheets) = (host.clone(), host.clone());
+                bundle_options.namer = Some(std::sync::Arc::new(move |info| chunks.chunk_file_name(info)));
+                bundle_options.css_namer = Some(std::sync::Arc::new(move |name| sheets.asset_file_name(name, None)));
+            }
         }
         options.plugins = Some(host.clone());
     }
@@ -2001,7 +2038,7 @@ fn write_pages(job: &Job, dir: &std::path::Path, output: &rathkit_pack::bundle::
             let Some(chunk) = built else { return Err(format!("{}: no built file for {}", page.file.display(), reference.src)) };
             let file = if is_sheet {
                 // A sheet is built as an entry: its rules are in the `.css` beside the (empty) script.
-                let sheet_of = |file: &str| format!("{}{css_extension}", file.rsplit_once('.').map_or(file, |(stem, _)| stem));
+                let sheet_of = |file: &str| output.chunks.iter().find(|c| c.file == file).and_then(|c| c.css.clone()).unwrap_or_default();
                 let mut sheet = sheet_of(&chunk.file);
                 if !output.files.iter().any(|f| f.name == sheet) {
                     // A script of the page imports the same sheet, so its rules are in a chunk that both load: the sheet of the first

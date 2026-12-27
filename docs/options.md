@@ -3,7 +3,7 @@
 Part of the [Rathkit Pack](../README.md) documentation.
 
 ```
-rkp bundle ENTRY... [--outfile FILE | --outdir DIR --splitting] [--no-treeshake]
+rkp bundle [NAME=]ENTRY... [--outfile FILE | --outdir DIR --splitting] [--no-treeshake]
     [--format esm|cjs|iife] [--global-name NAME] [--global SPEC=NAME]...
     [--minify | --minify-whitespace --minify-identifiers --minify-syntax] [--keep-names | --no-keep-names]
     [--sourcemap[=inline|external]] [--no-sources-content]

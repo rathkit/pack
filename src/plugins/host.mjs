@@ -131,7 +131,8 @@ const fileNameOf = (name, source, pattern = 'assets/[name]-[hash][extname]') => 
   const ext = path.extname(name);
   const base = path.basename(name, ext);
   const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0, 8);
-  return pattern.replace('[name]', base).replace('[hash]', hash).replace('[extname]', ext).replace('[ext]', ext.slice(1));
+  if (typeof pattern === 'function') pattern = pattern({ type: 'asset', name, names: [name], originalFileName: null, originalFileNames: [], source });
+  return pattern.replace('[name]', base).replace(/\[hash(?::\d+)?\]/, hash).replace('[extname]', ext).replace('[ext]', ext.slice(1));
 };
 
 // ---- the plugin context ------------------------------------------------------------------------
@@ -169,8 +170,8 @@ const createContext = (plugin, owner = 'build') => {
         // Chunk names are decided now, so `getFileName` and `import.meta.ROLLUP_FILE_URL_` can use them at once.
         // A name made from a virtual module's id (`\0virtual:x`) may hold characters a file name cannot, as in Rollup's default sanitizeFileName.
         const sanitize = (name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_');
-        const wanted = sanitize(path.basename(file.fileName ?? `${file.name ?? path.basename(file.id, path.extname(file.id))}.js`));
-        if (file.fileName && wanted !== file.fileName) log('warn', `[${plugin.name}] the chunk file name ${file.fileName} is written as ${wanted}: chunks are written flat`);
+        const wanted = sanitize(file.fileName && !/(^|\/)\.{0,2}(\/|$)|\\/.test(file.fileName) ? file.fileName : path.basename(file.fileName ?? `${file.name ?? path.basename(file.id, path.extname(file.id))}.js`));
+        if (file.fileName && wanted !== file.fileName) log('warn', `[${plugin.name}] the chunk file name ${file.fileName} is written as ${wanted}`);
         let fileName = wanted;
         for (let n = 2; usedChunkNames.has(fileName); n++) fileName = wanted.replace(/(\.js)?$/, `-${n}$1`);
         usedChunkNames.add(fileName);
@@ -1807,7 +1808,21 @@ async function init(params) {
     splitGroups: readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
+    // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.
+    inputNames: cli.environment && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input) : [],
+    names: cli.environment ? namePatterns() : null,
   };
+}
+
+/** `entryFileNames`, `chunkFileNames` and `assetFileNames` of the environment that is built; a function is asked for each file (`fileName`). */
+let patterns = {};
+function namePatterns() {
+  const { build } = environment.options;
+  const output = [build?.rolldownOptions?.output ?? build?.rollupOptions?.output].flat()[0] ?? {};
+  patterns = { entry: output.entryFileNames, chunk: output.chunkFileNames, asset: output.assetFileNames };
+  if (patterns.asset) cli.assetFileNames = patterns.asset;
+  const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', 'es') : null);
+  return { entry: text(patterns.entry), chunk: text(patterns.chunk), asset: text(patterns.asset), asks: Object.values(patterns).some((value) => typeof value === 'function') };
 }
 
 /** How a Vite config has JSX compiled: `esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc: { jsx: { runtime, importSource, pragma, pragmaFrag } }`. */
@@ -2037,6 +2052,15 @@ const handlers = {
 
   async transform({ code, id, moduleType }) {
     return cachedTransform(code, id, moduleType);
+  },
+
+  /** The pattern a function of the config gives a file: `kind` is `entry`, `chunk` or `asset`. */
+  async fileName({ kind, file }) {
+    const given = patterns[kind];
+    if (typeof given !== 'function') return null;
+    const name = await given(kind === 'asset' ? { type: 'asset', name: file.name, names: [file.name], originalFileName: file.original ?? null, originalFileNames: file.original ? [file.original] : [], source: '' } : file);
+    if (typeof name !== 'string') throw new Error(`${kind}FileNames gave no name for "${file.name}"`);
+    return name.replaceAll('[format]', 'es');
   },
 
   async renderChunk({ code, chunk, options, map }) {

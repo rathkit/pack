@@ -1306,7 +1306,11 @@ impl<'a> Context<'a> {
                     css = Some(CssSheet { text, parsed, local, seed });
                     js
                 } else if loader == Loader::File {
-                    let name = crate::loader::asset_name(&self.options.asset_names, &file_name, &bytes);
+                    let asked = match self.options.plugins.as_ref().filter(|host| host.info.asks_names) {
+                        Some(host) => host.asset_file_name(&file_name, Some(&path.to_string_lossy())).map_err(|m| error(m, None))?,
+                        None => None,
+                    };
+                    let name = crate::loader::asset_name(asked.as_deref().unwrap_or(&self.options.asset_names), &file_name, &bytes);
                     let url = format!("{}{}", self.options.public_path, name);
                     let js = crate::loader::synthesize(loader, &bytes, &file_name, Some(&url));
                     asset = Some(Asset { name, url, data: Arc::new(bytes), original: path.to_string_lossy().into_owned() });
