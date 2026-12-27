@@ -1506,6 +1506,9 @@ fn refine_value(property: &str, value: &str) -> String {
         None => (value, ""),
     };
     let mut body = trim_numbers(body);
+    if property == "line-height" {
+        body = shorter_line_height(body);
+    }
     if body.contains("calc(") {
         body = fold_calc(property, &body);
     }
@@ -1612,6 +1615,22 @@ fn refine_value(property: &str, value: &str) -> String {
 
 pub(crate) fn is_zero_length(t: &str) -> bool {
     t.strip_prefix('0').is_some_and(|unit| matches!(unit, "px" | "em" | "rem" | "pt" | "cm" | "mm" | "in" | "ex" | "ch" | "vh" | "vw" | "vmin" | "vmax"))
+}
+
+/// A line height without a unit (`1.3333333333` is `1.33333333`) with no more digits than are kept of it: browsers hold it in 32 bits, some as it is
+/// and some as a percentage, and both are the same to the last bit.
+fn shorter_line_height(value: String) -> String {
+    if value.len() < 9 || !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return value;
+    }
+    let Ok(number) = value.parse::<f64>() else { return value };
+    let kept = |n: f64| (n as f32, (n * 100.0) as f32);
+    (1..10usize)
+        .map(|digits| format!("{number:.digits$}"))
+        .find(|short| short.parse().is_ok_and(|n| kept(n) == kept(number)))
+        .map(|short| short.strip_prefix("0.").map_or(short.clone(), |rest| format!(".{rest}")))
+        .filter(|short| short.len() < value.len())
+        .unwrap_or(value)
 }
 
 /// `1.0` is `1` and `0.50` is `0.5` (`.5` is made by the scan before): the trailing zeros of a fraction go.
@@ -2753,6 +2772,21 @@ mod tests {
             assert_eq!(minify_text(same), same);
         }
         assert_eq!(minify_text("a{grid-template-areas:\"b  c\"\n \". d\" \". .\" \"e .\"}"), "a{grid-template-areas:\"b c\"\".d\"\". .\"\"e.\"}");
+    }
+
+    #[test]
+    fn a_line_height_has_no_more_digits_than_a_browser_keeps() {
+        let of = |v: &str| shorter_line_height(v.to_string());
+        for (long, short) in [("1.3333333333", "1.33333333"), ("1.4285714286", "1.42857143"), (".8333333333", ".83333333")] {
+            let made = of(long);
+            assert_eq!(made, short);
+            let (a, b): (f64, f64) = (long.parse().unwrap(), made.parse().unwrap());
+            assert_eq!((a as f32, (a * 100.0) as f32), (b as f32, (b * 100.0) as f32));
+        }
+        for same in ["1.5", "1.33333", "1.3333333333em", "133.3333333333%", "var(--a,1.3333333333)", "normal"] {
+            assert_eq!(of(same), same);
+        }
+        assert_eq!(minify_text("a{line-height:1.5000000000;letter-spacing:.0071428571em}"), "a{line-height:1.5;letter-spacing:.0071428571em}");
     }
 
     #[test]
