@@ -2848,6 +2848,25 @@ impl Ctx<'_> {
         }
         // The value stands where the call stood: what is written around it was decided for a call.
         let value = self.standing(value);
+        // `undefined` and `Infinity` are names here, and `void 0` and `1/0` in the output.
+        if let NodeKind::Ident(name) = ast[value].kind {
+            let written = match ast.atom(name) {
+                _ if self.sem.symbol_of(value).is_some() => 0,
+                "undefined" => 1,
+                "Infinity" => 2,
+                _ => 0,
+            };
+            let holds = match ast[parent].kind {
+                NodeKind::Member { object, .. } => object == call,
+                NodeKind::Binary { op: crate::ast::BinOp::Exp, left, .. } if written == 1 => left == call,
+                NodeKind::Binary { op, .. } => written == 2 && !matches!(op, crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr | crate::ast::BinOp::Nullish),
+                NodeKind::Unary { .. } => written == 2,
+                _ => false,
+            };
+            if written != 0 && holds {
+                return Some(false);
+            }
+        }
         Some(self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
             NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
             NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),

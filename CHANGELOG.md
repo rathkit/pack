@@ -70,6 +70,8 @@ about stability.
 - A `[hash]` in `--entry-names` or `--chunk-names` is one of the finished file and of the files it loads. It was one of the sources, so a file
   that exported more, or a script whose style sheet had changed, could keep its name, and a browser could run the old file with the new page (#393).
 - That hash is made after the `renderChunk` hooks of plugins. A file that only a hook had changed kept its name (#405).
+- `--minify` left out the parentheses around `void 0` and `1/0` where a function that returns `undefined` or `Infinity` was called in a sum or for
+  a property: `f() ** 2` became `void 0**2`, a syntax error, and `2 / f()` became `2/1/0`.
 - A string with half of a surrogate pair (`"\ud83d"`) was read as U+FFFD, and what was worked out from it was wrong: `"\ud83d" === "\ude00"` came to `true`, and `"\ud83d" + "\ude00"` to two U+FFFD with `--minify`. Such a string now stays as
   it is written.
 - `--minify` with the automatic JSX runtime left out the declaration of a `Fragment` that is a constant (`export const Fragment = "F"`), and the bundle ended with a `ReferenceError`.
