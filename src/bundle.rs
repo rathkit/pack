@@ -542,8 +542,8 @@ fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options
     if options.minify.any() {
         let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "off");
         let whole = options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none();
-        // A constant written as its value leaves its declaration with nothing to read it: one chunk holds all of it.
-        let tops = whole && graph.entries.len() == 1 && !options.splitting && on("RATHKIT_TOPCONST");
+        let tops = whole && on("RATHKIT_TOPCONST");
+        let one_file = graph.entries.len() == 1 && !options.splitting;
         let cjs = whole && options.format == Format::Esm && on("RATHKIT_CJS_SHAKE");
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let timed = |name: &str, started: std::time::Instant| {
@@ -559,7 +559,7 @@ fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options
         };
         let top_consts = || {
             let started = std::time::Instant::now();
-            let found = crate::topconst::analyze(graph, linked, shaken);
+            let found = crate::topconst::analyze(graph, linked, shaken, one_file);
             timed("top-level constants", started);
             found
         };
