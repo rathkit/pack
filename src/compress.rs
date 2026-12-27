@@ -7263,6 +7263,61 @@ pub(crate) fn var_escapes(ast: &Ast, sem: &Semantic, root: NodeId) -> bool {
     })
 }
 
+/// Whether something outside these statements of a block may refer to a name that they declare, or that cannot be told.
+pub(crate) fn names_escape(ast: &Ast, sem: &Semantic, statements: &[NodeId]) -> bool {
+    use crate::semantic::{scope_flags, symbol_flags};
+    // Reads and writes of each name inside.
+    let mut inside: crate::fxhash::FastMap<crate::semantic::SymbolId, (u32, u32)> = Default::default();
+    let mut stack: Vec<(NodeId, bool)> = statements.iter().map(|&s| (s, true)).collect();
+    while let Some((n, own)) = stack.pop() {
+        let name = match ast[n].kind {
+            NodeKind::VarDecl { kind, decls } if own || kind == VarKind::Var => {
+                for &d in ast.list(decls) {
+                    let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return true };
+                    let (NodeKind::BindingIdent(_), Some(sym)) = (ast[target].kind, sem.symbol_of(target)) else { return true };
+                    inside.entry(sym).or_default().1 += init.is_some() as u32;
+                }
+                None
+            }
+            // A function declared in a block inside may be a name of the whole function in code that is not strict.
+            NodeKind::Function { name, .. } if ast[n].has(flags::DECL) => {
+                if !own {
+                    return true;
+                }
+                name
+            }
+            NodeKind::Class { name, .. } if own => name,
+            NodeKind::TsEnum { .. } | NodeKind::TsNamespace { .. } => return true,
+            _ => None,
+        };
+        if let Some(name) = name {
+            let Some(sym) = sem.symbol_of(name) else { return true };
+            inside.entry(sym).or_default();
+        }
+        if !matches!(ast[n].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) {
+            ast.for_each_child(n, |c| stack.push((c, false)));
+        }
+    }
+    if inside.is_empty() {
+        return false;
+    }
+    if inside.keys().any(|&sym| sem.symbol(sym).flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(sem.symbol(sym).scope).flags & scope_flags::HAS_EVAL != 0) {
+        return true;
+    }
+    // Every mention of the names inside, in functions too.
+    let mut stack = statements.to_vec();
+    while let Some(n) = stack.pop() {
+        if matches!(ast[n].kind, NodeKind::Ident(_)) {
+            if let Some(counts) = sem.symbol_of(n).and_then(|s| inside.get_mut(&s)) {
+                counts.1 += ast[n].has(flags::ASSIGNED) as u32;
+                counts.0 += (!ast[n].has(flags::ASSIGNED) || ast[n].has(flags::READ_ALSO)) as u32;
+            }
+        }
+        ast.for_each_child(n, |c| stack.push(c));
+    }
+    inside.iter().any(|(&sym, &(reads, writes))| sem.symbol(sym).reads > reads || sem.symbol(sym).writes > writes)
+}
+
 fn is_plain_identifier(text: &str) -> bool {
     let mut bytes = text.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')

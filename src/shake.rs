@@ -967,8 +967,9 @@ let mut uses = Vec::new();
         }
         // Names only a branch that never runs mentions are not used.
         let dead = defines.and_then(|d| d.dead_branch(ast, semantic, node)).map(|d| d.node);
+        let rest = defines.and_then(|d| d.dead_rest(ast, semantic, node)).map_or(u32::MAX, |rest| ast[rest[0]].span.start);
         ast.for_each_child(node, |child| {
-            if Some(child) != dead {
+            if Some(child) != dead && ast[child].span.start < rest {
                 stack.push(child)
             }
         });

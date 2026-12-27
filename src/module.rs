@@ -402,7 +402,12 @@ impl Builder<'_> {
             Vec::new()
         } else {
             crate::par::gather(ast.node_count(), MANY_NODES, |stretch| {
-                nodes(stretch).filter_map(|id| defines.dead_branch(ast, semantic, id)).map(|d| (ast[d.node].span.start, ast[d.node].span.end)).collect()
+                nodes(stretch)
+                    .filter_map(|id| match defines.dead_branch(ast, semantic, id) {
+                        Some(dead) => Some((ast[dead.node].span.start, ast[dead.node].span.end)),
+                        None => defines.dead_rest(ast, semantic, id).and_then(|rest| Some((ast[*rest.first()?].span.start, ast[*rest.last()?].span.end))),
+                    })
+                    .collect()
             })
         };
         // Ranges inside others add nothing; what is left is apart, so one search finds the range around a node.

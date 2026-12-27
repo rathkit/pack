@@ -28,6 +28,7 @@ about stability.
 - Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 - A constant that a module imports (`false`, `true`, `null`; Svelte's `DEV` and `BROWSER` are two) decides what the module uses, so `if (DEV) { report() }`
   does not keep `report`, nor does it in output that is not minified.
+- What comes after a statement that always leaves (`if (!DEV) return;` in a finished program) is left out of the function, with all that only it uses, also in output that is not minified: Svelte without minifying is 1% smaller with gzip.
 - So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
 - An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
   out, with all that only it uses. So is one in a function that nothing calls.

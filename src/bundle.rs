@@ -4798,6 +4798,19 @@ impl<'a> Scanner<'_, 'a> {
                     return;
                 }
             }
+            // What comes after a statement that always leaves goes, with the space between them.
+            if let Some(rest) = self.defines.dead_rest(ast, self.semantic, node) {
+                let mut children = Vec::new();
+                ast.for_each_child(node, |c| children.push(c));
+                let from = ast[rest[0]].span.start;
+                let (stays, _) = children.split_at(children.partition_point(|&c| ast[c].span.start < from));
+                let end = ast[rest[rest.len() - 1]].span.end;
+                self.edits.push(Edit { start: stays.last().map_or(from, |&s| ast[s].span.end), end, pieces: Vec::new(), shorthand: None, transparent: false });
+                for &child in stays {
+                    self.walk_in(child, wrapped, this_bound);
+                }
+                return;
+            }
             if self.bundler.only_living {
                 if let Some(living) = self.living.fold(&self.module.source, ast, self.semantic, &self.defines, node) {
                     for (start, end, text) in living.cuts.into_iter().filter(|c| c.0 < c.1) {
