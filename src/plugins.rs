@@ -470,10 +470,11 @@ impl PluginHost {
         Ok(result.as_str().map(str::to_string).unwrap_or_else(|| html.to_string()))
     }
 
-    /// Plugins' `handleHotUpdate` for a changed file; true if one of them stopped the page from reloading.
-    pub fn hot_update(&self, file: &str, event: &str) -> Result<bool, String> {
+    /// Plugins' `hotUpdate` and `handleHotUpdate` for a changed file: the modules they have the page updated for (none: the page is
+    /// left as it is), or `None` when no plugin says.
+    pub fn hot_update(&self, file: &str, event: &str) -> Result<Option<Vec<String>>, String> {
         let result = self.call("hotUpdate", &format!("{{\"file\":{},\"event\":{}}}", quote(file), quote(event)))?;
-        Ok(result.get("suppressed").and_then(Json::as_bool).unwrap_or(false))
+        Ok(result.get("modules").and_then(Json::as_array).map(|list| list.iter().filter_map(|id| id.as_str().map(str::to_string)).collect()))
     }
 
     /// A message the page sent with `import.meta.hot.send`, as the JSON text `{"event":..,"data":..}`.
@@ -679,7 +680,7 @@ impl PluginHost {
     /// Tells the host the shape of the finished graph: `moduleParsed` runs for each module, and
     /// `getModuleInfo` knows who imports whom.
     pub fn module_graph(&self, graph: &Graph, entries: &[String]) -> Result<(), String> {
-        if !self.has("moduleParsed") && !self.has("buildEnd") && !self.has("generateBundle") && !self.has("renderChunk") && !self.has("transform") {
+        if !["moduleParsed", "buildEnd", "generateBundle", "renderChunk", "transform", "moduleGraph"].iter().any(|hook| self.has(hook)) {
             return Ok(());
         }
         let id_of = |edge: &Edge| -> Option<String> {

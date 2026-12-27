@@ -3009,19 +3009,24 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                 cache.clear();
             }
         }
-        // Plugins may keep the page from reloading for a file (`handleHotUpdate` returning nothing).
-        let mut suppressed = false;
+        // Plugins may say which modules a changed file means for the page (`handleHotUpdate`); with none, the page is left as it is.
+        let mut chosen: Option<Vec<String>> = None;
         if let Some(host) = &job.host {
             let list: Vec<(String, &str)> = changed.iter().map(|(p, e)| (p.to_string_lossy().into_owned(), *e)).collect();
             if let Err(message) = host.watch_change(&list) {
                 eprintln!("error: {message}");
             }
             if job.serve.is_some() {
-                for (path, event) in &list {
-                    suppressed |= host.hot_update(path, event).unwrap_or(false);
+                let answers: Vec<Option<Vec<String>>> = list.iter().map(|(path, event)| host.hot_update(path, event).unwrap_or_default()).collect();
+                if answers.iter().any(Option::is_some) {
+                    // A file no plugin has an answer for stands for itself.
+                    chosen = Some(answers.into_iter().zip(&list).flat_map(|(answer, (path, _))| answer.unwrap_or_else(|| vec![path.clone()])).collect());
                 }
             }
         }
+        let suppressed = chosen.as_ref().is_some_and(Vec::is_empty);
+        // What the page is told of: the modules the plugins chose, or the files.
+        let told: Vec<std::path::PathBuf> = chosen.as_ref().map_or_else(|| changed.iter().map(|(p, _)| p.clone()).collect(), |ids| ids.iter().map(std::path::PathBuf::from).collect());
         // What the files look like now is what this build will see (or something older, which the next look catches).
         for (path, _) in &changed {
             stamps.insert(path.clone(), stamp(path));
@@ -3029,7 +3034,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         let started = Instant::now();
         began = std::time::SystemTime::now();
         if let Some(state) = &job.serve {
-            state.rebuild_for(changed.iter().map(|(p, _)| p.clone()).collect(), suppressed);
+            state.rebuild_for(changed.iter().map(|(p, _)| p.clone()).collect(), chosen);
             if job.bundle_options.hmr && job.host.is_none() && !looked_again && !suppressed {
                 // A change inside a module (or a few) is sent now, from those files alone; the build follows.
                 let one = |path: &std::path::PathBuf| rathkit_pack::bundle::hot_module(&job.cwd, path, &job.options, &job.bundle_options, &|p| state.module_is_esm(p));
@@ -3053,19 +3058,19 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         if let Some(state) = &job.serve {
             // Whatever way the build ended, files are served again.
             state.open_gate();
-            let told = state.take_early_sent();
+            let sent = state.take_early_sent();
             match &outcome.error {
                 Some(message) => state.broadcast_error(message),
-                None if told => {}
+                None if sent => {}
                 None if outcome.ok && !suppressed && state.hmr_active() => {
                     // Modules are replaced in the page; style sheets are swapped; any other file reloads it.
                     let (update, ids) = state.hmr_state().unwrap_or_default();
                     let is_sheet = |p: &std::path::PathBuf| p.extension().is_some_and(|e| e == "css");
-                    if changed.iter().all(|(p, _)| is_sheet(p) || ids.contains(&p.to_string_lossy().into_owned())) {
+                    if told.iter().all(|p| is_sheet(p) || ids.contains(&p.to_string_lossy().into_owned())) {
                         if let Some(json) = update {
                             state.broadcast(&json);
                         }
-                        if changed.iter().any(|(p, _)| is_sheet(p)) {
+                        if told.iter().any(is_sheet) {
                             let files: Vec<String> = state.style_sheets().iter().map(|f| format!("{f:?}")).collect();
                             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
                             state.broadcast(&format!("{{\"type\":\"css-update\",\"files\":[{}],\"t\":{t}}}", files.join(",")));
@@ -3076,7 +3081,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                 }
                 None if outcome.ok && !suppressed => {
                     // Style sheets are swapped in place; anything else reloads the page.
-                    let sheets_only = changed.iter().all(|(p, _)| p.extension().is_some_and(|e| e == "css") && !p.to_string_lossy().ends_with(".module.css"));
+                    let sheets_only = told.iter().all(|p| p.extension().is_some_and(|e| e == "css") && !p.to_string_lossy().ends_with(".module.css"));
                     if sheets_only {
                         let files: Vec<String> = state.style_sheets().iter().map(|f| format!("{f:?}")).collect();
                         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());

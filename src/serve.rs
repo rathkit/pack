@@ -50,6 +50,8 @@ pub struct ServeState {
     refresh_runtime: Mutex<Option<String>>,
     /// What the coming rebuild is for, so that a module update can be sent as soon as the modules are written (see `modules_ready`).
     coming: Mutex<Option<Coming>>,
+    /// What plugins said of the coming rebuild, for the update made of it.
+    chosen: Mutex<Option<Chosen>>,
     /// Whether the build in progress has already sent its update, and has already taken the modules for it.
     early: Mutex<Early>,
     /// Closed while an update that is out is ahead of the files a page would load; files wait on it.
@@ -103,8 +105,32 @@ fn without_passes(m: &HmrModule) -> Option<String> {
 /// The files a rebuild was started for.
 struct Coming {
     changed: Vec<PathBuf>,
-    /// A plugin kept the page from being told of the change.
-    suppressed: bool,
+    /// The modules plugins have the page updated for, when they say (none: the page is not told of the change).
+    chosen: Option<Vec<String>>,
+}
+
+/// The modules an update must have, by the word of plugins, and the changed files whose other modules it leaves out.
+struct Chosen {
+    ids: std::collections::HashSet<String>,
+    files: std::collections::HashSet<String>,
+}
+
+impl Chosen {
+    /// Whether the page keeps the module it has: one of a changed file that the plugins did not choose, and that imports none they did.
+    fn leaves_out(&self, id: &str, modules: &HashMap<String, Arc<HmrModule>>) -> bool {
+        if !self.files.contains(id.split('?').next().unwrap_or(id)) {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::from([id]);
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            if self.ids.contains(id) {
+                return false;
+            }
+            stack.extend(modules.get(id).into_iter().flat_map(|m| &m.deps).map(String::as_str).filter(|d| seen.insert(d)));
+        }
+        true
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -117,7 +143,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -167,8 +193,10 @@ impl ServeState {
 
     /// A rebuild is about to start for these files. With `--hmr`, the update for pages is sent when the modules are written and not
     /// when the whole build (source map included) is done, if the files are all modules.
-    pub fn rebuild_for(&self, changed: Vec<PathBuf>, suppressed: bool) {
-        *self.coming.lock().unwrap() = Some(Coming { changed, suppressed });
+    /// `chosen`: the modules plugins have the page updated for, if they said so.
+    pub fn rebuild_for(&self, changed: Vec<PathBuf>, chosen: Option<Vec<String>>) {
+        *self.chosen.lock().unwrap() = chosen.as_ref().map(|ids| Chosen { ids: ids.iter().cloned().collect(), files: changed.iter().map(|p| p.to_string_lossy().into_owned()).collect() });
+        *self.coming.lock().unwrap() = Some(Coming { changed, chosen });
         *self.early.lock().unwrap() = Early::default();
     }
 
@@ -176,14 +204,15 @@ impl ServeState {
     /// does not need the build's files for that. Anything else (a reload, style sheets, an error) is sent when the build is done.
     pub fn modules_ready(&self, modules: &[Arc<HmrModule>]) {
         let Some(coming) = self.coming.lock().unwrap().take() else { return };
-        if coming.suppressed || coming.changed.is_empty() {
+        if coming.chosen.as_ref().is_some_and(Vec::is_empty) || coming.changed.is_empty() {
             return;
         }
         self.publish_modules(modules);
         self.early.lock().unwrap().published = true;
         let ids = self.known_ids.lock().unwrap().clone();
         // Style sheets are swapped by their own message, which needs the files; they are left to the end of the build.
-        let only_modules = coming.changed.iter().all(|p| !p.extension().is_some_and(|e| e == "css") && ids.contains(&p.to_string_lossy().into_owned()));
+        let told = coming.chosen.map_or(coming.changed, |chosen| chosen.into_iter().map(PathBuf::from).collect());
+        let only_modules = told.iter().all(|p| !p.extension().is_some_and(|e| e == "css") && ids.contains(&p.to_string_lossy().into_owned()));
         if !only_modules {
             return;
         }
@@ -261,12 +290,19 @@ impl ServeState {
     pub fn publish_modules(&self, modules: &[Arc<HmrModule>]) {
         let quote = crate::loader::quote;
         let mut known = self.modules.lock().unwrap();
-        let next: HashMap<String, Arc<HmrModule>> = modules.iter().map(|m| (m.id.clone(), m.clone())).collect();
+        let chosen = self.chosen.lock().unwrap().take();
+        let mut next: HashMap<String, Arc<HmrModule>> = modules.iter().map(|m| (m.id.clone(), m.clone())).collect();
         let mut update = None;
         if let Some(before) = known.as_ref() {
             let same_rest = |m: &HmrModule| m.passes.is_some() && before.get(&m.id).is_some_and(|old| without_passes(m) == without_passes(old));
-            let changed = modules.iter().filter(|m| !before.get(&m.id).is_some_and(|old| same_code(old, m)));
-            let entries: Vec<String> = changed.map(|m| update_entry(m, same_rest(m))).collect();
+            let is_chosen = |m: &HmrModule| chosen.as_ref().is_some_and(|c| c.ids.contains(&m.id));
+            let changed = modules.iter().filter(|m| is_chosen(m) || !before.get(&m.id).is_some_and(|old| same_code(old, m)));
+            // What is left out is still the page's old module: the next update that may have it does.
+            let left_out: Vec<String> = chosen.iter().flat_map(|c| before.keys().filter(|id| next.contains_key(*id) && c.leaves_out(id, &next))).cloned().collect();
+            let entries: Vec<String> = changed.filter(|m| !left_out.contains(&m.id)).map(|m| update_entry(m, same_rest(m) && !is_chosen(m))).collect();
+            for id in left_out {
+                next.insert(id.clone(), before[&id].clone());
+            }
             let removed: Vec<String> = before.keys().filter(|k| !next.contains_key(*k)).map(|k| quote(k)).collect();
             if !entries.is_empty() || !removed.is_empty() {
                 update = Some(format!("{{\"type\":\"hmr\",\"modules\":{{{}}},\"removed\":[{}]}}", entries.join(","), removed.join(",")));
