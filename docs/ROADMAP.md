@@ -142,7 +142,7 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 - [x] [3.29](https://github.com/rathkit/pack/issues/364) Size: Preact and the monorepo without minifying are first with gzip and brotli too `P1`
 - [ ] [3.30](https://github.com/rathkit/pack/issues/365) Size: first with brotli on every workload, minified `P1`
 - [ ] [3.31](https://github.com/rathkit/pack/issues/366) Size: every style sheet is as small as the smallest other tool's `P1`
-- [ ] [3.32](https://github.com/rathkit/pack/issues/372) Memory: watch mode takes less than every other tool's on the TypeScript compiler and three.js `P1`
+- [x] [3.32](https://github.com/rathkit/pack/issues/372) Memory: watch mode takes less than every other tool's on the TypeScript compiler and three.js `P1`
 
 ### 0.8.0-beta.0
 

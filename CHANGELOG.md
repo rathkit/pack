@@ -36,6 +36,8 @@ about stability.
   222) and starts sooner (three.js 29 ms instead of 37, React 16 instead of 20).
 - The development server with `--hmr` writes each module as soon as it is read, on several threads, and keeps the finished modules for the next build in place of what they were made from. An app of 1,500 modules takes 98 MB instead of 180,
   starts in 69 ms instead of 93, and has its new script 30 ms after a change instead of 53. The update for the page is sent sooner too (three.js 0.9 ms instead of 1.2).
+- `--watch` takes less memory, above all with `--minify`: at most 93 MB for TypeScript instead of 180, and 34 MB for three.js instead of 45. The first rebuild of TypeScript takes 21 ms instead of 78, and each rebuild of
+  three.js 8 ms instead of 12.
 
 ### Fixed
 

@@ -10,6 +10,7 @@
 //! module's exports, `module.exports = require("y")`, which passes the reads on), a `require` that is not a plain call, an object that
 //! is used as a whole (`Object.keys(x)`, `x[name]`, `f(x)`), `import()`, `export * from`, a namespace import, an entry point.
 
+use std::sync::{Arc, Mutex, OnceLock};
 use crate::ast::{Ast, AssignOp, NodeId, NodeKind, PropKind, UnaryOp, flags};
 use crate::graph::{Edge, Graph, Module, ModuleId, ModuleKind};
 use crate::module::{ExportSource, ImportName, RequestKind};
@@ -197,6 +198,38 @@ fn plain_value(ast: &Ast, n: NodeId) -> bool {
         }),
         _ => false,
     }
+}
+
+/// What was found in a module, for the next build that has the same module.
+#[derive(Default)]
+pub struct Kept {
+    facts: OnceLock<Arc<Facts>>,
+    /// What it reads, for the statements that were cut from it.
+    reads: Mutex<Vec<(Spans, Arc<Reads>)>>,
+}
+
+type Spans = Vec<(u32, u32)>;
+type Reads = HashMap<usize, Read>;
+
+/// How many answers to `reads` are kept of a module: a build asks for one a round, and there are seldom more than two.
+const READS_KEPT: usize = 4;
+
+/// `reads` without what stands in the `cut` statements, from the last build when it asked the same.
+fn reads_without<'a>(graph: &Graph, module: &'a Module, looked: &Looked<'a>, cut: &[(u32, u32)]) -> Arc<Reads> {
+    let find = || Arc::new(reads(module, looked, &|at| cut.iter().any(|&(a, b)| a <= at && at < b)));
+    if !graph.keeps_modules {
+        return find();
+    }
+    if let Some((_, found)) = module.memo.exports.reads.lock().unwrap().iter().find(|(spans, _)| spans == cut) {
+        return found.clone();
+    }
+    let found = find();
+    let mut kept = module.memo.exports.reads.lock().unwrap();
+    if kept.len() == READS_KEPT {
+        kept.remove(0);
+    }
+    kept.push((cut.to_vec(), found.clone()));
+    found
 }
 
 /// What a CommonJS module does with `exports` and `module`.
@@ -520,8 +553,8 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
     let imports_commonjs = |m: &Module| m.edges.iter().any(|e| matches!(e, Edge::Module(t) if graph.module(*t).kind == ModuleKind::CommonJs && included(*t)));
     // What each module has to cut and what each reads, for the first round, are looked for side by side: one big module is most of some programs.
     enum Found<'g> {
-        Facts(usize, Facts),
-        Reads(usize, HashMap<usize, Read>, Box<Looked<'g>>),
+        Facts(usize, Arc<Facts>),
+        Reads(usize, Arc<Reads>, Box<Looked<'g>>),
     }
     let mut work: Vec<(&Module, bool)> = Vec::new();
     for m in &graph.modules {
@@ -529,16 +562,16 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
         work.extend((included(m.id) && imports_commonjs(m)).then_some((m, false)));
     }
     let one = |k: usize| match work[k] {
-        (m, true) => Found::Facts(m.id.index(), facts(m)),
+        (m, true) => Found::Facts(m.id.index(), if graph.keeps_modules { m.memo.exports.facts.get_or_init(|| Arc::new(facts(m))).clone() } else { Arc::new(facts(m)) }),
         (m, false) => {
             let looked = Box::<Looked>::default();
-            Found::Reads(m.id.index(), reads(m, &looked, &|_| false), looked)
+            Found::Reads(m.id.index(), reads_without(graph, m, &looked, &[]), looked)
         }
     };
     let bytes = work.iter().map(|(m, _)| m.source.len()).sum();
     let found: Vec<Found> = if crate::par::worth_it(work.len(), bytes) { crate::par::map_big_first(work.len(), |k| work[k].0.source.len(), one) } else { (0..work.len()).map(one).collect() };
-    let mut facts_of: Vec<Option<Facts>> = (0..n).map(|_| None).collect();
-    let mut reads_of: Vec<Option<HashMap<usize, Read>>> = (0..n).map(|_| None).collect();
+    let mut facts_of: Vec<Option<Arc<Facts>>> = (0..n).map(|_| None).collect();
+    let mut reads_of: Vec<Option<Arc<Reads>>> = (0..n).map(|_| None).collect();
     let mut looked_at: Vec<Option<Box<Looked>>> = (0..n).map(|_| None).collect();
     for f in found {
         match f {
@@ -550,7 +583,7 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
         }
     }
     // Does `exports.__esModule` possibly make the default import of the module something other than its exports?
-    fn esm_marker(graph: &Graph, facts_of: &[Option<Facts>], id: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
+    fn esm_marker(graph: &Graph, facts_of: &[Option<Arc<Facts>>], id: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
         if seen.contains(&id) {
             return true;
         }
@@ -629,8 +662,7 @@ pub fn plan(graph: &Graph, included: &(dyn Fn(ModuleId) -> bool + Sync)) -> Cuts
         for m in &graph.modules {
             let Some(looked) = looked_at[m.id.index()].as_deref() else { continue };
             if next.get(&m.id) != cuts.get(&m.id) {
-                let own = next.get(&m.id);
-                reads_of[m.id.index()] = Some(reads(m, looked, &|at| own.is_some_and(|spans| spans.iter().any(|&(a, b)| a <= at && at < b))));
+                reads_of[m.id.index()] = Some(reads_without(graph, m, looked, next.get(&m.id).map_or(&[], |spans| spans)));
             }
         }
         cuts = next;

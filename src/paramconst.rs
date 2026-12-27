@@ -108,6 +108,8 @@ struct Candidate {
     symbol: SymbolId,
     /// The symbol of each parameter that is a plain name, in order; `None` for any other kind (a default, a rest, a pattern).
     params: Vec<Option<SymbolId>>,
+    /// For each of them, whether something assigns it.
+    written: Vec<bool>,
     /// The function has a rest parameter, which collects the arguments after the others (and sees how many there are).
     rest: bool,
     state: Vec<Lat>,
@@ -120,7 +122,9 @@ struct Site<'a> {
     module: ModuleId,
     candidate: usize,
     call: NodeId,
-    args: &'a [NodeId],
+    args: &'a [Arg],
+    /// How many of the last arguments are `undefined`.
+    trailing: usize,
 }
 
 /// What a rebuild keeps of a module between builds. Each part is kept with the digest of everything it was made from, and made again when
@@ -136,17 +140,21 @@ pub struct Decl {
     symbol: SymbolId,
     /// The symbol of each parameter that is a plain name, in order.
     params: Vec<Option<SymbolId>>,
+    /// For each of them, whether something assigns it.
+    written: Vec<bool>,
     rest: bool,
     /// It reads `arguments` or calls `eval`.
     bad: bool,
 }
 
+/// A call of a candidate: the function, the call, its arguments, and how many of the last ones are `undefined`.
+type Called = ((ModuleId, SymbolId), NodeId, Vec<Arg>, usize);
+
 /// What the references to candidate functions in one module say, by the function's module and symbol (the numbers of candidates change
 /// from one build to the next).
 #[derive(Default)]
 pub struct Walk {
-    /// The calls: the function, the call, and the arguments.
-    sites: Vec<((ModuleId, SymbolId), NodeId, Vec<NodeId>)>,
+    sites: Vec<Called>,
     /// The functions something other than a call refers to.
     bad: Vec<(ModuleId, SymbolId)>,
     /// The parameters of this module's functions that are used as a whole.
@@ -157,7 +165,7 @@ pub struct Walk {
 pub static REUSED_FACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A digest of what the two passes below read of a module besides the names that lead to candidates: the text, and which statements stay.
-fn module_digest(module: &crate::graph::Module, shake: &crate::shake::ModuleShake) -> u64 {
+pub(crate) fn module_digest(module: &crate::graph::Module, shake: &crate::shake::ModuleShake) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = crate::fxhash::FxHasher::default();
     module.id.index().hash(&mut h);
@@ -200,7 +208,8 @@ fn declarations(module: &crate::graph::Module, shake: &crate::shake::ModuleShake
         // Calls with one more argument than there are parameters are fine; `arguments` and `eval` can read any of them.
         let bad = reads_arguments(ast, sem, body) || has_eval(sem, plain.iter().flatten().next().copied());
         let rest = list.iter().any(|&p| matches!(ast[p].kind, NodeKind::Rest(_)));
-        out.push(Decl { symbol, params: plain, rest, bad });
+        let written = plain.iter().map(|p| p.is_some_and(|s| sem.symbol(s).writes != 0)).collect();
+        out.push(Decl { symbol, params: plain, written, rest, bad });
     }
     out
 }
@@ -282,7 +291,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     for (module, decls) in modules.iter().zip(decls) {
         for decl in decls.iter() {
             by_symbol.insert((module.id, decl.symbol), candidates.len());
-            candidates.push(Candidate { module: module.id, symbol: decl.symbol, state: vec![Lat::Bottom; decl.params.len()], used_whole: vec![false; decl.params.len()], params: decl.params.clone(), rest: decl.rest, bad: decl.bad });
+            candidates.push(Candidate { module: module.id, symbol: decl.symbol, state: vec![Lat::Bottom; decl.params.len()], used_whole: vec![false; decl.params.len()], params: decl.params.clone(), written: decl.written.clone(), rest: decl.rest, bad: decl.bad });
         }
     }
     if candidates.is_empty() {
@@ -291,10 +300,10 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // `export default addDays;` gives the function a second name, the one `import addDays from './addDays'` binds: the expression that is exported.
     let mut default_alias: HashMap<(ModuleId, NodeId), usize> = HashMap::default();
     for module in &graph.modules {
-        let Some(parsed) = module.parsed.as_ref() else { continue };
+        let Some(tree) = module.parsed.as_ref() else { continue };
         for export in &module.record.exports {
             if let ExportSource::DefaultValue(node) = export.source {
-                if let Some(&c) = parsed.semantic.symbol_of(node).and_then(|s| by_symbol.get(&(module.id, s))) {
+                if let Some(&c) = tree.semantic.symbol_of(node).and_then(|s| by_symbol.get(&(module.id, s))) {
                     default_alias.insert((module.id, node), c);
                 }
             }
@@ -359,7 +368,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // JSX calls functions that the source never names (the classic factory and fragment, the automatic runtime's exports), so what those
     // calls pass is not known. Outside development the runtime's `jsx` and `jsxs` are passed a tag, props and perhaps a key, and no more.
     for module in &graph.modules {
-        let Some(parsed) = module.parsed.as_ref().filter(|p| p.ast.uses_jsx) else { continue };
+        let Some(parsed) = module.parsed.as_ref().filter(|p| p.uses_jsx) else { continue };
         if graph.jsx.automatic {
             let Some(Edge::Module(target)) = module.record.jsx_runtime.and_then(|r| module.edges.get(r)) else { continue };
             for name in ["jsx", "jsxs", "jsxDEV", "Fragment"] {
@@ -436,8 +445,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     let walks: Vec<(ModuleId, std::sync::Arc<Walk>)> = naming.iter().map(|m| m.id).zip(found).collect();
     let mut sites: Vec<Site> = Vec::new();
     for (module, walk) in &walks {
-        for (target, call, args) in &walk.sites {
-            sites.push(Site { module: *module, candidate: by_symbol[target], call: *call, args });
+        for (target, call, args, trailing) in &walk.sites {
+            sites.push(Site { module: *module, candidate: by_symbol[target], call: *call, args, trailing: *trailing });
         }
         for target in &walk.bad {
             candidates[by_symbol[target]].bad = true;
@@ -453,8 +462,6 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     for _ in 0..64 {
         let mut changed = false;
         for site in &sites {
-            let Some(parsed) = graph.module(site.module).parsed.as_ref() else { continue };
-            let (ast, sem) = (&parsed.ast, &parsed.semantic);
             let count = candidates[site.candidate].params.len();
             for i in 0..count {
                 // `Many` is the top: no call changes it any more.
@@ -462,7 +469,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                     continue;
                 }
                 let value = match site.args.get(i) {
-                    Some(&arg) => value_of(ast, sem, site.module, arg, &candidates, &param_at, 0),
+                    Some(arg) => value_of(site.module, arg, &candidates, &param_at),
                     None => Lat::One(Const::Undefined),
                 };
                 let joined = join(&candidates[site.candidate].state[i], &value);
@@ -475,10 +482,9 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         if !changed {
             let mut out = ParamConsts::default();
             for candidate in candidates.iter().filter(|c| !c.bad) {
-                let Some(parsed) = graph.module(candidate.module).parsed.as_ref() else { continue };
                 for (i, p) in candidate.params.iter().enumerate() {
                     let Some(symbol) = p else { continue };
-                    if parsed.semantic.symbol(*symbol).writes != 0 {
+                    if candidate.written[i] {
                         continue;
                     }
                     match &candidate.state[i] {
@@ -504,17 +510,9 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                 }
             }
             // The last arguments of a call that are `undefined`, where the function is only ever called and cannot count what it is given.
-            let defines = Defines::default();
             for site in &sites {
-                let candidate = &candidates[site.candidate];
-                if candidate.rest {
-                    continue;
-                }
-                let Some(parsed) = graph.module(site.module).parsed.as_ref() else { continue };
-                let (ast, sem) = (&parsed.ast, &parsed.semantic);
-                let count = site.args.iter().rev().take_while(|&&a| !ast[a].has(flags::PARENTHESIZED) && defines.fold(ast, sem, a) == Some(Const::Undefined)).count();
-                if count > 0 {
-                    out.trailing.insert((site.module, site.call), count);
+                if !candidates[site.candidate].rest && site.trailing > 0 {
+                    out.trailing.insert((site.module, site.call), site.trailing);
                 }
             }
             return out;
@@ -553,7 +551,9 @@ fn walk_module(module: &crate::graph::Module, shake: &crate::shake::ModuleShake,
                 let target = (candidates[c].module, candidates[c].symbol);
                 match parent.map(|p| (p, ast[p].kind)) {
                     Some((p, NodeKind::Call { callee, args })) if callee == n && !ast[p].has(flags::OPTIONAL) && !ast.list(args).iter().any(|&a| matches!(ast[a].kind, NodeKind::Spread(_))) => {
-                        walk.sites.push((target, p, ast.list(args).to_vec()));
+                        let args = ast.list(args);
+                        let trailing = args.iter().rev().take_while(|&&a| !ast[a].has(flags::PARENTHESIZED) && Defines::default().fold(ast, sem, a) == Some(Const::Undefined)).count();
+                        walk.sites.push((target, p, args.iter().map(|&a| arg_of(ast, sem, a, 0)).collect(), trailing));
                     }
                     // `export default f;`: the other names it gives the function are followed above, and a module that is exposed marks it.
                     Some((_, NodeKind::ExportDefault(value))) if value == n => {}
@@ -615,78 +615,129 @@ fn reads_arguments(ast: &Ast, sem: &Semantic, body: NodeId) -> bool {
     false
 }
 
-/// What the argument expression `node` is worth, given what is known of the parameters it may pass on.
-fn value_of(ast: &Ast, sem: &Semantic, module: ModuleId, node: NodeId, candidates: &[Candidate], param_at: &HashMap<(ModuleId, SymbolId), (usize, usize)>, depth: u16) -> Lat {
+/// An argument as far as this analysis reads it, so that no later step needs the syntax tree it was written in.
+enum Arg {
+    Value(Const),
+    /// A name that may be a parameter of a candidate, and that nothing assigns.
+    Name(SymbolId),
+    /// `a?.b.c`: what stands before each `?.`, from the last to the first.
+    Chain(Vec<Arg>),
+    /// An object written out: what each of its properties is.
+    Object(Vec<(String, Arg)>),
+    Logic(BinOp, Box<[Arg; 2]>),
+    Conditional(Box<[Arg; 3]>),
+    Unknown,
+}
+
+/// What the argument expression `node` is, as far as it can have a value that is known.
+fn arg_of(ast: &Ast, sem: &Semantic, node: NodeId, depth: u16) -> Arg {
     // A chain of 50,000 `||` is a tree that deep: past a few levels nothing is known.
     if depth > 40 {
-        return Lat::Many;
+        return Arg::Unknown;
     }
     if let Some(c) = Defines::default().fold(ast, sem, node) {
-        return Lat::One(c);
+        return Arg::Value(c);
     }
-    let again = |n: NodeId| value_of(ast, sem, module, n, candidates, param_at, depth + 1);
+    let again = |n: NodeId| arg_of(ast, sem, n, depth + 1);
     match ast[node].kind {
-        NodeKind::Ident(_) => match sem.symbol_of(node).and_then(|s| param_at.get(&(module, s))) {
-            Some(&(c, i)) if !candidates[c].bad && sem.symbol(sem.symbol_of(node).expect("a symbol")).writes == 0 => candidates[c].state[i].clone(),
-            _ => Lat::Many,
+        NodeKind::Ident(_) => match sem.symbol_of(node) {
+            Some(s) if sem.symbol(s).writes == 0 => Arg::Name(s),
+            _ => Arg::Unknown,
         },
-        // `a?.b.c`: nothing when the first `?.` finds `null` or `undefined`.
         NodeKind::Chain(inner) => {
+            let mut before = Vec::new();
             let mut at = inner;
             loop {
                 let next = match ast[at].kind {
                     NodeKind::Member { object, .. } => object,
                     NodeKind::Call { callee, .. } => callee,
-                    _ => return Lat::Many,
+                    _ => break,
                 };
                 if ast[at].has(flags::OPTIONAL) {
-                    match again(next) {
-                        Lat::One(Const::Undefined | Const::Null) => return Lat::One(Const::Undefined),
-                        Lat::Bottom => return Lat::Bottom,
-                        _ => {}
-                    }
+                    before.push(again(next));
                 }
                 at = next;
             }
+            if before.is_empty() { Arg::Unknown } else { Arg::Chain(before) }
         }
-        // An object written out: what each of its properties is (an object inside it is not followed).
+        // An object inside it is not followed.
         NodeKind::Object(list) => {
-            let mut props = std::collections::BTreeMap::new();
+            let mut props: Vec<(String, Arg)> = Vec::new();
+            let mut seen: crate::fxhash::FastSet<&str> = Default::default();
             for &p in ast.list(list) {
-                let NodeKind::Property { key, value, kind: crate::ast::PropKind::Init } = ast[p].kind else { return Lat::Many };
+                let NodeKind::Property { key, value, kind: crate::ast::PropKind::Init } = ast[p].kind else { return Arg::Unknown };
                 if ast[p].has(flags::COMPUTED) {
-                    return Lat::Many;
+                    return Arg::Unknown;
                 }
                 let name = match ast[key].kind {
                     NodeKind::PropName(a) | NodeKind::Str(a) if !ast.lossy(a) => ast.atom(a),
-                    _ => return Lat::Many,
+                    _ => return Arg::Unknown,
                 };
-                if name == "__proto__" || props.contains_key(name) {
-                    return Lat::Many;
+                if name == "__proto__" || !seen.insert(name) {
+                    return Arg::Unknown;
                 }
+                props.push((name.to_string(), if matches!(ast[value].kind, NodeKind::Object(_)) { Arg::Unknown } else { again(value) }));
+            }
+            Arg::Object(props)
+        }
+        NodeKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish), left, right } => match again(left) {
+            Arg::Unknown => Arg::Unknown,
+            left => Arg::Logic(op, Box::new([left, again(right)])),
+        },
+        NodeKind::Conditional { test, cons, alt } => match again(test) {
+            Arg::Unknown => Arg::Unknown,
+            test => Arg::Conditional(Box::new([test, again(cons), again(alt)])),
+        },
+        _ => Arg::Unknown,
+    }
+}
+
+/// What an argument is worth, given what is known of the parameters it may pass on.
+fn value_of(module: ModuleId, arg: &Arg, candidates: &[Candidate], param_at: &HashMap<(ModuleId, SymbolId), (usize, usize)>) -> Lat {
+    let again = |a: &Arg| value_of(module, a, candidates, param_at);
+    match arg {
+        Arg::Value(c) => Lat::One(c.clone()),
+        Arg::Name(symbol) => match param_at.get(&(module, *symbol)) {
+            Some(&(c, i)) if !candidates[c].bad => candidates[c].state[i].clone(),
+            _ => Lat::Many,
+        },
+        // Nothing when the first `?.` finds `null` or `undefined`.
+        Arg::Chain(before) => {
+            for a in before {
+                match again(a) {
+                    Lat::One(Const::Undefined | Const::Null) => return Lat::One(Const::Undefined),
+                    Lat::Bottom => return Lat::Bottom,
+                    _ => {}
+                }
+            }
+            Lat::Many
+        }
+        Arg::Object(list) => {
+            let mut props = std::collections::BTreeMap::new();
+            for (name, value) in list {
                 let lat = match again(value) {
                     Lat::Obj(_) => Lat::Many,
                     other => other,
                 };
-                props.insert(name.to_string(), lat);
+                props.insert(name.clone(), lat);
             }
             Lat::Obj(Box::new(ObjLat { props, nothing: false }))
         }
-        NodeKind::Binary { op: op @ (BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish), left, right } => match again(left) {
+        Arg::Logic(op, sides) => match again(&sides[0]) {
             Lat::One(c) => {
                 let keeps_left = match op {
                     BinOp::LogAnd => !c.truthy(),
                     BinOp::LogOr => c.truthy(),
                     _ => !matches!(c, Const::Undefined | Const::Null),
                 };
-                if keeps_left { Lat::One(c) } else { again(right) }
+                if keeps_left { Lat::One(c) } else { again(&sides[1]) }
             }
             other => other,
         },
-        NodeKind::Conditional { test, cons, alt } => match again(test) {
-            Lat::One(c) => again(if c.truthy() { cons } else { alt }),
+        Arg::Conditional(parts) => match again(&parts[0]) {
+            Lat::One(c) => again(if c.truthy() { &parts[1] } else { &parts[2] }),
             other => other,
         },
-        _ => Lat::Many,
+        Arg::Unknown => Lat::Many,
     }
 }

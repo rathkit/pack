@@ -84,7 +84,8 @@ fn is_settled(module: &crate::graph::Module, symbol: SymbolId) -> bool {
 }
 
 /// A constant of one module.
-struct Candidate {
+#[derive(Clone)]
+pub struct Candidate {
     symbol: SymbolId,
     /// The value as the module writes it.
     text: String,
@@ -694,15 +695,46 @@ fn turns(graph: &Graph) -> Vec<Option<u32>> {
 
 /// Whether something inside `module` has the name of its top-level `symbol` as well (`function f(first) { return second(first); }`): there
 /// the name is not that symbol, and the bundler expects no read of it. (What another module reads by an import is looked after.)
-fn is_shadowed(graph: &Graph, module: ModuleId, symbol: SymbolId) -> bool {
-    graph.modules[module.index()].parsed.as_ref().is_none_or(|p| {
+fn is_shadowed(module: &crate::graph::Module, symbol: SymbolId) -> bool {
+    module.parsed.as_ref().is_none_or(|p| {
         let name = p.semantic.symbol(symbol).name;
         p.semantic.symbols().any(|(id, other)| id != symbol && other.name == name)
     })
 }
 
-fn parsed_kind(graph: &Graph, module: ModuleId, symbol: SymbolId) -> Option<SymbolKind> {
-    graph.modules[module.index()].parsed.as_ref().map(|p| p.semantic.symbol(symbol).kind)
+/// What the tree of a module says of a name that has a second one. Kept with the module: the next build may find its tree let go.
+#[derive(Clone, Copy)]
+pub struct Named {
+    settled: bool,
+    imported: bool,
+    /// See `is_shadowed`.
+    shadowed: bool,
+}
+
+fn named(module: &crate::graph::Module, symbol: SymbolId) -> Named {
+    *module.memo.named.lock().unwrap().entry(symbol).or_insert_with(|| {
+        let imported = module.parsed.as_ref().is_some_and(|p| p.semantic.symbol(symbol).kind == SymbolKind::Import);
+        Named { settled: is_settled(module, symbol), imported, shadowed: is_shadowed(module, symbol) }
+    })
+}
+
+/// A default export that is a value: the node, the name it is (`export default K;`), or its text when that is `true`, `false` or `null`.
+pub struct DefaultValue {
+    node: NodeId,
+    name: Option<SymbolId>,
+    text: Option<String>,
+}
+
+fn default_values(module: &crate::graph::Module) -> &[DefaultValue] {
+    module.memo.default_values.get_or_init(|| {
+        let nodes = module.record.exports.iter().filter_map(|export| if let crate::module::ExportSource::DefaultValue(node) = export.source { Some(node) } else { None });
+        let of = |node: NodeId| {
+            let parsed = module.parsed.as_ref()?;
+            let text = Some(node).filter(|&n| matches!(parsed.ast[n].kind, NodeKind::Bool(_) | NodeKind::Null)).and_then(|n| literal(&parsed.ast, &module.source, n));
+            Some(DefaultValue { node, name: parsed.semantic.symbol_of(node), text })
+        };
+        nodes.filter_map(of).collect()
+    })
 }
 
 /// The constants of the bundle that are written as their values: the table of what to write where.
@@ -731,19 +763,38 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // `export default K;` is written by a path that does not take the name's place.
     let mut blocked: HashSet<(ModuleId, SymbolId)> = HashSet::default();
     for module in &graph.modules {
-        let Some(parsed) = module.parsed.as_ref() else { continue };
-        for export in &module.record.exports {
-            if let crate::module::ExportSource::DefaultValue(node) = export.source {
-                if let Some(sym) = parsed.semantic.symbol_of(node) {
-                    blocked.insert((module.id, sym));
-                }
-            }
-        }
+        blocked.extend(default_values(module).iter().filter_map(|value| Some((module.id, value.name?))));
     }
     let (comp, size) = components(graph);
     let mut found: HashMap<(ModuleId, SymbolId), Candidate> = HashMap::default();
     let modules: Vec<&crate::graph::Module> = graph.modules.iter().filter(|m| m.kind == ModuleKind::Esm && m.parsed.is_some() && shaken.modules[m.id.index()].included).collect();
-    let constants = |i: usize| module_constants(modules[i], &shaken.modules[modules[i].id.index()], &leaves, &blocked, size[modules[i].id.index()] > 1);
+    let constants = |i: usize| {
+        let (module, shake) = (modules[i], &shaken.modules[modules[i].id.index()]);
+        let cyclic = size[module.id.index()] > 1;
+        let find = || module_constants(module, shake, &leaves, &blocked, cyclic);
+        // The digest looks through what is known of all modules: that is for the few whose tree may be gone.
+        if !graph.keeps_modules || module.source.len() < crate::bundle::TREE_WORTH_DROPPING && module.parsed.as_ref().is_some_and(|t| t.held().is_some()) {
+            return find();
+        }
+        let digest = {
+            use std::hash::{Hash, Hasher};
+            let own = |set: &HashSet<(ModuleId, SymbolId)>| {
+                let mut own: Vec<usize> = set.iter().filter(|(m, _)| *m == module.id).map(|(_, s)| s.index()).collect();
+                own.sort_unstable();
+                own
+            };
+            let mut h = crate::fxhash::FxHasher::default();
+            (crate::paramconst::module_digest(module, shake), own(&leaves), own(&blocked), cyclic).hash(&mut h);
+            h.finish()
+        };
+        let mut kept = module.memo.constants.lock().unwrap();
+        if let Some((_, found)) = kept.as_ref().filter(|(d, _)| *d == digest) {
+            return found.to_vec();
+        }
+        let found = find();
+        *kept = Some((digest, std::sync::Arc::new(found.clone())));
+        found
+    };
     // A rebuild has little else to do, and starting threads would be most of it.
     let split = !graph.keeps_modules && crate::par::worth_it(modules.len(), modules.iter().map(|m| m.source.len()).sum());
     let candidates: Vec<Vec<Candidate>> = if split { crate::par::map_big_first(modules.len(), |i| modules[i].source.len(), constants) } else { (0..modules.len()).map(constants).collect() };
@@ -755,15 +806,12 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // would be in the output twice.
     let mut defaults: HashMap<(ModuleId, NodeId), (String, Vec<(ModuleId, SymbolId, u32)>)> = HashMap::default();
     for module in &graph.modules {
-        let Some(parsed) = module.parsed.as_ref() else { continue };
         if module.kind != ModuleKind::Esm || !shaken.modules[module.id.index()].included {
             continue;
         }
-        for export in &module.record.exports {
-            if let crate::module::ExportSource::DefaultValue(node) = export.source {
-                if let Some(text) = literal(&parsed.ast, &module.source, node).filter(|_| matches!(parsed.ast[node].kind, NodeKind::Bool(_) | NodeKind::Null)) {
-                    defaults.insert((module.id, node), (text, Vec::new()));
-                }
+        for value in default_values(module) {
+            if let Some(text) = &value.text {
+                defaults.insert((module.id, value.node), (text.clone(), Vec::new()));
             }
         }
     }
@@ -779,12 +827,12 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         if imports.is_empty() || !shaken.modules[m].included {
             continue;
         }
-        let Some(parsed) = importer.parsed.as_ref() else { continue };
+        let Some(tree) = importer.parsed.as_ref() else { continue };
         for (&symbol, binding) in imports {
             if let Binding::DefaultValue { module: at, node } = binding {
                 // In a cycle the importer may run before the value is there.
                 if let Some(default) = defaults.get_mut(&(*at, *node)).filter(|_| comp[m] != comp[at.index()] && !blocked.contains(&(importer.id, symbol))) {
-                    default.1.push((importer.id, symbol, parsed.semantic.symbol(symbol).reads));
+                    default.1.push((importer.id, symbol, tree.reads_of_import(symbol)));
                 }
                 continue;
             }
@@ -797,7 +845,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                 rejected.insert((*at, *target));
                 continue;
             }
-            readers.entry((*at, *target)).or_default().push((importer.id, symbol, parsed.semantic.symbol(symbol).reads));
+            readers.entry((*at, *target)).or_default().push((importer.id, symbol, tree.reads_of_import(symbol)));
         }
     }
     let turns = turns(graph);
@@ -819,8 +867,8 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         }
         if let Some(of) = candidate.alias {
             let target = match linked.binding(at, of) {
-                Some(&Binding::Symbol { module, symbol }) if comp[module.index()] != comp[at.index()] && is_settled(&graph.modules[module.index()], symbol) => (module, symbol),
-                None if parsed_kind(graph, at, of) != Some(SymbolKind::Import) && !is_shadowed(graph, at, of) => (at, of),
+                Some(&Binding::Symbol { module, symbol }) if comp[module.index()] != comp[at.index()] && named(&graph.modules[module.index()], symbol).settled => (module, symbol),
+                None if !named(&graph.modules[at.index()], of).imported && !named(&graph.modules[at.index()], of).shadowed => (at, of),
                 _ => continue,
             };
             seconds.insert((at, symbol), Second { of: target, declarator: candidate.declarator, reads, imports: imports.into_iter().map(|(m, s, _)| (m, s)).collect() });
@@ -850,7 +898,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             }
             std::collections::hash_map::Entry::Occupied(first) => {
                 let first = *first.get();
-                if first.0 == own.0 && is_shadowed(graph, first.0, first.1) {
+                if first.0 == own.0 && named(&graph.modules[first.0.index()], first.1).shadowed {
                     continue;
                 }
                 table.aliases.extend(imports.into_iter().chain([own]).map(|read| (read, first)));

@@ -31,7 +31,7 @@ fn build(dir: &Path, cache: Option<Arc<ModuleCache>>, minified: bool) -> String 
     if let Some(cache) = cache {
         cache.store(graph);
     }
-    output.code
+    output.into_code()
 }
 
 const MAIN: &str = "import { a } from './a.js';\nimport * as ns from './ns.js';\nimport { E } from './e.ts';\nimport d from './d.js';\nimport { k } from './k.js';\nimport { m } from './mid.js';\nconsole.log(a, ns.x, ns.y, E.A, E.B, d, k, m);\n";

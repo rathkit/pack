@@ -1296,8 +1296,8 @@ impl Federation {
             match crate::bundle::bundle(&graph, &linked, &shaken, &bundle_options) {
                 Ok(output) => {
                     let stamps: Vec<(PathBuf, std::time::SystemTime)> = graph.modules.iter().filter_map(|m| std::fs::metadata(&m.path).and_then(|md| md.modified()).ok().map(|t| (m.path.clone(), t))).collect();
-                    self.shaken_cache.lock().expect("shaken_cache").insert(signature, (stamps, output.code.clone()));
-                    files.push(OutputFile { name: file, code: output.code, map: None, data: None, original: None });
+                    self.shaken_cache.lock().expect("shaken_cache").insert(signature, (stamps, output.code().to_string()));
+                    files.push(OutputFile { name: file, code: output.into_code(), map: None, data: None, original: None });
                 }
                 Err(problems) => eprintln!("warning: the copy of {key} with only the exports in use was not built: {}", problems.first().map_or("", |d| d.message.as_str())),
             }

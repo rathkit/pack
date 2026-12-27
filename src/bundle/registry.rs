@@ -480,6 +480,6 @@ impl Bundler<'_> {
             .map(|&e| ChunkInfo { file: files[0].name.clone(), name: String::new(), is_entry: true, facade_module: Some(self.graph.module(e).path.to_string_lossy().into_owned()), ..ChunkInfo::default() })
             .collect();
         // (The code is in the file, and is not held twice.)
-        Ok(Output { code: String::new(), files, chunks, hmr: Some(modules) })
+        Ok(Output { files, chunks, hmr: Some(modules) })
     }
 }

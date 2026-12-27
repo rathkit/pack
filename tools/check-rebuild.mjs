@@ -68,7 +68,10 @@ const check = async (dir, entry, edit, minify) => {
     }
   } finally {
     if (originalOf !== null) writeFileSync(join(dir, edit), originalOf);
+    // It may be building what was put back, and writes that into the folder.
+    const ended = watcher.exitCode !== null || watcher.signalCode !== null ? null : new Promise((r) => watcher.once("exit", r));
     watcher.kill();
+    await ended;
     rmSync(out, { recursive: true, force: true });
   }
   return bad;

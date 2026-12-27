@@ -31,7 +31,7 @@ fn build(dir: &Path, cache: Option<Arc<ModuleCache>>, keep: bool) -> String {
     let mut options = Options { format: bundle::Format::Esm, keep_scans: keep, ..Options::default() };
     options.minify = minify::Options { whitespace: true, identifiers: true, syntax: true, ..minify::Options::default() };
     minify::keep_pieces(keep);
-    let code = bundle::bundle(&graph, &linked, &shaken, &options).unwrap().code;
+    let code = bundle::bundle(&graph, &linked, &shaken, &options).unwrap().into_code();
     if let Some(cache) = cache {
         cache.store(graph);
     }
