@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::module::{ExportSource, ImportEntry};
+use std::sync::Arc;
 
 const RUNTIME: &str = include_str!("registry.js");
 
@@ -31,6 +32,33 @@ pub struct HmrModule {
     pub passes: Option<String>,
 }
 
+/// A module as it was written, kept with it for the next build (`Memo::scan`), what must be true for it to stand, and the helpers it uses.
+struct WrittenMemo {
+    salt: u64,
+    module: Arc<HmrModule>,
+    helpers: Helpers,
+}
+
+impl HmrModule {
+    /// Writes the module's line of the table. `code` is its code, or that with the marks of the source map in it.
+    fn define(&self, code: &str, out: &mut String) {
+        let _ = write!(out, "__r.def({}, {}, {code}, [", json_string(&self.id), json_string(self.kind));
+        for (i, dep) in self.deps.iter().enumerate() {
+            let _ = write!(out, "{}{}", if i > 0 { ", " } else { "" }, json_string(dep));
+        }
+        out.push_str("], { ");
+        for (i, (spec, target)) in self.specs.iter().enumerate() {
+            let _ = write!(out, "{}{}: {}", if i > 0 { ", " } else { "" }, json_string(spec), json_string(target));
+        }
+        let _ = write!(out, " }}{});\n", if self.refresh { ", true" } else { "" });
+    }
+
+    /// About how long that line is.
+    fn defined_len(&self) -> usize {
+        self.id.len() + self.code.len() + self.deps.iter().map(|d| d.len() + 4).sum::<usize>() + self.specs.iter().map(|(s, t)| s.len() + t.len() + 8).sum::<usize>() + 40
+    }
+}
+
 fn shape(module: &Module) -> String {
     let record = &module.record;
     let requests: Vec<_> = record.requests.iter().map(|r| (r.kind, &r.specifier)).collect();
@@ -41,7 +69,7 @@ fn shape(module: &Module) -> String {
 
 /// One changed module as a hot update sends it, made from its file alone, so that the page need not wait for the whole build.
 /// `None` when that cannot be done (see `graph::build_one`); the caller checks the answer against the last build's.
-pub fn hot_module(cwd: &std::path::Path, path: &std::path::Path, graph_options: &crate::graph::GraphOptions, options: &Options, is_esm: &dyn Fn(&std::path::Path) -> Option<bool>) -> Option<HmrModule> {
+pub fn hot_module(cwd: &std::path::Path, path: &std::path::Path, graph_options: &crate::graph::GraphOptions, options: &Options, is_esm: &dyn Fn(&std::path::Path) -> Option<bool>) -> Option<Arc<HmrModule>> {
     let graph = crate::graph::build_one(cwd, path, graph_options, is_esm)?;
     let linked = crate::link::link(&graph);
     let mut shaken = crate::shake::keep_everything(&graph);
@@ -175,7 +203,7 @@ impl Bundler<'_> {
     fn number_registry_externals(&mut self) {
         let graph = self.graph;
         for module in &graph.modules {
-            if !self.included(module.id) || !matches!(self.code.get(&module.id), Some(Code::Registry(..))) {
+            if !self.included(module.id) || module.kind != ModuleKind::Esm || module.parsed.is_none() {
                 continue;
             }
             for (request, edge) in module.record.requests.iter().zip(&module.edges) {
@@ -189,17 +217,17 @@ impl Bundler<'_> {
     }
 
     /// One module of the table: its line of the script and what a hot update sends of it. `None` for a module that is not in it.
-    fn registry_module(&self, module: &Module, asyncs: &HashSet<ModuleId>, names: &Names) -> Option<(String, HmrModule)> {
+    /// A module as the table has it, and its code with the marks of the source map in it.
+    fn registry_module(&self, module: &Module, code: &Code, asyncs: &HashSet<ModuleId>, names: &Names) -> Option<(String, HmrModule)> {
         let graph = self.graph;
         if !self.included(module.id) {
             return None;
         }
         let path = module.path.to_string_lossy().into_owned();
         let mut is_refreshable = false;
-        let is_table = matches!(self.code.get(&module.id), Some(Code::Registry(..)));
+        let is_table = matches!(code, Code::Registry(..));
         let passed_on = if is_table { self.registry_header(module, asyncs, true) } else { String::new() };
         let header = if is_table { self.registry_header(module, asyncs, false) + &passed_on } else { String::new() };
-        let code = self.code.get(&module.id)?;
         // The temporaries of the module's rewrites for the target, declared where they are used.
         let temps: Vec<&str> = self.temps.iter().filter(|(m, _)| *m == module.id).map(|(_, n)| n.as_str()).collect();
         let declare = if temps.is_empty() { String::new() } else { format!("var {};\n", temps.join(", ")) };
@@ -240,19 +268,17 @@ impl Bundler<'_> {
                 }
             }
         }
-        let list = deps.iter().map(|d| json_string(d)).collect::<Vec<_>>().join(", ");
-        let table = specs.iter().map(|(s, t)| format!("{}: {}", json_string(s), json_string(t))).collect::<Vec<_>>().join(", ");
-        let definition = format!("__r.def({}, {}, {text}, [{list}], {{ {table} }}{});\n", json_string(&path), json_string(kind), if is_refreshable { ", true" } else { "" });
-        Some((definition, HmrModule { id: path, kind, code: strip_tags(&text).into_owned(), deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm, passes: (!module.passes.is_empty() && !passed_on.contains("= await ")).then_some(passed_on) }))
+        let code = strip_tags(&text).into_owned();
+        Some((text, HmrModule { id: path, kind, code, deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm, passes: (!module.passes.is_empty() && !passed_on.contains("= await ")).then_some(passed_on) }))
     }
 
     /// The build as a table of modules. Returns the text of the one script, and the modules as a hot update sends them.
-    pub(super) fn emit_registry(&mut self, names: &Names) -> (String, Vec<HmrModule>) {
+    pub(super) fn emit_registry(&mut self, names: &Names) -> (String, Vec<Arc<HmrModule>>) {
         let graph = self.graph;
         let asyncs = self.registry_async_modules();
         self.number_registry_externals();
         let this = &*self;
-        let one = |i: usize| this.registry_module(&graph.modules[i], &asyncs, names);
+        let one = |i: usize| this.registry_module(&graph.modules[i], this.code.get(&graph.modules[i].id)?, &asyncs, names);
         let n = graph.modules.len();
         // Each module is written from what the scans left, so a big program is written on several threads. A batch at a time is joined and
         // freed, so that the table is not in memory twice over.
@@ -263,11 +289,19 @@ impl Bundler<'_> {
         for from in (0..n).step_by(batch) {
             let count = batch.min(n - from);
             let written = if threaded { crate::par::map(count, |i| one(from + i)) } else { (from..from + count).map(one).collect() };
-            for (definition, module) in written.into_iter().flatten() {
-                definitions.push_str(&definition);
-                modules.push(module);
+            for (code, module) in written.into_iter().flatten() {
+                module.define(&code, &mut definitions);
+                modules.push(Arc::new(module));
             }
         }
+        let mut out = self.registry_opening();
+        out.push_str(&definitions);
+        self.registry_closing(&mut out);
+        (out, modules)
+    }
+
+    /// What comes before the modules: the imports from outside, the runtime and the helpers the modules use.
+    fn registry_opening(&self) -> String {
         let mut out = String::new();
         // External modules are ES imports of the script itself; the table reads them as namespaces.
         for (n, spec) in self.registry_externals.iter().enumerate() {
@@ -298,10 +332,92 @@ impl Bundler<'_> {
         if self.helpers.async_gen {
             out.push_str(HELPER_ASYNC_GEN);
         }
-        out.push_str(&definitions);
-        let entries = graph.entries.iter().map(|&e| json_string(&graph.module(e).path.to_string_lossy())).collect::<Vec<_>>().join(", ");
+        out
+    }
+
+    fn registry_closing(&self, out: &mut String) {
+        let entries = self.graph.entries.iter().map(|&e| json_string(&self.graph.module(e).path.to_string_lossy())).collect::<Vec<_>>().join(", ");
         let _ = write!(out, "__r.run([{entries}]);\n");
-        (out, modules)
+    }
+
+    /// The whole table when no module waits (top-level `await`) and there is no source map: then a module is written from its own scan and
+    /// what the graph says, so each is scanned, written, and its scan dropped, on several threads. The scans of 1,500 modules took ten times
+    /// the memory of what is written from them. It is the finished module that is kept for the next build.
+    /// `None` when a module needs what is numbered across the build.
+    pub(super) fn run_registry_by_module(&mut self, included: &[ModuleId], options: &Options) -> Option<Result<Output, Vec<Diagnostic>>> {
+        let started = std::time::Instant::now();
+        if let Err(problem) = self.check_registry() {
+            return Some(Err(problem));
+        }
+        self.number_registry_externals();
+        let graph = self.graph;
+        let this = &*self;
+        let one = |i: usize| -> Option<(Arc<HmrModule>, Helpers)> {
+            let module = graph.module(included[i]);
+            let salt = (this.keep_scans && module.parsed.is_some()).then(|| this.registry_digest(module));
+            if let Some(salt) = salt {
+                let kept = module.memo.scan.lock().unwrap();
+                if let Some(memo) = kept.as_ref().and_then(|b| b.downcast_ref::<WrittenMemo>()).filter(|memo| memo.salt == salt) {
+                    super::REUSED_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Some((memo.module.clone(), memo.helpers.clone()));
+                }
+            }
+            let mut fork = this.scan_fork();
+            fork.scan_anew(module.id, None);
+            // Errors, temporaries and aliases are the bundle's and are numbered in order.
+            if !fork.errors.is_empty() || fork.temp_count != 0 || !fork.temps.is_empty() || !fork.alias_values.is_empty() {
+                return None;
+            }
+            // So are the names that are not a module's own.
+            let numbered = |key: &Key| !matches!(key, Key::Symbol(of, _) | Key::Default(of) | Key::Require(of) if *of == module.id);
+            if fork.keys.iter().any(numbered) {
+                return None;
+            }
+            let (_, written) = this.registry_module(module, fork.code.get(&module.id)?, &HashSet::default(), &fork.registry_names())?;
+            let written = Arc::new(written);
+            if let Some(salt) = salt {
+                *module.memo.scan.lock().unwrap() = Some(Box::new(WrittenMemo { salt, module: written.clone(), helpers: fork.helpers.clone() }));
+            }
+            Some((written, std::mem::take(&mut fork.helpers)))
+        };
+        let threaded = crate::par::worth_it(included.len(), included.iter().map(|&id| graph.module(id).source.len()).sum());
+        let written: Option<Vec<_>> = if threaded { crate::par::map_big_first(included.len(), |i| graph.module(included[i]).source.len(), one).into_iter().collect() } else { (0..included.len()).map(one).collect() };
+        let mut modules = Vec::with_capacity(included.len());
+        for (module, helpers) in written? {
+            self.helpers.or(&helpers);
+            modules.push(module);
+        }
+        if let Some(on_modules) = &options.on_modules {
+            on_modules(&modules);
+        }
+        let mut raw = self.registry_opening();
+        raw.reserve_exact(modules.iter().map(|m| m.defined_len()).sum::<usize>() + 4096);
+        modules.iter().for_each(|m| m.define(&m.code, &mut raw));
+        self.registry_closing(&mut raw);
+        if std::env::var_os("RATHKIT_TIMING").is_some() {
+            eprintln!("  scan and write: {:.1} ms ({} modules){}", started.elapsed().as_secs_f64() * 1000.0, modules.len(), crate::par::memory_note());
+        }
+        Some(self.finish_registry(raw, modules, &[], options))
+    }
+
+    /// `scan_digest`, and what else a finished module says: where the modules it imports are and what they are, and the numbers of those outside.
+    fn registry_digest(&self, module: &Module) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.scan_digest(module).hash(&mut h);
+        module.path.hash(&mut h);
+        for edge in &module.edges {
+            match edge {
+                Edge::Module(target) => {
+                    let target = self.graph.module(*target);
+                    (&target.path, target.kind == ModuleKind::Esm).hash(&mut h);
+                }
+                Edge::External(spec) => self.registry_externals.iter().position(|s| s == spec).hash(&mut h),
+                Edge::Unresolved | Edge::Unasked => {}
+            }
+        }
+        module.passes.hash(&mut h);
+        h.finish()
     }
 
     /// Names for the keys the scanner registered: a module's own names stay as they are.
@@ -326,14 +442,7 @@ impl Bundler<'_> {
         if !self.errors.is_empty() {
             return Err(std::mem::take(&mut self.errors));
         }
-        let fail = |message: &str| Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message: message.to_string(), file: None, pos: None }]);
-        if self.format != Format::Esm {
-            return fail("--hmr needs the esm output format");
-        }
-        if self.federation.is_some() {
-            return fail("--hmr does not work with module federation");
-        }
-        self.plan = self.single_plan();
+        self.check_registry()?;
         let names = self.registry_names();
         let (raw, modules) = self.emit_registry(&names);
         if let Some(on_modules) = &options.on_modules {
@@ -343,17 +452,26 @@ impl Bundler<'_> {
         if !self.keep_scans {
             self.release_scans();
         }
+        self.finish_registry(raw, modules, &marks, options)
+    }
+
+    fn check_registry(&mut self) -> Result<(), Vec<Diagnostic>> {
+        let fail = |message: &str| Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message: message.to_string(), file: None, pos: None }]);
+        if self.format != Format::Esm {
+            return fail("--hmr needs the esm output format");
+        }
+        if self.federation.is_some() {
+            return fail("--hmr does not work with module federation");
+        }
+        self.plan = self.single_plan();
+        Ok(())
+    }
+
+    fn finish_registry(&mut self, raw: String, modules: Vec<Arc<HmrModule>>, marks: &[Mark], options: &Options) -> Result<Output, Vec<Diagnostic>> {
         let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), sloppy: true, ..options.minify };
-        let (file, deferred) = self.finish_chunk_with(0, raw, crate::minify::Layout::default(), options, &settings, &marks, options.on_files.is_some())?;
+        let file = self.finish_chunk(0, raw, crate::minify::Layout::default(), options, &settings, marks)?;
         let mut files = vec![file];
         files.extend(self.style_and_asset_files(&settings, options)?);
-        if let (Some(pending), Some(told)) = (deferred, &options.on_files) {
-            // The files are all there but the map: the server can answer the page now, and the map follows.
-            let entries: Vec<(std::path::PathBuf, String)> = self.graph.entries.iter().map(|&e| (self.graph.module(e).path.clone(), files[0].name.clone())).collect();
-            told(&files, &entries);
-            files[0].map = Some(self.complete_map(pending, &marks));
-        }
-        let code = files.first().map(|f| f.code.clone()).unwrap_or_default();
         // Every entry is in the one script.
         let chunks = self
             .graph
@@ -361,6 +479,7 @@ impl Bundler<'_> {
             .iter()
             .map(|&e| ChunkInfo { file: files[0].name.clone(), name: String::new(), is_entry: true, facade_module: Some(self.graph.module(e).path.to_string_lossy().into_owned()), ..ChunkInfo::default() })
             .collect();
-        Ok(Output { code, files, chunks, hmr: Some(modules) })
+        // (The code is in the file, and is not held twice.)
+        Ok(Output { code: String::new(), files, chunks, hmr: Some(modules) })
     }
 }

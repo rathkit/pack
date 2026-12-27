@@ -162,7 +162,7 @@ pub fn parse(src: &str, options: ParseOptions) -> PResult<Parsed> {
 
 fn finish(parser: Parser<'_>) -> PResult<Parsed> {
     let is_ts = parser.ts;
-    let Parser { mut ast, sb, tokens, asi, eof_asi, lexer, .. } = parser;
+    let Parser { mut ast, sb, tokens, asi, eof_asi, waits, lexer, .. } = parser;
     ast.settle();
     ast.shrink_to_fit();
     let semantic = sb.finish(&ast).map_err(|e| ParseError::new(e.message, e.pos))?;
@@ -172,7 +172,7 @@ fn finish(parser: Parser<'_>) -> PResult<Parsed> {
     let mut droppable = lexer.droppable;
     droppable.sort_unstable();
     droppable.dedup();
-    Ok(Parsed { ast, semantic, is_ts, tokens, asi, eof_asi, legal, droppable, written_cuts: Default::default(), written_text: Default::default() })
+    Ok(Parsed { ast, semantic, is_ts, tokens, asi, eof_asi, waits, legal, droppable, written_cuts: Default::default(), written_text: Default::default() })
 }
 
 /// A parsed file: its syntax tree and what its identifiers mean.
@@ -194,6 +194,8 @@ pub struct Parsed {
     /// The last statement ended at the end of the text with no `;`: whatever is written after
     /// this text needs one in between.
     pub eof_asi: bool,
+    /// There may be an `await` (or a `for await`) outside every function. (Never false when there is one.)
+    pub waits: bool,
     /// What the bundler leaves out or changes when it writes this text as it was read, worked out the first time and kept.
     pub written_cuts: std::sync::OnceLock<std::sync::Arc<Vec<(u32, u32, &'static str)>>>,
     /// Long stretches of the source as unminified output has them (each its start and end, and the text), kept by a watching build.
@@ -301,6 +303,8 @@ struct Parser<'a> {
     /// Indexes into `tokens` of the tokens a semicolon was inserted before.
     asi: Vec<usize>,
     eof_asi: bool,
+    /// See `Parsed::waits`.
+    waits: bool,
     fragment: bool,
     /// Names exported by `export namespace`, which may share the name with a value.
     exported_namespaces: std::collections::HashSet<crate::ast::Atom>,
@@ -384,6 +388,7 @@ impl<'a> Parser<'a> {
             tokens: if options.record_tokens { Vec::with_capacity(size / 3 + 16) } else { Vec::new() },
             asi: Vec::new(),
             eof_asi: false,
+            waits: false,
             fragment: options.fragment,
             exported_namespaces: Default::default(),
             balanced_has_types: false,

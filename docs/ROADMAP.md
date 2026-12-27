@@ -136,8 +136,8 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 - [ ] [2.5](https://github.com/rathkit/pack/issues/41) Plugin host on Node versions older than 24 where possible `P1`
 - [ ] [1.7](https://github.com/rathkit/pack/issues/42) Dev server and HMR parity checklist: proxy, https, middleware, overlay, framework refresh `P1`
 - [ ] [4.10](https://github.com/rathkit/pack/issues/202) Make Pack easy for coding agents to pick up and use `P1`
-- [ ] [3.26](https://github.com/rathkit/pack/issues/361) Memory: the development server of the 1,500-module app takes less than every other tool's `P1`
-- [ ] [3.27](https://github.com/rathkit/pack/issues/362) Memory: the development server on three.js takes less than every other tool's `P1`
+- [x] [3.26](https://github.com/rathkit/pack/issues/361) Memory: the development server of the 1,500-module app takes less than every other tool's `P1`
+- [x] [3.27](https://github.com/rathkit/pack/issues/362) Memory: the development server on three.js takes less than every other tool's `P1`
 - [x] [3.28](https://github.com/rathkit/pack/issues/363) Size: React without minifying is smaller than every other tool's `P1`
 - [x] [3.29](https://github.com/rathkit/pack/issues/364) Size: Preact and the monorepo without minifying are first with gzip and brotli too `P1`
 - [ ] [3.30](https://github.com/rathkit/pack/issues/365) Size: first with brotli on every workload, minified `P1`

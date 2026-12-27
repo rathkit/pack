@@ -28,7 +28,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
   be run (a plugin is not installed, Node is too old, it needs to write) the text is used as before, and `--no-run` never runs it. `--write` adds the commands to the `scripts` of package.json as `build:rkp` and `dev:rkp` (`build:rkp-vite`, ... when there
   are several tools; an esbuild script `x` becomes `x:rkp`), and never changes a script that is there.
 - `rkp serve ENTRY... [--port N] [--host H]` is a development server with the same options as `bundle`.
-  The build stays in memory (with source maps) and is served over HTTP, together with your `index.html` (its entry
+  The build stays in memory (a source map is made when the browser asks for it) and is served over HTTP, together with your `index.html` (its entry
   `<script src>` is pointed at the built file; the style sheets and the reload client are added), `public/` and
   the project's files. A rebuild tells open pages: style sheet edits are swapped in place, anything else reloads
   the page, and build errors show as an overlay that goes away when the build is fixed. Vite plugins take part

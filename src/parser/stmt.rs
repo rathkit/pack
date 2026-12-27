@@ -783,6 +783,7 @@ impl<'a> Parser<'a> {
                 let right = if is_of { self.parse_assign()? } else { self.parse_expression()? };
                 self.expect(Punct::RParen)?;
                 let body = self.parse_loop_body()?;
+                self.waits |= is_await && !self.cx.is_async;
                 let (kind, flag) = if is_of {
                     (NodeKind::ForOf { left, right, body }, if is_await { flags::AWAIT } else { 0 })
                 } else {

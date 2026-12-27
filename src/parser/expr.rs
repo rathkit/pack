@@ -403,6 +403,7 @@ impl<'a> Parser<'a> {
             self.next()?;
             let arg = self.parse_unary()?;
             self.reject_arrow(arg)?;
+            self.waits |= !self.cx.is_async;
             return Ok(self.finish(NodeKind::Await(arg), start));
         }
         self.parse_postfix()

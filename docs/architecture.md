@@ -73,7 +73,7 @@ are what it names and shortens. Two things make it fast and small:
 ## Watch and rebuild
 
 `src/watch.rs` hears of a change through the kernel's file events on Linux (macOS and Windows poll). A rebuild reuses the modules that did not
-change: the graph keeps each module's scan, and when a build is run again (watch, serve) the minifier keeps the pieces of the last bundle, keyed by
+change: the graph keeps each module's scan (with `--hmr` the finished module instead), and when a build is run again (watch, serve) the minifier keeps the pieces of the last bundle, keyed by
 their text and the names they share (`keep_pieces` in `src/minify/fragments.rs`), so a piece that comes out the same is not parsed and written again.
 A chunk the minifier has seen before is also kept on disk between runs, keyed by its whole text and settings (`src/cache.rs`). A rebuild writes the same bytes as a cold build; `tools/check-rebuild.mjs` checks that.
 

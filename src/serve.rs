@@ -8,6 +8,7 @@
 //! change reloads the page. (With it the build is a table of modules; see `bundle/registry.rs`.) Style sheets are swapped without a reload, and `import.meta.hot` exists so code written
 //! for it runs (its `accept` callbacks are not used; `dispose` callbacks run before the reload).
 
+use crate::bundle::HmrModule;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -37,12 +38,10 @@ pub struct ServeState {
     /// Origins other than this server that may read the build (module federation: a page of another
     /// dev server loads this one's files). `local` stands for any page on this machine.
     cors: Mutex<Vec<String>>,
-    /// With `--hmr`: the text of every module of the last build, to find the ones a rebuild changed.
-    modules: Mutex<Option<HashMap<String, String>>>,
-    /// With `--hmr`: the rest of what the last build said of each module, and whether any of them waits (top-level await).
-    shapes: Mutex<(HashMap<String, Shape>, bool)>,
-    /// The code of the modules of the last build that pass names on when they are asked for, without that part.
-    rests: Mutex<HashMap<String, String>>,
+    /// With `--hmr`: the modules as the pages have them (those of the last build, and what was sent ahead of the next).
+    modules: Mutex<Option<HashMap<String, Arc<HmrModule>>>>,
+    /// Whether any module of the last build waits (top-level `await`).
+    waits: AtomicBool,
     /// The update for the pages, made when the modules of a build were published.
     update: Mutex<Option<String>>,
     /// The modules of the last two builds, so that a file that was one (and may be gone) is known to be a module.
@@ -55,25 +54,30 @@ pub struct ServeState {
     early: Mutex<Early>,
     /// Closed while an update that is out is ahead of the files a page would load; files wait on it.
     gate: (Mutex<bool>, std::sync::Condvar),
-    /// True from `publish_early` until the build is published: a file that is not there yet (the source map, or what a worker copies) is waited for.
-    unfinished: (Mutex<bool>, std::sync::Condvar),
+    /// The source maps that are made when one of them is asked for.
+    maps: (Mutex<Maps>, std::sync::Condvar),
 }
 
-/// A module of the last build without its code.
-#[derive(PartialEq)]
-struct Shape {
-    kind: &'static str,
-    shape: String,
-    deps: Vec<String>,
-    specs: Vec<(String, String)>,
-    refresh: bool,
-    esm: bool,
+#[derive(Default)]
+struct Maps {
+    /// The maps the files of the last build name and that are not made.
+    later: std::collections::HashSet<String>,
+    /// A page has asked for one.
+    asked: bool,
+    /// The build in progress is for the maps.
+    making: bool,
+    /// How many times they were made (or could not be).
+    rounds: u64,
 }
 
-impl Shape {
-    fn of(m: &crate::bundle::HmrModule) -> Shape {
-        Shape { kind: m.kind, shape: m.shape.clone(), deps: m.deps.clone(), specs: m.specs.clone(), refresh: m.refresh, esm: m.esm }
-    }
+/// Whether two modules differ in nothing but their code.
+fn same_but_code(a: &HmrModule, b: &HmrModule) -> bool {
+    (a.kind, a.refresh, a.esm, &a.shape, &a.deps, &a.specs) == (b.kind, b.refresh, b.esm, &b.shape, &b.deps, &b.specs)
+}
+
+/// Whether a module's code is the same, which it is without a look when the module was kept from the build before.
+fn same_code(a: &Arc<HmrModule>, b: &Arc<HmrModule>) -> bool {
+    Arc::ptr_eq(a, b) || a.code == b.code
 }
 
 /// The names with the bundler's own prefix that a module's code reads (helpers and externals are numbered across a build).
@@ -83,7 +87,7 @@ fn own_names(code: &str) -> std::collections::HashSet<&str> {
 
 /// One module of an update message.
 /// `more`: only what it passes on is not as it was, and the page adds that to the module it has.
-fn update_entry(m: &crate::bundle::HmrModule, more: bool) -> String {
+fn update_entry(m: &HmrModule, more: bool) -> String {
     let quote = crate::loader::quote;
     let deps = m.deps.iter().map(|d| quote(d)).collect::<Vec<_>>().join(",");
     let specs = m.specs.iter().map(|(s, t)| format!("{}:{}", quote(s), quote(t))).collect::<Vec<_>>().join(",");
@@ -92,7 +96,7 @@ fn update_entry(m: &crate::bundle::HmrModule, more: bool) -> String {
 }
 
 /// The code of a module without what it passes on (see `HmrModule::passes`).
-fn without_passes(m: &crate::bundle::HmrModule) -> Option<String> {
+fn without_passes(m: &HmrModule) -> Option<String> {
     m.passes.as_ref().map(|text| m.code.replacen(text.as_str(), "", 1))
 }
 
@@ -113,7 +117,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -122,46 +126,43 @@ impl ServeState {
         *self.entries.lock().unwrap() = entries;
         *self.last_error.lock().unwrap() = None;
         self.open_gate();
-        self.finish_pending();
     }
 
-    /// The files of the first build, except what is still being made (the source map): a page can be answered now. A file that is asked for
-    /// and is not there waits for `publish` (or `finish_pending`). Once there is a build the pages hold, a later one is published whole.
-    pub fn publish_early(&self, files: Vec<(String, Vec<u8>)>, entries: Vec<(PathBuf, String)>) {
-        {
-            let mut held = self.files.lock().unwrap();
-            if !held.is_empty() {
-                return;
-            }
-            *held = files.into_iter().collect();
-        }
-        *self.entries.lock().unwrap() = entries;
-        *self.last_error.lock().unwrap() = None;
-        *self.unfinished.0.lock().unwrap() = true;
-        self.open_gate();
+    /// The source maps that the files just published name and that are made only for a page that asks. Those of the build before are gone.
+    pub fn maps_later(&self, names: std::collections::HashSet<String>) {
+        self.maps.0.lock().unwrap().later = names;
     }
 
-    /// Nothing more is coming for a build published early (it is published whole, or it failed).
-    pub fn finish_pending(&self) {
-        *self.unfinished.0.lock().unwrap() = false;
-        self.unfinished.1.notify_all();
-    }
-
-    /// Waits (ten seconds at most) for a build that was published early to be whole; false when there was none.
-    fn wait_for_pending(&self) -> bool {
-        let mut open = self.unfinished.0.lock().unwrap();
-        if !*open {
+    /// Asks for the map of that name and waits for it (thirty seconds at most); false when there is none to be made.
+    fn ask_for_map(&self, name: &str) -> bool {
+        let mut maps = self.maps.0.lock().unwrap();
+        if !maps.later.contains(name) {
             return false;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while *open {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            open = self.unfinished.1.wait_timeout(open, left).unwrap().0;
-        }
+        maps.asked = true;
+        crate::watch::interrupt();
+        let round = maps.rounds;
+        let _ = self.maps.1.wait_timeout_while(maps, std::time::Duration::from_secs(30), |maps| maps.rounds == round).unwrap();
         true
+    }
+
+    /// Whether a page waits for a map; the build that follows is for the maps, until `maps_made`.
+    pub fn take_map_request(&self) -> bool {
+        let mut maps = self.maps.0.lock().unwrap();
+        maps.making = std::mem::take(&mut maps.asked);
+        maps.making
+    }
+
+    pub fn making_maps(&self) -> bool {
+        self.maps.0.lock().unwrap().making
+    }
+
+    /// The maps are in the files (`add_files`), or could not be made.
+    pub fn maps_made(&self) {
+        let mut maps = self.maps.0.lock().unwrap();
+        maps.making = false;
+        maps.rounds += 1;
+        self.maps.1.notify_all();
     }
 
     /// A rebuild is about to start for these files. With `--hmr`, the update for pages is sent when the modules are written and not
@@ -173,7 +174,7 @@ impl ServeState {
 
     /// The modules of the build in progress are written. When the page can take the change as a module update, it is told now: it
     /// does not need the build's files for that. Anything else (a reload, style sheets, an error) is sent when the build is done.
-    pub fn modules_ready(&self, modules: &[crate::bundle::HmrModule]) {
+    pub fn modules_ready(&self, modules: &[Arc<HmrModule>]) {
         let Some(coming) = self.coming.lock().unwrap().take() else { return };
         if coming.suppressed || coming.changed.is_empty() {
             return;
@@ -257,60 +258,57 @@ impl ServeState {
     }
 
     /// With `--hmr`: the modules of the build just published. What changed since the last one becomes the update for the pages.
-    pub fn publish_modules(&self, modules: &[crate::bundle::HmrModule]) {
+    pub fn publish_modules(&self, modules: &[Arc<HmrModule>]) {
         let quote = crate::loader::quote;
         let mut known = self.modules.lock().unwrap();
-        let next: HashMap<String, String> = modules.iter().map(|m| (m.id.clone(), m.code.clone())).collect();
+        let next: HashMap<String, Arc<HmrModule>> = modules.iter().map(|m| (m.id.clone(), m.clone())).collect();
         let mut update = None;
         if let Some(before) = known.as_ref() {
-            let mut entries = Vec::new();
-            let rests = self.rests.lock().unwrap();
-            let same_rest = |m: &crate::bundle::HmrModule| m.passes.is_some() && rests.get(&m.id).is_some_and(|rest| without_passes(m).as_ref() == Some(rest));
-            entries.extend(modules.iter().filter(|m| before.get(&m.id) != Some(&m.code)).map(|m| update_entry(m, same_rest(m))));
+            let same_rest = |m: &HmrModule| m.passes.is_some() && before.get(&m.id).is_some_and(|old| without_passes(m) == without_passes(old));
+            let changed = modules.iter().filter(|m| !before.get(&m.id).is_some_and(|old| same_code(old, m)));
+            let entries: Vec<String> = changed.map(|m| update_entry(m, same_rest(m))).collect();
             let removed: Vec<String> = before.keys().filter(|k| !next.contains_key(*k)).map(|k| quote(k)).collect();
             if !entries.is_empty() || !removed.is_empty() {
                 update = Some(format!("{{\"type\":\"hmr\",\"modules\":{{{}}},\"removed\":[{}]}}", entries.join(","), removed.join(",")));
             }
         }
-        *self.rests.lock().unwrap() = modules.iter().filter_map(|m| Some((m.id.clone(), without_passes(m)?))).collect();
         let mut ids: std::collections::HashSet<String> = next.keys().cloned().collect();
         if let Some(before) = known.as_ref() {
             ids.extend(before.keys().cloned());
         }
         *self.known_ids.lock().unwrap() = ids;
         *known = Some(next);
-        *self.shapes.lock().unwrap() = (modules.iter().map(|m| (m.id.clone(), Shape::of(m))).collect(), modules.iter().any(|m| m.code.starts_with("async ")));
+        self.waits.store(modules.iter().any(|m| m.code.starts_with("async ")), Ordering::SeqCst);
         *self.update.lock().unwrap() = update;
     }
 
     /// Whether a file is an ES module of the last build; `None` when it is not one of its modules.
     pub fn module_is_esm(&self, path: &Path) -> Option<bool> {
-        self.shapes.lock().unwrap().0.get(path.to_string_lossy().as_ref()).map(|s| s.esm)
+        self.modules.lock().unwrap().as_ref()?.get(path.to_string_lossy().as_ref()).map(|m| m.esm)
     }
 
     /// Tells pages of changed modules before the build of them. Each must differ from the last build's only inside its own code:
     /// the same imports and exports, nothing new that the build supplies, and no module of the program waiting (top-level await).
     /// Otherwise nothing is done and the answer is false: the build tells the pages, as ever. The build that follows compares
     /// with what was sent here, so if it made a module differently the pages are told again.
-    pub fn send_ahead(&self, fresh: &[crate::bundle::HmrModule]) -> bool {
+    pub fn send_ahead(&self, fresh: &[Arc<HmrModule>]) -> bool {
         let mut known = self.modules.lock().unwrap();
-        let Some(codes) = known.as_mut() else { return false };
-        let shapes = self.shapes.lock().unwrap();
-        let fits = |m: &crate::bundle::HmrModule| {
-            let Some(old) = codes.get(&m.id) else { return false };
-            shapes.0.get(&m.id) == Some(&Shape::of(m)) && !m.code.starts_with("async ") && own_names(&m.code).is_subset(&own_names(old))
+        let Some(held) = known.as_mut() else { return false };
+        let fits = |m: &HmrModule| {
+            let Some(old) = held.get(&m.id) else { return false };
+            same_but_code(old, m) && !m.code.starts_with("async ") && own_names(&m.code).is_subset(&own_names(&old.code))
         };
-        if shapes.1 || fresh.is_empty() || !fresh.iter().all(fits) {
+        if fresh.is_empty() || !fresh.iter().all(|m| fits(m)) || self.waits.load(Ordering::SeqCst) {
             return false;
         }
-        let entries: Vec<String> = fresh.iter().filter(|m| codes.get(&m.id) != Some(&m.code)).map(|m| update_entry(m, false)).collect();
+        let entries: Vec<String> = fresh.iter().filter(|m| !held.get(&m.id).is_some_and(|old| same_code(old, m))).map(|m| update_entry(m, false)).collect();
         if entries.is_empty() {
             return false;
         }
         for m in fresh {
-            codes.insert(m.id.clone(), m.code.clone());
+            held.insert(m.id.clone(), m.clone());
         }
-        drop((known, shapes));
+        drop(known);
         *self.gate.0.lock().unwrap() = true;
         self.broadcast(&format!("{{\"type\":\"hmr\",\"modules\":{{{}}},\"removed\":[]}}", entries.join(",")));
         true
@@ -844,9 +842,8 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
     // An output file.
     state.wait_for_files();
     let found = state.files.lock().unwrap().get(name).cloned();
-    // A build published early: what is not there yet is on its way.
     let found = match found {
-        None if !(name.is_empty() || name.ends_with('/') || name.ends_with(".html")) && state.wait_for_pending() => state.files.lock().unwrap().get(name).cloned(),
+        None if state.ask_for_map(name) => state.files.lock().unwrap().get(name).cloned(),
         other => other,
     };
     if let Some(bytes) = found {

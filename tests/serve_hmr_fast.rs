@@ -16,7 +16,7 @@ fn options() -> Options {
     Options { hmr: true, ..Options::default() }
 }
 
-fn full(dir: &std::path::Path) -> Vec<HmrModule> {
+fn full(dir: &std::path::Path) -> Vec<Arc<HmrModule>> {
     let graph = build(dir, &["main.ts".to_string()], &GraphOptions::default());
     assert!(!graph.has_errors(), "{:?}", graph.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
     let linked = rathkit_pack::link::link(&graph);
@@ -51,12 +51,12 @@ fn project(name: &str, replace: &[(&str, &str)]) -> Project {
 }
 
 impl Project {
-    fn early(&self, file: &str) -> Option<HmrModule> {
+    fn early(&self, file: &str) -> Option<Arc<HmrModule>> {
         hot_module(&self.dir, &self.dir.join(file), &GraphOptions::default(), &options(), &|p| self.state.module_is_esm(p))
     }
 
     /// Writes the file; the early module and whether it is sent.
-    fn change(&self, file: &str, text: &str) -> (Option<HmrModule>, bool) {
+    fn change(&self, file: &str, text: &str) -> (Option<Arc<HmrModule>>, bool) {
         std::fs::write(self.dir.join(file), text).unwrap();
         let early = self.early(file);
         let sent = early.as_ref().is_some_and(|m| self.state.send_ahead(std::slice::from_ref(m)));
@@ -90,7 +90,7 @@ fn what_is_sent_ahead_is_what_the_build_makes() {
         let built = full(&p.dir);
         let same = built.iter().find(|m| m.id == early.id).expect("in the build");
         assert_eq!(early.code, same.code);
-        assert_eq!((early.deps, early.specs, early.shape), (same.deps.clone(), same.specs.clone(), same.shape.clone()));
+        assert_eq!((&early.deps, &early.specs, &early.shape), (&same.deps, &same.specs, &same.shape));
         p.state.publish_modules(&built);
     }
 }
@@ -159,4 +159,32 @@ fn with_react_refresh_what_is_sent_ahead_is_what_the_build_makes() {
         state.publish_modules(&after);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a source map each module is scanned and written alone; with one, all are scanned first. The code is the same, also when a module
+/// waits, when a class or a JSON file is among them, and when the modules were kept from the build before.
+#[test]
+fn modules_written_alone_are_what_the_whole_build_writes() {
+    use rathkit_pack::bundle::SourceMapMode;
+    let waits: &[(&str, &str)] = &[("more.ts", "export const c = await Promise.resolve(4);\nfor await (const x of [1]) console.log(x);\n")];
+    let classes: &[(&str, &str)] = &[("dep.ts", "export class A { #x = 1; static s = 2; get x() { return this.#x; } }\nexport const a = new A().x, b = 2;\nexport default class { }\n")];
+    for (name, replace) in [("alone", &[][..]), ("alone-waits", waits), ("alone-class", classes)] {
+        let p = project(name, replace);
+        let graph = build(&p.dir, &["main.ts".to_string()], &GraphOptions::default());
+        assert!(!graph.has_errors());
+        let linked = rathkit_pack::link::link(&graph);
+        let shaken = rathkit_pack::shake::keep_everything(&graph);
+        let code = |sourcemap, keep_scans| {
+            let options = Options { sourcemap, keep_scans, ..options() };
+            let output = rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).ok().expect("builds");
+            let text = output.files[0].code.clone();
+            text.split("\n//# sourceMappingURL=").next().unwrap().trim_end().to_string()
+        };
+        let whole = code(SourceMapMode::Linked, false);
+        assert!(whole.contains("__r.def("));
+        assert_eq!(whole.contains("await __r.w("), name == "alone-waits", "{whole}");
+        for _ in 0..2 {
+            assert!(code(SourceMapMode::None, true) == whole, "{name}: not the same code");
+        }
+    }
 }
