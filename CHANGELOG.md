@@ -39,6 +39,7 @@ about stability.
 - `--minify` writes a second name (`var castRest = baseRest`) as the first, and declares a constant that several modules have once. lodash is smaller than any other tool's again, by every measure.
 - The development server makes a source map when the browser asks for it (its developer tools are open), and not with every build. It takes less memory (three.js 38 MB instead of 49, an app of 1,500 modules 180 MB instead of
   222) and starts sooner (three.js 29 ms instead of 37, React 16 instead of 20).
+- With `--splitting`, a CommonJS or JSON file that only `import()` loads gets a file of its own, as an ES module does. It was part of the file with the `import()`, so a library or data that a program loads when it needs it was loaded at the start.
 - The development server with `--hmr` writes each module as soon as it is read, on several threads, and keeps the finished modules for the next build in place of what they were made from. An app of 1,500 modules takes 98 MB instead of 180,
   starts in 69 ms instead of 93, and has its new script 30 ms after a change instead of 53. The update for the page is sent sooner too (three.js 0.9 ms instead of 1.2).
 - `--watch` takes less memory, above all with `--minify`: at most 93 MB for TypeScript instead of 180, and 34 MB for three.js instead of 45. The first rebuild of TypeScript takes 21 ms instead of 78, and each rebuild of
@@ -52,6 +53,7 @@ about stability.
 - `--minify` stopped with "octal escapes are not allowed" at a constant made of a string that ends in `\0` and one that begins with a digit.
 - `rkp migrate` for a Vite app in a folder of its own (`demo/vite.config.js`) prints commands that run in that folder, as Vite does (`cd demo && rkp bundle ...`). Before, the page's `/main.js` was looked for in the project's folder.
 - `rkp migrate` reads scripts in `build.rollupOptions.input` of a Vite config, and prints no command for an `index.html` that is not there.
+- `import("./data.json", { with: { type: "json" } })` was left as written, with a path that is not in the output. It loads the file from the bundle, as without the second argument.
 - An import in an installed package is the installed package, not a file of the project that `baseUrl` of `tsconfig.json` finds under the same name (`mobx` and a `mobx.jsx`). With a `vite.config` this holds for the project's own files too, because Vite does not read `baseUrl`.
 - The JSX settings of a Vite config (`esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc.jsx`) are read, and win over `tsconfig.json`. A page whose two files disagreed was built with the wrong one and stopped with `h is not defined`.
 

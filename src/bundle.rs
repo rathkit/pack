@@ -396,7 +396,7 @@ macro_rules! borrow_again {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
-        drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
+        drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, apart,
         emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
         module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
@@ -757,6 +757,8 @@ struct Bundler<'a> {
     preserve: bool,
     preserve_root: Option<std::path::PathBuf>,
     preserve_entries: usize,
+    /// The CommonJS and JSON modules that `import()` loads into a chunk of their own (see `find_apart`).
+    apart: HashSet<ModuleId>,
     /// The chunk being written, which a relative `import()` is written from.
     emitting: usize,
     /// The temporaries rewritten code uses, each declared once at the top of the chunk of the module that uses it.
@@ -1198,6 +1200,7 @@ impl<'a> Bundler<'a> {
             preserve: false,
             preserve_root: None,
             preserve_entries: 0,
+            apart: HashSet::default(),
             emitting: 0,
             temps: Vec::new(),
             temp_count: 0,
@@ -1273,6 +1276,7 @@ impl<'a> Bundler<'a> {
         self.tla_possible = !self.target.supports(crate::target::Feature::TopLevelAwait) && self.target.supports(crate::target::Feature::Generator) && !self.splitting && !options.hmr && (self.format == Format::Esm || (self.format == Format::Iife && self.global_name.is_none()));
         // Scan every module that will be emitted, collecting edits and the names they need.
         let included: Vec<ModuleId> = graph.modules.iter().filter(|m| self.included(m.id)).map(|m| m.id).collect();
+        self.apart = self.find_apart();
         self.keep_scans = options.keep_scans && self.federation.is_none() && !self.registry;
         if self.keep_scans {
             self.scan_salt = self.compute_scan_salt();
@@ -2683,7 +2687,37 @@ impl<'a> Bundler<'a> {
         out
     }
 
-    /// Entries, and with splitting every ES module that `import()` loads.
+    /// The CommonJS and JSON modules that `import()` loads and nothing else does before: each gets a chunk of its own, like an ES module. One
+    /// that an entry has anyway (it imports or requires it, itself or through others) stays in the entry's chunk, where nothing waits for it.
+    fn find_apart(&self) -> HashSet<ModuleId> {
+        let graph = self.graph;
+        let mut lazy: HashSet<ModuleId> = HashSet::default();
+        if !self.splitting || self.registry || self.preserve || self.federation.is_some() {
+            return lazy;
+        }
+        let edges = |id: ModuleId| {
+            let module = graph.module(id);
+            module.record.requests.iter().zip(&module.edges).filter_map(|(request, edge)| if let Edge::Module(target) = edge { Some((request.kind, *target)) } else { None })
+        };
+        for module in graph.modules.iter().filter(|m| self.included(m.id)) {
+            lazy.extend(edges(module.id).filter(|&(kind, t)| kind == RequestKind::Dynamic && graph.module(t).kind != ModuleKind::Esm && self.included(t)).map(|(_, t)| t));
+        }
+        if lazy.is_empty() {
+            return lazy;
+        }
+        let mut seen: HashSet<ModuleId> = HashSet::default();
+        let mut stack = graph.entries.clone();
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                lazy.remove(&id);
+                stack.extend(edges(id).filter(|&(kind, t)| kind != RequestKind::Dynamic && self.included(t)).map(|(_, t)| t));
+                stack.extend(self.bound_modules(id));
+            }
+        }
+        lazy
+    }
+
+    /// Entries, and with splitting every module that `import()` loads into a chunk of its own.
     fn roots(&self) -> Vec<ModuleId> {
         let graph = self.graph;
         let mut roots = graph.entries.clone();
@@ -2695,7 +2729,7 @@ impl<'a> Bundler<'a> {
                 }
                 for (request, edge) in module.record.requests.iter().zip(&module.edges) {
                     if let (Edge::Module(target), RequestKind::Dynamic) = (edge, request.kind) {
-                        if graph.module(*target).kind == ModuleKind::Esm && self.included(*target) && !roots.contains(target) && !dynamic.contains(target) {
+                        if self.starts_chunk(request.kind, *target) && self.included(*target) && !roots.contains(target) && !dynamic.contains(target) {
                             dynamic.push(*target);
                         }
                     }
@@ -2829,7 +2863,7 @@ impl<'a> Bundler<'a> {
                 bits[index / 64] |= 1 << (index % 64);
                 let module = graph.module(id);
                 for (request, edge) in module.record.requests.iter().zip(&module.edges) {
-                    // `import()` of an ES module starts a root of its own.
+                    // What `import()` loads may be a root of its own.
                     if let Edge::Module(target) = edge {
                         if !self.starts_chunk(request.kind, *target) && self.included(*target) {
                             stack.push(*target);
@@ -3104,10 +3138,9 @@ impl<'a> Bundler<'a> {
         modules
     }
 
-    /// Whether loading `target` this way starts a chunk of its own: `import()` of an ES module. A
-    /// CommonJS module `import()` loads is part of the chunk that asks for it.
+    /// Whether loading `target` this way starts a chunk of its own: `import()` of an ES module, or of another that `find_apart` found.
     fn starts_chunk(&self, kind: RequestKind, target: ModuleId) -> bool {
-        kind == RequestKind::Dynamic && self.graph.module(target).kind == ModuleKind::Esm
+        kind == RequestKind::Dynamic && (self.graph.module(target).kind == ModuleKind::Esm || self.apart.contains(&target))
     }
 
     fn in_chunk(&self, module: ModuleId, chunk: usize) -> bool {
@@ -3465,6 +3498,7 @@ impl<'a> Bundler<'a> {
         fork.global_name = self.global_name.clone();
         fork.globals = self.globals.clone();
         fork.splitting = self.splitting;
+        fork.apart = self.apart.clone();
         fork.single_name = self.single_name.clone();
         fork.single_given = self.single_given;
         fork.mapping = self.mapping;
@@ -3655,6 +3689,10 @@ impl<'a> Bundler<'a> {
         (self.preserve, self.preserve_entries, self.splitting, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
         format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
+        // (Which modules have a chunk of their own decides how `import()` of them is written.)
+        let mut apart: Vec<&std::path::Path> = self.apart.iter().map(|&m| graph.module(m).path.as_path()).collect();
+        apart.sort_unstable();
+        apart.hash(&mut h);
         h.finish()
     }
 
@@ -3673,6 +3711,11 @@ impl<'a> Bundler<'a> {
                     for (name, binding) in linked.exports(graph, root) {
                         out.push((name.clone(), self.binding_pieces(Some(root), binding)));
                     }
+                }
+                _ if self.apart.contains(&root) => {
+                    let key = Key::Require(root);
+                    self.register(key.clone(), Some(root));
+                    out.push(("default".to_string(), vec![Piece::Name(key), Piece::Text("()".into())]));
                 }
                 _ => {
                     self.helpers.to_default = true;
@@ -4290,6 +4333,12 @@ impl<'a> Scanner<'_, 'a> {
         if self.bundler.splitting && kind == RequestKind::Dynamic && target_kind == ModuleKind::Esm {
             return Some(vec![Piece::DynamicChunk(target)]);
         }
+        if self.bundler.splitting && self.bundler.starts_chunk(kind, target) {
+            // The chunk has what the module exports as its `default`; `import()` always follows Node's rules for CommonJS.
+            self.bundler.helpers.to_ns = true;
+            let made = if self.bundler.legacy { ".then(function (m) { return __toNs(m.default, 1); })" } else { ".then((m) => __toNs(m.default, 1))" };
+            return Some(vec![Piece::DynamicChunk(target), Piece::Text(made.into())]);
+        }
         let value = if target_kind == ModuleKind::Esm {
             // A lazily initialized module has to run before anything is read from it.
             let key = Key::Namespace(target);
@@ -4755,7 +4804,8 @@ impl<'a> Scanner<'_, 'a> {
                     }
                 }
             }
-            NodeKind::ImportCall { source, options: None } => {
+            // (`{ with: { type: "json" } }` says what the file is, which the bundle knows.)
+            NodeKind::ImportCall { source, options } if options.is_none_or(|o| matches!(ast[o].kind, NodeKind::Object(_))) => {
                 if let NodeKind::Str(spec) = ast[source].kind {
                     if let Some(pieces) = self.federated_import(&ast.atom(spec).to_string()) {
                         self.push(node, pieces);
