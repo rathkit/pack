@@ -15,10 +15,13 @@
 //! passes on another module's `export default false`. It is `false`, `true`, `null` or `undefined` once its module has run, which is before the
 //! importer does unless both are in a cycle of imports. `if (DEV) { ... }` then uses nothing.
 //!
+//! A `let` or `const` of any scope that nothing assigns after its declaration is its value in the same way, where it is declared
+//! (`let invalid = false` in a component that never sets it). It cannot be read before the declaration has run.
+//!
 //! The result is a table by module and symbol (the declaration's, and each import that leads to it) to the properties with a value that can be
 //! written in place of the read.
 
-use crate::ast::{Ast, NodeId, NodeKind, PropKind, flags};
+use crate::ast::{Ast, NodeId, NodeKind, PropKind, VarKind, flags};
 use crate::define::{Const, Defines};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked, exported_bindings};
@@ -174,6 +177,51 @@ enum Named {
     Default(NodeId),
 }
 type Constants = Vec<(Named, Const)>;
+type Own = Vec<(SymbolId, Const)>;
+
+/// Files with fewer nodes than this are looked through by one thread.
+const MANY_NODES: usize = 32 * 1024;
+
+/// The `let`s and `const`s of a module, in any scope, that have one constant value.
+fn own_constants(tree: &crate::parser::Parsed, defines: &Defines) -> Own {
+    let (ast, sem) = (&tree.ast, &tree.semantic);
+    enum Found {
+        Constant(NodeId, SymbolId, Const),
+        /// What `for (let x of all)` declares has no value of its own there.
+        Loop(NodeId),
+    }
+    let found = crate::par::gather(ast.node_count(), MANY_NODES, |range| {
+        let mut found = Vec::new();
+        for n in range.map(|i| ast.node_id(i + 1)) {
+            match ast[n].kind {
+                NodeKind::ForIn { left, .. } | NodeKind::ForOf { left, .. } => found.push(Found::Loop(left)),
+                NodeKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+                    for &d in ast.list(decls) {
+                        let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+                        // Nearly every initializer is something else: only what can be one of these values is worked out.
+                        if init.is_some_and(|i| !matches!(ast[i].kind, NodeKind::Bool(_) | NodeKind::Null | NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::Unary { .. } | NodeKind::Binary { .. })) {
+                            continue;
+                        }
+                        let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
+                        let s = sem.symbol(symbol);
+                        if s.reads == 0 || s.writes != init.is_some() as u32 || s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
+                            continue;
+                        }
+                        let value = match init {
+                            Some(init) => defines.eval(ast, sem, init).filter(replaceable),
+                            None => Some(Const::Undefined),
+                        };
+                        found.extend(value.map(|value| Found::Constant(n, symbol, value)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    });
+    let loops: HashSet<NodeId> = found.iter().filter_map(|f| if let Found::Loop(left) = f { Some(*left) } else { None }).collect();
+    found.into_iter().filter_map(|f| if let Found::Constant(of, symbol, value) = f { (!loops.contains(&of)).then_some((symbol, value)) } else { None }).collect()
+}
 
 /// The constants a module exports, or may (which names leave it is the linker's to say).
 fn constants(module: &crate::graph::Module, tree: &crate::parser::Parsed, defines: &Defines) -> Constants {
@@ -231,24 +279,27 @@ fn add_constants(graph: &Graph, linked: &Linked, tables: &mut [ModuleTable]) {
     let settings = if graph.keeps_modules { format!("{:?}", graph.defines) } else { String::new() };
     let mut known: HashMap<(ModuleId, Named), Const> = HashMap::default();
     let mut maybe: Vec<(ModuleId, Switch)> = Vec::new();
+    let itself = |value: Const| -> Props { std::iter::once((ITSELF.to_string(), value)).collect() };
     for module in &graph.modules {
         let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { continue };
         if !graph.keeps_modules {
             known.extend(constants(module, tree, &graph.defines).into_iter().map(|(name, value)| ((module.id, name), value)));
             maybe.extend(switches(tree, &graph.defines).into_iter().map(|s| (module.id, s)));
+            tables[module.id.index()].extend(own_constants(tree, &graph.defines).into_iter().map(|(symbol, value)| (symbol, itself(value))));
             continue;
         }
         let mut kept = module.memo.frozen.constants.lock().unwrap();
         if kept.as_ref().is_none_or(|(of, ..)| *of != settings) {
-            *kept = Some((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines)));
+            *kept = Some((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines)));
         }
-        let Some((_, found, switches)) = kept.as_ref() else { continue };
+        let Some((_, found, switches, own)) = kept.as_ref() else { continue };
+        tables[module.id.index()].extend(own.iter().map(|(symbol, value)| (*symbol, itself(value.clone()))));
         known.extend(found.iter().map(|(name, value)| ((module.id, *name), value.clone())));
         maybe.extend(switches.iter().map(|s| (module.id, s.clone())));
     }
     for (module, switch) in never_switched(graph, linked, maybe) {
         // (A `let` is not there to be read before its declaration has run, so what the module itself reads is the value too.)
-        tables[module.index()].insert(switch.symbol, std::iter::once((ITSELF.to_string(), switch.value.clone())).collect());
+        tables[module.index()].insert(switch.symbol, itself(switch.value.clone()));
         known.insert((module, Named::Symbol(switch.symbol)), switch.value);
     }
     if known.is_empty() {
@@ -264,7 +315,7 @@ fn add_constants(graph: &Graph, linked: &Linked, tables: &mut [ModuleTable]) {
             };
             // A module of the cycle may run before the constant is there.
             if let Some(value) = known.get(&(at, name)).filter(|_| component[m] != component[at.index()]) {
-                tables[m].insert(symbol, std::iter::once((ITSELF.to_string(), value.clone())).collect());
+                tables[m].insert(symbol, itself(value.clone()));
             }
         }
     }
@@ -354,7 +405,7 @@ fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
 #[derive(Default)]
 pub struct Kept {
     /// The constants others can import, and the definitions of the build that made them.
-    constants: std::sync::Mutex<Option<(String, Constants, Vec<Switch>)>>,
+    constants: std::sync::Mutex<Option<(String, Constants, Vec<Switch>, Own)>>,
     objects: std::sync::OnceLock<Objects>,
     /// Which of the names that lead to an object are used for more than to read it, and what the names were and what they may call.
     misused: std::sync::Mutex<Option<(Asked, Vec<SymbolId>)>>,
