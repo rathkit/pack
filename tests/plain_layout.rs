@@ -83,9 +83,9 @@ console.log(
 #[test]
 fn wrapped_lines_are_joined_where_the_break_means_nothing() {
     let (text, ran) = bundle("joins", WRAPPED);
-    assert!(text.contains("\treturn (a + b);\n"), "{text:?}");
-    assert!(text.contains("f(1, 2), 'a,', /[(]/.source"), "{text:?}");
-    assert!(text.contains("two: x ? 'yes' : 'no',\n"), "{text:?}");
+    assert!(text.contains("\treturn a + b;\n"), "{text:?}");
+    assert!(text.contains("[f(1, 2), 'a,', /[(]/.source];"), "{text:?}");
+    assert!(text.contains("{ one: 1, two: x ? 'yes' : 'no' };"), "{text:?}");
     assert!(text.contains("'abc'.toUpperCase().length\n"), "{text:?}");
     assert!(text.contains("\treturn\n\tx\n"), "{text:?}");
     assert!(text.contains("const n = x\n++globalThis.count\n"), "{text:?}");
