@@ -204,7 +204,7 @@ fn chunk_json(file_name: &str, is_entry: bool, info: Option<&ChunkInfo>) -> Stri
     let modules: Vec<String> = info.modules.iter().filter(|(id, _)| !info.shaken_out.contains(id)).map(|(id, len)| format!("{}:{{\"renderedLength\":{len},\"originalLength\":{len},\"removedExports\":[],\"renderedExports\":[],\"code\":null}}", quote(id))).collect();
     let ids: Vec<String> = info.modules.iter().map(|(id, _)| id.clone()).collect();
     format!(
-        "{{\"type\":\"chunk\",\"fileName\":{},\"name\":{},\"isEntry\":{},\"isDynamicEntry\":{},\"isImplicitEntry\":false,\"facadeModuleId\":{},\"exports\":{},\"imports\":{},\"dynamicImports\":{},\"importedBindings\":{{}},\"referencedFiles\":[],\"implicitlyLoadedBefore\":[],\"modules\":{{{}}},\"moduleIds\":{},\"preliminaryFileName\":{}}}",
+        "{{\"type\":\"chunk\",\"fileName\":{},\"name\":{},\"isEntry\":{},\"isDynamicEntry\":{},\"isImplicitEntry\":false,\"facadeModuleId\":{},\"exports\":{},\"imports\":{},\"dynamicImports\":{},\"importedBindings\":{{}},\"referencedFiles\":[],\"implicitlyLoadedBefore\":[],\"modules\":{{{}}},\"moduleIds\":{},\"viteMetadata\":{{\"importedCss\":{},\"importedAssets\":{}}},\"preliminaryFileName\":{}}}",
         quote(file_name),
         quote(&info.name),
         info.is_entry,
@@ -215,6 +215,8 @@ fn chunk_json(file_name: &str, is_entry: bool, info: Option<&ChunkInfo>) -> Stri
         string_list(&info.dynamic_imports),
         modules.join(","),
         string_list(&ids),
+        string_list(info.css.as_slice()),
+        string_list(&info.assets),
         quote(file_name)
     )
 }

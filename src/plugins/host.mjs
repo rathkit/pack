@@ -1776,6 +1776,8 @@ async function init(params) {
   const preprocessors = await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
   if (hosted) plugins.push(hosted.collector);
+  const { manifest } = environment.options.build ?? {};
+  if (cli.environment && (manifest ?? settings.build?.manifest)) plugins.push(manifestPlugin(manifest ?? settings.build.manifest));
   const hooks = {};
   for (const name of HOOKS) hooks[name] = hooksOf(name).length > 0;
   hooks.transform = hooksOf('transform').length > 0;
@@ -1811,6 +1813,43 @@ async function init(params) {
     // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.
     inputNames: cli.environment && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input) : [],
     names: cli.environment ? namePatterns() : null,
+  };
+}
+
+/** Vite's `build.manifest`: which file each source became, and what it loads, as JSON in `.vite/manifest.json` (or the name given). */
+function manifestPlugin(given) {
+  const fileName = given === true ? '.vite/manifest.json' : given;
+  const isStyle = (file) => /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)$/i.test(file);
+  return {
+    name: 'rathkit:manifest',
+    generateBundle(_options, bundle) {
+      const sourceOf = (file) => path.relative(root, file).split(path.sep).join('/').replaceAll('\0', '');
+      const keyOf = (chunk) => (chunk.facadeModuleId ? sourceOf(chunk.facadeModuleId) : `_${path.posix.basename(chunk.fileName)}`);
+      const keys = (files) => files.filter((file) => bundle[file]?.type === 'chunk').map((file) => keyOf(bundle[file]));
+      const manifest = {};
+      for (const item of Object.values(bundle)) {
+        if (item.type !== 'chunk') {
+          if (item.originalFileName) manifest[sourceOf(item.originalFileName)] = { file: item.fileName, src: sourceOf(item.originalFileName) };
+          continue;
+        }
+        const css = [...item.viteMetadata.importedCss];
+        const assets = [...item.viteMetadata.importedAssets];
+        const src = item.facadeModuleId ? sourceOf(item.facadeModuleId) : undefined;
+        if (src && item.isEntry && css.length === 1 && isStyle(src)) {
+          manifest[src] = { file: css[0], name: item.name, names: [`${path.posix.basename(item.name)}.css`], src, isEntry: true };
+          continue;
+        }
+        const entry = { file: item.fileName, name: item.name, src };
+        if (item.isEntry) entry.isEntry = true;
+        if (item.isDynamicEntry) entry.isDynamicEntry = true;
+        for (const [key, list] of Object.entries({ imports: keys(item.imports), dynamicImports: keys(item.dynamicImports), css, assets })) if (list.length > 0) entry[key] = list;
+        manifest[keyOf(item)] = entry;
+        // The sheet of a chunk that no source stands for has a line of its own.
+        if (!src) for (const file of css) if (bundle[file]) manifest[`_${path.posix.basename(file)}`] = { file, src: `_${path.posix.basename(file)}` };
+      }
+      const sorted = Object.fromEntries(Object.entries(manifest).sort(([a], [b]) => (a < b ? -1 : 1)));
+      this.emitFile({ type: 'asset', fileName, source: JSON.stringify(sorted, undefined, 2) });
+    },
   };
 }
 
@@ -2089,6 +2128,8 @@ const handlers = {
           ? { importedBindings: {}, referencedFiles: [], implicitlyLoadedBefore: [], modules: {}, moduleIds: [], isDynamicEntry: false, isImplicitEntry: false, facadeModuleId: null, exports: [], imports: [], dynamicImports: [], ...(f.chunk ?? {}), type: 'chunk', fileName: f.fileName, name: f.chunk?.name ?? f.name, code: f.code, map: f.map ? parseMap(f.map) : null, isEntry: !!f.isEntry, preliminaryFileName: f.fileName, sourcemapFileName: f.map ? `${f.fileName}.map` : null }
           : { type: 'asset', fileName: f.fileName, name: f.name, names: f.name ? [f.name] : [], originalFileName: f.originalFileName ?? null, originalFileNames: f.originalFileName ? [f.originalFileName] : [], source: f.encoding === 'base64' ? Buffer.from(f.source, 'base64') : f.source, needsCodeReference: false };
     }
+    // (Vite's plugins read these as sets.)
+    for (const item of Object.values(bundle)) if (item.type === 'chunk') item.viteMetadata = { importedCss: new Set(item.viteMetadata?.importedCss), importedAssets: new Set(item.viteMetadata?.importedAssets) };
     const before = new Map(Object.entries(bundle).map(([k, v]) => [k, v.type === 'chunk' ? v.code : v.source]));
     for (const plugin of hooksOf('generateBundle')) {
       const context = createContext(plugin);

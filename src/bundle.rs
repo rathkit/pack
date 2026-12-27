@@ -486,6 +486,8 @@ pub struct ChunkInfo {
     pub exports: Vec<String>,
     /// The style sheet file with the rules of the chunk's modules.
     pub css: Option<String>,
+    /// The copied files its modules (scripts and style sheets) point to.
+    pub assets: Vec<String>,
 }
 
 /// The template for the name of a chunk's file, asked with what is known of the chunk (its file name is not final yet).
@@ -1471,10 +1473,11 @@ impl<'a> Bundler<'a> {
             break (names, links);
         };
         if let Err(message) = if self.preserve { Ok(()) } else { {
-            // For the patterns of a Rollup or Vite config a chunk of shared code is named after its last module, as there.
+            // For the patterns of a Rollup or Vite config a chunk of shared code is named after the last of its modules to run, as there.
             if options.whole_names {
+                let place: HashMap<ModuleId, usize> = order.iter().enumerate().map(|(at, item)| match item { Item::Run(m) | Item::RunLazy(m) | Item::RunCommonJs(m) => (*m, at) }).collect();
                 for chunk in self.plan.chunks.iter_mut().filter(|c| c.roots.is_empty() && c.group.is_none()) {
-                    if let Some(&last) = chunk.modules.last() {
+                    if let Some(&last) = chunk.modules.iter().max_by_key(|m| place.get(m)) {
                         chunk.base = file_stem(self.graph, last);
                     }
                 }
@@ -1791,8 +1794,21 @@ impl<'a> Bundler<'a> {
         use crate::css::{self, RefKind, Replacement};
         let graph = self.graph;
         let mut files = Vec::new();
-        if !options.emit_assets {
-            return Ok(files);
+        for (info, chunk) in infos.iter_mut().zip(&self.plan.chunks) {
+            for &m in &chunk.modules {
+                let module = graph.module(m);
+                let own = module.asset.as_ref().filter(|_| self.included(m));
+                // (What a script imports is a module of a chunk; a sheet's `url()` and `new URL` only point.)
+                let pointed = module.record.requests.iter().zip(&module.edges).filter_map(|(request, edge)| match edge {
+                    Edge::Module(t) if module.css.is_some() || matches!(request.kind, RequestKind::AssetUrl | RequestKind::WorkerUrl) => graph.module(*t).asset.as_ref(),
+                    _ => None,
+                });
+                for asset in own.into_iter().chain(pointed) {
+                    if !info.assets.contains(&asset.name) {
+                        info.assets.push(asset.name.clone());
+                    }
+                }
+            }
         }
         if graph.modules.iter().any(|m| m.css.is_some() && self.included(m.id)) {
             // Sheets go out in the order a program would have run them: what a sheet imports comes first.
@@ -2011,7 +2027,10 @@ impl<'a> Bundler<'a> {
                 if options.map_later {
                     let _ = write!(out, "/*# sourceMappingURL={own_name}.map */\n");
                 }
-                files.push(OutputFile { name, code: out, map, data: None, original: None });
+                // (A build for a server says what the files would be, for its manifest, and leaves them to the build of the page.)
+                if options.emit_assets {
+                    files.push(OutputFile { name, code: out, map, data: None, original: None });
+                }
             }
         }
         // A copied file is written when something that stays in the bundle uses its value: a script that
@@ -2027,7 +2046,7 @@ impl<'a> Bundler<'a> {
         let mut seen = crate::fxhash::FastSet::default();
         for module in &graph.modules {
             if let (true, Some(asset)) = (self.included(module.id) || used_by_sheets.contains(&module.id), &module.asset) {
-                if seen.insert(asset.name.clone()) {
+                if options.emit_assets && seen.insert(asset.name.clone()) {
                     files.push(OutputFile { name: asset.name.clone(), code: String::new(), map: None, data: Some(asset.data.as_ref().clone()), original: Some(asset.original.clone()) });
                 }
             }

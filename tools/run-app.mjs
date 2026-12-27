@@ -122,6 +122,59 @@ export const framework = () => {
   check('a name outside the output folder is refused', outside.status !== 0 && outside.stderr.includes('not one of a file in the output folder'), outside.stderr);
 }
 
+// Vite's manifest: which file each source became and what it loads. The expected text is what Vite 8.3.7 writes for this project, but for the hashes.
+{
+  const built = app('manifest', {
+    'src/start.js': "import { shared } from './shared.js'; import './start.css'; import big from './big.png'; console.log('start', shared, big); import('./special.js'); import('./styled.js');",
+    'src/node.js': "import { shared } from './shared.js'; import './both.css'; console.log('node', shared); export const x = 1;",
+    'src/shared.js': "import './both.css'; export const shared = ['shared'].join();",
+    'src/special.js': "console.log('special');",
+    'src/styled.js': "import './lazy.css'; console.log('styled');",
+    'src/start.css': 'p { background: url(./big.png) }',
+    'src/both.css': 'b { color: teal }',
+    'src/lazy.css': 'i { color: red }',
+    'src/only.css': 'u { color: blue }',
+    'src/big.png': 'x'.repeat(9000),
+    'vite.config.js': `const seen = [];
+const output = { entryFileNames: 'app/[name].[hash].js', chunkFileNames: 'app/chunks/[name].[hash].js', assetFileNames: 'app/assets/[name].[hash][extname]' };
+export default { build: { manifest: true }, environments: {
+  client: { build: { outDir: 'dist/client', rolldownOptions: { input: { 'entry/start': 'src/start.js', 'nodes/0': 'src/node.js', only: 'src/only.css' }, output } } },
+  ssr: { build: { outDir: 'dist/server', manifest: 'server.json', rolldownOptions: { input: { index: 'src/node.js', page: 'src/start.js' }, output: { ...output, entryFileNames: '[name].js' } } } },
+}, plugins: [{ name: 'see', generateBundle(_, bundle) { for (const f of Object.values(bundle)) if (f.type === 'chunk' && !(f.viteMetadata.importedCss instanceof Set)) throw new Error('no metadata'); } }] };`,
+  });
+  check('a build with a manifest works', built.status === 0, built.stderr);
+  if (built.status === 0) {
+    const read = (file) => JSON.parse(readFileSync(join(built.dir, 'dist', file), 'utf8').replace(/\.[0-9a-z]{8}(?=\.(?:js|css|png)")/g, '.HASH'));
+    // (Names with a hash in them sort differently from build to build.)
+    const sorted = (o) => JSON.stringify(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1)));
+    const same = (a, b) => sorted(a) === sorted(b);
+    const client = read('client/.vite/manifest.json');
+    const styled = { file: 'app/chunks/styled.HASH.js', name: 'styled', src: 'src/styled.js', isDynamicEntry: true, css: ['app/assets/styled.HASH.css'] };
+    const special = { file: 'app/chunks/special.HASH.js', name: 'special', src: 'src/special.js', isDynamicEntry: true };
+    const shared = { file: 'app/chunks/shared.HASH.js', name: 'shared', css: ['app/assets/shared.HASH.css'] };
+    const start = { imports: ['_shared.HASH.js'], dynamicImports: ['src/special.js', 'src/styled.js'], css: ['app/assets/start.HASH.css'], assets: ['app/assets/big.HASH.png'] };
+    check('the manifest is as Vite writes it', same(client, {
+      '_shared.HASH.css': { file: 'app/assets/shared.HASH.css', src: '_shared.HASH.css' },
+      '_shared.HASH.js': shared,
+      'src/big.png': { file: 'app/assets/big.HASH.png', src: 'src/big.png' },
+      'src/node.js': { file: 'app/nodes/0.HASH.js', name: 'nodes/0', src: 'src/node.js', isEntry: true, imports: ['_shared.HASH.js'] },
+      'src/only.css': { file: 'app/assets/only.HASH.css', name: 'only', names: ['only.css'], src: 'src/only.css', isEntry: true },
+      'src/special.js': special,
+      'src/start.js': { file: 'app/entry/start.HASH.js', name: 'entry/start', src: 'src/start.js', isEntry: true, ...start },
+      'src/styled.js': styled,
+    }), JSON.stringify(client));
+    // A server's build names the sheets and files of the page's, and does not write them.
+    const server = read('server/server.json');
+    check("a server's manifest names files it does not write", same(server, {
+      '_shared.HASH.js': shared,
+      'src/node.js': { file: 'index.js', name: 'index', src: 'src/node.js', isEntry: true, imports: ['_shared.HASH.js'] },
+      'src/special.js': special,
+      'src/start.js': { file: 'page.js', name: 'page', src: 'src/start.js', isEntry: true, ...start, css: ['app/assets/page.HASH.css'] },
+      'src/styled.js': styled,
+    }) && !built.files.some((f) => f.startsWith('server/') && /\.(?:css|png)$/.test(f)), JSON.stringify(server) + built.files.join(' '));
+  }
+}
+
 // What goes wrong is said, and the command fails.
 {
   const broken = app('broken', { ...sources, 'server.js': "import './nowhere.js';\n", 'framework.js': plugin.replace('BUILD', ''), 'vite.config.js': "import { framework } from './framework.js';\nexport default { plugins: [framework()] };\n" });

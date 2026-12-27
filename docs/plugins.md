@@ -51,7 +51,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
     or `builder.sharedPlugins`; otherwise each build reads the config again, and only plugins with `sharedDuringBuild` are kept. An environment's `build.outDir`, `sourcemap`, `minify` and input are read from the
     config. Files are
     named as the environment's config says: the keys of an `input` object (`'entries/page': 'src/page.js'`), and `entryFileNames`, `chunkFileNames` and `assetFileNames` of
-    `rolldownOptions.output` or `rollupOptions.output`, patterns or functions. This holds with `--environment NAME` too; without either, names are those of the command line. Watching an app is not there. Checked by `tools/run-app.mjs`.
+    `rolldownOptions.output` or `rollupOptions.output`, patterns or functions. This holds with `--environment NAME` too; without either, names are those of the command line.
+    `build.manifest` writes Vite's `.vite/manifest.json` (or the file it names): which file each source became, and what that file loads; chunks have `viteMetadata` (`importedCss`,
+    `importedAssets`) in `generateBundle` and `writeBundle`. Watching an app is not there. Checked by `tools/run-app.mjs`.
   - **Vite's `handleHotUpdate` and `hotUpdate`** choose what a changed file means for the page: the modules a hook returns are asked for again and sent under `--hmr` (also when their text is the
     same), `[]` leaves the page as it is, and nothing returned means the modules of the file. What a hook leaves out comes with the next update. `server.moduleGraph` has the modules of the last build
     (`getModuleById`, `getModuleByUrl`, `getModulesByFile`, `invalidateModule`, and `importers` and `importedModules` of a module); `isSelfAccepting` is always false. Checked by `tools/run-hot-update.mjs`.
