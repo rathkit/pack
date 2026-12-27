@@ -1584,6 +1584,9 @@ fn refine_value(property: &str, value: &str) -> String {
     if property == "font-family" || property == "font" {
         body = unquote_fonts(&body);
     }
+    if body.contains(" / ") || body.contains('(') && body.contains(" * ") {
+        body = tight_operators(&body);
+    }
     let boxed = matches!(property, "margin" | "padding" | "border-width" | "border-style" | "border-color" | "inset" | "scroll-margin" | "scroll-padding");
     let zeroed = boxed || matches!(property, "top" | "right" | "bottom" | "left" | "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-offset" | "text-indent" | "letter-spacing" | "word-spacing" | "flex-basis" | "grid-gap")
         || ["margin-", "padding-", "scroll-margin-", "scroll-padding-", "inset-"].iter().any(|p| property.starts_with(p))
@@ -2358,6 +2361,37 @@ fn is_color_word(word: &str) -> bool {
     }
 }
 
+/// `/` needs no space around it, nor does `*` in a call (`+` and `-` do): `calc(2 * var(--x))` is `calc(2*var(--x))`.
+fn tight_operators(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let (mut depth, mut from, mut i) = (0usize, 0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            // (Never `/` before `*`, which would open a comment.)
+            b' ' if (bytes.get(i + 1) == Some(&b'/') || depth > 0 && bytes.get(i + 1) == Some(&b'*')) && bytes.get(i + 2) == Some(&b' ') && !matches!(bytes.get(i + 3), None | Some(b'*' | b'/' | b' ')) => {
+                out.push_str(&value[from..i]);
+                out.push(bytes[i + 1] as char);
+                from = i + 3;
+                i += 2;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(value.get(from..).unwrap_or(""));
+    out
+}
+
 /// The spread and the blur of a shadow are zero when they are not given: `0 1px 2px 0 red` is `0 1px 2px red`. Only where every other word is a
 /// color or `inset`: a `var()` may hold one more length.
 fn drop_zero_blur(value: &str, spread: bool) -> String {
@@ -2726,7 +2760,7 @@ mod tests {
         assert_eq!(minify_text("a{top:calc((56px - 24px) / 2);padding-block:calc((1.75rem - 1.5 * 1rem)/2) calc(56px - calc(6px + 32px + 4px));left:calc(50% - 6px - 32px / 2)}"), "a{top:16px;padding-block:.125rem 14px;left:calc(50% - 22px)}");
         assert_eq!(minify_text("a{transform:translate(calc(-1 * 10px)) rotate(calc(1deg + 1deg));margin:calc(1px - 3px)}"), "a{transform:translate(-10px)rotate(calc(1deg + 1deg));margin:-2px}");
         // Below zero where that is not read, a plain number, no exact answer, something that is not a number, no space around a sign.
-        for same in ["a{width:calc(1px - 3px)}", "a{z-index:calc(3 / 2)}", "a{width:calc(100% / 3)}", "a{width:calc(1px + var(--x))}", "a{width:calc(1px +2px)}", "a{width:min(calc(1px + 1px),3px)}", "a{width:calc(1e3px + 1px)}", "a{width:calc(1px * 1px)}", "a{width:calc(1px + 1)}", "a{--x:calc(1px + 1px)}", "a{width:calc(1px / 0)}", "a{width:calc(50% + 0px)}"] {
+        for same in ["a{width:calc(1px - 3px)}", "a{z-index:calc(3/2)}", "a{width:calc(100%/3)}", "a{width:calc(1px + var(--x))}", "a{width:calc(1px +2px)}", "a{width:min(calc(1px + 1px),3px)}", "a{width:calc(1e3px + 1px)}", "a{width:calc(1px*1px)}", "a{width:calc(1px + 1)}", "a{--x:calc(1px + 1px)}", "a{width:calc(1px/0)}", "a{width:calc(50% + 0px)}"] {
             assert_eq!(minify_text(same), same);
         }
         assert_eq!(minify_text("a{transform:translate(0,100%)}b{transform:translate(0%)}c{transform:translate(0,calc(1px + var(--x)))}"), "a{transform:translateY(100%)}b{transform:translate(0)}c{transform:translateY(calc(1px + var(--x)))}");
@@ -2818,7 +2852,7 @@ mod tests {
     fn colors_with_alpha_get_their_hex_spelling() {
         assert_eq!(minify_text("a { b: rgba(255, 255, 255, 0.65); c: rgb(0 0 0 / 50%); d: rgba(0,0,0,0); e: rgba(1,2,3,1); f: rgba(17,34,51,.2) }"), "a{b:#ffffffa6;c:#00000080;d:#0000;e:#010203;f:#1233}");
         // A third decimal, a variable, a percentage channel and an unknown syntax keep their text.
-        assert_eq!(minify_text("a { b: rgba(0,0,0,.333); c: rgba(var(--c),.5); d: rgb(100% 0% 0% / .5); e: rgba(1 2 3,.5); f: rgb(1 2 3 .5) }"), "a{b:rgba(0,0,0,.333);c:rgba(var(--c),.5);d:rgb(100% 0% 0% / .5);e:rgba(1 2 3,.5);f:rgb(1 2 3 .5)}");
+        assert_eq!(minify_text("a { b: rgba(0,0,0,.333); c: rgba(var(--c),.5); d: rgb(100% 0% 0% / .5); e: rgba(1 2 3,.5); f: rgb(1 2 3 .5) }"), "a{b:rgba(0,0,0,.333);c:rgba(var(--c),.5);d:rgb(100% 0% 0%/.5);e:rgba(1 2 3,.5);f:rgb(1 2 3 .5)}");
         assert_eq!(minify_text("a { color: transparent; border: 1px solid transparent; background: url(transparent.png) transparent; font-family: transparent; box-shadow: 0px 1px 2px 0px rgba(0,0,0,.5), 0px 0px #fff }"), "a{color:#0000;border:1px solid #0000;background:url(transparent.png)#0000;font-family:transparent;box-shadow:0 1px 2px #00000080,0 0 #fff}".replace(")#0000", ") #0000"));
     }
 
@@ -2923,6 +2957,15 @@ mod tests {
             assert_eq!(minify_text(&format!("a {{ box-shadow: {value} }}")), format!("a{{box-shadow:{short}}}"), "{value}");
         }
         assert_eq!(minify_text("a { text-shadow: 0 1px 0 #fff }"), "a{text-shadow:0 1px #fff}");
+    }
+
+    #[test]
+    fn times_and_divided_by_need_no_space_in_a_call() {
+        assert_eq!(minify_text("a { width: calc(2 * var(--x) - 4px / var(--y)) }"), "a{width:calc(2*var(--x) - 4px/var(--y))}");
+        assert_eq!(minify_text("a { color: rgb(var(--c) / 50%); mask: url(a.png) left top / min(1px * var(--x), 2px) }"), "a{color:rgb(var(--c)/50%);mask:url(a.png) left top/min(1px*var(--x),2px)}");
+        assert_eq!(minify_text("a { aspect-ratio: 16 / 9; grid-area: 1 / b / 3 }"), "a{aspect-ratio:16/9;grid-area:1/b/3}");
+        // What a script can read of a custom property, a string and an address stay.
+        assert_eq!(minify_text("a { --x: calc(2 * var(--y)); background: image-set(\"a * b.png\" 1x), url(\"c / d.png\") }"), "a{--x:calc(2 * var(--y));background:image-set(\"a * b.png\" 1x),url(\"c / d.png\")}");
     }
 
     #[test]

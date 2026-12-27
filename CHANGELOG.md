@@ -38,6 +38,8 @@ about stability.
   starts in 69 ms instead of 93, and has its new script 30 ms after a change instead of 53. The update for the page is sent sooner too (three.js 0.9 ms instead of 1.2).
 - `--watch` takes less memory, above all with `--minify`: at most 93 MB for TypeScript instead of 180, and 34 MB for three.js instead of 45. The first rebuild of TypeScript takes 21 ms instead of 78, and each rebuild of
   three.js 8 ms instead of 12.
+- Minified style sheets leave out more that means nothing: the spaces around `*` and `/` (`calc(2*var(--x))`), a zero blur or spread of a shadow, and `0%` and `100%` at the ends of a gradient. Of 156 real style sheets
+  68 are smaller and none is larger.
 
 ### Fixed
 
