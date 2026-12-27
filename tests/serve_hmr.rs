@@ -32,7 +32,7 @@ fn an_update_for_modules_goes_out_before_the_build_is_done_and_files_wait_for_it
     // The first build has no update to send.
     state.publish_modules(&[module("/p/a.js", "1"), module("/p/b.js", "1")]);
     let mut page = listener(&state);
-    state.rebuild_for(vec![PathBuf::from("/p/a.js")], false);
+    state.rebuild_for(vec![PathBuf::from("/p/a.js")], None);
     state.modules_ready(&[module("/p/a.js", "2"), module("/p/b.js", "1")]);
     let said = read_some(&mut page);
     assert!(said.contains("\"type\":\"hmr\"") && said.contains("/p/a.js") && !said.contains("/p/b.js"), "{said}");
@@ -51,7 +51,7 @@ fn a_style_sheet_a_file_that_is_no_module_or_a_suppressed_change_is_left_to_the_
         let state = ServeState::new(std::env::temp_dir(), None);
         state.publish_modules(&[module("/p/a.js", "1"), module("/p/style.css", "1")]);
         let mut page = listener(&state);
-        state.rebuild_for(vec![PathBuf::from(changed)], suppressed);
+        state.rebuild_for(vec![PathBuf::from(changed)], suppressed.then(Vec::new));
         state.modules_ready(&[module("/p/a.js", "2"), module("/p/style.css", "2")]);
         assert_eq!(read_some(&mut page), "", "{changed}");
         assert!(!state.files_are_gated());
@@ -65,4 +65,21 @@ fn a_build_nothing_asked_for_is_not_sent_early() {
     state.publish_modules(&[module("/p/a.js", "1")]);
     state.modules_ready(&[module("/p/a.js", "2")]);
     assert!(!state.modules_published_early());
+}
+
+#[test]
+fn plugins_choose_the_modules_of_an_update_and_what_they_leave_out_comes_with_the_next() {
+    let state = ServeState::new(std::env::temp_dir(), None);
+    state.publish_modules(&[module("/p/a.js", "1"), module("/p/b.js", "1"), module("/p/c.js", "1")]);
+    let mut page = listener(&state);
+    // `b` is chosen for a change to `a`: it is sent though its code is the same, and `a` is not.
+    state.rebuild_for(vec![PathBuf::from("/p/a.js")], Some(vec!["/p/b.js".to_string()]));
+    state.modules_ready(&[module("/p/a.js", "2"), module("/p/b.js", "1"), module("/p/c.js", "1")]);
+    let said = read_some(&mut page);
+    assert!(said.contains("/p/b.js") && !said.contains("/p/a.js") && !said.contains("/p/c.js"), "{said}");
+    // The page still has the old `a`, so the next update brings it.
+    state.rebuild_for(vec![PathBuf::from("/p/c.js")], None);
+    state.modules_ready(&[module("/p/a.js", "2"), module("/p/b.js", "1"), module("/p/c.js", "2")]);
+    let said = read_some(&mut page);
+    assert!(said.contains("/p/a.js") && said.contains("/p/c.js") && !said.contains("/p/b.js"), "{said}");
 }

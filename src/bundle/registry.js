@@ -194,6 +194,8 @@ const __r = (() => {
   const propagate = (changed) => {
     const rerun = new Set();
     const boundaries = [];
+    // (Two changed modules may reach the same one that accepts them: it is told once.)
+    const reached = (b) => boundaries.some((o) => o.module === b.module && o.dep === b.dep) || boundaries.push(b);
     const walk = (id, seen) => {
       if (!cache[id]) return true;
       if (declined[id]) return false;
@@ -201,7 +203,7 @@ const __r = (() => {
       const refreshing = refreshable[id] && components(cache[id].exports);
       if ((accepted && accepted.self) || refreshing) {
         rerun.add(id);
-        boundaries.push({ module: id, self: true, callbacks: accepted && accepted.self ? accepted.callbacks.slice() : [], refresh: refreshing });
+        reached({ module: id, self: true, callbacks: accepted && accepted.self ? accepted.callbacks.slice() : [], refresh: refreshing });
         return true;
       }
       const parents = importers[id];
@@ -212,7 +214,7 @@ const __r = (() => {
         if (!cache[parent]) continue;
         const wanted = accepts[parent] && accepts[parent].deps[id];
         if (wanted) {
-          boundaries.push({ module: parent, dep: id, wanted: wanted.slice() });
+          reached({ module: parent, dep: id, wanted: wanted.slice() });
           continue;
         }
         if (!walk(parent, next)) return false;

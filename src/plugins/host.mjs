@@ -1746,6 +1746,8 @@ async function init(params) {
   const hooks = {};
   for (const name of HOOKS) hooks[name] = hooksOf(name).length > 0;
   hooks.transform = hooksOf('transform').length > 0;
+  // (what asks for the graph of the build: the development server's hooks read it as `server.moduleGraph`)
+  hooks.moduleGraph = !!cli.serve && ['handleHotUpdate', 'hotUpdate', 'configureServer'].some((name) => hooksOf(name).length > 0);
   // (an `options` hook may have replaced the input, as @rollup/plugin-multi-entry does)
   // (and a server build has an entry of its own: `build.ssr`, or the input of its environment)
   const own = environment.options;
@@ -1899,6 +1901,7 @@ const handlers = {
 
   /** The shape of the finished graph: who imports whom. `moduleParsed` runs for every module. */
   async moduleGraph({ modules }) {
+    if (cli.serve) moduleGraph.replace(modules);
     const known = new Set(modules.map((m) => m.id));
     const externals = new Set();
     for (const m of modules) for (const id of [...m.importedIds, ...m.dynamicallyImportedIds]) if (!known.has(id)) externals.add(id);

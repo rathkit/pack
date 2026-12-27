@@ -33,8 +33,8 @@ Part of the [Rathkit Pack](../README.md) documentation.
   the project's files. A rebuild tells open pages: style sheet edits are swapped in place, anything else reloads
   the page, and build errors show as an overlay that goes away when the build is fixed. Vite plugins take part
   through `configureServer` (connect-style `server.middlewares`, `server.ws.send`, `server.watcher`),
-  `transformIndexHtml` (strings, `{ html, tags }`, `order`) and `handleHotUpdate` (returning `[]` stops the
-  reload; `server.ws.send` events reach `import.meta.hot.on`). `import.meta.hot` exists
+  `transformIndexHtml` (strings, `{ html, tags }`, `order`), `handleHotUpdate` and `hotUpdate` (returning `[]` stops the
+  reload; with `--hmr` the modules returned are the ones the page gets; `server.ws.send` events reach `import.meta.hot.on`). `import.meta.hot` exists
   (`on`, `off`, `send`, `dispose`, `invalidate`, `data`; `accept` is accepted and unused). Replacing single
   modules in a running page is not possible in this mode: the output is one scope-hoisted program, so scripts reload.
   With `--hmr` (`rkp serve ... --hmr`; `hmr: true` in the JS API) the modules are a table of functions instead
