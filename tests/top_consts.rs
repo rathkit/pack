@@ -199,3 +199,33 @@ fn a_string_made_of_constants_is_written_as_the_one_string() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Values that are worked out: a negative number, `NaN`, infinity, and arithmetic on earlier constants. Each is read where parentheses matter.
+#[test]
+fn numbers_that_are_worked_out_are_written_where_they_are_read() {
+    let reads = "[v > K, v - K, -K, K ** 2, (-K) ** 1, v === K, [K], K.toFixed(1), v-K, `${K}`, { K }, K / 2, 2 / K, ~K, typeof K, !K, K ? 1 : 2, v+ +K, v - -K, Object.is(K, -0), K in [1], (K, 3)]";
+    for (n, (declarations, gone)) in [("K = -1", true), ("K = 0 / 0", true), ("K = 1 / 0", true), ("K = -1 / 0", true), ("MAX = 4294967295, K = MAX - 1", false), ("MAX = 9, K = MAX >>> 1", true), ("A = 3, B = -(A * 2), K = B + A", true), ("K = 1 / 3", false), ("K = -0", false), ("K = 0 * -1", false)].into_iter().enumerate() {
+        let dir = std::env::temp_dir().join(format!("rkp-top-numbers-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let show = "const show = (v) => JSON.stringify(v, (k, x) => typeof x === 'number' ? (Object.is(x, -0) ? '-0' : String(x)) : x);";
+        for (file, order) in [("after.mjs", format!("var {declarations};\nconsole.log(show(f(5)));")), ("before.mjs", format!("console.log(show(g()));\nvar {declarations};\nconsole.log(show(g()));"))] {
+            let source = format!("{show}\n{order}\nfunction f(v) {{ return {reads}; }}\nfunction g() {{ return [K, String(K)]; }}\n");
+            std::fs::write(dir.join(file), &source).unwrap();
+            let built = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", file, "--minify", "--format=esm", "--no-config", "--outfile", "out.mjs"]).output().unwrap();
+            assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+            let run = |file: &str| {
+                let run = Command::new("node").current_dir(&dir).arg(file).output().unwrap();
+                assert!(run.status.success(), "{}\n{}", String::from_utf8_lossy(&run.stderr), std::fs::read_to_string(dir.join(file)).unwrap());
+                String::from_utf8_lossy(&run.stdout).into_owned()
+            };
+            assert_eq!(run("out.mjs"), run(file), "{declarations} in {file}");
+        }
+        // Read once, the declaration goes.
+        std::fs::write(dir.join("once.mjs"), format!("var {declarations};\nconsole.log(h(5));\nfunction h(v) {{ return v ? v > K ? h(v - 1) : [v] : 0; }}\n")).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "once.mjs", "--minify", "--format=esm", "--no-config"]).output().unwrap();
+        let text = String::from_utf8_lossy(&built.stdout).into_owned();
+        assert!(!(gone || declarations.contains("MAX")) || !text.contains("var ") && !text.contains("let "), "{declarations}: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

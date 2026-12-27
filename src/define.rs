@@ -17,7 +17,7 @@ pub enum Const {
 }
 
 /// `ToInt32`: the number as a 32-bit integer, wrapping.
-fn to_int32(n: f64) -> i32 {
+pub(crate) fn to_int32(n: f64) -> i32 {
     if !n.is_finite() {
         return 0;
     }
@@ -25,7 +25,7 @@ fn to_int32(n: f64) -> i32 {
 }
 
 /// The value of `left op right` for two constants, when JavaScript's answer is the plain one: numbers, and `+` on two strings or a string and an integer.
-fn arithmetic(op: BinOp, l: &Const, r: &Const) -> Option<Const> {
+pub(crate) fn arithmetic(op: BinOp, l: &Const, r: &Const) -> Option<Const> {
     if let (BinOp::Add, Const::Str(_), _) | (BinOp::Add, _, Const::Str(_)) = (op, l, r) {
         let (a, b) = (l.to_text()?, r.to_text()?);
         return Some(Const::Str(a + &b));
@@ -379,7 +379,7 @@ impl Defines {
             NodeKind::Null => Some(Const::Null),
             NodeKind::Bool(b) => Some(Const::Bool(b)),
             NodeKind::Num(n) => Some(Const::Num(n.get())),
-            NodeKind::Str(a) => Some(Const::Str(ast.atom(a).to_string())),
+            NodeKind::Str(a) => (!ast.lossy(a)).then(|| Const::Str(ast.atom(a).to_string())),
             NodeKind::Ident(a) if ast.atom(a) == "undefined" && sem.symbol_of(node).is_none() && self.lookup(ast, sem, node).is_none() => Some(Const::Undefined),
             NodeKind::Ident(_) if self.idents.as_ref().is_some_and(|i| i.contains_key(&node)) => self.idents.as_ref().and_then(|i| i.get(&node)).cloned(),
             NodeKind::Member { .. } => match self.frozen_value(ast, sem, node) {
@@ -452,6 +452,9 @@ impl Defines {
                 let mut out = String::new();
                 for (i, &q) in quasis.iter().enumerate() {
                     let NodeKind::TemplateElement { cooked: Some(c), .. } = ast[q].kind else { return None };
+                    if ast.lossy(c) {
+                        return None;
+                    }
                     out.push_str(ast.atom(c));
                     if let Some(&e) = exprs.get(i) {
                         out.push_str(&self.value(ast, sem, e, full, depth + 1)?.to_text()?);

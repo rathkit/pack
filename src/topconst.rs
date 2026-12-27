@@ -7,8 +7,8 @@
 //! of a read, and the declaration goes when nothing reads the name any more (the minifier leaves out a name that one piece declares and
 //! no other reads).
 //!
-//! A constant is a top-level `var`, `let` or `const` of an ES module that is written once, by a declaration whose value is a number, a
-//! string, `true`, `false` or `null`, and that does not leave the bundle. The text of the value is written for each read, when that is
+//! A constant is a top-level `var`, `let` or `const` of an ES module that is written once, by a declaration whose value is a number (or
+//! arithmetic on numbers and earlier constants), a string, `true`, `false` or `null`, and that does not leave the bundle. The text of the value is written for each read, when that is
 //! not longer than the name and the declaration (see `worth`).
 //!
 //! What makes a read unsafe is that it may run before the declaration does. `var` and function declarations are hoisted: a function
@@ -17,7 +17,7 @@
 //! the function, or to anything whose code does, and the module is not in a cycle of imports (a module of the cycle may run first). A read
 //! anywhere else must be after the declaration in the text.
 
-use crate::ast::{Ast, NodeId, NodeKind, flags};
+use crate::ast::{Ast, NodeId, NodeKind, UnaryOp, flags};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked};
 use crate::module::RequestKind;
@@ -31,14 +31,56 @@ pub struct TopConsts {
     pub values: HashMap<(ModuleId, SymbolId), String>,
     /// The declarators (by module) of constants that every read is written as the value of: they are not written.
     pub dropped: HashSet<(ModuleId, NodeId)>,
+    /// Second names (`var castRest = baseRest`), by module and the symbol that is read, as in `values`: the name each is written as.
+    pub aliases: HashMap<(ModuleId, SymbolId), (ModuleId, SymbolId)>,
     /// The expressions (by module) that join strings of constants, by the one string they make: written as it where the constant is declared.
     pub joined: HashMap<(ModuleId, NodeId), String>,
 }
 
 impl TopConsts {
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.joined.is_empty()
+        self.values.is_empty() && self.joined.is_empty() && self.aliases.is_empty()
     }
+}
+
+/// What a second name (`var castRest = baseRest`) is a name for: a name of the same module or what an import binds.
+fn alias_of(module: &crate::graph::Module, init: NodeId, settled: &HashSet<SymbolId>) -> Option<SymbolId> {
+    let parsed = module.parsed.as_ref()?;
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    if !matches!(ast[init].kind, NodeKind::Ident(_)) {
+        return None;
+    }
+    let of = sem.symbol_of(init)?;
+    let symbol = sem.symbol(of);
+    if symbol.scope != sem.root_scope() || symbol.flags & symbol_flags::DYNAMIC != 0 {
+        return None;
+    }
+    (symbol.kind == SymbolKind::Import || is_function(symbol) || settled.contains(&of)).then_some(of)
+}
+
+/// A function declaration that nothing assigns to: it is there from the start.
+fn is_function(symbol: &crate::semantic::Symbol) -> bool {
+    matches!(symbol.kind, SymbolKind::Function | SymbolKind::LexicalFunction) && symbol.writes == 0
+}
+
+/// Whether what `symbol` of `module` holds is fixed once the module has run: a function, or a name that only its declaration sets.
+fn is_settled(module: &crate::graph::Module, symbol: SymbolId) -> bool {
+    let Some(parsed) = module.parsed.as_ref() else { return false };
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    let found = sem.symbol(symbol);
+    if module.kind != ModuleKind::Esm || found.scope != sem.root_scope() || found.flags & symbol_flags::DYNAMIC != 0 || sem.scope(found.scope).flags & scope_flags::HAS_EVAL != 0 {
+        return false;
+    }
+    let NodeKind::Program(body) = ast[ast.root].kind else { return false };
+    is_function(found)
+        || matches!(found.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) && found.writes == 1 && ast.list(body).iter().any(|&stmt| {
+            let decl = match ast[stmt].kind {
+                NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+                _ => stmt,
+            };
+            let NodeKind::VarDecl { decls, .. } = ast[decl].kind else { return false };
+            ast.list(decls).iter().any(|&d| matches!(ast[d].kind, NodeKind::VarDeclarator { target, init: Some(_) } if matches!(ast[target].kind, NodeKind::BindingIdent(_)) && sem.symbol_of(target) == Some(symbol)))
+        })
 }
 
 /// A constant of one module.
@@ -46,6 +88,13 @@ struct Candidate {
     symbol: SymbolId,
     /// The value as the module writes it.
     text: String,
+    /// How many of its reads stand beside a string in a sum (`'[' + K + ']'`), where the value becomes part of that string. Counted for a string
+    /// that it makes a difference to.
+    in_sums: u32,
+    /// For a second name: what it is a name for, in this module. (It has no text.)
+    alias: Option<SymbolId>,
+    /// The value, when it is a number.
+    number: Option<f64>,
     /// The reads in the module itself.
     reads: u32,
     /// Its declarator.
@@ -195,16 +244,59 @@ fn literal(ast: &Ast, source: &str, n: NodeId) -> Option<String> {
     (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
 }
 
-/// Arithmetic on literals that has one value (`1 << 4`), as that value is written. Only whole numbers from zero up, and booleans: a
-/// negative number would need parentheses in some places, and a fraction can be long.
-fn folded(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<String> {
+/// Arithmetic that has one value (`1 << 4`, `-1`, `0 / 0`), as that value is written, and the value when it is a number. Names of earlier
+/// number constants may be in it (`MAX - 1`): one is declared before this value and written once, so it is the same wherever this is read.
+/// A fraction can be long and is left alone.
+fn folded(ast: &Ast, sem: &Semantic, n: NodeId, candidates: &[Candidate], by_symbol: &HashMap<SymbolId, usize>) -> Option<(String, Option<f64>)> {
+    fn number(ast: &Ast, sem: &Semantic, n: NodeId, start: u32, candidates: &[Candidate], by_symbol: &HashMap<SymbolId, usize>, depth: u8) -> Option<f64> {
+        let inner = |n: NodeId| if depth < 20 { number(ast, sem, n, start, candidates, by_symbol, depth + 1) } else { None };
+        match ast[n].kind {
+            NodeKind::Num(v) => Some(v.get()),
+            NodeKind::Ident(_) => {
+                let c = candidates.get(*by_symbol.get(&sem.symbol_of(n)?)?)?;
+                c.number.filter(|_| ast[c.declarator].span.end <= start)
+            }
+            NodeKind::Unary { op: UnaryOp::Neg, arg } => inner(arg).map(|v| -v),
+            NodeKind::Unary { op: UnaryOp::BitNot, arg } => inner(arg).map(|v| !crate::define::to_int32(v) as f64),
+            NodeKind::Binary { op, left, right } => match crate::define::arithmetic(op, &Const::Num(inner(left)?), &Const::Num(inner(right)?))? {
+                Const::Num(v) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
     if !matches!(ast[n].kind, NodeKind::Binary { .. } | NodeKind::Unary { .. }) {
         return None;
     }
+    if let Some(v) = number(ast, sem, n, ast[n].span.start, candidates, by_symbol, 0) {
+        // (In parentheses what is an operation: it may be read beside another. The minifier leaves them out where they mean nothing.)
+        let text = if v.is_nan() {
+            "(0 / 0)".to_string()
+        } else if v.is_infinite() {
+            if v > 0.0 { "(1 / 0)" } else { "(-1 / 0)" }.to_string()
+        } else if v.fract() != 0.0 || v.abs() >= 1e15 || (v == 0.0 && v.is_sign_negative()) {
+            return None;
+        } else if v < 0.0 {
+            format!("({v})")
+        } else {
+            format!("{v}")
+        };
+        return Some((text, Some(v)));
+    }
     match crate::define::Defines::default().fold(ast, sem, n)? {
-        Const::Num(v) if v.is_sign_positive() && v.fract() == 0.0 && v < 1e15 => Some(format!("{v}")),
-        Const::Bool(v) => Some(v.to_string()),
+        Const::Bool(v) => Some((v.to_string(), None)),
         _ => None,
+    }
+}
+
+/// How long a value is where it is written: `true` as `!0`, and an operation without the parentheses and spaces.
+fn length(text: &str) -> usize {
+    match text {
+        "true" | "false" => 2,
+        "(0 / 0)" | "(1 / 0)" => 3,
+        "(-1 / 0)" => 4,
+        _ if text.starts_with('(') => text.len() - 2,
+        _ => text.len(),
     }
 }
 
@@ -228,8 +320,8 @@ fn joined_strings(ast: &Ast, sem: &Semantic, source: &str, n: NodeId, candidates
                 // A string constant (not a number or a boolean), whose declaration comes first.
                 (text.starts_with('"') || text.starts_with('\'')).then_some(())?;
                 (ast[c.declarator].span.end <= start).then_some(())?;
-                // Written here only if this is the one place it is read, and nothing else can read it.
-                (c.reads <= 1 && !c.shared).then_some(())?;
+                // Written here only if nothing else can read it and it is written at every read anyway: then its declaration goes.
+                (!c.shared && worth(c.reads, c.in_sums, length(text))).then_some(())?;
                 out.push(c.text.clone());
                 Some(())
             }
@@ -241,13 +333,11 @@ fn joined_strings(ast: &Ast, sem: &Semantic, source: &str, n: NodeId, candidates
     }
     let mut parts = Vec::new();
     pieces(ast, sem, source, n, ast[n].span.start, candidates, by_symbol, &mut parts)?;
-    let quote = parts.first()?.chars().next()?;
-    let mut text = String::from(quote);
-    for part in &parts {
-        (part.len() >= 2 && part.starts_with(quote) && part.ends_with(quote)).then_some(())?;
-        text.push_str(&part[1..part.len() - 1]);
+    let mut parts = parts.into_iter();
+    let mut text = parts.next()?;
+    for part in parts {
+        text = crate::compress::join_literals(&text, &part)?;
     }
-    text.push(quote);
     Some(text)
 }
 
@@ -275,6 +365,8 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
     }
     // The constants.
     let mut candidates: Vec<Candidate> = Vec::new();
+    let mut sums: Option<HashMap<SymbolId, u32>> = None;
+    let mut settled: HashSet<SymbolId> = HashSet::default();
     let mut by_symbol: HashMap<SymbolId, usize> = HashMap::default();
     for &stmt in ast.list(body) {
         if dead.contains(&stmt) {
@@ -287,20 +379,34 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
         let NodeKind::VarDecl { decls, .. } = ast[decl].kind else { continue };
         for &d in ast.list(decls) {
             let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
-            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) {
+            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) || dead.contains(&d) {
                 continue;
             }
             let Some(sym) = sem.symbol_of(target) else { continue };
             let symbol = sem.symbol(sym);
+            // What stands in this declarator may read the names that are set by now, and not its own.
+            let alias = alias_of(module, init, &settled);
+            if symbol.writes == 1 && matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) {
+                settled.insert(sym);
+            }
             if symbol.scope != root || !matches!(symbol.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || symbol.writes - removed_writes.get(&sym).copied().unwrap_or(0) != 1 || symbol.flags & symbol_flags::DYNAMIC != 0 || leaves.contains(&(module.id, sym)) || blocked.contains(&(module.id, sym)) {
                 continue;
             }
-            let single = literal(ast, &module.source, init).or_else(|| folded(ast, sem, init));
+            let written = literal(ast, &module.source, init).map(|text| (text, if let NodeKind::Num(v) = ast[init].kind { Some(v.get()) } else { None }));
+            let (single, number) = written.or_else(|| folded(ast, sem, init, &candidates, &by_symbol)).unzip();
+            let number = number.flatten();
             let joined = if single.is_none() { joined_strings(ast, sem, &module.source, init, &candidates, &by_symbol) } else { None };
             let is_joined = joined.is_some();
-            let Some(text) = single.or(joined) else { continue };
+            let Some(text) = single.or(joined).or_else(|| alias.map(|_| String::new())) else { continue };
+            let alias = alias.filter(|_| text.is_empty());
+            let quoted = text.starts_with(['"', '\'']);
+            let in_sums = if quoted && !worth(symbol.reads, 0, text.len()) && worth(symbol.reads, symbol.reads, text.len()) {
+                sums.get_or_insert_with(|| reads_in_sums(ast, sem)).get(&sym).copied().unwrap_or(0)
+            } else {
+                0
+            };
             by_symbol.insert(sym, candidates.len());
-            candidates.push(Candidate { symbol: sym, text, reads: symbol.reads, declarator: d, joined: is_joined.then_some(init), shared: matches!(ast[stmt].kind, NodeKind::ExportNamed(_)) || symbol.flags & symbol_flags::EXPORTED != 0 });
+            candidates.push(Candidate { symbol: sym, text, in_sums, alias, number, reads: symbol.reads, declarator: d, joined: is_joined.then_some(init), shared: matches!(ast[stmt].kind, NodeKind::ExportNamed(_)) || symbol.flags & symbol_flags::EXPORTED != 0 });
         }
     }
     if candidates.is_empty() {
@@ -504,8 +610,99 @@ fn components(graph: &Graph) -> (Vec<usize>, Vec<usize>) {
 /// more, the value written each time costs `length - 2` more than the name, against the declaration's `length + 3`; the allowance is wider
 /// than that (`length + 12`) because the repeats of a short value compress and the gzip size is smaller with it (measured on the workloads of
 /// the benchmark: it is never larger raw).
-fn worth(reads: u32, length: usize) -> bool {
-    reads <= 1 || reads as usize * length.saturating_sub(2) <= length + 12
+fn worth(reads: u32, in_sums: u32, length: usize) -> bool {
+    // (Beside a string in a sum, the quotes and the `+` go as well.)
+    reads <= 1 || reads as usize * length.saturating_sub(2) <= length + 12 + 4 * in_sums as usize
+}
+
+/// How often each name is read beside a string literal in a sum.
+fn reads_in_sums(ast: &Ast, sem: &Semantic) -> HashMap<SymbolId, u32> {
+    let mut out: HashMap<SymbolId, u32> = HashMap::default();
+    let string = |n: NodeId| matches!(ast[n].kind, NodeKind::Str(_));
+    let sum = |n: NodeId| match ast[n].kind {
+        NodeKind::Binary { op: crate::ast::BinOp::Add, left, right } if !ast[n].has(flags::PARENTHESIZED) => Some((left, right)),
+        _ => None,
+    };
+    for node in ast.all() {
+        let NodeKind::Binary { op: crate::ast::BinOp::Add, left, right } = node.kind else { continue };
+        // `K + "]"`, `"[" + K` and `x + "[" + K`, and `"[" + K + "]"` once: the sum that `K` is the right side of counts it.
+        let (beside, name) = match sum(left) {
+            Some((_, last)) => (last, right),
+            None if matches!(ast[left].kind, NodeKind::Ident(_)) && string(right) => (right, left),
+            None => (left, right),
+        };
+        if matches!(ast[name].kind, NodeKind::Ident(_)) && string(beside) {
+            if let Some(sym) = sem.symbol_of(name) {
+                *out.entry(sym).or_default() += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A second name: what it is a name for, where it is declared, how often it is read, and what the imports of it bind.
+struct Second {
+    of: (ModuleId, SymbolId),
+    declarator: NodeId,
+    reads: u32,
+    imports: Vec<(ModuleId, SymbolId)>,
+}
+
+/// When each module runs, for those that run in turn when the bundle does: what the entry imports, each after its own imports. `None` for a
+/// module that `import()` or `require()` loads and for what it imports, which run when they are asked for.
+fn turns(graph: &Graph) -> Vec<Option<u32>> {
+    let count = graph.modules.len();
+    let mut lazy = vec![false; count];
+    let mut asked: Vec<ModuleId> = Vec::new();
+    for module in &graph.modules {
+        for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+            if let (Edge::Module(target), true) = (edge, request.kind != RequestKind::Static || module.kind != ModuleKind::Esm) {
+                asked.push(*target);
+            }
+        }
+    }
+    while let Some(id) = asked.pop() {
+        if !std::mem::replace(&mut lazy[id.index()], true) {
+            asked.extend(graph.modules[id.index()].edges.iter().filter_map(|edge| if let Edge::Module(target) = edge { Some(*target) } else { None }));
+        }
+    }
+    let mut turns = vec![None; count];
+    let (mut seen, mut turn) = (vec![false; count], 0);
+    for &entry in &graph.entries {
+        let mut stack: Vec<(ModuleId, usize)> = Vec::new();
+        if !std::mem::replace(&mut seen[entry.index()], true) {
+            stack.push((entry, 0));
+        }
+        while let Some((id, next)) = stack.pop() {
+            let module = &graph.modules[id.index()];
+            let child = (next..module.edges.len()).find_map(|at| match module.edges[at] {
+                Edge::Module(target) if module.record.requests[at].kind == RequestKind::Static && !seen[target.index()] => Some((at, target)),
+                _ => None,
+            });
+            if let Some((at, target)) = child {
+                stack.push((id, at + 1));
+                seen[target.index()] = true;
+                stack.push((target, 0));
+            } else {
+                turns[id.index()] = (!lazy[id.index()]).then_some(turn);
+                turn += 1;
+            }
+        }
+    }
+    turns
+}
+
+/// Whether something inside `module` has the name of its top-level `symbol` as well (`function f(first) { return second(first); }`): there
+/// the name is not that symbol, and the bundler expects no read of it. (What another module reads by an import is looked after.)
+fn is_shadowed(graph: &Graph, module: ModuleId, symbol: SymbolId) -> bool {
+    graph.modules[module.index()].parsed.as_ref().is_none_or(|p| {
+        let name = p.semantic.symbol(symbol).name;
+        p.semantic.symbols().any(|(id, other)| id != symbol && other.name == name)
+    })
+}
+
+fn parsed_kind(graph: &Graph, module: ModuleId, symbol: SymbolId) -> Option<SymbolKind> {
+    graph.modules[module.index()].parsed.as_ref().map(|p| p.semantic.symbol(symbol).kind)
 }
 
 /// The constants of the bundle that are written as their values: the table of what to write where.
@@ -519,6 +716,15 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                 if let Binding::Symbol { module: at, symbol } = *binding {
                     leaves.insert((at, symbol));
                 }
+            }
+        }
+    }
+    // What JSX is written with is read by no import that is in the program's text.
+    for module in &graph.modules {
+        let Some(Edge::Module(runtime)) = module.record.jsx_runtime.and_then(|index| module.edges.get(index)) else { continue };
+        for name in ["jsx", "jsxs", "jsxDEV", "Fragment"] {
+            if let Some(Binding::Symbol { module: at, symbol }) = crate::link::resolve_export(graph, *runtime, name) {
+                leaves.insert((at, symbol));
             }
         }
     }
@@ -594,6 +800,10 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             readers.entry((*at, *target)).or_default().push((importer.id, symbol, parsed.semantic.symbol(symbol).reads));
         }
     }
+    let turns = turns(graph);
+    // The constants that keep their names, by when they are declared.
+    let mut kept = Vec::new();
+    let mut seconds: HashMap<(ModuleId, SymbolId), Second> = HashMap::default();
     for ((at, symbol), candidate) in found {
         if rejected.contains(&(at, symbol)) {
             continue;
@@ -607,7 +817,20 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
         if reads == 0 {
             continue;
         }
-        if !worth(reads, if matches!(candidate.text.as_str(), "true" | "false") { 2 } else { candidate.text.len() }) {
+        if let Some(of) = candidate.alias {
+            let target = match linked.binding(at, of) {
+                Some(&Binding::Symbol { module, symbol }) if comp[module.index()] != comp[at.index()] && is_settled(&graph.modules[module.index()], symbol) => (module, symbol),
+                None if parsed_kind(graph, at, of) != Some(SymbolKind::Import) && !is_shadowed(graph, at, of) => (at, of),
+                _ => continue,
+            };
+            seconds.insert((at, symbol), Second { of: target, declarator: candidate.declarator, reads, imports: imports.into_iter().map(|(m, s, _)| (m, s)).collect() });
+            continue;
+        }
+        if !worth(reads, candidate.in_sums, length(&candidate.text)) {
+            if let Some(turn) = turns[at.index()] {
+                let text = crate::compress::requote(&candidate.text).unwrap_or(candidate.text);
+                kept.push(((turn, candidate.declarator.index()), text, (at, symbol), candidate.declarator, imports.into_iter().map(|(m, s, _)| (m, s)).collect::<Vec<_>>()));
+            }
             continue;
         }
         table.values.insert((at, symbol), candidate.text.clone());
@@ -616,9 +839,54 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             table.values.insert((m, s), candidate.text.clone());
         }
     }
+    // The same constant of several modules (lodash has the pieces of its regular expressions in three): the later ones are second names of the
+    // first, which is there before they would be.
+    kept.sort_unstable_by_key(|&(when, ..)| when);
+    let mut firsts: HashMap<String, (ModuleId, SymbolId)> = HashMap::default();
+    for (_, text, own, declarator, imports) in kept {
+        match firsts.entry(text) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(own);
+            }
+            std::collections::hash_map::Entry::Occupied(first) => {
+                let first = *first.get();
+                if first.0 == own.0 && is_shadowed(graph, first.0, first.1) {
+                    continue;
+                }
+                table.aliases.extend(imports.into_iter().chain([own]).map(|read| (read, first)));
+                table.dropped.insert((own.0, declarator));
+            }
+        }
+    }
+    // The second names, each after what it is a name for: that may be a second name itself, or a constant that is not declared any more.
+    let mut left: Vec<(ModuleId, SymbolId)> = seconds.keys().copied().collect();
+    left.sort_unstable_by_key(|&(module, symbol)| (module.index(), symbol.index()));
+    while let Some(&own) = left.last() {
+        let Some(second) = seconds.get(&own) else {
+            left.pop();
+            continue;
+        };
+        if seconds.contains_key(&second.of) && second.of != own {
+            left.push(second.of);
+            continue;
+        }
+        left.pop();
+        let Some(Second { of, declarator, reads, imports }) = seconds.remove(&own) else { continue };
+        let names = imports.into_iter().chain([own]);
+        if let Some(text) = table.values.get(&of).cloned() {
+            if worth(reads, 0, length(&text)) {
+                table.values.extend(names.map(|name| (name, text.clone())));
+                table.dropped.insert((own.0, declarator));
+            }
+            continue;
+        }
+        let first = table.aliases.get(&of).copied().unwrap_or(of);
+        table.aliases.extend(names.map(|name| (name, first)));
+        table.dropped.insert((own.0, declarator));
+    }
     for (text, imports) in defaults.into_values() {
         let reads = imports.iter().map(|r| r.2).sum::<u32>();
-        if reads > 0 && worth(reads, if matches!(text.as_str(), "true" | "false") { 2 } else { text.len() }) {
+        if reads > 0 && worth(reads, 0, length(&text)) {
             for (m, s, _) in imports {
                 table.values.insert((m, s), text.clone());
             }

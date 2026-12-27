@@ -45,9 +45,9 @@ pub fn eval(ast: &Ast, semantic: &Semantic, id: NodeId, enum_node: NodeId, value
     use crate::ast::{BinOp, UnaryOp};
     match ast[id].kind {
         NodeKind::Num(n) => Some(EnumValue::Num(n.get())),
-        NodeKind::Str(a) => Some(EnumValue::Str(ast.atom(a).to_string())),
+        NodeKind::Str(a) => (!ast.lossy(a)).then(|| EnumValue::Str(ast.atom(a).to_string())),
         NodeKind::Template { quasis, exprs } if ast.list(exprs).is_empty() => match ast[*ast.list(quasis).first()?].kind {
-            NodeKind::TemplateElement { cooked: Some(a), .. } => Some(EnumValue::Str(ast.atom(a).to_string())),
+            NodeKind::TemplateElement { cooked: Some(a), .. } if !ast.lossy(a) => Some(EnumValue::Str(ast.atom(a).to_string())),
             _ => None,
         },
         NodeKind::Unary { op, arg } => {
@@ -215,8 +215,11 @@ fn enum_values(ast: &Ast, semantic: &Semantic, node: NodeId) -> HashMap<String, 
         let NodeKind::TsEnumMember { name, init } = ast[member].kind else { continue };
         let (text, atom) = match ast[name].kind {
             NodeKind::BindingIdent(a) => (ast.atom(a).to_string(), Some(a)),
-            NodeKind::Str(a) => (ast.atom(a).to_string(), None),
-            _ => continue,
+            NodeKind::Str(a) if !ast.lossy(a) => (ast.atom(a).to_string(), None),
+            _ => {
+                auto = None;
+                continue;
+            }
         };
         let known = match init {
             Some(e) => eval(ast, semantic, e, node, &values),
