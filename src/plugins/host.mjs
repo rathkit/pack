@@ -2135,6 +2135,8 @@ const composeAll = (maps) => {
 };
 
 const rl = readline.createInterface({ input: hosted ? hosted.socket : process.stdin, crlfDelay: Infinity });
+// (On Windows the end of the program that built is a reset connection, which `readline` gives as an error of its own.)
+if (hosted) rl.on('error', () => {});
 // Whoever connects says the word that the build was given.
 let trusted = !hosted;
 rl.on('line', (line) => {
