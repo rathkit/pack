@@ -220,14 +220,34 @@ impl Purity<'_> {
         if self.semantic.symbol_of(read).is_some() {
             return false;
         }
-        let NodeKind::Binary { op: BinOp::StrictEq, left, right } = ast[test].kind else { return false };
+        self.typeof_check(test).is_some_and(|(global, kind)| global == name && ast.atom(kind) != "undefined")
+    }
+
+    /// `typeof G === "function"`, of a global `G`: the name of it and of the kind.
+    fn typeof_check(&self, test: NodeId) -> Option<(crate::ast::Atom, crate::ast::Atom)> {
+        let ast = self.ast;
+        let NodeKind::Binary { op: BinOp::StrictEq, left, right } = ast[test].kind else { return None };
         let checked = |typeof_side: NodeId, kind_side: NodeId| match (ast[typeof_side].kind, ast[kind_side].kind) {
-            (NodeKind::Unary { op: UnaryOp::Typeof, arg }, NodeKind::Str(kind)) => {
-                matches!(ast[arg].kind, NodeKind::Ident(g) if g == name && self.semantic.symbol_of(arg).is_none()) && ast.atom(kind) != "undefined"
-            }
-            _ => false,
+            (NodeKind::Unary { op: UnaryOp::Typeof, arg }, NodeKind::Str(kind)) => match ast[arg].kind {
+                NodeKind::Ident(global) if self.semantic.symbol_of(arg).is_none() => Some((global, kind)),
+                _ => None,
+            },
+            _ => None,
         };
-        checked(left, right) || checked(right, left)
+        checked(left, right).or_else(|| checked(right, left))
+    }
+
+    /// The global that `test` says is a function (`typeof G === "function"`).
+    pub fn checked_function(&self, test: NodeId) -> Option<crate::ast::Atom> {
+        self.typeof_check(test).filter(|&(_, kind)| self.ast.atom(kind) == "function").map(|(global, _)| global)
+    }
+
+    /// Whether `class` extends the global `global`, which is known to be a function, and making it has no other effect than that.
+    pub fn is_pure_class_of(&self, class: NodeId, global: crate::ast::Atom) -> bool {
+        let NodeKind::Class { superclass: Some(superclass), members, .. } = self.ast[class].kind else { return false };
+        self.ast.decorators_of(class).is_empty()
+            && matches!(self.ast[superclass].kind, NodeKind::Ident(name) if name == global && self.semantic.symbol_of(superclass).is_none())
+            && self.ast.list(members).iter().all(|&m| self.member_is_pure(m))
     }
 
     /// `f(x)` where `f` is a function (see `with_function`) whose body only makes a value: it returns, or declares names with initializers
