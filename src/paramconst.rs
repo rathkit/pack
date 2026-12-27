@@ -658,7 +658,7 @@ fn value_of(ast: &Ast, sem: &Semantic, module: ModuleId, node: NodeId, candidate
                     return Lat::Many;
                 }
                 let name = match ast[key].kind {
-                    NodeKind::PropName(a) | NodeKind::Str(a) => ast.atom(a),
+                    NodeKind::PropName(a) | NodeKind::Str(a) if !ast.lossy(a) => ast.atom(a),
                     _ => return Lat::Many,
                 };
                 if name == "__proto__" || props.contains_key(name) {

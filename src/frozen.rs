@@ -93,7 +93,7 @@ fn plain_object(ast: &Ast, sem: &Semantic, init: NodeId) -> Option<(Props, HashS
             return None;
         }
         let name = match ast[key].kind {
-            NodeKind::PropName(a) | NodeKind::Str(a) => ast.atom(a),
+            NodeKind::PropName(a) | NodeKind::Str(a) if !ast.lossy(a) => ast.atom(a),
             _ => return None,
         };
         if name == "__proto__" || !seen.insert(name) {

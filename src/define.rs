@@ -379,7 +379,7 @@ impl Defines {
             NodeKind::Null => Some(Const::Null),
             NodeKind::Bool(b) => Some(Const::Bool(b)),
             NodeKind::Num(n) => Some(Const::Num(n.get())),
-            NodeKind::Str(a) => Some(Const::Str(ast.atom(a).to_string())),
+            NodeKind::Str(a) => (!ast.lossy(a)).then(|| Const::Str(ast.atom(a).to_string())),
             NodeKind::Ident(a) if ast.atom(a) == "undefined" && sem.symbol_of(node).is_none() && self.lookup(ast, sem, node).is_none() => Some(Const::Undefined),
             NodeKind::Ident(_) if self.idents.as_ref().is_some_and(|i| i.contains_key(&node)) => self.idents.as_ref().and_then(|i| i.get(&node)).cloned(),
             NodeKind::Member { .. } => match self.frozen_value(ast, sem, node) {
@@ -452,6 +452,9 @@ impl Defines {
                 let mut out = String::new();
                 for (i, &q) in quasis.iter().enumerate() {
                     let NodeKind::TemplateElement { cooked: Some(c), .. } = ast[q].kind else { return None };
+                    if ast.lossy(c) {
+                        return None;
+                    }
                     out.push_str(ast.atom(c));
                     if let Some(&e) = exprs.get(i) {
                         out.push_str(&self.value(ast, sem, e, full, depth + 1)?.to_text()?);

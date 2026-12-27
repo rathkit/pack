@@ -3574,6 +3574,9 @@ impl<'a> Bundler<'a> {
         for ((m, s), text) in &self.top_consts.values {
             per[m.index()].push((s.index() + (1 << 42), text.clone()));
         }
+        for ((m, s), (at, symbol)) in &self.top_consts.aliases {
+            per[m.index()].push((s.index() + (1 << 44), format!("{} {}", at.index(), symbol.index())));
+        }
         per.into_iter()
             .map(|mut params| {
                 params.sort_unstable();
@@ -4098,6 +4101,10 @@ impl<'a> Scanner<'_, 'a> {
     /// The output's spelling of a module-level symbol referenced from this module.
     fn symbol_pieces(&mut self, sym_id: SymbolId) -> Option<Vec<Piece>> {
         let id = self.module.id;
+        // A second name is written as the first (see `topconst`).
+        if let Some(&(module, symbol)) = self.bundler.top_consts.aliases.get(&(id, sym_id)) {
+            return Some(self.bundler.binding_pieces(Some(id), &Binding::Symbol { module, symbol }));
+        }
         Some(match self.bundler.linked.binding(id, sym_id) {
             Some(binding) => {
                 let binding = binding.clone();

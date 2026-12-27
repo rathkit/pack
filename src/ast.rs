@@ -982,6 +982,12 @@ impl Ast {
         &self.lists[list.start as usize..(list.start + list.len) as usize]
     }
 
+    /// Whether the text of `atom` may not be what the program says: half of a surrogate pair (`"\ud83d"`) is read as U+FFFD, which a Rust
+    /// string can hold. Such a text has no known value and is equal to no other.
+    pub fn lossy(&self, atom: Atom) -> bool {
+        self.atom(atom).contains('\u{fffd}')
+    }
+
     pub fn atom(&self, atom: Atom) -> &str {
         self.atoms.get(atom)
     }

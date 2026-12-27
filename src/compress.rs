@@ -3309,7 +3309,7 @@ impl Ctx<'_> {
             Const::Num(v) if v.is_finite() && v.is_sign_negative() && v != 0.0 => format!("-{}", shortest(-v)),
             Const::Num(v) if v.is_finite() && !v.is_sign_negative() => shortest(v),
             Const::Num(_) => return false,
-            Const::Str(s) => string_literal(&s),
+            Const::Str(s) => self.sum_as_written(n).unwrap_or_else(|| string_literal(&s)),
             Const::Bool(b) => (if b { "!0" } else { "!1" }).to_string(),
             Const::Null => "null".to_string(),
             Const::Undefined => "void 0".to_string(),
@@ -3336,6 +3336,92 @@ impl Ctx<'_> {
         }
         self.folded.push((first, last));
         true
+    }
+
+    /// The strings of a sum of strings only, as one string with the text they are written with (see `strings_as_written`).
+    fn sum_as_written(&self, n: NodeId) -> Option<String> {
+        let (mut parts, mut at) = (Vec::new(), n);
+        while let NodeKind::Binary { op: crate::ast::BinOp::Add, left, right } = self.ast[at].kind {
+            parts.push(right);
+            at = left;
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.push(at);
+        parts.reverse();
+        self.strings_as_written(&parts)
+    }
+
+    /// String literals as one, each with its escapes as they are: a table of `\xaa` and `\u02c1` compresses better than the characters do.
+    fn strings_as_written(&self, parts: &[NodeId]) -> Option<String> {
+        let mut text = String::new();
+        for &part in parts {
+            let NodeKind::Str(_) = self.ast[part].kind else { return None };
+            let i = self.first_tok(self.ast[part].span.start);
+            let token = self.tokens.get(i).filter(|t| t.kind == Kind::String).map(|_| self.text(i))?;
+            let token = requote(token).unwrap_or_else(|| token.to_string());
+            if text.is_empty() {
+                text = token;
+            } else {
+                text = join_literals(&text, &token)?;
+            }
+        }
+        Some(text)
+    }
+
+    /// `x + "a" + "b"` is `x + "ab"`: the constants at the end of a sum, from the first that is a string, are one string. (A sum of constants
+    /// only is a constant, see `fold_constant`.)
+    fn join_strings(&mut self, n: NodeId) {
+        use crate::{ast::BinOp, define::Const};
+        let (ast, tokens) = (self.ast, self.tokens);
+        let sum = |n: NodeId| match ast[n].kind {
+            NodeKind::Binary { op: BinOp::Add, left, right } => Some((left, right)),
+            _ => None,
+        };
+        // (Most sums end in a name: asked first, before anything is worked out.)
+        let constant = |n: NodeId| !matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::Call { .. } | NodeKind::Member { .. }) && !ast[n].has(flags::PARENTHESIZED);
+        let Some((mut left, last)) = sum(n) else { return };
+        if !constant(last) || sum(left).is_none() || ast[left].has(flags::PARENTHESIZED) {
+            return;
+        }
+        // The sum that goes on with another constant is looked at instead of this one.
+        if let Some(p) = self.parent[n.index()] {
+            if !ast[n].has(flags::PARENTHESIZED) && sum(p).is_some_and(|(l, r)| l == n && constant(r) && self.defines.fold(ast, self.sem, r).is_some()) {
+                return;
+            }
+        }
+        let Some(end) = self.defines.fold(ast, self.sem, last) else { return };
+        let mut run = vec![(last, end)];
+        while let Some((l, r)) = sum(left).filter(|&(_, r)| !ast[left].has(flags::PARENTHESIZED) && constant(r)) {
+            let Some(value) = self.defines.fold(ast, self.sem, r) else { break };
+            run.push((r, value));
+            left = l;
+        }
+        while run.last().is_some_and(|(_, value)| !matches!(value, Const::Str(_))) {
+            run.pop();
+        }
+        if run.len() < 2 {
+            return;
+        }
+        let mut joined = String::new();
+        for (_, value) in run.iter().rev() {
+            let Some(text) = value.to_text() else { return };
+            joined.push_str(&text);
+        }
+        let parts: Vec<NodeId> = run.iter().rev().map(|&(part, _)| part).collect();
+        let text = self.strings_as_written(&parts).unwrap_or_else(|| string_literal(&joined));
+        let (first, last) = (self.first_tok(ast[run[run.len() - 1].0].span.start), self.last_tok(ast[last].span.end));
+        if last < first || last >= tokens.len() || (first..=last).any(|i| self.locked[i]) || self.folded.iter().any(|&(a, b)| a <= last && first <= b) {
+            return;
+        }
+        let original: usize = (first..=last).map(|i| (tokens[i].end - tokens[i].start) as usize).sum();
+        if text.len() >= original {
+            return;
+        }
+        self.force_text(first, &text);
+        self.dead.push((first + 1, last + 1));
+        self.folded.push((first, last));
     }
 
     /// `a || b`, `a && b` and `a ?? b` where `a` is a constant: the one operand that is the value. `undefined || x` is `x`, `1 || f()` is `1`.
@@ -3672,6 +3758,7 @@ impl Ctx<'_> {
                 self.loose_string_equality(op, left, right);
                 self.zero_bit_test(n);
                 self.nullish_check(n);
+                self.join_strings(n);
             }
             NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::DoWhile { body, .. } => self.unbrace(body),
             NodeKind::Program(list) | NodeKind::Block(list) | NodeKind::StaticBlock(list) => {
@@ -7126,6 +7213,21 @@ fn spell_shorter(text: &str) -> Option<String> {
 }
 
 /// The text of a string literal for `value`, in the quote that needs the fewest escapes.
+/// Two string literals with the same quote as one, by their text. `None` when the quotes differ, and when the text would mean something else
+/// put together: `'\0' + '1'` would be the octal escape `\01`.
+pub(crate) fn join_literals(a: &str, b: &str) -> Option<String> {
+    let quote = a.chars().next().filter(|q| matches!(q, '"' | '\''))?;
+    let (head, tail) = (a.strip_suffix(quote).filter(|head| !head.is_empty())?, b.strip_prefix(quote).filter(|tail| tail.ends_with(quote))?);
+    if tail.starts_with(|c: char| c.is_ascii_digit()) {
+        if let Some(before) = head.strip_suffix('0') {
+            if before.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1 {
+                return None;
+            }
+        }
+    }
+    Some(format!("{head}{tail}"))
+}
+
 fn string_literal(value: &str) -> String {
     let (singles, doubles) = (value.matches('\'').count(), value.matches('"').count());
     let quote = if doubles <= singles { '"' } else { '\'' };
