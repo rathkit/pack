@@ -52,6 +52,7 @@ for (const name of readdirSync(out)) {
 // 2. The network: only these files may reach it, each for a reason.
 const allowed = {
   'src/serve/https.mjs': 'the development server, behind --https, forwards to the server on this machine',
+  'src/plugins.rs': 'a build that is part of an app (--app) reaches the plugins in the process that started it, on 127.0.0.1',
   'src/serve/client.js': 'the page the development server serves talks to that server',
   'src/federation/runtime.js': 'a federation container loads its remotes, when configured',
   'src/federation/dts.mjs': 'federation type fetching, when remote types are configured',

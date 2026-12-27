@@ -726,6 +726,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut host_name = String::from("localhost");
     let mut mode = String::new();
     let mut ssr = false;
+    let mut app = false;
     let mut environment: Option<String> = None;
     let mut cli_defines: Vec<rathkit_pack::define::Define> = Vec::new();
     let mut federation_file: Option<String> = None;
@@ -791,6 +792,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             // --ssr: the program is for a server. --environment NAME: the environment of a Vite config to build.
             "--ssr" => ssr = true,
             "--environment" => environment = it.next().cloned(),
+            // --app: every environment of a Vite config, as its plugins have them built.
+            "--app" => app = true,
             "--mode" => mode = it.next().cloned().unwrap_or_default(),
             "--tsconfig" => tsconfig_path = it.next().cloned(),
             "--no-tsconfig" => use_tsconfig = false,
@@ -1132,6 +1135,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
         }
     }
+    if app && (serve || watch || ssr || environment.is_some() || outfile.is_some() || !entries.is_empty()) {
+        eprintln!("error: --app builds every environment of the config from the entries it names: no entry, --outfile, --ssr, --environment, watch or serve with it");
+        return Done::Exit(ExitCode::from(2));
+    }
     if serve && (ssr || environment.is_some()) {
         eprintln!("error: --ssr and --environment are for a build; the development server runs the program for the browser");
         return Done::Exit(ExitCode::from(2));
@@ -1214,6 +1221,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 mode: mode.clone(),
                 ssr,
                 environment: environment.clone(),
+                app: app.then(|| args.to_vec()),
                 real_federation_plugin,
                 serve,
                 public_path: options.public_path.clone(),
@@ -1290,6 +1298,21 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             entries = host.info.input.clone();
         }
         options.plugins = Some(host.clone());
+    }
+    if app {
+        let Some(host) = plugin_host.as_ref().filter(|_| config_file.is_some()) else {
+            eprintln!("error: --app builds the environments of a Vite config: give the config with --config");
+            return Done::Exit(ExitCode::from(2));
+        };
+        let built = host.build_app();
+        host.shutdown();
+        return Done::Exit(match built {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        });
     }
     if environment.is_some() && config_file.is_none() {
         eprintln!("error: --environment names an environment of a Vite config: give the config with --config");

@@ -21,6 +21,7 @@ about stability.
 ### Added
 
 - `--ssr` builds a program for a server, as `vite build --ssr` does: `import.meta.env.SSR` is true, installed packages stay outside the bundle (`ssr.noExternal` and `ssr.external` change that), and class names and file names are those of the build for the page. `--environment NAME` builds an environment of a Vite config, and plugins get `this.environment`, `options.ssr`, `isSsrBuild` and `applyToEnvironment`.
+- `--app` builds every environment of a Vite config in one command, as `vite build --app` does: plugins' `buildApp` hooks decide the order and see the files of each build, and the plugins can be shared by all of them.
 - Under `rkp serve --hmr`, the modules a Vite plugin returns from `handleHotUpdate` or `hotUpdate` are the ones swapped in the page, and `server.moduleGraph` has the modules of the last build (it was empty). A module that accepts two changed modules has its callback called once.
 
 ### Changed

@@ -9,9 +9,9 @@
 //! Without a config that lists plugins nothing here runs and Node is not needed.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ use crate::graph::{Edge, Graph};
 use crate::json::Json;
 use crate::loader::quote;
 
-const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"));
+const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/app.mjs"));
 
 /// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
 #[derive(Debug, Default, Clone)]
@@ -96,6 +96,8 @@ pub struct CliInfo {
     pub ssr: bool,
     /// The environment of the config to build (`--environment`).
     pub environment: Option<String>,
+    /// Every environment is built, as the plugins' `buildApp` hooks ask (`--app`), with these arguments of the command line.
+    pub app: Option<Vec<String>>,
     /// Run the module federation plugin of a config (the Vite one) itself, instead of reading its options.
     pub real_federation_plugin: bool,
     /// The command is `serve` (Vite's `command`), not a build.
@@ -115,12 +117,13 @@ struct Shared {
     child_builder: Mutex<Option<Arc<ChildBuilder>>>,
     /// Where messages plugins send to the page (`server.ws.send`) go.
     page_sink: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Box<dyn Write + Send>>,
 }
 
 pub struct PluginHost {
     shared: Arc<Shared>,
-    child: Mutex<Child>,
+    /// The Node process; none when the build is one of an app, whose process holds the plugins (see `connect`).
+    child: Mutex<Option<Child>>,
     next: AtomicU64,
     pub info: HostInfo,
 }
@@ -256,6 +259,9 @@ impl PluginHost {
     /// Starts the host and loads `config` (relative to `root`). Fails with a message that says what
     /// to fix: Node missing, a config that does not load.
     pub fn start(root: &Path, config: Option<&str>, cli: &CliInfo) -> Result<Arc<PluginHost>, String> {
+        if let Some((stdin, stdout)) = connect()? {
+            return PluginHost::talk(root, config, cli, None, stdin, stdout, None);
+        }
         // The host is too long for a command line argument, so it goes in a file: in a private folder, created
         // new, so another user of the machine cannot swap it for theirs or point it somewhere with a link.
         let host_dir = std::env::temp_dir().join(format!("rathkit-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos())));
@@ -277,6 +283,7 @@ impl PluginHost {
             .arg(&host_file)
             .current_dir(root)
             .env("RATHKIT_PUBLIC_PATH", &cli.public_path)
+            .envs(cli.app.is_some().then_some(("RATHKIT_APP", "1")))
             .envs(cli.real_federation_plugin.then_some(("RATHKIT_REAL_FEDERATION_PLUGIN", "1")))
             // `this.parse` in plugins runs this same program (`--estree`).
             .env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default())
@@ -289,6 +296,12 @@ impl PluginHost {
         let mut child = child?;
         let stdin = child.stdin.take().ok_or("no stdin for the plugin host")?;
         let stdout = child.stdout.take().ok_or("no stdout for the plugin host")?;
+        PluginHost::talk(root, config, cli, Some(child), Box::new(stdin), Box::new(stdout), Some((host_file, host_dir)))
+    }
+
+    /// Starts the talk with a host over its input and output, and has it read the config. `written`: the file (and its folder) the host was
+    /// started from, which goes once it has been read.
+    fn talk(root: &Path, config: Option<&str>, cli: &CliInfo, child: Option<Child>, stdin: Box<dyn Write + Send>, stdout: Box<dyn Read + Send>, written: Option<(PathBuf, PathBuf)>) -> Result<Arc<PluginHost>, String> {
         let shared = Arc::new(Shared { pending: Mutex::new(HashMap::new()), resolver: Mutex::new(None), child_builder: Mutex::new(None), page_sink: Mutex::new(None), stdin: Mutex::new(stdin) });
         let (ready_tx, ready_rx) = channel::<()>();
         let reader_shared = shared.clone();
@@ -344,12 +357,14 @@ impl PluginHost {
             }
         });
         let ready = ready_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "the plugin host did not start".to_string());
-        let _ = std::fs::remove_file(&host_file);
-        let _ = std::fs::remove_dir(&host_dir);
+        if let Some((file, dir)) = written {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_dir(&dir);
+        }
         ready?;
         let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), info: HostInfo::default() };
         let params = format!(
-            "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"serve\":{}}}}}",
+            "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"app\":{},\"args\":{},\"serve\":{}}}}}",
             quote(&root.to_string_lossy()),
             opt_str(config),
             string_list(&cli.entries),
@@ -365,6 +380,8 @@ impl PluginHost {
             quote(if cli.mode.is_empty() { "production" } else { &cli.mode }),
             cli.ssr,
             opt_str(cli.environment.as_deref()),
+            cli.app.is_some(),
+            string_list(cli.app.as_deref().unwrap_or_default()),
             cli.serve,
         );
         let result = host.call("init", &params)?;
@@ -507,6 +524,11 @@ impl PluginHost {
             stdin.flush().map_err(|e| format!("the plugin host is gone: {e}"))?;
         }
         rx.recv().map_err(|_| "the plugin host stopped".to_string())?
+    }
+
+    /// `--app`: runs the plugins' `buildApp` hooks, which build the environments; done when they are.
+    pub fn build_app(&self) -> Result<(), String> {
+        self.call("buildApp", "{}").map(|_| ())
     }
 
     pub fn build_start(&self) -> Result<(), String> {
@@ -779,16 +801,37 @@ impl PluginHost {
     /// Stops Node.
     pub fn shutdown(&self) {
         let _ = self.call("shutdown", "{}");
-        let _ = self.child.lock().expect("child").wait();
+        if let Some(child) = self.child.lock().expect("child").as_mut() {
+            let _ = child.wait();
+        }
     }
 }
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            if let Some(child) = child.as_mut() {
+                let _ = child.kill();
+            }
         }
     }
+}
+
+/// What goes to a host, and what comes from it.
+type Line = (Box<dyn Write + Send>, Box<dyn Read + Send>);
+
+/// The host of the app this build is a part of, when it is one: the program that started the build says where the host listens and the word
+/// that lets the build in (`PORT:WORD` in `RATHKIT_BUILD_HOST`).
+fn connect() -> Result<Option<Line>, String> {
+    let Some(place) = std::env::var("RATHKIT_BUILD_HOST").ok().filter(|p| !p.is_empty()) else { return Ok(None) };
+    let failed = |e: std::io::Error| format!("cannot reach the plugin host of the app: {e}");
+    let (port, word) = place.split_once(':').ok_or("RATHKIT_BUILD_HOST is not PORT:WORD")?;
+    let port: u16 = port.parse().map_err(|_| "RATHKIT_BUILD_HOST is not PORT:WORD".to_string())?;
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(failed)?;
+    stream.set_nodelay(true).map_err(failed)?;
+    let mut writer = std::io::BufWriter::new(stream.try_clone().map_err(failed)?);
+    writeln!(writer, "{word}").and_then(|()| writer.flush()).map_err(failed)?;
+    Ok(Some((Box::new(writer), Box::new(stream))))
 }
 
 fn reply_to_host(shared: &Shared, id: &str, reply: Result<String, String>) {
