@@ -1565,7 +1565,10 @@ fn refine_value(property: &str, value: &str) -> String {
         body = translate_down(&body);
     }
     if matches!(property, "box-shadow" | "text-shadow") {
-        body = zero_lengths_at_top(&body);
+        body = drop_zero_blur(&zero_lengths_at_top(&body), property == "box-shadow");
+    }
+    if body.contains("-gradient(") && matches!(base, "background" | "background-image" | "mask" | "mask-image" | "border-image" | "border-image-source" | "list-style-image") {
+        body = drop_end_positions(&body);
     }
     if matches!(property, "transform" | "-webkit-transform" | "-ms-transform" | "filter" | "backdrop-filter" | "-webkit-backdrop-filter") && body.contains(") ") {
         let b = body.as_bytes();
@@ -2319,6 +2322,109 @@ fn tight_areas(value: &str) -> String {
     out
 }
 
+/// The parts of `text` between the bytes `by` that stand outside any call and string.
+fn split_at_top(text: &str, by: u8) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let (mut parts, mut depth, mut start, mut i) = (Vec::new(), 0usize, 0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b if b == by && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Whether a word is a color for certain, given that it stands where one may: not `var()`, which can hold anything. (A color function with a
+/// `var()` in it is a color, or the whole declaration is invalid.)
+fn is_color_word(word: &str) -> bool {
+    match word.split_once('(') {
+        Some((name, _)) => word.ends_with(')') && matches!(name.to_ascii_lowercase().as_str(), "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" | "color-mix" | "light-dark"),
+        None => word.starts_with('#') || !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic()),
+    }
+}
+
+/// The spread and the blur of a shadow are zero when they are not given: `0 1px 2px 0 red` is `0 1px 2px red`. Only where every other word is a
+/// color or `inset`: a `var()` may hold one more length.
+fn drop_zero_blur(value: &str, spread: bool) -> String {
+    let length = |w: &str| w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) && !w.contains('(');
+    let shadow = |text: &str| {
+        let mut words: Vec<&str> = text.split(' ').collect();
+        if text.contains('(') {
+            words = split_at_top(text, b' ');
+        }
+        let first = words.iter().position(|w| length(w));
+        let count = words.iter().filter(|w| length(w)).count();
+        let Some(first) = first.filter(|&at| count > 2 && count <= if spread { 4 } else { 3 } && words[at..at + count.min(words.len() - at)].iter().all(|w| length(w))) else { return text.to_string() };
+        if !words.iter().all(|w| length(w) || is_color_word(w)) {
+            return text.to_string();
+        }
+        let mut last = first + count;
+        while last > first + 2 && words[last - 1] == "0" {
+            last -= 1;
+            words.remove(last);
+        }
+        words.join(" ")
+    };
+    split_at_top(value, b',').into_iter().map(shadow).collect::<Vec<_>>().join(",")
+}
+
+/// The first color of a gradient is at `0%` and the last at `100%` when nothing else is said: `linear-gradient(red 0%,blue 100%)` is
+/// `linear-gradient(red,blue)`.
+fn drop_end_positions(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut at = 0;
+    while let Some(found) = value[at..].find("-gradient(") {
+        let open = at + found + "-gradient(".len();
+        let name = value[..open - "-gradient(".len()].rsplit(|c: char| !c.is_ascii_alphabetic() && c != '-').next().unwrap_or("");
+        out.push_str(&value[at..open]);
+        at = open;
+        if !matches!(name.trim_start_matches("-webkit-").trim_start_matches("-moz-").trim_start_matches("-o-").trim_start_matches("repeating-"), "linear" | "radial" | "conic") {
+            continue;
+        }
+        // Up to the parenthesis that closes it.
+        let inside = split_at_top(&value[open..], b')')[0];
+        if open + inside.len() >= value.len() {
+            continue;
+        }
+        let mut stops: Vec<&str> = split_at_top(inside, b',');
+        let color = |stop: &str| {
+            let words = split_at_top(stop, b' ');
+            // (`at 0%` is where a circle stands, not a color.)
+            matches!(words[..], [color, _] if is_color_word(color) && !matches!(color.to_ascii_lowercase().as_str(), "at" | "to" | "from" | "in" | "circle" | "ellipse"))
+        };
+        // What is before the first color says the direction or the shape.
+        let first = usize::from(!is_color_word(split_at_top(stops[0], b' ')[0]) || !matches!(split_at_top(stops[0], b' ').len(), 1 | 2) || matches!(split_at_top(stops[0], b' ')[0], "at" | "to" | "from" | "in" | "circle" | "ellipse"));
+        if stops.len() >= first + 2 {
+            if let Some(short) = stops[first].strip_suffix(" 0%").or_else(|| stops[first].strip_suffix(" 0")).filter(|_| color(stops[first])) {
+                stops[first] = short;
+            }
+            let last = stops.len() - 1;
+            if let Some(short) = stops[last].strip_suffix(" 100%").filter(|_| color(stops[last])) {
+                stops[last] = short;
+            }
+        }
+        out.push_str(&stops.join(","));
+        at = open + inside.len();
+    }
+    out.push_str(&value[at..]);
+    out
+}
+
 /// A zero length written with a unit, `0px`, is `0` where it stands outside any call (a shadow's offsets and blur).
 fn zero_lengths_at_top(value: &str) -> String {
     let mut depth = 0i32;
@@ -2713,7 +2819,7 @@ mod tests {
         assert_eq!(minify_text("a { b: rgba(255, 255, 255, 0.65); c: rgb(0 0 0 / 50%); d: rgba(0,0,0,0); e: rgba(1,2,3,1); f: rgba(17,34,51,.2) }"), "a{b:#ffffffa6;c:#00000080;d:#0000;e:#010203;f:#1233}");
         // A third decimal, a variable, a percentage channel and an unknown syntax keep their text.
         assert_eq!(minify_text("a { b: rgba(0,0,0,.333); c: rgba(var(--c),.5); d: rgb(100% 0% 0% / .5); e: rgba(1 2 3,.5); f: rgb(1 2 3 .5) }"), "a{b:rgba(0,0,0,.333);c:rgba(var(--c),.5);d:rgb(100% 0% 0% / .5);e:rgba(1 2 3,.5);f:rgb(1 2 3 .5)}");
-        assert_eq!(minify_text("a { color: transparent; border: 1px solid transparent; background: url(transparent.png) transparent; font-family: transparent; box-shadow: 0px 1px 2px 0px rgba(0,0,0,.5), 0px 0px #fff }"), "a{color:#0000;border:1px solid #0000;background:url(transparent.png)#0000;font-family:transparent;box-shadow:0 1px 2px 0 #00000080,0 0 #fff}".replace(")#0000", ") #0000"));
+        assert_eq!(minify_text("a { color: transparent; border: 1px solid transparent; background: url(transparent.png) transparent; font-family: transparent; box-shadow: 0px 1px 2px 0px rgba(0,0,0,.5), 0px 0px #fff }"), "a{color:#0000;border:1px solid #0000;background:url(transparent.png)#0000;font-family:transparent;box-shadow:0 1px 2px #00000080,0 0 #fff}".replace(")#0000", ") #0000"));
     }
 
     #[test]
@@ -2801,6 +2907,38 @@ mod tests {
         assert_eq!(get("both"), Some("#123 1px"));
         assert_eq!(get("fixed"), Some("3px"));
         assert_eq!(get("token"), Some("#123"));
+    }
+
+    #[test]
+    fn a_shadow_goes_without_zeros_it_has_anyway() {
+        for (value, short) in [
+            ("0 1px 2px 0 red", "0 1px 2px red"),
+            ("0 1px 0 0 rgba(var(--c),.3), inset 0 0 0 0 #000", "0 1px rgba(var(--c),.3),inset 0 0 #000"),
+            ("#fff 0 0 0 1px", "#fff 0 0 0 1px"),
+            ("0 0 0 0", "0 0"),
+            ("0 0 0 var(--c)", "0 0 0 var(--c)"),
+            ("0 0 0 0 var(--c)", "0 0 0 0 var(--c)"),
+            ("0 0 calc(1px + 2em) 0 red", "0 0 calc(1px + 2em) 0 red"),
+        ] {
+            assert_eq!(minify_text(&format!("a {{ box-shadow: {value} }}")), format!("a{{box-shadow:{short}}}"), "{value}");
+        }
+        assert_eq!(minify_text("a { text-shadow: 0 1px 0 #fff }"), "a{text-shadow:0 1px #fff}");
+    }
+
+    #[test]
+    fn the_ends_of_a_gradient_need_no_place() {
+        for (value, short) in [
+            ("linear-gradient(to left, red 0%, #ff0 16.66%, red 100%)", "linear-gradient(to left,red,#ff0 16.66%,red)"),
+            ("linear-gradient(rgba(0,0,0,.5) 0%, #0000 100%), url(a.png)", "linear-gradient(#00000080,#0000),url(a.png)"),
+            ("repeating-linear-gradient(45deg, red 0, blue 100%)", "repeating-linear-gradient(45deg,red,blue)"),
+            ("radial-gradient(circle at 0%, red 0%, blue 50%)", "radial-gradient(circle at 0%,red,blue 50%)"),
+            ("radial-gradient(at 0%, red 10%, blue)", "radial-gradient(at 0%,red 10%,blue)"),
+            ("linear-gradient(var(--a) 0%, var(--b) 100%)", "linear-gradient(var(--a) 0%,var(--b) 100%)"),
+            ("linear-gradient(red 0% 50%, blue 50% 100%)", "linear-gradient(red 0% 50%,blue 50% 100%)"),
+            ("-webkit-gradient(linear, 0 0, 0 100%, from(red), to(blue))", "-webkit-gradient(linear,0 0,0 100%,from(red),to(blue))"),
+        ] {
+            assert_eq!(minify_text(&format!("a {{ background-image: {value} }}")), format!("a{{background-image:{short}}}"), "{value}");
+        }
     }
 
     #[test]
