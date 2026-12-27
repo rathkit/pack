@@ -41,6 +41,7 @@ about stability.
 
 ### Fixed
 
+- When two plugins changed one file, the source map of the two together led to wrong lines, and a plugin that asked for it (`getCombinedSourcemap()`) could get places below zero, which some readers refuse. Maps now go back through every plugin to the lines as written.
 - A string with half of a surrogate pair (`"\ud83d"`) was read as U+FFFD, and what was worked out from it was wrong: `"\ud83d" === "\ude00"` came to `true`, and `"\ud83d" + "\ude00"` to two U+FFFD with `--minify`. Such a string now stays as
   it is written.
 - `--minify` with the automatic JSX runtime left out the declaration of a `Fragment` that is a constant (`export const Fragment = "F"`), and the bundle ended with a `ReferenceError`.

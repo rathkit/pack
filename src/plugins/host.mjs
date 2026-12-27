@@ -430,10 +430,12 @@ async function loadModule(id) {
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const B64_INDEX = new Map([...B64].map((c, i) => [c, i]));
 
-const decodeMappings = (mappings) =>
-  mappings.split(';').map((line) => {
+const decodeMappings = (mappings) => {
+  // Only the column of the output starts again with each line; the rest goes on from the line before.
+  let source = 0, srcLine = 0, srcColumn = 0, name = 0;
+  return mappings.split(';').map((line) => {
     const segments = [];
-    let column = 0, source = 0, srcLine = 0, srcColumn = 0, name = 0;
+    let column = 0;
     for (const raw of line.split(',')) {
       if (!raw) continue;
       const numbers = [];
@@ -462,6 +464,7 @@ const decodeMappings = (mappings) =>
     }
     return segments;
   });
+};
 
 const encodeVlq = (n) => {
   let v = n < 0 ? (-n << 1) | 1 : n << 1;

@@ -20,7 +20,7 @@ for (const name of names) {
   const dir = join(base, name);
   const expected = readFileSync(join(dir, 'expected.txt'), 'utf8');
   // A program that checks source maps needs them in every build.
-  let modes = name === 'source-maps' ? [['--sourcemap'], ['--sourcemap', '--minify'], ['--sourcemap', '--format', 'cjs']] : [[], ['--minify'], ['--format', 'cjs'], ['--sourcemap']];
+  let modes = name.startsWith('source-maps') ? [['--sourcemap'], ['--sourcemap', '--minify'], ['--sourcemap', '--format', 'cjs']] : [[], ['--minify'], ['--format', 'cjs'], ['--sourcemap']];
   // A program with an esm-only file needs several output files, which only the esm format has.
   if (existsSync(join(dir, 'esm-only'))) modes = modes.filter((m) => !m.includes('cjs'));
   for (const flags of modes) {
