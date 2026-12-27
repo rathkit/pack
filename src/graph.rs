@@ -52,12 +52,12 @@ pub enum Edge {
 pub struct Module {
     pub id: ModuleId,
     pub path: PathBuf,
-    pub source: String,
+    pub source: Arc<String>,
     /// How many bytes were cut off the end of `source` once nothing read them any more (see `bundle::bundle_once`).
     pub cut_off: usize,
     pub kind: ModuleKind,
     /// `None` for JSON.
-    pub parsed: Option<Parsed>,
+    pub parsed: Option<Tree>,
     /// Where the legal comments are, once `parsed` is gone (see `bundle::bundle_once`).
     pub legal: Vec<(u32, u32)>,
     pub record: ModuleRecord,
@@ -81,6 +81,76 @@ pub struct Module {
     pub memo: Memo,
 }
 
+/// The syntax tree of a module. Between the builds of a watching run that of a big program is let go (`release`), and the text is parsed again
+/// should something ask for it, which a build after a change in another module seldom does.
+pub struct Tree {
+    held: std::sync::OnceLock<Box<Parsed>>,
+    /// A direct `eval` at the top level or anywhere below, which may name anything.
+    pub evals: bool,
+    pub uses_jsx: bool,
+    pub is_ts: bool,
+    /// See `Parsed::waits`.
+    pub waits: bool,
+    again: Option<(Arc<String>, crate::parser::ParseOptions)>,
+    /// How often each imported name is read, once the tree is let go.
+    import_reads: HashMap<crate::semantic::SymbolId, u32>,
+    /// What the names of the top level are, once the tree is let go.
+    names: HashMap<crate::semantic::SymbolId, Box<str>>,
+}
+
+impl From<Parsed> for Tree {
+    fn from(parsed: Parsed) -> Tree {
+        let (evals, uses_jsx, is_ts, waits) = (crate::shake::has_direct_eval(&parsed.semantic), parsed.ast.uses_jsx, parsed.is_ts, parsed.waits);
+        Tree { held: std::sync::OnceLock::from(Box::new(parsed)), evals, uses_jsx, is_ts, waits, again: None, import_reads: HashMap::default(), names: HashMap::default() }
+    }
+}
+
+impl std::ops::Deref for Tree {
+    type Target = Parsed;
+    fn deref(&self) -> &Parsed {
+        self.held.get_or_init(|| {
+            let (source, options) = self.again.as_ref().expect("a tree that was let go can be made again");
+            Box::new(parse(source, *options).expect("it was parsed before"))
+        })
+    }
+}
+
+impl Tree {
+    /// Lets the tree go; what it was is handed back, to be dropped where that costs least.
+    pub fn release(&mut self, source: &Arc<String>, record: &ModuleRecord) -> Option<Box<Parsed>> {
+        let held = self.held.take()?;
+        self.import_reads = record.imports.iter().map(|i| (i.local, held.semantic.symbol(i.local).reads)).collect();
+        self.names = held.semantic.scope(held.semantic.root_scope()).symbols().iter().map(|&s| (s, held.ast.atom(held.semantic.symbol(s).name).into())).collect();
+        self.again = Some((source.clone(), held.options));
+        Some(held)
+    }
+
+    /// The tree, if it is not let go.
+    pub fn held(&self) -> Option<&Parsed> {
+        self.held.get().map(|p| &**p)
+    }
+
+    /// What the name of a symbol is.
+    pub fn name_of(&self, symbol: crate::semantic::SymbolId) -> &str {
+        match (self.held.get(), self.names.get(&symbol)) {
+            (None, Some(name)) => name,
+            _ => self.ast.atom(self.semantic.symbol(symbol).name),
+        }
+    }
+
+    /// How often an imported name is read in the module.
+    pub fn reads_of_import(&self, symbol: crate::semantic::SymbolId) -> u32 {
+        match (self.held.get(), self.import_reads.get(&symbol)) {
+            (None, Some(&reads)) => reads,
+            _ => self.semantic.symbol(symbol).reads,
+        }
+    }
+
+    pub fn into_parsed(self) -> Option<Box<Parsed>> {
+        self.held.into_inner()
+    }
+}
+
 /// What the bundler keeps with a module (see `bundle.rs`). It goes when the module does: a module that is read again starts empty.
 #[derive(Default)]
 pub struct Memo {
@@ -99,6 +169,16 @@ pub struct Memo {
     pub enums: std::sync::OnceLock<std::sync::Arc<crate::enums::Found>>,
     /// What the constant-parameter analysis found in the module (see `paramconst`).
     pub param_facts: Mutex<crate::paramconst::ModuleFacts>,
+    /// What a CommonJS module does with its exports, and what the module reads of others (see `cjs_exports`).
+    pub exports: crate::cjs_exports::Kept,
+    /// The objects of the module nothing may write, and which of those it reads it does more with (see `frozen`).
+    pub frozen: crate::frozen::Kept,
+    /// The constants of the module, with a digest of what they were worked out from (see `topconst`).
+    pub constants: Mutex<Option<(u64, Arc<Vec<crate::topconst::Candidate>>)>>,
+    /// The functions of a big CommonJS module that are used once (see `bundle`).
+    pub used_once: std::sync::OnceLock<Arc<Vec<crate::bundle::UsedOnce>>>,
+    /// Where the module is cut for the minifier, with the edits it was worked out for (see `bundle`).
+    pub nest: Mutex<Option<(Vec<(u32, u32)>, Option<Arc<crate::bundle::Nest>>)>>,
     /// A number for what other modules can read of the module (see `Graph::reach_hashes`).
     pub interface: std::sync::OnceLock<u64>,
 }
@@ -481,7 +561,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: String::new(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: Default::default(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
@@ -673,7 +753,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
 /// Whether two readings of a module bring the same into the bundle besides what their statements use: the modules they ask for and how, a
 /// direct `eval` (which may name any import), and what JSX calls.
 fn needs_alike(a: &Module, b: &Module, automatic: bool) -> bool {
-    let facts = |m: &Module| m.parsed.as_ref().map(|p| (crate::shake::has_direct_eval(&p.semantic), p.ast.uses_jsx));
+    let facts = |m: &Module| m.parsed.as_ref().map(|p| (p.evals, p.uses_jsx));
     a.side_effects == b.side_effects
         && a.record.jsx_runtime == b.record.jsx_runtime
         && a.record.requests.iter().map(|r| r.kind).eq(b.record.requests.iter().map(|r| r.kind))
@@ -1233,6 +1313,7 @@ impl<'a> Context<'a> {
                     (None, Some(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
                     (None, None) => self.resolver.read_to_string(path).map_err(|e| error(format!("Cannot read file: {e}"), None))?,
                 };
+                crate::watch::big_file(text.len());
                 // `import.meta.glob(...)` becomes the imports of the files it names.
                 if text.contains("import.meta.glob") {
                     let mut dirs = Vec::new();
@@ -1356,7 +1437,7 @@ impl<'a> Context<'a> {
                 // Whatever needed module rules to parse is an ES module, import or export or not.
                 // `export =` and `import x = require()` are CommonJS written with TypeScript syntax.
                 let kind = if as_module && !parsed.ast.ts_commonjs { ModuleKind::Esm } else { ModuleKind::CommonJs };
-                (kind, Some(parsed), record)
+                (kind, Some(Tree::from(parsed)), record)
             }
         };
         // Imports in a module a plugin made up are relative to where the plugin says, else to the project.
@@ -1379,7 +1460,7 @@ impl<'a> Context<'a> {
             None => package.as_ref().is_none_or(|p| p.file_has_side_effects(path)),
         });
         let stamp = if used_glob { None } else { stamp };
-        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source, kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
+        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
         module.passes = self.unasked(&module, &targets);
         Ok(Processed { module, targets, diagnostics })
     }

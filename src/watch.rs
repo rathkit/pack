@@ -24,6 +24,48 @@ pub fn interrupt() {
 /// Only glibc is told: other C libraries keep or return memory in ways of their own.
 pub fn keep_freed_memory() {
     KEPT.store(true, std::sync::atomic::Ordering::Relaxed);
+    tune(32 << 20, 128 << 20, 32 << 20);
+}
+
+/// The size of a file, in bytes, from which a watching build gives memory back (see `big_file`).
+const BIG_FILE: usize = 1 << 20;
+
+/// How a run holds memory: as `keep_freed_memory` says, the same until a big file is read, or giving back what is free, in the build that
+/// read one and in those after it.
+const KEEPS: u8 = 0;
+const UNTIL_A_BIG_FILE: u8 = 1;
+const READ_A_BIG_FILE: u8 = 2;
+const GIVES_BACK: u8 = 3;
+static HOLDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(KEEPS);
+
+/// From here on a big file makes the run give memory back: for one that writes files and builds again, and not for a server, which holds
+/// little and whose start is what counts.
+pub fn give_back_after_a_big_file() {
+    HOLDS.store(UNTIL_A_BIG_FILE, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A file of `bytes` was read. The syntax tree and the text of a big one are a few buffers of many megabytes, which go back to the system
+/// as soon as they are free: kept, they come to more than the build needs at any time.
+pub fn big_file(bytes: usize) {
+    use std::sync::atomic::Ordering;
+    if bytes >= BIG_FILE && HOLDS.compare_exchange(UNTIL_A_BIG_FILE, READ_A_BIG_FILE, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tune(128 << 10, 1 << 20, 1 << 20);
+    }
+}
+
+/// After a build of a watching run. The one that read a big file took several times the memory of the next ones: what it freed goes back.
+/// Those have their buffers from the heaps, for speed, but which thread has which differs from build to build, and a heap that kept what it
+/// once had would keep as much as all of them need: each gives back all but the last few megabytes.
+pub fn after_build() {
+    use std::sync::atomic::Ordering;
+    if HOLDS.compare_exchange(READ_A_BIG_FILE, GIVES_BACK, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        trim();
+        tune(32 << 20, 4 << 20, 1 << 20);
+    }
+}
+
+/// The size from which a block has pages of its own, how much may be free at the end of a heap, and the step a heap grows by.
+fn tune(mmap: i32, trim: i32, pad: i32) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         const TRIM_THRESHOLD: i32 = -1;
@@ -34,20 +76,19 @@ pub fn keep_freed_memory() {
         }
         // SAFETY: `mallopt` only sets tuning values of the allocator; it takes no pointers and may be called at any time.
         unsafe {
-            mallopt(MMAP_THRESHOLD, 32 << 20);
-            mallopt(TRIM_THRESHOLD, 128 << 20);
-            mallopt(TOP_PAD, 32 << 20);
+            mallopt(MMAP_THRESHOLD, mmap);
+            mallopt(TRIM_THRESHOLD, trim);
+            mallopt(TOP_PAD, pad);
         }
     }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (mmap, trim, pad);
 }
 
-static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Asks the C library to give back what was freed, unless `keep_freed_memory` was asked for. Memory that one thread allocates and another frees
-/// is otherwise held for the first, which may never want as much again. Takes some tenths of a millisecond. Only glibc is told.
-pub fn return_freed_memory() {
+/// Gives back what is free (glibc).
+fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if !KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+    {
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> i32;
         }
@@ -55,6 +96,18 @@ pub fn return_freed_memory() {
         unsafe {
             malloc_trim(0);
         }
+    }
+}
+
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the C library to give back what was freed, unless `keep_freed_memory` was asked for and no big file was read in this build. Memory
+/// that one thread allocates and another frees is otherwise held for the first, which may never want as much again. Takes some tenths of a
+/// millisecond. Only glibc is told.
+pub fn return_freed_memory() {
+    use std::sync::atomic::Ordering;
+    if !KEPT.load(Ordering::Relaxed) || HOLDS.load(Ordering::Relaxed) == READ_A_BIG_FILE {
+        trim();
     }
 }
 

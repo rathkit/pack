@@ -46,7 +46,7 @@ fn build(dir: &Path, cache: Option<Arc<ModuleCache>>, keep: bool, case: &Case, d
         graph_options.defines.add(rathkit_pack::define::Define::parse(name, value).unwrap());
     }
     let cache = graph_options.cache.clone();
-    let graph = rathkit_pack::graph::build(dir, &["main.js".to_string()], &graph_options);
+    let mut graph = rathkit_pack::graph::build(dir, &["main.js".to_string()], &graph_options);
     assert!(!graph.has_errors(), "{:?}", graph.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>());
     let linked = link::link(&graph);
     let shaken = shake::shake(&graph, &linked);
@@ -56,11 +56,11 @@ fn build(dir: &Path, cache: Option<Arc<ModuleCache>>, keep: bool, case: &Case, d
     }
     // Only the build that keeps things uses (and adds to) what was kept.
     minify::keep_pieces(keep);
-    let output = bundle::bundle(&graph, &linked, &shaken, &options).unwrap_or_else(|d| panic!("{:?}", d.iter().map(|d| d.message.clone()).collect::<Vec<_>>()));
+    let output = bundle::bundle_once(&mut graph, &linked, &shaken, &options).unwrap_or_else(|d| panic!("{:?}", d.iter().map(|d| d.message.clone()).collect::<Vec<_>>()));
     if let Some(cache) = cache {
         cache.store(graph);
     }
-    output.code
+    output.into_code()
 }
 
 #[test]
@@ -69,6 +69,8 @@ fn a_rebuild_that_keeps_what_it_can_writes_what_a_build_from_nothing_writes() {
     unsafe {
         std::env::set_var("RATHKIT_FRAGMENT_BYTES", "1500");
         std::env::set_var("RATHKIT_NEST_BYTES", "1000");
+        // The syntax trees of the modules go before the text is minified, as those of big modules do.
+        std::env::set_var("RATHKIT_DROP_TREES", "always");
     }
     minify::keep_pieces(true);
     let scans = bundle::REUSED_SCANS.load(std::sync::atomic::Ordering::Relaxed);
@@ -124,6 +126,8 @@ fn a_rebuild_that_keeps_what_it_can_writes_what_a_build_from_nothing_writes() {
         check("names used in the other order", &[]);
         write(&dir, "main.js", &main("", false), 6);
         check("an import was removed", &[]);
+        write(&dir, "main.js", &main("globalThis.x = someGlobal;\n", true), 7);
+        check("a global with a long name is read", &[]);
         write(&dir, "main.js", &main("console.log(typeof FLAG, typeof e, typeof t, typeof n, typeof r, typeof i);\n", true), 7);
         check("a global is read", &[]);
         check("a define is added", &[("FLAG", "1")]);

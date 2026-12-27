@@ -130,37 +130,59 @@ fn ignores_receiver(ast: &Ast, value: NodeId) -> bool {
     true
 }
 
+/// The plain objects at the top level of a module that nothing assigns again and that have a value to give.
+fn objects(parsed: &crate::parser::Parsed) -> Objects {
+    let mut found = Vec::new();
+    let (ast, sem) = (&parsed.ast, &parsed.semantic);
+    let NodeKind::Program(body) = ast[ast.root].kind else { return found };
+    for &stmt in ast.list(body) {
+        let declaration = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            _ => stmt,
+        };
+        let NodeKind::VarDecl { decls, .. } = ast[declaration].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+            if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) {
+                continue;
+            }
+            let Some(symbol) = sem.symbol_of(target) else { continue };
+            let s = sem.symbol(symbol);
+            if !matches!(s.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || s.writes != 1 || s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
+                continue;
+            }
+            let Some((props, callable)) = plain_object(ast, sem, init) else { continue };
+            if props.is_empty() {
+                continue;
+            }
+            found.push((symbol, props, callable));
+        }
+    }
+    found
+}
+
+/// What was found in a module, for the next build that has the same module.
+#[derive(Default)]
+pub struct Kept {
+    objects: std::sync::OnceLock<Objects>,
+    /// Which of the names that lead to an object are used for more than to read it, and what the names were and what they may call.
+    misused: std::sync::Mutex<Option<(Asked, Vec<SymbolId>)>>,
+}
+
+type Objects = Vec<(SymbolId, Props, HashSet<String>)>;
+type Asked = Vec<(SymbolId, Vec<String>)>;
+
 /// The frozen objects of the bundle. Empty when there are none.
 pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::default();
     for module in &graph.modules {
-        let (ModuleKind::Esm, Some(parsed)) = (module.kind, module.parsed.as_ref()) else { continue };
-        let (ast, sem) = (&parsed.ast, &parsed.semantic);
-        let NodeKind::Program(body) = ast[ast.root].kind else { continue };
-        for &stmt in ast.list(body) {
-            let declaration = match ast[stmt].kind {
-                NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
-                _ => stmt,
-            };
-            let NodeKind::VarDecl { decls, .. } = ast[declaration].kind else { continue };
-            for &d in ast.list(decls) {
-                let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
-                if !matches!(ast[target].kind, NodeKind::BindingIdent(_)) {
-                    continue;
-                }
-                let Some(symbol) = sem.symbol_of(target) else { continue };
-                let s = sem.symbol(symbol);
-                if !matches!(s.kind, SymbolKind::Var | SymbolKind::Let | SymbolKind::Const) || s.writes != 1 || s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
-                    continue;
-                }
-                let Some((props, callable)) = plain_object(ast, sem, init) else { continue };
-                if props.is_empty() {
-                    continue;
-                }
-                by_symbol.insert((module.id, symbol), candidates.len());
-                candidates.push(Candidate { props, callable, bad: false });
-            }
+        let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { continue };
+        let own;
+        let found = if graph.keeps_modules { module.memo.frozen.objects.get_or_init(|| objects(tree)) } else { own = objects(tree); &own };
+        for (symbol, props, callable) in found {
+            by_symbol.insert((module.id, *symbol), candidates.len());
+            candidates.push(Candidate { props: props.clone(), callable: callable.clone(), bad: false });
         }
     }
     if candidates.is_empty() {
@@ -235,12 +257,32 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
     // Every reference must be a read of a property, or a call of one that cannot reach the object. The statements are looked at one by one, so
     // those of all modules are shared out.
     let mut work: Vec<(&crate::graph::Module, &[NodeId])> = Vec::new();
+    let asked = |m: usize| -> Asked {
+        let sorted = |names: &HashSet<String>| {
+            let mut names: Vec<String> = names.iter().cloned().collect();
+            names.sort_unstable();
+            names
+        };
+        let mut names: Asked = local[m].iter().map(|(&symbol, &c)| (symbol, sorted(&candidates[c].callable))).collect();
+        names.sort_unstable_by_key(|(symbol, _)| symbol.index());
+        names
+    };
+    let mut misused_in: Vec<(usize, Vec<SymbolId>)> = Vec::new();
+    let mut bytes = 0;
     for module in &graph.modules {
+        let m = module.id.index();
+        if graph.keeps_modules && !local[m].is_empty() {
+            if let Some((_, found)) = module.memo.frozen.misused.lock().unwrap().as_ref().filter(|(names, _)| *names == asked(m)) {
+                misused_in.push((m, found.clone()));
+                continue;
+            }
+        }
         let Some(parsed) = module.parsed.as_ref().filter(|_| !local[module.id.index()].is_empty()) else { continue };
         let NodeKind::Program(body) = parsed.ast[parsed.ast.root].kind else { continue };
+        bytes += module.source.len();
         work.extend(crate::shake::statement_ranges(&parsed.ast, parsed.ast.list(body), 64 << 10).into_iter().map(|range| (module, range)));
     }
-    let misused = |i: usize| -> Vec<usize> {
+    let misused = |i: usize| -> Vec<SymbolId> {
         let (module, statements) = work[i];
         let (names, parsed) = (&local[module.id.index()], module.parsed.as_ref().expect("it has statements"));
         let (ast, sem) = (&parsed.ast, &parsed.semantic);
@@ -248,9 +290,9 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
         let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> = statements.iter().map(|&s| (s, Some(ast.root), None)).collect();
         while let Some((n, parent, grand)) = stack.pop() {
             if matches!(ast[n].kind, NodeKind::Ident(_)) {
-                if let Some(&c) = sem.symbol_of(n).and_then(|s| names.get(&s)) {
+                if let Some((symbol, &c)) = sem.symbol_of(n).and_then(|s| Some((s, names.get(&s)?))) {
                     if !is_plain_read(ast, n, parent, grand, &candidates[c].callable) {
-                        bad.push(c);
+                        bad.push(symbol);
                     }
                 }
             }
@@ -258,10 +300,24 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
         }
         bad
     };
-    let bytes = graph.modules.iter().filter(|m| !local[m.id.index()].is_empty()).map(|m| m.source.len()).sum();
-    let bad: Vec<Vec<usize>> = if crate::par::worth_it(work.len(), bytes) { crate::par::map(work.len(), misused) } else { (0..work.len()).map(misused).collect() };
-    for c in bad.into_iter().flatten() {
-        candidates[c].bad = true;
+    let bad: Vec<Vec<SymbolId>> = if crate::par::worth_it(work.len(), bytes) { crate::par::map(work.len(), misused) } else { (0..work.len()).map(misused).collect() };
+    // The stretches of one module follow each other.
+    let mut looked: Vec<(usize, Vec<SymbolId>)> = Vec::new();
+    for ((module, _), symbols) in work.iter().zip(bad) {
+        match looked.last_mut().filter(|(m, _)| *m == module.id.index()) {
+            Some((_, all)) => all.extend(symbols),
+            None => looked.push((module.id.index(), symbols)),
+        }
+    }
+    if graph.keeps_modules {
+        for (m, symbols) in &looked {
+            *graph.modules[*m].memo.frozen.misused.lock().unwrap() = Some((asked(*m), symbols.clone()));
+        }
+    }
+    for (m, symbols) in misused_in.into_iter().chain(looked) {
+        for symbol in symbols {
+            candidates[local[m][&symbol]].bad = true;
+        }
     }
     let mut tables: Vec<ModuleTable> = vec![ModuleTable::default(); graph.modules.len()];
     for (m, names) in local.iter().enumerate() {

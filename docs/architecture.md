@@ -75,7 +75,9 @@ are what it names and shortens. Two things make it fast and small:
 `src/watch.rs` hears of a change through the kernel's file events on Linux (macOS and Windows poll). A rebuild reuses the modules that did not
 change: the graph keeps each module's scan (with `--hmr` the finished module instead), and when a build is run again (watch, serve) the minifier keeps the pieces of the last bundle, keyed by
 their text and the names they share (`keep_pieces` in `src/minify/fragments.rs`), so a piece that comes out the same is not parsed and written again.
-A chunk the minifier has seen before is also kept on disk between runs, keyed by its whole text and settings (`src/cache.rs`). A rebuild writes the same bytes as a cold build; `tools/check-rebuild.mjs` checks that.
+A chunk the minifier has seen before is also kept on disk between runs, keyed by its whole text and settings (`src/cache.rs`).
+Between the builds of a watching run, minified, of a program of 1 MB or more, a module of 128 KB or more has no syntax tree: `bundle_once` lets it go before
+the minifier runs, what later builds ask of the module is kept beside it (`Memo` in `src/graph.rs`), and anything else has it parsed again (`Tree`). A rebuild writes the same bytes as a cold build; `tools/check-rebuild.mjs` checks that.
 
 ## Memory
 
@@ -88,6 +90,9 @@ systems use the system's. A freed block goes to a list of the thread that frees 
 rebuilds for hours finds its blocks again. Its tests count what is taken from the system over thousands of rounds: a change there that loses a few
 bytes for each thread shows only in a long watch session.
 
+A run that builds again and again tells glibc to keep what is freed, which saves the page faults (`keep_freed_memory` in `src/watch.rs`). With a
+file of 1 MB or more in the program, `--watch` gives it back instead (`big_file`): the buffers of such a file would add up in the heap of each thread.
+
 ## Where Pack trails its goals
 
 In the published run of 0.6.0-beta.0 Pack is first on every workload of the site's charts of time, memory, minified size, gzip size, rebuilds and the
@@ -95,7 +100,5 @@ development server. What is left:
 
 - Size: brotli on four minified workloads, and React and Preact without minifying: [#363](https://github.com/rathkit/pack/issues/363),
   [#364](https://github.com/rathkit/pack/issues/364) and [#365](https://github.com/rathkit/pack/issues/365). A few style sheets: [#366](https://github.com/rathkit/pack/issues/366).
-- Memory of the development server and of watch mode on the largest inputs: [#361](https://github.com/rathkit/pack/issues/361),
-  [#362](https://github.com/rathkit/pack/issues/362) and [#372](https://github.com/rathkit/pack/issues/372).
 
 Every loss, with its figures, is listed in [benchmarks.md](benchmarks.md#where-another-tool-wins).

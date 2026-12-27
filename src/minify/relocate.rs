@@ -293,6 +293,14 @@ impl Moved {
         })
     }
 
+    /// The same in the parts it is made of, without putting them together.
+    pub fn parts_of<'a>(moved: Option<&'a Moved>, i: usize, source: &'a str, range: &Range<usize>) -> impl Iterator<Item = &'a str> + use<'a> {
+        let piece = moved.and_then(|m| m.pieces[i].as_ref());
+        let whole = if piece.is_none() { Some(&source[range.clone()]) } else { None };
+        let parts = piece.into_iter().flat_map(|piece| piece.parts.iter());
+        whole.into_iter().chain(parts.map(move |(_, old, line_break)| if *line_break { "\n" } else { &source[old.clone()] }))
+    }
+
     /// Where the byte `at` of the piece `i`, which was `range`, stood in the old text.
     pub fn old_offset(&self, i: usize, at: usize, range: &Range<usize>) -> usize {
         let Some(piece) = &self.pieces[i] else { return range.start + at };
@@ -343,7 +351,7 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         return None;
     }
     // The scan of every piece: kept from the last build when its text is the same.
-    let told = layout.told.as_ref().filter(|told| !keep && told.statements.len() == layout.cuts.len());
+    let told = layout.told.as_ref().filter(|told| told.statements.len() == layout.cuts.len());
     let scopes: Vec<usize> = ranges.iter().map(|r| layout.scope_at(r)).collect();
     let cached: Vec<Option<Option<Arc<Scan>>>> = if keep {
         let guard = SCANS.lock().expect("scans");

@@ -414,15 +414,15 @@ impl Shaker<'_> {
             }
         }
         // A direct `eval` can name any of the imports.
-        if let Some(parsed) = module.parsed.as_ref().filter(|p| has_direct_eval(&p.semantic)) {
+        if module.parsed.as_ref().is_some_and(|p| p.evals) {
             for entry in &module.record.imports {
-                debug_assert!(parsed.semantic.symbol(entry.local).scope == parsed.semantic.root_scope());
                 self.work.push(Work::Symbol(id, entry.local));
             }
         }
         // The classic JSX transform calls `React.createElement`, which the source never names.
-        if let Some(parsed) = module.parsed.as_ref() {
-            if parsed.ast.uses_jsx && !self.graph.jsx.automatic {
+        if let Some(tree) = module.parsed.as_ref() {
+            if tree.uses_jsx && !self.graph.jsx.automatic {
+                let parsed: &crate::parser::Parsed = tree;
                 for path in [&self.graph.jsx.factory, &self.graph.jsx.fragment] {
                     let root = path.split('.').next().unwrap_or("");
                     if let Some(atom) = parsed.ast.find_atom(root) {

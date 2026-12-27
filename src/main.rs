@@ -2107,7 +2107,7 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
         match rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &o) {
             Ok(output) => {
                 log.files.lock().unwrap().extend(output.files.iter().skip(1).filter_map(|f| f.data.as_ref().map(|d| (f.name.clone(), d.clone()))));
-                Ok(output.code.into_bytes())
+                Ok(output.into_code().into_bytes())
             }
             Err(diagnostics) => Err(diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")),
         }
@@ -2162,7 +2162,7 @@ fn child_build(job: &Job, entry: &str, _global: &str) -> Result<(String, Vec<(St
     match rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options) {
         Ok(output) => {
             let assets = output.files.iter().filter_map(|f| f.data.as_ref().map(|d| (f.name.clone(), d.clone()))).collect();
-            Ok((output.code, assets))
+            Ok((output.into_code(), assets))
         }
         Err(diagnostics) => Err(diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n")),
     }
@@ -2455,9 +2455,6 @@ fn run_build(job: &Job) -> Outcome {
             let dir = outdir.clone().or_else(|| outfile.as_ref().and_then(|f| std::path::Path::new(f).parent().map(|p| p.to_string_lossy().into_owned())));
             match rathkit_pack::plugins::post_process(host, &mut output.files, &output.chunks, format, dir.as_deref()) {
                 Ok(()) => {
-                    if let Some(first) = output.files.first() {
-                        output.code = first.code.clone();
-                    }
                     written_names = output.files.iter().map(|f| f.name.clone()).collect();
                     Ok(output)
                 }
@@ -2578,7 +2575,7 @@ fn run_build(job: &Job) -> Outcome {
                 }
             },
             None => {
-                print!("{}", output.code);
+                print!("{}", output.code());
                 ExitCode::SUCCESS
             }
         },
@@ -2723,6 +2720,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     use std::sync::atomic::Ordering;
     catch_interrupt();
     rathkit_pack::watch::keep_freed_memory();
+    if job.serve.is_none() {
+        rathkit_pack::watch::give_back_after_a_big_file();
+    }
     if let Some(host) = &job.host {
         host.set_watch_mode(true);
     }
@@ -2801,6 +2801,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         }
         state.open_gate();
     }
+    rathkit_pack::watch::after_build();
     if let Some(thread) = opening {
         listening = thread.join().ok();
     }
@@ -3056,6 +3057,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             }
         }
         eprintln!("rebuilt in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+        rathkit_pack::watch::after_build();
         fresh = remember(&outcome, &mut stamps, began);
     }
     if let Some(host) = &job.host {
@@ -3176,9 +3178,9 @@ fn write_outfile(output: &rathkit_pack::bundle::Output, path: &str, map_file: Op
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    rathkit_pack::watch::write(target, output.code.as_bytes())?;
+    rathkit_pack::watch::write(target, output.code().as_bytes())?;
     let first = output.files.first();
-    record(target, first.map_or(Kind::Entry, |f| kind_of(output, f)), output.code.len() as u64);
+    record(target, first.map_or(Kind::Entry, |f| kind_of(output, f)), output.code().len() as u64);
     if let Some(map) = first.and_then(|f| f.map.as_ref()) {
         rathkit_pack::watch::write(std::path::Path::new(&format!("{path}.map")), map.as_bytes())?;
         record(std::path::Path::new(&format!("{path}.map")), Kind::Map, map.len() as u64);

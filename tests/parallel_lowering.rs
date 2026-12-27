@@ -23,7 +23,7 @@ fn temporaries_of_a_large_build_are_all_declared() {
     let linked = rathkit_pack::link::link(&graph);
     let shaken = rathkit_pack::shake::shake(&graph, &linked);
     let options = Options { target: rathkit_pack::target::Target::parse("es2019").expect("a target"), ..Options::default() };
-    let code = bundle::bundle(&graph, &linked, &shaken, &options).ok().expect("builds").code;
+    let code = bundle::bundle(&graph, &linked, &shaken, &options).ok().expect("builds").into_code();
     let names = |text: &str| -> Vec<String> { text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).filter(|w| w.strip_prefix("__rk").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).map(str::to_string).collect() };
     let declared: Vec<String> = code.lines().filter(|l| l.starts_with("var __rk")).flat_map(names).collect();
     let unique: std::collections::HashSet<&String> = declared.iter().collect();

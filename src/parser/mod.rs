@@ -157,7 +157,7 @@ impl From<LexError> for ParseError {
 type PResult<T> = Result<T, ParseError>;
 
 pub fn parse(src: &str, options: ParseOptions) -> PResult<Parsed> {
-    ahead::parse_program(src, options, finish)
+    ahead::parse_program(src, options, finish).map(|parsed| Parsed { options, ..parsed })
 }
 
 fn finish(parser: Parser<'_>) -> PResult<Parsed> {
@@ -172,11 +172,13 @@ fn finish(parser: Parser<'_>) -> PResult<Parsed> {
     let mut droppable = lexer.droppable;
     droppable.sort_unstable();
     droppable.dedup();
-    Ok(Parsed { ast, semantic, is_ts, tokens, asi, eof_asi, waits, legal, droppable, written_cuts: Default::default(), written_text: Default::default() })
+    Ok(Parsed { options: ParseOptions::new(false), ast, semantic, is_ts, tokens, asi, eof_asi, waits, legal, droppable, written_cuts: Default::default(), written_text: Default::default() })
 }
 
 /// A parsed file: its syntax tree and what its identifiers mean.
 pub struct Parsed {
+    /// How the text was parsed: the same text with the same options gives the same tree.
+    pub options: ParseOptions,
     pub ast: Ast,
     pub semantic: Semantic,
     /// Parsed as TypeScript: imports that are never used as values can be dropped.

@@ -24,7 +24,7 @@ fn build(dir: &Path, cache: Option<Arc<ModuleCache>>, minified: bool) -> String 
     if let Some(cache) = cache {
         cache.store(graph);
     }
-    output.code
+    output.into_code()
 }
 
 /// `a.js` and `b.js` both declare `one` and `two`, so the second of each gets a number.

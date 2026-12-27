@@ -432,14 +432,24 @@ pub struct OutputFile {
 pub use registry::{HmrModule, hot_module};
 
 pub struct Output {
-    /// The main file: the only one without splitting, otherwise the first entry's.
-    pub code: String,
     /// Every file, entries first.
     pub files: Vec<OutputFile>,
     /// What each script chunk is made of, in the order of `files`.
     pub chunks: Vec<ChunkInfo>,
     /// With `Options::hmr`: every module as a hot update sends it.
     pub hmr: Option<Vec<std::sync::Arc<HmrModule>>>,
+}
+
+impl Output {
+    /// The text of the main file: the only one without splitting, otherwise the first entry's.
+    pub fn code(&self) -> &str {
+        self.files.first().map_or("", |f| &f.code)
+    }
+
+    /// The same, for who needs nothing else.
+    pub fn into_code(self) -> String {
+        self.files.into_iter().next().map(|f| f.code).unwrap_or_default()
+    }
 }
 
 /// What a script chunk is made of, as plugins ask to know it.
@@ -471,14 +481,20 @@ pub fn bundle(graph: &Graph, linked: &Linked, shaken: &Shaken, options: &Options
 }
 
 /// The least source text, in bytes, of a program whose syntax trees `bundle_once` drops early: those of a small one are not worth a thread.
+/// (`RATHKIT_DROP_TREES=always` drops those of every program, for checking small ones.)
 const TREES_WORTH_DROPPING: usize = 1 << 20;
+
+/// The least source text, in bytes, of a module whose tree goes in a watching build too, where a later build may have to make it again.
+pub(crate) const TREE_WORTH_DROPPING: usize = 128 << 10;
 
 /// As `bundle`, for a graph that no other build is made from: the syntax trees of a big program are dropped once the text of the chunks is made.
 /// The minifier makes its own, which came on top of them: a third of the memory of a big build.
 /// So is the text of the modules, when no source map needs it.
 pub fn bundle_once(graph: &mut Graph, linked: &Linked, shaken: &Shaken, options: &Options) -> Result<Output, Vec<Diagnostic>> {
     let bytes: usize = graph.modules.iter().map(|m| m.source.len()).sum();
-    if options.keep_scans || graph.keeps_modules || !options.minify.any() || bytes < TREES_WORTH_DROPPING {
+    let kept = options.keep_scans || graph.keeps_modules;
+    let always = std::env::var_os("RATHKIT_DROP_TREES").is_some_and(|v| v == "always");
+    if !options.minify.any() || bytes < TREES_WORTH_DROPPING && !always {
         return bundle(graph, linked, shaken, options);
     }
     let mut b = prepare(graph, linked, shaken, options);
@@ -487,21 +503,35 @@ pub fn bundle_once(graph: &mut Graph, linked: &Linked, shaken: &Shaken, options:
     let mut b = borrow_again!(b, graph, linked, shaken, {
         let mut trees = Vec::with_capacity(graph.modules.len());
         for module in &mut graph.modules {
-            if let Some(mut parsed) = module.parsed.take() {
+            if kept {
+                // What asks for it in a later build has it made again.
+                let Module { parsed: Some(tree), source, legal, record, .. } = module else { continue };
+                if source.len() < TREE_WORTH_DROPPING && !always {
+                    continue;
+                }
+                let Some(mut parsed) = tree.release(source, record) else { continue };
+                *legal = std::mem::take(&mut parsed.legal);
+                trees.push(parsed);
+                continue;
+            }
+            if let Some(mut parsed) = module.parsed.take().and_then(|tree| tree.into_parsed()) {
                 module.legal = std::mem::take(&mut parsed.legal);
                 trees.push(parsed);
                 if options.sourcemap == SourceMapMode::None {
                     // The text of the chunks holds all that is written of it but the legal comments.
                     let kept = module.legal.iter().map(|&(_, end)| end as usize).max().unwrap_or(0);
                     module.cut_off = module.source.len() - kept;
-                    module.source.truncate(kept);
-                    module.source.shrink_to_fit();
+                    let source = std::sync::Arc::make_mut(&mut module.source);
+                    source.truncate(kept);
+                    source.shrink_to_fit();
                 }
             }
         }
         std::thread::spawn(move || drop(trees));
     });
-    b.finish(emitted, options)
+    let result = b.finish(emitted, options);
+    b.give_scans_back();
+    result
 }
 
 /// A bundler with what the analyses of the whole program found.
@@ -541,9 +571,14 @@ fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options
             let started = std::time::Instant::now();
             let forced = std::env::var_os("RATHKIT_NEST_BYTES").is_some();
             let big = |m: &&Module| m.kind != ModuleKind::Esm && (forced || m.source.len() >= NEST_BYTES) && shaken.modules[m.id.index()].included;
-            // A build that stays up to rebuild reads the pieces themselves, and keeps what it read (see `tell`).
-            let found: Vec<&Module> = graph.modules.iter().filter(|_| !graph.keeps_modules).filter(big).collect();
-            let found = crate::par::map(found.len(), |i| (found[i].id, used_once(found[i]))).into_iter().collect();
+            let found: Vec<&Module> = graph.modules.iter().filter(big).collect();
+            let of = |i: usize| {
+                let find = || std::sync::Arc::new(used_once(found[i]));
+                (found[i].id, if graph.keeps_modules { found[i].memo.used_once.get_or_init(find).clone() } else { find() })
+            };
+            // In a rebuild they are known.
+            let known = graph.keeps_modules && found.iter().all(|m| m.memo.used_once.get().is_some());
+            let found = if known { (0..found.len()).map(of).collect() } else { crate::par::map(found.len(), of).into_iter().collect() };
             timed("functions used once", started);
             found
         };
@@ -687,7 +722,7 @@ struct Bundler<'a> {
     /// Statements of CommonJS modules that write exports nothing reads (`cjs_exports`), cut from the text.
     cjs_cuts: std::sync::Arc<crate::cjs_exports::Cuts>,
     /// Per CommonJS module that may be cut, the functions that are used once (see `tell_body`).
-    used_once: std::sync::Arc<HashMap<ModuleId, Vec<UsedOnce>>>,
+    used_once: std::sync::Arc<HashMap<ModuleId, std::sync::Arc<Vec<UsedOnce>>>>,
     /// Keys in the order first seen, with the modules whose code refers to each.
     keys: Vec<Key>,
     key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
@@ -800,7 +835,7 @@ enum SourceText<'m> {
 
 /// Where the body of a CommonJS module is cut: the source offsets of the text kept before it, the boundaries between its pieces (the
 /// first is where the body starts and the last where it ends), and the text kept after it.
-struct Nest {
+pub struct Nest {
     prefix: (u32, u32),
     cuts: Vec<u32>,
     suffix: (u32, u32),
@@ -820,7 +855,7 @@ struct InnerNest {
 }
 
 /// A function that one name reads: where it stands, its name, and the place of that name.
-struct UsedOnce {
+pub struct UsedOnce {
     start: u32,
     end: u32,
     name: String,
@@ -1446,8 +1481,7 @@ impl<'a> Bundler<'a> {
         let legal = self.legal_files(&files, options, &settings);
         files.extend(legal);
         files.extend(self.style_and_asset_files(&settings, options)?);
-        let code = files.first().map(|f| f.code.clone()).unwrap_or_default();
-        Ok(Output { code, files, chunks: chunk_infos, hmr: None })
+        Ok(Output { files, chunks: chunk_infos, hmr: None })
     }
 
     /// With module federation, what a chunk of the application reads from a shared package or a remote is there only once the
@@ -1911,7 +1945,7 @@ impl<'a> Bundler<'a> {
         for &m in &self.plan.chunks[c].modules {
             let module = self.graph.module(m);
             // The parser noted where they are; a module it did not parse (a sheet, JSON) has none worth keeping.
-            for &(start, end) in module.parsed.as_ref().map_or(&module.legal, |parsed| &parsed.legal) {
+            for &(start, end) in module.parsed.as_ref().and_then(|tree| tree.held()).map_or(&module.legal, |parsed| &parsed.legal) {
                 let comment = module.source[start as usize..end as usize].trim_end().to_string();
                 if !all.contains(&comment) && !code.contains(&comment) {
                     all.push(comment);
@@ -2326,13 +2360,27 @@ impl<'a> Bundler<'a> {
     /// How the body of a big CommonJS module can be cut for the minifier: the statements it holds are boundaries it can take
     /// pieces between. A module that is one function called at once (`var ts = {}; ((module) => { ... })(...)`) is cut inside that
     /// function. `None` when the module is small, is not made of statements that stand alone, or has edits where a cut would fall.
-    fn nest_plan(&self, module: &Module, edits: &[Edit]) -> Option<Nest> {
+    fn nest_plan(&self, module: &Module, edits: &[Edit]) -> Option<std::sync::Arc<Nest>> {
         // The least size worth it: a smaller module costs more in names shared out than it gains. (`RATHKIT_NEST_BYTES` sets it,
         // for checking small programs; `RATHKIT_NEST=off` turns the cutting off.)
         let forced = std::env::var("RATHKIT_NEST_BYTES").ok().and_then(|v| v.parse::<usize>().ok());
         if !self.nesting || module.source.len() < forced.unwrap_or(NEST_BYTES) || std::env::var("RATHKIT_NEST").is_ok_and(|v| v == "off") {
             return None;
         }
+        if !self.graph.keeps_modules {
+            return self.nest_plan_anew(module, edits, forced).map(std::sync::Arc::new);
+        }
+        let spans: Vec<(u32, u32)> = edits.iter().map(|e| (e.start, e.end)).collect();
+        let mut kept = module.memo.nest.lock().unwrap();
+        if let Some((_, plan)) = kept.as_ref().filter(|(of, _)| *of == spans) {
+            return plan.clone();
+        }
+        let plan = self.nest_plan_anew(module, edits, forced).map(std::sync::Arc::new);
+        *kept = Some((spans, plan.clone()));
+        plan
+    }
+
+    fn nest_plan_anew(&self, module: &Module, edits: &[Edit], forced: Option<usize>) -> Option<Nest> {
         let parsed = module.parsed.as_ref()?;
         let ast = &parsed.ast;
         let NodeKind::Program(list) = ast[ast.root].kind else { return None };
@@ -4834,8 +4882,7 @@ impl Bundler<'_> {
     fn base_name(&self, key: &Key) -> String {
         match key {
             Key::Symbol(m, s) => {
-                let parsed = self.graph.module(*m).parsed.as_ref().unwrap();
-                parsed.ast.atom(parsed.semantic.symbol(*s).name).to_string()
+                self.graph.module(*m).parsed.as_ref().unwrap().name_of(*s).to_string()
             }
             Key::Default(m) => format!("{}_default", self.module_stem(*m)),
             Key::Namespace(m) => format!("{}_exports", self.module_stem(*m)),
@@ -4859,7 +4906,7 @@ impl Bundler<'_> {
         // where they are, in the trees.
         let mut worked_out: Vec<(ModuleId, std::sync::Arc<crate::graph::ModuleNames>)> = Vec::new();
         let mut borrowed: Vec<(Vec<&str>, crate::fxhash::FastSet<&str>)> = Vec::new();
-        let read: Vec<(&Module, &crate::parser::Parsed)> = graph.modules.iter().filter(|m| self.included(m.id)).filter_map(|m| Some((m, m.parsed.as_ref()?))).collect();
+        let read: Vec<(&Module, &crate::graph::Tree)> = graph.modules.iter().filter(|m| self.included(m.id)).filter_map(|m| Some((m, m.parsed.as_ref()?))).collect();
         if graph.keeps_modules {
             let used_by = |module: &Module, parsed: &crate::parser::Parsed| {
                 let unresolved = unresolved_names(parsed).collect::<HashSet<&str>>().into_iter().map(str::to_string).collect();
@@ -4874,7 +4921,7 @@ impl Bundler<'_> {
                 (0..read.len()).map(used_by).collect()
             };
         }
-        let has_eval = |m: ModuleId| graph.module(m).parsed.as_ref().is_some_and(|p| p.semantic.scope(p.semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0);
+        let has_eval = |m: ModuleId| graph.module(m).parsed.as_ref().is_some_and(|p| p.evals);
         if graph.keeps_modules {
             if let Some(kept) = graph.kept_names.lock().unwrap().as_ref().and_then(|k| k.downcast_ref::<KeptNames>()) {
                 if self.same_names(kept, &worked_out, &has_eval) {
@@ -5495,9 +5542,9 @@ impl Bundler<'_> {
     }
 
     /// What the scan knows of the statements of the modules `ran`, for the minifier, which moves functions between the pieces of the text by it
-    /// (`crate::minify::relocate`). `None` when the text is not minified, or was put together from what an earlier build kept.
+    /// (`crate::minify::relocate`). `None` when the text is not minified.
     fn tell(&self, ran: &[(ModuleId, usize)], held: &[BodyStatement], cuts: usize, names: &Names) -> Option<crate::minify::Told> {
-        if !self.nesting || self.keep_scans || cuts == 0 || std::env::var_os("RATHKIT_TOLD").is_some_and(|v| v == "off") {
+        if !self.nesting || cuts == 0 || std::env::var_os("RATHKIT_TOLD").is_some_and(|v| v == "off") {
             return None;
         }
         const NONE: u32 = u32::MAX;
@@ -5541,7 +5588,7 @@ impl Bundler<'_> {
         let mut last: Vec<(usize, usize)> = vec![(usize::MAX, 0); told.names.len()];
         for (id, first) in ran {
             let module = self.graph.module(*id);
-            let evals = module.parsed.as_ref().is_some_and(|p| crate::shake::has_direct_eval(&p.semantic));
+            let evals = module.parsed.as_ref().is_some_and(|p| p.evals);
             for (k, stmt) in stmts(id).iter().enumerate() {
                 let at = first + k;
                 let mut statement = told.statements[at].take().unwrap_or_default();
@@ -5712,7 +5759,7 @@ impl Bundler<'_> {
         }
         // The statements stand in the text as in the source. The one that holds a place:
         let at = |pos: u32| Some(statements.partition_point(|s| s.to <= pos)).filter(|&k| k < statements.len() && statements[k].from <= pos);
-        for f in found {
+        for f in found.iter() {
             // It is the statement, and not something in it.
             let own = at(f.start).filter(|&k| statements[k].to == f.end && blank(&module.source[statements[k].from as usize..f.start as usize]));
             let (Some(own), Some(user)) = (own, at(f.used)) else { continue };
@@ -6326,7 +6373,8 @@ impl Bundler<'_> {
                     // Without a source map (whose marks are numbered through the bundle) the text of a module is the same from build to
                     // build while its scan stands and the names in it are given again.
                     let keep = self.keep_scans && !self.mapping && !self.hot && graph.module(*id).source.len() <= KEPT_MODULE_BYTES;
-                    let base = out.len();
+                    let (base, first) = (out.len(), cuts.len());
+                    ran.push((*id, first));
                     if keep {
                         let kept = code.written.lock().expect("written module");
                         if let Some(kept) = kept.as_ref().filter(|w| w.minified == self.nesting && w.names.iter().all(|(key, name)| names.get(key) == Some(name))) {
@@ -6336,8 +6384,6 @@ impl Bundler<'_> {
                             continue;
                         }
                     }
-                    let first = cuts.len();
-                    ran.push((*id, first));
                     if let Some(made) = &mut made {
                         made.write(code.stmts.len(), &mut out, &mut cuts);
                         continue;

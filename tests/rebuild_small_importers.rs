@@ -25,7 +25,7 @@ fn build(dir: &Path, cache: Option<Arc<ModuleCache>>) -> String {
     if let Some(cache) = cache {
         cache.store(graph);
     }
-    output.code
+    output.into_code()
 }
 
 #[test]
