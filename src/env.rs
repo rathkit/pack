@@ -17,6 +17,8 @@ pub struct EnvOptions<'a> {
     pub serve: bool,
     pub prefixes: &'a [String],
     pub base: &'a str,
+    /// A build for a server (`--ssr`): `SSR` is true.
+    pub ssr: bool,
     /// Read the files (false: only the built-in names).
     pub files: bool,
 }
@@ -220,7 +222,7 @@ pub fn definitions(options: &EnvOptions, real: &dyn Fn(&str) -> Option<String>, 
     add("MODE", Json::String(options.mode.to_string()), Json::String(options.mode.to_string()).to_string());
     add("DEV", Json::Bool(dev), dev.to_string());
     add("PROD", Json::Bool(prod), prod.to_string());
-    add("SSR", Json::Bool(false), "false".to_string());
+    add("SSR", Json::Bool(options.ssr), options.ssr.to_string());
     for (name, value) in &values {
         if matches!(name.as_str(), "BASE_URL" | "MODE" | "DEV" | "PROD" | "SSR") {
             continue;

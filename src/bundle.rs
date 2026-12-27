@@ -258,6 +258,8 @@ pub struct Options {
     /// directory and path. Otherwise they name the bundle itself, which suits code that finds
     /// files next to the bundle, and breaks code that looks for files next to its own source.
     pub original_paths: bool,
+    /// Write style sheets and copied files (a server build leaves them to the build for the browser; their names and addresses are the same).
+    pub emit_assets: bool,
     /// The output is for a browser (a page, the dev server): the shims that import Node's own modules (`require`, `__dirname`) are not written.
     pub browser: bool,
     /// Shorten names and remove whitespace in the finished files.
@@ -384,7 +386,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -1725,6 +1727,9 @@ impl<'a> Bundler<'a> {
         use crate::css::{self, RefKind, Replacement};
         let graph = self.graph;
         let mut files = Vec::new();
+        if !options.emit_assets {
+            return Ok(files);
+        }
         if graph.modules.iter().any(|m| m.css.is_some() && self.included(m.id)) {
             // Sheets go out in the order a program would have run them: what a sheet imports comes first.
             let mut position = vec![usize::MAX; graph.modules.len()];

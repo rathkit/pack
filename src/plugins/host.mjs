@@ -52,6 +52,10 @@ let cli = {};
 let plugins = [];
 let configOptions = {};
 let resolveExtras = { conditions: [], mainFields: [] };
+/** Vite's environment of this build: `client` for a page, `ssr` or another one of the config for a server. `options` is what the config says about it. */
+let environment = { name: 'client', server: false, options: {} };
+/** `ssr`, `environments` and `build` of the config, with what the plugins' `config` hooks add to them. */
+let settings = {};
 const emitted = new Map(); // reference -> { fileName, source, owner }
 const emittedChunks = []; // { reference, id, importer, fileName, owner, resolved }
 const usedChunkNames = new Set();
@@ -194,7 +198,7 @@ const createContext = (plugin, owner = 'build') => {
     getWatchFiles: () => [...watchFiles],
     parse: (code, options) => parseModule(code, options),
     cache: { get: () => undefined, set: () => {}, has: () => false, delete: () => false },
-    environment: { name: 'client', mode: cli.mode ?? 'production', config: viteConfig() },
+    environment: environmentOf(),
   };
   return context;
 };
@@ -279,24 +283,54 @@ const parseModule = (code, options = {}) => {
   return structuredClone(tree);
 };
 
-const viteConfig = () => ({
+const environmentOf = () => {
+  const config = viteConfig();
+  return { name: environment.name, mode: cli.serve ? 'dev' : 'build', config, logger: config.logger, plugins, getTopLevelConfig: () => config };
+};
+
+/** Vite's `mergeConfig` for plain data: objects are merged, lists are joined, and anything else replaces what was there. */
+const mergeSettings = (a, b) => {
+  if (b === undefined || b === null) return a;
+  if (a === undefined || a === null) return b;
+  if (Array.isArray(a) || Array.isArray(b)) return a === true || b === true ? true : [...toArray(a), ...toArray(b)];
+  const plain = (v) => Object.prototype.toString.call(v) === '[object Object]';
+  if (!plain(a) || !plain(b)) return b;
+  const merged = { ...a };
+  for (const key of Object.keys(b)) merged[key] = mergeSettings(merged[key], b[key]);
+  return merged;
+};
+
+const viteConfig = () => {
+  const config = resolvedSettings();
+  // Every environment, with settings of its own (`client` and `ssr` are always there, as in Vite); the one that is built has those of the build.
+  config.environments = Object.fromEntries([...new Set(['client', 'ssr', ...Object.keys(settings.environments ?? {}), environment.name])].map((name) => {
+    const built = name === environment.name;
+    const options = built ? environment.options : settings.environments?.[name] ?? {};
+    const consumer = built ? config.consumer : options.consumer ?? (name === 'client' ? 'client' : 'server');
+    const build = { ...config.build, ssr: consumer === 'server', ...(options.build ?? {}), emitAssets: options.build?.emitAssets ?? consumer === 'client' };
+    return [name, { consumer, define: options.define ?? {}, resolve: { ...config.resolve, ...(built ? {} : options.resolve ?? {}) }, build }];
+  }));
+  return config;
+};
+
+const resolvedSettings = () => ({
   root,
   mode: cli.mode ?? 'production',
   command: cli.serve ? 'serve' : 'build',
   isProduction: (cli.mode ?? 'production') === 'production',
   base: wp.config?.base ?? '/',
-  build: { sourcemap: !!cli.sourcemap, minify: !!cli.minify, target: 'esnext', outDir: cli.outdir ?? 'dist', assetsDir: 'assets', lib: false, rollupOptions: {}, ssr: false },
+  build: { sourcemap: !!cli.sourcemap, minify: !!cli.minify, target: 'esnext', outDir: cli.outdir ?? 'dist', assetsDir: 'assets', lib: false, rollupOptions: {}, ssr: environment.server, emitAssets: !environment.server || environment.options.build?.emitAssets === true },
   define: configOptions.define ?? {},
-  resolve: { alias: configOptions.alias ?? [], conditions: [], mainFields: [], extensions: ['.mjs', '.js', '.mts', '.ts', '.jsx', '.tsx', '.json'] },
+  resolve: { alias: configOptions.alias ?? [], conditions: [...resolveExtras.conditions], mainFields: [...resolveExtras.mainFields], external: environment.options.resolve?.external ?? [], noExternal: environment.options.resolve?.noExternal ?? [], extensions: ['.mjs', '.js', '.mts', '.ts', '.jsx', '.tsx', '.json'] },
   plugins: [],
-  env: { MODE: cli.mode ?? 'production', DEV: (cli.mode ?? 'production') !== 'production', PROD: (cli.mode ?? 'production') === 'production', BASE_URL: '/', SSR: false },
+  env: { MODE: cli.mode ?? 'production', DEV: (cli.mode ?? 'production') !== 'production', PROD: (cli.mode ?? 'production') === 'production', BASE_URL: '/', SSR: environment.server },
   optimizeDeps: { force: false, include: [], exclude: [], extensions: [] },
   // Files Vite would turn into a URL by default (a plugin asks before it loads a file as text).
   assetsInclude: (file) => /\.(?:png|jpe?g|gif|svg|webp|avif|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|ogg|mp3|wav|flac|aac|pdf)(?:[?#].*)?$/i.test(String(file)),
-  consumer: 'client',
+  consumer: environment.server ? 'server' : 'client',
   preview: {},
   experimental: {},
-  ssr: {},
+  ssr: settings.ssr ?? {},
   server: { hmr: true, middlewareMode: false },
   logger: { info: (m) => log('info', m), warn: (m) => log('warn', m), warnOnce: (m) => log('warn', m), error: (m) => log('error', m), clearScreen() {}, hasWarned: false },
   css: {},
@@ -392,7 +426,7 @@ async function resolveId(source, importer, options, skip) {
     const fn = handlerOf(hook);
     if (!fn) continue;
     if (hook.filter && !matchesFilter(hook.filter.id, source)) continue;
-    const result = await callHook(plugin, 'resolveId', [source, importer, options]);
+    const result = await callHook(plugin, 'resolveId', [source, importer, { ...options, ssr: environment.server }]);
     if (result === null || result === undefined) continue;
     if (result === false) return { id: source, external: true, resolvedBy: plugin.name };
     const object = typeof result === 'string' ? { id: result } : result;
@@ -415,7 +449,7 @@ async function loadModule(id) {
     const hook = plugin.load;
     if (!handlerOf(hook)) continue;
     if (hook.filter && !matchesFilter(hook.filter.id, id)) continue;
-    const result = await callHook(plugin, 'load', [id], createContext(plugin, id));
+    const result = await callHook(plugin, 'load', [id, { ssr: environment.server }], createContext(plugin, id));
     if (debug && result) console.error(`[host]   ${JSON.stringify(id.slice(-45))} -> ${JSON.stringify(typeof result === 'string' ? result : result.code ?? '').slice(0, 300)}`);
     if (result === null || result === undefined) continue;
     const object = typeof result === 'string' ? { code: result } : result;
@@ -1493,7 +1527,7 @@ const normalizePlugin = async (raw) => {
   }
   // Vite's `apply`: only for the build.
   const command = cli.serve ? 'serve' : 'build';
-  if ((typeof raw.apply === 'string' && raw.apply !== command) || (typeof raw.apply === 'function' && !raw.apply({}, { command, mode: cli.mode ?? 'production' }))) return [];
+  if ((typeof raw.apply === 'string' && raw.apply !== command) || (typeof raw.apply === 'function' && !raw.apply({}, { command, mode: cli.mode ?? 'production', isSsrBuild: !!cli.ssr }))) return [];
   return [raw];
 };
 
@@ -1544,7 +1578,7 @@ async function init(params) {
       mod = bundled.module;
     }
     config = mod.default ?? mod;
-    if (typeof config === 'function') config = await config({ command: cli.serve ? 'serve' : 'build', mode: cli.mode ?? 'production', isSsrBuild: false }, {});
+    if (typeof config === 'function') config = await config({ command: cli.serve ? 'serve' : 'build', mode: cli.mode ?? 'production', isSsrBuild: !!cli.ssr }, {});
     config = await config;
     if (Array.isArray(config)) config = config[0] ?? {};
   }
@@ -1571,6 +1605,7 @@ async function init(params) {
   const command = cli.serve ? 'serve' : 'build';
   const mode = cli.mode || (cli.serve ? 'development' : 'production');
   resolveExtras = { conditions: [], mainFields: [] };
+  settings = { ssr: config.ssr, environments: config.environments, build: config.build };
   const takeResolve = (resolve) => {
     if (!resolve) return;
     for (const c of toArray(resolve.conditions ?? [])) if (!resolveExtras.conditions.includes(c)) resolveExtras.conditions.push(c);
@@ -1583,7 +1618,8 @@ async function init(params) {
     if (hook) {
       // (Vite hands its hooks a config that has the sections the command line fills in; plugins write to them without checking.)
       const given = { ...config, root, build: { ...(config.build ?? {}) }, server: { ...(config.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
-      const returned = await hook.call(createContext(plugin), given, { command, mode });
+      const returned = await hook.call(createContext(plugin), given, { command, mode, isSsrBuild: !!cli.ssr });
+      if (returned) for (const key of ['ssr', 'environments', 'build']) settings[key] = mergeSettings(settings[key], returned[key]);
       if (returned?.define) configOptions.define = { ...configOptions.define, ...returned.define };
       if (returned?.resolve?.alias) configOptions.alias = [...toArray(configOptions.alias ?? []), ...(Array.isArray(returned.resolve.alias) ? returned.resolve.alias : Object.entries(returned.resolve.alias).map(([find, replacement]) => ({ find, replacement })))];
       takeResolve(returned?.resolve);
@@ -1591,19 +1627,32 @@ async function init(params) {
       if (external) hookExternals.push(...toArray(external));
     }
   }
-  // Vite 6's environments: the browser one is the environment of a bundle for a page.
+  // Vite's environments: `client` is that of a page, `ssr` that of a server, and a config may name others (a server unless `consumer` says `client`).
   {
-    const environment = { consumer: 'client', resolve: { ...(config.resolve ?? {}) }, define: {} };
+    const name = cli.environment ?? (cli.ssr ? 'ssr' : 'client');
+    const known = settings.environments?.[name];
+    if (cli.environment && !known && name !== 'client' && name !== 'ssr') throw new Error(`The config has no environment "${name}" (it has ${['client', 'ssr', ...Object.keys(settings.environments ?? {}).filter((n) => n !== 'client' && n !== 'ssr')].join(', ')})`);
+    // `ssr.external`, `ssr.noExternal` and `ssr.resolve` are the older way to say it for the environment `ssr`.
+    const older = name === 'ssr' ? { resolve: { ...(settings.ssr?.resolve ?? {}), external: settings.ssr?.external, noExternal: settings.ssr?.noExternal }, build: { emitAssets: settings.build?.ssrEmitAssets } } : {};
+    let options = mergeSettings(older, known ?? {});
+    if ((options.consumer ?? name) === 'client') options.resolve = { ...(config.resolve ?? {}), ...(options.resolve ?? {}) };
+    options.define ??= {};
+    const webworker = name === 'ssr' && settings.ssr?.target === 'webworker';
     for (const plugin of list) {
       const hook = handlerOf(plugin.configEnvironment);
       if (!hook) continue;
-      const returned = await hook.call(createContext(plugin), 'client', environment, { command, mode, isSsrTargetWebworker: false });
-      if (returned?.resolve) environment.resolve = { ...environment.resolve, ...returned.resolve };
+      const returned = await hook.call(createContext(plugin), name, options, { command, mode, isSsrBuild: !!cli.ssr, isSsrTargetWebworker: webworker });
+      if (returned) options = mergeSettings(options, returned);
     }
-    const swap = (list2) => toArray(list2 ?? []).map((c) => (c === 'development|production' ? mode : c));
+    environment = { name, server: (options.consumer ?? (name === 'client' ? 'client' : 'server')) === 'server', options };
+    if (webworker) process.stderr.write("warning: ssr.target 'webworker' is not supported: the output is for Node\n");
+    configOptions.define = { ...configOptions.define, ...options.define };
+    const swap = (list2) => [...new Set(toArray(list2 ?? []).map((c) => (c === 'development|production' ? mode : c)))];
+    // (The conditions and fields of the config itself are for the browser; a server has its own.)
+    if (environment.server) resolveExtras = { conditions: [], mainFields: [] };
     // webpack's `resolve.conditionNames` (`import`, `require` and `default` are picked by the request here, so they are not extra ones).
-    takeResolve({ conditions: toArray(config.resolve?.conditionNames).filter((c) => typeof c === 'string' && !['import', 'require', 'default', '...'].includes(c)) });
-    takeResolve({ conditions: swap(environment.resolve?.conditions), mainFields: environment.resolve?.mainFields });
+    else takeResolve({ conditions: toArray(config.resolve?.conditionNames).filter((c) => typeof c === 'string' && !['import', 'require', 'default', '...'].includes(c)) });
+    takeResolve({ conditions: swap(options.resolve?.conditions), mainFields: options.resolve?.mainFields });
   }
   // One resolved config for all of them, with the plugin list (plugins look each other up in it, and some add a plugin to it:
   // vite-plugin-compression2 adds the one that compresses the bundle); what is added runs like the others.
@@ -1614,6 +1663,20 @@ async function init(params) {
     if (hook) await hook.call(createContext(plugin), resolvedConfig);
   }
   for (const added of resolvedConfig.plugins.slice(list.length)) list.push(...(await normalizePlugin(added)));
+  // `applyToEnvironment` leaves a plugin out of an environment, or puts others in its place. Its hooks for the server and the page are for all of them.
+  {
+    const applied = [];
+    for (const plugin of list) {
+      const answer = typeof plugin.applyToEnvironment === 'function' ? await plugin.applyToEnvironment(environmentOf()) : true;
+      if (answer === true) applied.push(plugin);
+      else {
+        const { name, configureServer, transformIndexHtml, handleHotUpdate } = plugin;
+        if (configureServer || transformIndexHtml || handleHotUpdate) applied.push({ name, configureServer, transformIndexHtml, handleHotUpdate });
+        if (answer) for (const other of flatten(await Promise.all(flatten([answer])))) applied.push(...(await normalizePlugin(other)));
+      }
+    }
+    list = applied;
+  }
   // Parcel plugins: a `.parcelrc` (given as the config, or found at the root), or `parcel` in the config.
   const parcelPlugins = [];
   {
@@ -1634,6 +1697,10 @@ async function init(params) {
   }
   const pre = [];
   if (hookExternals.length) pre.push(externalPlugin(hookExternals));
+  {
+    const external = environment.options.build?.rolldownOptions?.external ?? environment.options.build?.rollupOptions?.external;
+    if (external) pre.push(externalPlugin(external));
+  }
   if (config.external || config.build?.rollupOptions?.external) pre.push(externalPlugin(config.external ?? config.build.rollupOptions.external));
   if (config.externals && !config.external) pre.push(webpackExternalsPlugin(config.externals));
   {
@@ -1680,13 +1747,19 @@ async function init(params) {
   for (const name of HOOKS) hooks[name] = hooksOf(name).length > 0;
   hooks.transform = hooksOf('transform').length > 0;
   // (an `options` hook may have replaced the input, as @rollup/plugin-multi-entry does)
-  const input = inputOptions.input !== (config.input ?? cli.entries ?? []) ? inputOptions.input : config.input ?? config.build?.rollupOptions?.input ?? config.build?.lib?.entry ?? webpackEntries(config.entry, config.context);
+  // (and a server build has an entry of its own: `build.ssr`, or the input of its environment)
+  const own = environment.options;
+  const ownInput = own.build?.rolldownOptions?.input ?? own.build?.rollupOptions?.input ?? own.input ?? (environment.name === 'ssr' && typeof settings.build?.ssr === 'string' ? settings.build.ssr : undefined);
+  const input = inputOptions.input !== (config.input ?? cli.entries ?? []) ? inputOptions.input : ownInput ?? config.input ?? config.build?.rollupOptions?.input ?? config.build?.lib?.entry ?? webpackEntries(config.entry, config.context);
   federationOptions ??= config.federation ?? config.moduleFederation ?? null;
   return {
     // Functions and promises cannot be carried out of the host (a regular expression goes as its source and flags); what is left is plain data.
     federation: federationOptions ? JSON.parse(JSON.stringify(federationOptions, (key, value) => (typeof value === 'function' && key === 'afterGenerate' ? String(value) : typeof value === 'function' || value instanceof Promise ? undefined : value instanceof RegExp ? { __regexp: value.source, flags: value.flags } : value))) : null,
     plugins: plugins.map((p) => p.name ?? 'anonymous'),
     styleOnly: !params.config,
+    server: environment.server,
+    emitAssets: environment.server && own.build?.emitAssets === true,
+    packageRules: environment.server && (own.resolve?.external === true || own.resolve?.noExternal === true || toArray(own.resolve?.external ?? []).length + toArray(own.resolve?.noExternal ?? []).length > 0),
     hooks,
     define: Object.entries(configOptions.define).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]),
     // Aliases that are a name and a path (what `import.meta.glob` patterns need); the others (patterns, functions) work through the plugin.
@@ -1750,7 +1823,7 @@ async function transformModule(code, id, moduleType) {
     if (hook.filter && (!matchesFilter(hook.filter.id, id) || !matchesFilter(hook.filter.code, current))) continue;
     const context = createContext(plugin, id);
     context.getCombinedSourcemap = () => composeAll(maps) ?? { version: 3, sources: [id], names: [], mappings: '' };
-    const result = await callHook(plugin, 'transform', [current, id, { ssr: false, moduleType: type }], context);
+    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type }], context);
     if (result === null || result === undefined) continue;
     const object = typeof result === 'string' ? { code: result } : result;
     if (debug) console.error(`[host]   transform ${JSON.stringify(id.slice(-45))} => ${JSON.stringify(object.code ?? null)?.slice(0, 500)} meta=${JSON.stringify(object.meta)?.slice(0, 200)}`);
@@ -1897,6 +1970,18 @@ const handlers = {
     if (isEntry) moduleInfoFor(result.id, { isEntry: true });
     // A result from the bundler's own resolution has no plugin behind it.
     return { id: result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: result.moduleSideEffects };
+  },
+
+  /** A package of a server build: `external` or `bundle` when the config names it, `linked` when linked packages stay outside too. */
+  async serverPackage({ name }) {
+    const { external, noExternal } = environment.options.resolve ?? {};
+    const parts = name.split('/');
+    const own = name.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+    if (external !== true && toArray(external ?? []).some((e) => e === name || e === own)) return 'external';
+    if (noExternal === true) return 'bundle';
+    const named = (pattern) => (pattern instanceof RegExp ? ((pattern.lastIndex = 0), pattern.test(own)) : typeof pattern === 'string' && globOf(pattern).test(own));
+    if (toArray(noExternal || []).some(named)) return 'bundle';
+    return external === true ? 'linked' : null;
   },
 
   async load({ id }) {

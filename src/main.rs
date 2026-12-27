@@ -725,6 +725,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut port: u16 = 5173;
     let mut host_name = String::from("localhost");
     let mut mode = String::new();
+    let mut ssr = false;
+    let mut environment: Option<String> = None;
     let mut cli_defines: Vec<rathkit_pack::define::Define> = Vec::new();
     let mut federation_file: Option<String> = None;
     let mut cors_origins: Vec<String> = Vec::new();
@@ -786,6 +788,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 ready_file = if arg == "--ready-file" { it.next().cloned() } else { Some(arg["--ready-file=".len()..].to_string()) };
             }
             "--host" => host_name = it.next().cloned().unwrap_or_else(|| "localhost".into()),
+            // --ssr: the program is for a server. --environment NAME: the environment of a Vite config to build.
+            "--ssr" => ssr = true,
+            "--environment" => environment = it.next().cloned(),
             "--mode" => mode = it.next().cloned().unwrap_or_default(),
             "--tsconfig" => tsconfig_path = it.next().cloned(),
             "--no-tsconfig" => use_tsconfig = false,
@@ -1127,6 +1132,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
         }
     }
+    if serve && (ssr || environment.is_some()) {
+        eprintln!("error: --ssr and --environment are for a build; the development server runs the program for the browser");
+        return Done::Exit(ExitCode::from(2));
+    }
     let mut restart_files: Vec<std::path::PathBuf> = Vec::new();
     for file in &inject_files {
         match rathkit_pack::graph::Inject::read(&rathkit_pack::graph::absolute(&cwd, file)) {
@@ -1140,26 +1149,6 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     // A build is `production` and the dev server `development`, unless --mode says otherwise.
     if mode.is_empty() {
         mode = if serve { "development" } else { "production" }.to_string();
-    }
-    {
-        // `import.meta.env`: the mode, the base, and the `.env` files' names that start with a prefix; a --define of the same expression wins.
-        let prefixes = if env_prefixes.is_empty() { vec!["VITE_".to_string()] } else { env_prefixes.clone() };
-        let dir = env_dir.as_ref().map(|d| rathkit_pack::graph::absolute(&cwd, d)).unwrap_or_else(|| cwd.clone());
-        let base = if public_path_given { options.public_path.as_str() } else { "/" };
-        let env = rathkit_pack::env::EnvOptions { dir: &dir, mode: &mode, serve, prefixes: &prefixes, base, files: env_files };
-        match rathkit_pack::env::definitions(&env, &|name| std::env::var(name).ok(), &options.defines.env_overrides()) {
-            Ok((definitions, read)) => {
-                for define in definitions {
-                    options.defines.add_default(define);
-                }
-                // A change to a .env file starts the build again (the values are in the output).
-                restart_files.extend(read);
-            }
-            Err(message) => {
-                eprintln!("error: {message}");
-                return Done::Exit(ExitCode::FAILURE);
-            }
-        }
     }
     let mut tsconfig_has_jsx = false;
     if let Some(text) = &tsconfig_raw {
@@ -1223,6 +1212,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 loaders: options.loaders.iter().map(|(e, l)| (e.clone(), format!("{l:?}").to_ascii_lowercase())).collect(),
                 platform_browser: !options.node_builtins,
                 mode: mode.clone(),
+                ssr,
+                environment: environment.clone(),
                 real_federation_plugin,
                 serve,
                 public_path: options.public_path.clone(),
@@ -1299,6 +1290,47 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             entries = host.info.input.clone();
         }
         options.plugins = Some(host.clone());
+    }
+    if environment.is_some() && config_file.is_none() {
+        eprintln!("error: --environment names an environment of a Vite config: give the config with --config");
+        return Done::Exit(ExitCode::from(2));
+    }
+    // A program for a server (`--ssr`, or an environment that is one): Node's exports of a package, and nothing for a page.
+    options.server = plugin_host.as_ref().filter(|h| !h.info.style_only).map_or(ssr, |h| h.info.server);
+    if options.server {
+        if let Some(page) = entries.iter().find(|e| e.to_ascii_lowercase().ends_with(".html")) {
+            eprintln!("error: a server build starts from a script, not from a page ({page})");
+            return Done::Exit(ExitCode::from(2));
+        }
+        // Into a folder, the program is named after its entry and `import()` makes files of their own, as in Vite.
+        if outfile.is_none() && outdir.is_some() && formats == [rathkit_pack::bundle::Format::Esm] {
+            bundle_options.splitting = true;
+        }
+        bundle_options.emit_assets = plugin_host.as_ref().is_some_and(|h| h.info.emit_assets);
+        // (A list of the config's own takes the place of this one, as in Vite.)
+        if plugin_host.as_ref().is_none_or(|h| h.info.conditions.is_empty()) && !options.resolve.conditions.iter().any(|c| c == "node") {
+            options.resolve.conditions.push("node".to_string());
+        }
+    }
+    {
+        // `import.meta.env`: the mode, the base, and the `.env` files' names that start with a prefix; a --define of the same expression wins.
+        let prefixes = if env_prefixes.is_empty() { vec!["VITE_".to_string()] } else { env_prefixes.clone() };
+        let dir = env_dir.as_ref().map(|d| rathkit_pack::graph::absolute(&cwd, d)).unwrap_or_else(|| cwd.clone());
+        let base = if public_path_given { options.public_path.as_str() } else { "/" };
+        let env = rathkit_pack::env::EnvOptions { dir: &dir, mode: &mode, serve, ssr: options.server, prefixes: &prefixes, base, files: env_files };
+        match rathkit_pack::env::definitions(&env, &|name| std::env::var(name).ok(), &options.defines.env_overrides()) {
+            Ok((definitions, read)) => {
+                for define in definitions {
+                    options.defines.add_default(define);
+                }
+                // A change to a .env file starts the build again (the values are in the output).
+                restart_files.extend(read);
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                return Done::Exit(ExitCode::FAILURE);
+            }
+        }
     }
     // As webpack and Vite: a package's `production` or `development` export follows the mode (not a --define). Naming either one with
     // --condition, or in a config file, takes the choice over.

@@ -8,7 +8,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
   - **Rollup and Vite** plugins: `options`, `buildStart`, `resolveId`, `resolveDynamicImport`, `load`,
     `transform` (with source map chaining), `moduleParsed`, `buildEnd`, `renderChunk`, `generateBundle`,
     `writeBundle`, `closeBundle`, `watchChange`, `closeWatcher`, `resolveFileUrl`, `banner`/`footer`/`intro`/`outro`,
-    hook filters, `enforce`, `apply`, and Vite's `config` and `configResolved`. Context: `resolve`, `load`,
+    hook filters, `enforce`, `apply`, and Vite's `config`, `configEnvironment`, `configResolved` and `applyToEnvironment`. Context: `resolve`, `load`,
     `emitFile` (assets, chunks and prebuilt chunks, with `import.meta.ROLLUP_FILE_URL_*`), `getFileName`,
     `getModuleInfo` / `getModuleIds` (import lists, importers, exports), `addWatchFile`, `meta.watchMode`,
     `parse` (the ESTree comes from this bundler's own parser, nothing needs installing), `warn`/`error`.
@@ -43,6 +43,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
       `@parcel/compressor-gzip`.
     - Everything else a plugin might do is untested: a plugin not listed may work, and a bug report with
       the plugin's name is welcome.
+  - **Vite's environments.** `--ssr` builds the environment `ssr` and `--environment NAME` another one of the config, one for each command; without either it is `client`.
+    Plugins get `this.environment` (`name`, `mode`, `config`), `options.ssr` in `resolveId`, `load` and `transform`, `isSsrBuild`, `configEnvironment` (for the environment that is built)
+    and `applyToEnvironment`. Checked by `tools/run-ssr.mjs`. `builder`, `buildApp` and `sharedDuringBuild` are not there.
   - Vite's `handleHotUpdate` can stop or add reloads; modules are swapped in place by `--hmr` (see the development server). Not supported: webpack plugins that
     depend on webpack's own module and chunk graph internals beyond the above (for example `SplitChunksPlugin`
     settings are ignored), Parcel packagers and bundlers (the bundler's own are used).

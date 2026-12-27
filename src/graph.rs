@@ -507,6 +507,8 @@ pub struct GraphOptions {
     pub empty_builtins: bool,
     /// Leave every package import (a name that is not a path, nor made into one by an alias) out of the bundle.
     pub packages_external: bool,
+    /// A program for a server (`--ssr`): an installed package that Node can load itself is left out of the bundle, as Vite does it.
+    pub server: bool,
     /// Worker threads; 0 means one per core.
     pub threads: usize,
     /// Modules of the previous build to reuse when their files have not changed.
@@ -526,7 +528,7 @@ pub type WorkerBuilder = dyn Fn(&Path) -> Result<Vec<u8>, String> + Send + Sync;
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, threads: 0, cache: None, federation: None, skip_unasked: false, worker_builder: None }
+        GraphOptions { plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, worker_builder: None }
     }
 }
 
@@ -1583,6 +1585,7 @@ impl<'a> Context<'a> {
             Ok(found) if request.kind == RequestKind::Resolve => Target::External(found.path.to_string_lossy().into_owned()),
             // A native addon cannot be bundled; it stays where it is and is loaded from there.
             Ok(found) if found.path.extension().is_some_and(|e| e == "node") => Target::External(found.path.to_string_lossy().into_owned()),
+            Ok(found) if self.options.server && self.left_to_the_server(specifier, &found.path, kind) => Target::External(specifier.to_string()),
             Ok(found) => Target::Path(found.path),
             Err(e) => {
                 let severity = if request.kind == RequestKind::Static { Severity::Error } else { Severity::Warning };
@@ -1602,6 +1605,25 @@ impl<'a> Context<'a> {
             seed.replace_range(0..1, &char::from(b'u' + (first as u8 - b'2') % 6).to_string());
         }
         seed
+    }
+
+    /// Whether a server loads the package `specifier` itself: it is installed (a linked package of the same repository is not), a file Node
+    /// reads, and what the project's own folder finds under that name too. A package that only another package can see is bundled, since
+    /// the output is not next to it. `ssr.noExternal` and `ssr.external` of a Vite config have the first word.
+    fn left_to_the_server(&self, specifier: &str, found: &Path, kind: ResolveKind) -> bool {
+        if !is_package_name(specifier) || self.options.resolve.alias.iter().any(|a| a.matches(specifier)) {
+            return false;
+        }
+        let rule = self.options.plugins.as_ref().map_or(crate::plugins::ServerPackage::Default, |host| host.server_package(specifier));
+        let linked_too = match rule {
+            crate::plugins::ServerPackage::External => return true,
+            crate::plugins::ServerPackage::Bundle => return false,
+            crate::plugins::ServerPackage::Linked => true,
+            crate::plugins::ServerPackage::Default => false,
+        };
+        let runs = found.extension().is_none_or(|e| e == "js" || e == "mjs" || e == "cjs");
+        let installed = linked_too || found.components().any(|c| c.as_os_str() == "node_modules");
+        runs && installed && self.resolver.resolve(self.cwd, specifier, kind).is_ok_and(|own| own.path == found)
     }
 
     fn is_external(&self, specifier: &str) -> bool {

@@ -386,6 +386,9 @@ fn vite_folder<'c>(dir: &Path, package: Option<&Json>, config: &'c str) -> Optio
     (!named && (has("package.json") || (has("index.html") && !dir.join("index.html").is_file()))).then_some(folder)
 }
 
+/// What is said about a config with settings for a server build.
+const VITE_SERVER_BUILD: &str = "the config has settings for a server build, which is a command of its own: rkp bundle ENTRY --ssr --outdir DIR --config FILE (docs/migrate/vite.md)";
+
 fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
     let mut config = config_file(dir, "vite.config", package);
     if let Some((c, folder)) = config.as_deref().and_then(|c| Some((c, vite_folder(dir, package, c)?))) {
@@ -471,7 +474,7 @@ fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
     if let Some(lib) = &lib {
         vite_library(package, &mut finding, lib, &text, &out_dir, config.as_deref());
         if text.contains("ssr:") {
-            finding.notes.push("build.ssr is not supported".to_string());
+            finding.notes.push(VITE_SERVER_BUILD.to_string());
         }
         finding.notes.push("build.outDir and build.lib are read from the config as plain strings only; minify is not on these commands (Vite minifies cjs and umd output with esbuild: add --minify for those)".to_string());
         return Some(finding);
@@ -492,7 +495,7 @@ fn vite(dir: &Path, package: Option<&Json>) -> Option<Finding> {
         finding.notes.push("no <script type=\"module\" src> in index.html: `rkp serve SCRIPT --hmr` needs the script".to_string());
     }
     if text.contains("ssr:") {
-        finding.notes.push("build.ssr is not supported".to_string());
+        finding.notes.push(VITE_SERVER_BUILD.to_string());
     }
     finding.notes.push("build.outDir, base, minify and sourcemap are not read from the config: they are on the command above (docs/migrate/vite.md)".to_string());
     Some(finding)
