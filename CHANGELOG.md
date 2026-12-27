@@ -18,6 +18,10 @@ about stability.
 
 ## Unreleased
 
+### Added
+
+- `--ssr` builds a program for a server, as `vite build --ssr` does: `import.meta.env.SSR` is true, installed packages stay outside the bundle (`ssr.noExternal` and `ssr.external` change that), and class names and file names are those of the build for the page. `--environment NAME` builds an environment of a Vite config, and plugins get `this.environment`, `options.ssr`, `isSsrBuild` and `applyToEnvironment`.
+
 ### Changed
 
 - Output that is not minified leaves out more of what means nothing: parentheses that change nothing (`(a = b), (c = d)`), the second name of `{ a: a }`, the semicolon in `{ return a; }`, what types leave behind (`constructor( a,  b)`),

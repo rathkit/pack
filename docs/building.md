@@ -47,13 +47,18 @@ rkp bundle src/main.ts --outfile dist/app.mjs
   each. Anything else is left as written, with a warning when it looks like it was meant to work; `import(name)` alone and
   package names are left quietly. A file added to a folder starts a build again when watching.
 - `import.meta.env`, as Vite makes it: `MODE` (`production` for a build, `development` for `serve`, or `--mode`), `DEV`, `PROD`
-  (`--mode development` or `production` decides; any other mode follows the command), `SSR` (false) and `BASE_URL` (`/`, or
+  (`--mode development` or `production` decides; any other mode follows the command), `SSR` (false; true with `--ssr`) and `BASE_URL` (`/`, or
   `--public-path`), and the variables of `.env`, `.env.local`, `.env.[mode]` and `.env.[mode].local` in the project folder (or
   `--env-dir`) whose names start with `VITE_` (or `--env-prefix`, which can be given again); the rest of a `.env` file is not put
   in the output. A later file wins, the real environment wins over the files, `--define:import.meta.env.NAME=...` wins over both,
   and `$NAME`, `${NAME}` and `${NAME:-default}` in a value are replaced once the files are merged (not in single quotes).
   `import.meta.env` alone is an object of all of these. `--no-env-files` reads no files; a change to a `.env` file starts a
   build again when watching.
+- **Building for a server**, `rkp bundle src/entry-server.js --ssr --outdir dist/server`, as `vite build --ssr`: `import.meta.env.SSR` is true, `process.env.NODE_ENV`
+  is read when the program runs, and packages are found by their `node` exports. An installed package that Node can load stays an import; bundled are the packages of
+  the same repository (linked ones), those only another package can see, and files Node does not read (`.css`, `.svelte`). `ssr.noExternal` and `ssr.external` of a Vite config change that. Style sheets
+  and copied files are not written (the build for the page writes them, and their class names and file names are the same in both), unless the config sets `build.ssrEmitAssets`. With `--outdir` the output is split as with
+  `--splitting`. The entry may come from the config (`build.ssr`). `--environment NAME` builds one of the config's `environments` the same way, with its own `input`, `define`, `external` and `resolve`.
 - `--target=es5` ... `es2025` (or `esnext`, the default, which rewrites nothing): the version of JavaScript the output may use.
   A target can also name engines with versions, `--target=chrome80,safari13.1,node18` (engines: `chrome`, `edge`, `firefox`, `safari`,
   `ios`, `node`, `opera`, `ie`; years and engines mix), and then only what one of them lacks is rewritten: Chrome 80 has `?.` and `??`

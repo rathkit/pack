@@ -96,6 +96,7 @@ jobs:
       - run: node tools/run-defines.mjs
       - run: node tools/run-loaders.mjs
       - run: node tools/run-plugins.mjs
+      - run: node tools/run-ssr.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
       - run: node tools/run-rollup-vite-conformance.mjs
@@ -251,6 +252,7 @@ jobs:
       - run: node tools/run-defines.mjs
       - run: node tools/run-loaders.mjs
       - run: node tools/run-plugins.mjs
+      - run: node tools/run-ssr.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
       - run: node tools/run-rollup-vite-conformance.mjs

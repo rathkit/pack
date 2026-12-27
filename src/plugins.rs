@@ -59,6 +59,23 @@ pub struct HostInfo {
     pub split_groups: Vec<crate::bundle::ChunkGroup>,
     /// The host was started for style sheets alone (no config): only they are sent to it, not every script.
     pub style_only: bool,
+    /// The build is for a server: `--ssr`, or an environment the config says is one.
+    pub server: bool,
+    /// `build.ssrEmitAssets` (or an environment's `build.emitAssets`): a server build writes its style sheets and copied files too.
+    pub emit_assets: bool,
+    /// The config has something to say about which packages a server build bundles (see `server_package`).
+    package_rules: bool,
+}
+
+/// What a Vite config says about a package in a server build (`ssr.external`, `ssr.noExternal`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServerPackage {
+    /// Nothing: an installed package stays outside, a linked one is bundled.
+    Default,
+    External,
+    Bundle,
+    /// `ssr.external: true`: linked packages stay outside as well.
+    Linked,
 }
 
 /// The command line settings plugins may look at.
@@ -75,6 +92,10 @@ pub struct CliInfo {
     pub loaders: Vec<(String, String)>,
     pub platform_browser: bool,
     pub mode: String,
+    /// The build is for a server (`--ssr`).
+    pub ssr: bool,
+    /// The environment of the config to build (`--environment`).
+    pub environment: Option<String>,
     /// Run the module federation plugin of a config (the Vite one) itself, instead of reading its options.
     pub real_federation_plugin: bool,
     /// The command is `serve` (Vite's `command`), not a build.
@@ -328,7 +349,7 @@ impl PluginHost {
         ready?;
         let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), info: HostInfo::default() };
         let params = format!(
-            "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"serve\":{}}}}}",
+            "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"serve\":{}}}}}",
             quote(&root.to_string_lossy()),
             opt_str(config),
             string_list(&cli.entries),
@@ -342,12 +363,16 @@ impl PluginHost {
             cli.loaders.iter().map(|(a, b)| format!("[{},{}]", quote(a), quote(b))).collect::<Vec<_>>().join(","),
             cli.platform_browser,
             quote(if cli.mode.is_empty() { "production" } else { &cli.mode }),
+            cli.ssr,
+            opt_str(cli.environment.as_deref()),
             cli.serve,
         );
         let result = host.call("init", &params)?;
         let strings = |key: &str| -> Vec<String> { result.get(key).and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default() };
         host.info.plugins = strings("plugins");
         host.info.input = strings("input");
+        let flag = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
+        (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
         host.info.conditions = strings("conditions");
         host.info.main_fields = strings("mainFields");
         if let Some(jsx) = result.get("jsx") {
@@ -516,6 +541,19 @@ impl PluginHost {
 
     pub fn close_bundle(&self) -> Result<(), String> {
         if self.has("closeBundle") { self.call("closeBundle", "{}").map(|_| ()) } else { Ok(()) }
+    }
+
+    /// Whether the config bundles the package `name` in a server build.
+    pub fn server_package(&self, name: &str) -> ServerPackage {
+        if !self.info.package_rules {
+            return ServerPackage::Default;
+        }
+        match self.call("serverPackage", &format!("{{\"name\":{}}}", quote(name))).as_ref().map(Json::as_str) {
+            Ok(Some("external")) => ServerPackage::External,
+            Ok(Some("bundle")) => ServerPackage::Bundle,
+            Ok(Some("linked")) => ServerPackage::Linked,
+            _ => ServerPackage::Default,
+        }
     }
 
     /// The first plugin's answer to `resolveId`, if any claims the request.

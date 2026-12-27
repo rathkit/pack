@@ -45,6 +45,10 @@ export interface Options {
   treeShaking?: boolean;
   /** `browser` does not treat Node's built-in modules as external. Default `node`. */
   platform?: 'node' | 'browser';
+  /** The program is for a server: `import.meta.env.SSR` is true, installed packages stay outside, and no style sheets or copied files are written. */
+  ssr?: boolean;
+  /** The environment of the Vite config to build (`ssr`, or a name in its `environments`). */
+  environment?: string;
   /** Text put before the code of every file: for scripts (a string), or for each kind of file. */
   banner?: string | { js?: string; css?: string };
   /** Text put after the code of every file. */
