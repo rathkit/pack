@@ -397,7 +397,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, format, global_name, globals, wrapped, splitting,
         module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -472,6 +472,53 @@ pub struct ChunkInfo {
     /// Chunks and external modules it may import later.
     pub dynamic_imports: Vec<String>,
     pub exports: Vec<String>,
+}
+
+/// What stands for the hash of chunk `c` in the names and texts of files until it is known: as long as a hash, and not something a program says.
+fn mark_of(c: usize) -> String {
+    let digit = |n: usize| b"0123456789abcdefghijklmnopqrstuvwxyz"[n % 36] as char;
+    format!("{MARK}{}{}{}{}~!", digit(c / 46656), digit(c / 1296), digit(c / 36), digit(c))
+}
+const MARK: &str = "!~";
+const MARK_LENGTH: usize = 8;
+
+/// The marks in `text`: where each is, and its chunk.
+fn marks_in(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let bytes = text.as_bytes();
+    text.match_indices(MARK).filter_map(move |(at, _)| {
+        let mark = bytes.get(at..at + MARK_LENGTH).filter(|mark| mark.ends_with(b"~!"))?;
+        let number = mark[2..6].iter().try_fold(0usize, |n, b| match b {
+            b'0'..=b'9' => Some(n * 36 + (b - b'0') as usize),
+            b'a'..=b'z' => Some(n * 36 + (b - b'a') as usize + 10),
+            _ => None,
+        })?;
+        Some((at, number))
+    })
+}
+
+/// `hash` with `text` added to it, eight bytes at a time. The same on every machine.
+fn hash_text(mut hash: u64, text: &str) -> u64 {
+    let mut add = |word: u64| hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95);
+    let words = text.as_bytes().chunks_exact(8);
+    let mut last = [0u8; 8];
+    last[..words.remainder().len()].copy_from_slice(words.remainder());
+    let end = u64::from_le_bytes(last);
+    words.for_each(|word| add(u64::from_le_bytes(word.try_into().expect("eight bytes"))));
+    add(end);
+    add(text.len() as u64);
+    hash ^= hash >> 32;
+    hash = hash.wrapping_mul(0x9e3779b97f4a7c15);
+    hash ^ (hash >> 29)
+}
+
+/// Eight letters and digits for a hash.
+fn digits(mut hash: u64) -> String {
+    let mut text = String::new();
+    for _ in 0..MARK_LENGTH {
+        text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(hash % 36) as usize] as char);
+        hash /= 36;
+    }
+    text
 }
 
 /// Builds the bundle for `graph`, keeping what `shaken` says to keep.
@@ -778,6 +825,8 @@ struct Bundler<'a> {
     /// The temporaries rewritten code uses, each declared once at the top of the chunk of the module that uses it.
     temps: Vec<(ModuleId, String)>,
     temp_count: u32,
+    /// Names of files have marks in them that hashes take the place of.
+    hashed: bool,
     entry_names: Vec<Option<String>>,
     federation: Option<std::sync::Arc<crate::federation::Federation>>,
     /// Module federation: chunks whose code reads shared packages and remotes wait for the runtime to have loaded them
@@ -1218,6 +1267,7 @@ impl<'a> Bundler<'a> {
             temps: Vec::new(),
             temp_count: 0,
             entry_names: Vec::new(),
+            hashed: false,
             federation: None,
             ready_calls: HashMap::default(),
             format: Format::Esm,
@@ -1437,7 +1487,7 @@ impl<'a> Bundler<'a> {
             }
             break (names, links);
         };
-        if let Err(message) = if self.preserve { Ok(()) } else { self.rename_chunks(&links, options) } {
+        if let Err(message) = if self.preserve { Ok(()) } else { self.rename_chunks(options) } {
             return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
         }
         if options.minify.identifiers && self.format == Format::Esm && !self.preserve && !options.hmr {
@@ -1477,7 +1527,7 @@ impl<'a> Bundler<'a> {
 
     /// Minifies the chunks and writes the files. No syntax tree of a module is read any more (see `bundle_once`).
     fn finish(&mut self, emitted: Emitted, options: &Options) -> Result<Output, Vec<Diagnostic>> {
-        let (raws, chunk_infos, settings) = match emitted {
+        let (raws, mut chunk_infos, settings) = match emitted {
             Emitted::Text { raws, chunk_infos, settings } => (raws, chunk_infos, settings),
             Emitted::Done(output) => return Ok(output),
         };
@@ -1502,6 +1552,9 @@ impl<'a> Bundler<'a> {
         let legal = self.legal_files(&files, options, &settings);
         files.extend(legal);
         files.extend(self.style_and_asset_files(&settings, options)?);
+        if self.hashed {
+            self.fill_in_hashes(&mut files, &mut chunk_infos);
+        }
         Ok(Output { files, chunks: chunk_infos, hmr: None })
     }
 
@@ -1585,86 +1638,14 @@ impl<'a> Bundler<'a> {
         self.out_extensions.iter().find(|(from, _)| from == default).map_or_else(|| default.to_string(), |(_, to)| to.clone())
     }
 
-    /// Names the chunks by the templates, once it is known which chunks load which: `[hash]` is a hash of the text of the modules in a chunk
-    /// and of the hashes of the chunks it loads (statically or with `import()`), so a name changes when anything it runs does, and a
-    /// chunk is named after what it loads before it is. (A chunk that loads itself through others is hashed without them at that point.)
-    fn rename_chunks(&mut self, links: &ChunkLinks, options: &Options) -> Result<(), String> {
+    /// Names the chunks by the templates. Where a `[hash]` goes the name has a mark of the chunk: the hash is one of the finished text, which has
+    /// the names of other files in it, so the marks are replaced when all of it is there (see `fill_in_hashes`).
+    fn rename_chunks(&mut self, options: &Options) -> Result<(), String> {
         let (entry_template, chunk_template) = (options.entry_template.as_deref(), options.chunk_template.as_deref());
         if entry_template.is_none() && chunk_template.is_none() && self.out_extensions.is_empty() {
             return Ok(());
         }
         let n = self.plan.chunks.len();
-        let graph = self.graph;
-        let mut loads: Vec<Vec<usize>> = links.deps.clone();
-        for (c, chunk) in self.plan.chunks.iter().enumerate() {
-            for &m in &chunk.modules {
-                for (request, edge) in graph.module(m).record.requests.iter().zip(&graph.module(m).edges) {
-                    if let (RequestKind::Dynamic, Edge::Module(t)) = (request.kind, edge) {
-                        if let Some(&d) = self.plan.root_chunk.get(t) {
-                            if d != c && !loads[c].contains(&d) {
-                                loads[c].push(d);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // What the files are made with besides their modules' text.
-        let mut salt: u64 = 0xcbf29ce484222325;
-        let mix = |hash: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *hash = (*hash ^ b as u64).wrapping_mul(0x100000001b3);
-            }
-        };
-        mix(&mut salt, format!("{:?}{:?}{:?}", self.format, options.minify.whitespace, options.minify.identifiers).as_bytes());
-        mix(&mut salt, format!("{:?}{:?}{}", options.banner_js, options.footer_js, options.minify.syntax).as_bytes());
-        let own: Vec<u64> = self
-            .plan
-            .chunks
-            .iter()
-            .map(|chunk| {
-                let mut h = salt;
-                for &m in &chunk.modules {
-                    let module = graph.module(m);
-                    mix(&mut h, module.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().as_bytes());
-                    mix(&mut h, module.source.as_bytes());
-                    mix(&mut h, &[0]);
-                }
-                h
-            })
-            .collect();
-        // The final hash of each chunk: its own, then those of the chunks it loads (a chunk met again on the way is left out).
-        fn settle(c: usize, loads: &[Vec<usize>], own: &[u64], done: &mut Vec<Option<u64>>, active: &mut Vec<bool>) -> u64 {
-            if let Some(h) = done[c] {
-                return h;
-            }
-            active[c] = true;
-            let mut h = own[c];
-            let mut deps: Vec<u64> = Vec::new();
-            for &d in &loads[c] {
-                if !active[d] {
-                    deps.push(settle(d, loads, own, done, active));
-                }
-            }
-            deps.sort_unstable();
-            for d in deps {
-                h = (h ^ d).wrapping_mul(0x100000001b3).rotate_left(7);
-            }
-            active[c] = false;
-            done[c] = Some(h);
-            h
-        }
-        let mut done = vec![None; n];
-        let mut active = vec![false; n];
-        let hashes: Vec<u64> = (0..n).map(|c| settle(c, &loads, &own, &mut done, &mut active)).collect();
-        let digits = |mut h: u64| {
-            let mut text = String::new();
-            for _ in 0..8 {
-                text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(h % 36) as usize] as char);
-                h /= 36;
-            }
-            text
-        };
         let mut used: HashSet<String> = HashSet::default();
         let ext = self.out_extension(".js");
         for c in 0..n {
@@ -1673,7 +1654,7 @@ impl<'a> Bundler<'a> {
             let stem = chunk.file.strip_suffix(old_ext).unwrap_or(&chunk.file).to_string();
             let template = if chunk.given { None } else if chunk.is_entry { entry_template } else { chunk_template };
             let base = match template {
-                Some(t) => t.replace("[name]", &chunk.base).replace("[hash]", &digits(hashes[c])),
+                Some(t) => t.replace("[name]", &chunk.base).replace("[hash]", &mark_of(c)),
                 None => stem,
             };
             if base.contains('/') || base.contains('\\') || base.is_empty() {
@@ -1686,9 +1667,101 @@ impl<'a> Bundler<'a> {
                 name = format!("{base}-{counter}{ext}");
                 counter += 1;
             }
+            self.hashed |= name.contains(MARK);
             self.plan.chunks[c].file = name;
         }
         Ok(())
+    }
+
+    /// Puts the hashes in the names of the files, and in every text that has such a name. The hash of a file is one of its text and of the texts of
+    /// all the files it loads, directly or through others, so a name changes when anything that runs with the file does. (The style sheet of
+    /// a script is named with it, and is part of what is hashed.)
+    fn fill_in_hashes(&self, files: &mut [OutputFile], infos: &mut [ChunkInfo]) {
+        let count = self.plan.chunks.len();
+        let mut texts: Vec<Vec<&str>> = vec![Vec::new(); count];
+        for file in files.iter().filter(|f| f.data.is_none()) {
+            if let Some(c) = marks_in(&file.name).next().map(|(_, c)| c).filter(|&c| c < count) {
+                texts[c].push(&file.code);
+            }
+        }
+        // The text of each with the marks left out, and the files whose marks are in it, in the order they are met.
+        let (mut own, mut loads): (Vec<u64>, Vec<Vec<usize>>) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for (c, texts) in texts.iter().enumerate() {
+            let (mut hash, mut list) = (0xcbf29ce484222325, Vec::new());
+            for text in texts {
+                let mut from = 0;
+                for (at, other) in marks_in(text) {
+                    hash = hash_text(hash, &text[from..at]);
+                    from = at + MARK_LENGTH;
+                    if other != c && other < count && !list.contains(&other) {
+                        list.push(other);
+                    }
+                }
+                hash = hash_text(hash, &text[from..]);
+            }
+            own.push(hash);
+            loads.push(list);
+        }
+        let mut names: Vec<String> = Vec::with_capacity(count);
+        let mut used: HashSet<String> = HashSet::default();
+        for c in 0..count {
+            let (mut seen, mut list) = (vec![false; count], vec![c]);
+            seen[c] = true;
+            let mut next = 0;
+            let mut hash = 0u64;
+            while let Some(&at) = list.get(next) {
+                next += 1;
+                hash = hash_text(hash ^ own[at], "");
+                for &other in &loads[at] {
+                    if !std::mem::replace(&mut seen[other], true) {
+                        list.push(other);
+                    }
+                }
+            }
+            // Two files of the same text are two files.
+            let file = &self.plan.chunks[c].file;
+            let mut text = digits(hash);
+            while !used.insert(file.replace(&mark_of(c), &text)) {
+                hash = hash_text(hash, "again");
+                text = digits(hash);
+            }
+            names.push(text);
+        }
+        let fill = |text: &mut String| {
+            let mut places = marks_in(text).filter(|(_, c)| *c < count).peekable();
+            if places.peek().is_none() {
+                return;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut from = 0;
+            for (at, c) in places {
+                out.push_str(&text[from..at]);
+                out.push_str(&names[c]);
+                from = at + MARK_LENGTH;
+            }
+            out.push_str(&text[from..]);
+            *text = out;
+        };
+        for file in files {
+            fill(&mut file.name);
+            if file.data.is_none() {
+                fill(&mut file.code);
+            }
+            file.map.as_mut().map(fill);
+        }
+        for info in infos {
+            fill(&mut info.file);
+            fill(&mut info.name);
+            info.imports.iter_mut().chain(&mut info.dynamic_imports).for_each(fill);
+        }
+    }
+
+    /// The name a map has for its file. (A map inside the file is not text that a hash can be put in later.)
+    fn name_in_map(&self, file: &str, options: &Options) -> String {
+        match marks_in(file).next() {
+            Some((at, _)) if options.sourcemap == SourceMapMode::Inline => format!("{}{}", file[..at].trim_end_matches(['-', '.', '_']), &file[at + MARK_LENGTH..]),
+            _ => file.to_string(),
+        }
     }
 
     /// What each chunk holds and how it connects to the others.
@@ -1923,7 +1996,7 @@ impl<'a> Bundler<'a> {
                         let (source_line, source_column) = inputs.entry(id).or_insert_with(|| crate::sourcemap::Positions::new(&sheet.text)).at(source);
                         builder.add(line, column, Some(crate::sourcemap::Origin { source: slot, line: source_line, column: source_column, name: None }));
                     }
-                    let json = builder.finish(&name);
+                    let json = builder.finish(&self.name_in_map(&name, options));
                     match options.sourcemap {
                         SourceMapMode::Linked => {
                             let _ = write!(out, "/*# sourceMappingURL={name}.map */\n");
@@ -2070,7 +2143,7 @@ impl<'a> Bundler<'a> {
         let preparing = std::time::Instant::now();
         // About how long the segments of a map are: they are made later.
         let room = text.len();
-        let to_file = options.map_file.as_ref().filter(|to| self.plan.chunks.len() == 1 && matches!(options.sourcemap, SourceMapMode::Linked | SourceMapMode::External) && options.sources_content && options.banner_js.is_none() && to.begin());
+        let to_file = options.map_file.as_ref().filter(|to| !self.hashed && self.plan.chunks.len() == 1 && matches!(options.sourcemap, SourceMapMode::Linked | SourceMapMode::External) && options.sources_content && options.banner_js.is_none() && to.begin());
         let much = to_file.is_none() && options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
         let escape = || {
             let started = std::time::Instant::now();
@@ -2110,7 +2183,7 @@ impl<'a> Bundler<'a> {
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
         }
-        let map = self.map_of(&file, &code, &anchors, &spans, marks, options, &mut prep);
+        let map = self.map_of(&self.name_in_map(&file, options), &code, &anchors, &spans, marks, options, &mut prep);
         code = self.with_legal_comments(code, c, &file, options, settings);
         code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
         let map_name = format!("{}.map", file.rsplit_once('/').map_or(file.as_str(), |(_, name)| name));
