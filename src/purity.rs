@@ -64,6 +64,17 @@ const SAFE_GLOBALS: &[&str] = &[
     "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
 ];
 
+/// Globals that the language does not have and every host does: browsers, their workers, and the servers that run JavaScript.
+const HOST_GLOBALS: &[&str] = &[
+    "URL", "URLSearchParams", "Event", "EventTarget", "AbortController", "AbortSignal", "TextEncoder", "TextDecoder", "Headers", "Request", "Response", "Blob", "FormData",
+    "ReadableStream", "WritableStream", "TransformStream", "DOMException",
+];
+
+/// The symbols that `Symbol` has of its own and every environment knows.
+const KNOWN_SYMBOLS: &[&str] = &[
+    "iterator", "asyncIterator", "hasInstance", "isConcatSpreadable", "match", "matchAll", "replace", "search", "species", "split", "toPrimitive", "toStringTag", "unscopables",
+];
+
 /// `Math` functions that take numbers and give a number without running any other code.
 const MATH_FUNCTIONS: &[&str] = &[
     "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos", "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10",
@@ -165,7 +176,7 @@ impl Purity<'_> {
         match ast[id].kind {
             NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null | NodeKind::BigInt(_) | NodeKind::Regex | NodeKind::This => true,
             NodeKind::Function { .. } => true,
-            NodeKind::Ident(name) => self.semantic.symbol_of(id).is_some() || SAFE_GLOBALS.contains(&ast.atom(name)),
+            NodeKind::Ident(name) => self.semantic.symbol_of(id).is_some() || SAFE_GLOBALS.contains(&ast.atom(name)) || HOST_GLOBALS.contains(&ast.atom(name)),
             NodeKind::Template { exprs, .. } => ast.list(exprs).iter().all(|&e| self.is_primitive(e)),
             NodeKind::Array(items) => ast.list(items).iter().all(|&e| match ast[e].kind {
                 NodeKind::Hole => true,
@@ -180,7 +191,7 @@ impl Purity<'_> {
                 }
                 let NodeKind::Property { key, value, kind } = ast[p].kind else { return false };
                 let computed = ast[p].has(flags::COMPUTED);
-                (!computed || self.is_primitive(key)) && (kind != crate::ast::PropKind::Init || self.expr_is_pure(value))
+                (!computed || self.is_key(key)) && (kind != crate::ast::PropKind::Init || self.expr_is_pure(value))
             }),
             NodeKind::Class { superclass, members, .. } if ast.decorators_of(id).is_empty() => {
                 superclass.is_none_or(|s| matches!(ast[s].kind, NodeKind::Ident(_)) && self.expr_is_pure(s)) && ast.list(members).iter().all(|&m| self.member_is_pure(m))
@@ -289,15 +300,18 @@ impl Purity<'_> {
                 }
                 primitives.push(sym);
             }
-            let NodeKind::Block(list) = ast[body].kind else { return false };
-            // A declaration in the body could give a parameter's name another value, so there is nothing but the `return`.
-            let value = match ast.list(list) {
-                [] => None,
-                [only] => match ast[*only].kind {
-                    NodeKind::Return(value) => value,
+            let value = match ast[body].kind {
+                // A declaration in the body could give a parameter's name another value, so there is nothing but the `return`.
+                NodeKind::Block(list) => match ast.list(list) {
+                    [] => None,
+                    [only] => match ast[*only].kind {
+                        NodeKind::Return(value) => value,
+                        _ => return false,
+                    },
                     _ => return false,
                 },
-                _ => return false,
+                // An arrow function may be only the value it returns.
+                _ => Some(body),
             };
             let at = Purity { primitives, depth: at.depth.clone(), ..*at };
             value.is_none_or(|v| at.is_primitive(v))
@@ -305,7 +319,7 @@ impl Purity<'_> {
         .unwrap_or(false)
     }
 
-    /// The function that `callee` names, and the analysis of the module that declares it: a function declaration at the top of this module,
+    /// The function that `callee` names, and the analysis of the module that declares it: a function at the top of this module (see `top_level_functions`),
     /// or of another module when the name is imported. It must never be assigned, and calls are followed only so deep.
     fn with_function<R>(&self, callee: NodeId, f: impl FnOnce(&Purity, NodeId) -> R) -> Option<R> {
         let ast = self.ast;
@@ -315,20 +329,21 @@ impl Purity<'_> {
         let sym = self.semantic.symbol_of(callee)?;
         let depth = Cell::new(self.depth.get() + 1);
         // A direct `eval` anywhere in the module can give any name of it another value.
-        let unwritten = |semantic: &Semantic, sym: SymbolId| {
+        // What a `const` starts with counts as written to it, and nothing can be after that.
+        let unwritten = |ast: &Ast, function: NodeId, semantic: &Semantic, sym: SymbolId| {
             let symbol = semantic.symbol(sym);
             let eval = semantic.scope(semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0;
-            !eval && symbol.writes == 0 && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0
+            !eval && (symbol.writes == 0 || !ast[function].has(flags::DECL)) && symbol.flags & crate::semantic::symbol_flags::DYNAMIC == 0
         };
         if let Some(&function) = self.functions.and_then(|f| f.get(&sym)) {
             let here = Purity { primitives: Vec::new(), depth, ..*self };
-            return unwritten(self.semantic, sym).then(|| f(&here, function));
+            return unwritten(self.ast, function, self.semantic, sym).then(|| f(&here, function));
         }
         let (world, module) = self.world?;
         let crate::link::Binding::Symbol { module: other, symbol } = world.linked.binding(module, sym)? else { return None };
         let function = *world.declared.get(other.index())?.functions.get(symbol)?;
         let there = Purity { depth, ..self.of_module(world, *other)? };
-        unwritten(there.semantic, *symbol).then(|| f(&there, function))
+        unwritten(there.ast, function, there.semantic, *symbol).then(|| f(&there, function))
     }
 
     /// The analysis of another module of the bundle. What was worked out for this module alone (`defines`) does not go with it.
@@ -560,7 +575,7 @@ impl Purity<'_> {
 
     fn member_is_pure(&self, member: NodeId) -> bool {
         let ast = self.ast;
-        let computed_key_ok = |key: NodeId| !ast[member].has(flags::COMPUTED) || self.is_primitive(key);
+        let computed_key_ok = |key: NodeId| !ast[member].has(flags::COMPUTED) || self.is_key(key);
         if !ast.decorators_of(member).is_empty() {
             return false;
         }
@@ -613,7 +628,7 @@ impl Purity<'_> {
             at.depth.set(at.depth.get() + 1);
             let plain = at.ast.list(props).iter().all(|&p| match at.ast[p].kind {
                 NodeKind::Spread(arg) => at.is_constant_object(arg),
-                NodeKind::Property { key, value, kind } => (!at.ast[p].has(flags::COMPUTED) || at.is_primitive(key)) && kind == crate::ast::PropKind::Init && at.expr_is_pure(value),
+                NodeKind::Property { key, value, kind } => (!at.ast[p].has(flags::COMPUTED) || at.is_key(key)) && kind == crate::ast::PropKind::Init && at.expr_is_pure(value),
                 _ => false,
             });
             at.depth.set(at.depth.get() - 1);
@@ -643,6 +658,31 @@ impl Purity<'_> {
             pure
         })
         .unwrap_or(false)
+    }
+
+    /// Whether using the value of `id` as the name of a property runs nothing: a primitive, one of the language's own symbols (`Symbol.iterator`), or a
+    /// `const` at the top of a module that holds a symbol. An object would be asked for its `toString`.
+    fn is_key(&self, id: NodeId) -> bool {
+        let ast = self.ast;
+        if self.is_primitive(id) {
+            return true;
+        }
+        match ast[id].kind {
+            NodeKind::Member { object, prop } => {
+                !ast[id].has(flags::COMPUTED)
+                    && !ast[id].has(flags::OPTIONAL)
+                    && matches!(ast[object].kind, NodeKind::Ident(name) if ast.atom(name) == "Symbol" && self.semantic.symbol_of(object).is_none())
+                    && matches!(ast[prop].kind, NodeKind::PropName(name) if KNOWN_SYMBOLS.contains(&ast.atom(name)))
+            }
+            NodeKind::Ident(_) => self.semantic.symbol_of(id).is_some_and(|sym| {
+                self.with_const(sym, |at, init| {
+                    let NodeKind::Call { callee, .. } = at.ast[init].kind else { return false };
+                    matches!(at.ast[callee].kind, NodeKind::Ident(name) if at.ast.atom(name) == "Symbol") && at.is_known_pure_call(init)
+                })
+                .unwrap_or(false)
+            }),
+            _ => false,
+        }
     }
 
     /// A value that is certainly a number, string, boolean, null or similar, known without
@@ -794,6 +834,36 @@ mod tests {
             "const S = 'function' === typeof Iterator ? Iterator : Object;",
         ] {
             assert!(pure(src), "should be pure: {src}");
+        }
+    }
+
+    #[test]
+    fn a_symbol_is_a_key_like_any_other() {
+        for src in [
+            "class A extends Set { *keys() {} [Symbol.iterator]() { return this.keys() } }",
+            "class A { static [Symbol.hasInstance](x) { return f(x) } get [Symbol.toStringTag]() { return 'A' } [Symbol.asyncIterator] = f() }",
+            "const a = { [Symbol.iterator]() { return f() }, [Symbol.toPrimitive]: () => 1 };",
+            "class A extends URL { constructor(u) { super(u); f() } }",
+            "class A extends EventTarget {}",
+            "const a = AbortController;",
+        ] {
+            assert!(pure(src), "should be pure: {src}");
+        }
+        for src in [
+            "class A { [Symbol.other]() {} }",
+            "class A { [Symbol[name]]() {} } var name;",
+            "class A { [Symbol?.iterator]() {} }",
+            "class A { [Symbol.iterator]() {} } var Symbol;",
+            "class A { [Object.keys]() {} }",
+            "class A { static [Symbol.iterator] = f() }",
+            "const a = { [Symbol.iterator]: f() };",
+            "const a = `${Symbol.iterator}`;",
+            "const a = +Symbol.iterator;",
+            "class A extends HTMLElement {}",
+            "new URL('x');",
+            "const a = URL.prototype.x.y;",
+        ] {
+            assert!(!pure(src), "should have effects: {src}");
         }
     }
 

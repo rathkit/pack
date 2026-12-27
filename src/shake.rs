@@ -1016,7 +1016,7 @@ pub(crate) fn has_direct_eval(semantic: &crate::semantic::Semantic) -> bool {
     semantic.scope(semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0
 }
 
-/// The function declarations of an ES module's top level, by the symbol they declare.
+/// The functions of an ES module's top level, by the symbol they declare: declarations, and `const name = () => ...`.
 fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
     let mut functions = HashMap::default();
@@ -1033,6 +1033,14 @@ fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId>
             if ast[declaration].has(crate::ast::flags::DECL) {
                 if let Some(sym) = semantic.symbol_of(n) {
                     functions.insert(sym, declaration);
+                }
+            }
+        }
+        if let NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } = ast[declaration].kind {
+            for &d in ast.list(decls) {
+                let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+                if matches!((ast[target].kind, ast[init].kind), (NodeKind::BindingIdent(_), NodeKind::Function { .. })) {
+                    functions.extend(semantic.symbol_of(target).map(|sym| (sym, init)));
                 }
             }
         }

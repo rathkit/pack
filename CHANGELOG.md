@@ -31,6 +31,8 @@ about stability.
 - A `let` or `const` that nothing assigns after its declaration (`let invalid = false` in a component that never sets it) decides what is used in the same way, in any scope.
 - What comes after a statement that always leaves (`if (!DEV) return;` in a finished program) is left out of the function, with all that only it uses, also in output that is not minified: Svelte without minifying is 1% smaller with gzip.
 - So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
+- A class that nothing uses is left out also when it has a member named with a symbol (`[Symbol.iterator]() {}`) or extends `URL`, `EventTarget` or another class that browsers and servers have, and so is the
+  call of a `const make = () => ({ ... })` whose result nothing uses, as that of a `function` was.
 - An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
   out, with all that only it uses. So is one in a function that nothing calls.
 - Output that is not minified leaves out more of what means nothing: parentheses that change nothing (`(a = b), (c = d)`), the second name of `{ a: a }`, the semicolon in `{ return a; }`, what types leave behind (`constructor( a,  b)`),
