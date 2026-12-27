@@ -67,3 +67,18 @@ fn what_is_read_or_does_something_stays() {
         build(name, module, "import { init } from './m.js'; try { init(); console.log('no'); } catch (e) { console.log(e.name); }\n");
     }
 }
+
+/// An assignment in a function nothing calls does not count, though what it is given to is read (Vue's `registerRuntimeCompiler`).
+#[test]
+fn an_assignment_that_never_runs_uses_nothing() {
+    let module = "import { heavy } from './heavy.js';
+        let install, table = {};
+        export function register(x) { install = () => heavy(x); table.entry = heavy; }
+        export function start() { if (install) install(); return Object.keys(table).join() + typeof install; }\n";
+    for out in build("never", module, "import { start } from './m.js'; console.log(start());\n") {
+        assert!(!out.contains("HEAVY"), "{out}");
+    }
+    for out in build("runs", module, "import { start, register } from './m.js'; console.log(start()); register(2); console.log(start());\n") {
+        assert!(out.contains("HEAVY"), "{out}");
+    }
+}

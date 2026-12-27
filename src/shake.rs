@@ -46,11 +46,13 @@ pub struct Part {
 }
 
 /// A statement inside a function that writes a variable of the module (`X = value;`), or a property of a fresh object of it (`X.p = value;`, see
-/// `Part::on`): it stays when `X` stays, and what the value uses is used only then.
+/// `Part::on`): it stays when `X` and the statement around it stay, and what the value uses is used only then.
 #[derive(Clone, Debug)]
 pub struct Conditional {
     pub stmt: NodeId,
     pub on: SymbolId,
+    /// The part it is in, by its place in `ModuleShake::parts`. (The conditionals of a module are in the order of these.)
+    pub part: usize,
     pub uses: Vec<Use>,
 }
 
@@ -267,7 +269,7 @@ fn kept_answer(graph: &Graph, linked: &Linked, entry_exports: bool, kept: &[Resu
 /// Whether two readings of a module are the same to `Shaker`: the same statements in what they declare, use and do, wherever in the file.
 fn parts_alike(a: &ModuleShake, b: &ModuleShake) -> bool {
     let part = |(p, q): (&Part, &Part)| p.declares == q.declares && p.uses == q.uses && p.effects == q.effects && p.default_value == q.default_value && p.on == q.on;
-    let conditional = |(p, q): (&Conditional, &Conditional)| p.on == q.on && p.uses == q.uses;
+    let conditional = |(p, q): (&Conditional, &Conditional)| p.on == q.on && p.part == q.part && p.uses == q.uses;
     a.parts.len() == b.parts.len() && a.conditionals.len() == b.conditionals.len() && a.parts.iter().zip(b.parts.iter()).all(part) && a.conditionals.iter().zip(b.conditionals.iter()).all(conditional)
 }
 
@@ -483,6 +485,14 @@ impl Shaker<'_> {
         // The parts are shared with the module's kept copy: cloning the handle avoids holding a borrow of them while queueing work.
         let parts = self.modules[id.index()].parts.clone();
         self.queue_uses(id, &parts[index].uses);
+        // The writes in it of what is read already (the others wait for that, see `use_symbol`).
+        let module = &self.modules[id.index()];
+        let first = module.conditionals.partition_point(|c| c.part < index);
+        for (at, c) in module.conditionals.iter().enumerate().skip(first).take_while(|(_, c)| c.part == index) {
+            if module.demanded.contains(&c.on) {
+                self.work.push(Work::Conditional(id, at));
+            }
+        }
     }
 
     fn make_conditional_live(&mut self, id: ModuleId, index: usize) {
@@ -531,7 +541,8 @@ impl Shaker<'_> {
             }
         }
         if let Some(conditionals) = self.cond_by_symbol[id.index()].get(&symbol) {
-            for &index in conditionals {
+            let module = &self.modules[id.index()];
+            for &index in conditionals.iter().filter(|&&index| module.live[module.conditionals[index].part]) {
                 self.work.push(Work::Conditional(id, index));
             }
         }
@@ -609,6 +620,8 @@ struct CondCtx<'a> {
     fresh: &'a Fresh,
     purity: &'a Purity<'a>,
     found: std::cell::RefCell<Vec<Conditional>>,
+    /// The part that is looked at.
+    part: std::cell::Cell<usize>,
     /// The branches that run when a global is a function (`if (typeof HTMLElement === "function") { .. }`), and which: a class may extend it there.
     checked: std::cell::RefCell<Vec<(NodeId, crate::ast::Atom)>>,
 }
@@ -871,7 +884,7 @@ let mut uses = Vec::new();
             if let Some((on, value)) = conditional_write(ast, semantic, root, c.fresh, c.purity, node).or_else(|| c.class_of_checked(ast, semantic, root, node)) {
                 let mut inner = Vec::new();
                 let uses = collect_uses(ast, semantic, root, defines, enums, id, value, &mut inner, cond);
-                c.found.borrow_mut().push(Conditional { stmt: node, on, uses });
+                c.found.borrow_mut().push(Conditional { stmt: node, on, part: c.part.get(), uses });
                 continue;
             }
         }
@@ -1061,7 +1074,7 @@ fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linke
         let mut parts = Vec::new();
         let mut stack = Vec::new();
         let purity = new_purity();
-        let cond = CondCtx { fresh: &fresh, purity: &purity, found: Default::default(), checked: Default::default() };
+        let cond = CondCtx { fresh: &fresh, purity: &purity, found: Default::default(), part: Default::default(), checked: Default::default() };
         for &stmt in statements {
             match ast[stmt].kind {
                 NodeKind::Import(_) | NodeKind::ExportAll { .. } => continue,
@@ -1094,7 +1107,10 @@ fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linke
                 }
                 _ => {}
             }
-            let uses_of = |root_node: NodeId, stack: &mut Vec<NodeId>| collect_uses(ast, semantic, root, defines, enums, id, root_node, stack, (!eval).then_some(&cond));
+            let uses_of = |part: usize, root_node: NodeId, stack: &mut Vec<NodeId>| {
+                cond.part.set(part);
+                collect_uses(ast, semantic, root, defines, enums, id, root_node, stack, (!eval).then_some(&cond))
+            };
             // A `var`/`let`/`const` of several declarators is one part for each, so that an unused one can go while the others stay.
             if let NodeKind::VarDecl { decls, .. } = ast[declaration].kind {
                 let list = ast.list(decls);
@@ -1106,7 +1122,7 @@ fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linke
                         let declares: Vec<SymbolId> = idents.into_iter().filter_map(|i| semantic.symbol_of(i)).collect();
                         // Destructuring reads properties and runs iterators, so only plain names are free of effects.
                         let effects = !(matches!(ast[target].kind, NodeKind::BindingIdent(_)) && init.is_none_or(|i| purity.expr_is_pure(i)));
-                        let uses = uses_of(d, &mut stack);
+                        let uses = uses_of(parts.len(), d, &mut stack);
                         parts.push(Part { stmt, declares, uses, effects, default_value: None, declarator: Some(d), on: None });
                     }
                     continue;
@@ -1114,11 +1130,11 @@ fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linke
             }
             // `X.p = value;` at the top: kept with `X` and not for its effect.
             if let Some((on, value)) = conditional_write(ast, semantic, root, &fresh, &purity, stmt) {
-                let uses = uses_of(value, &mut stack);
+                let uses = uses_of(parts.len(), value, &mut stack);
                 parts.push(Part { stmt, declares: Vec::new(), uses, effects: false, default_value: None, declarator: None, on: Some(on) });
                 continue;
             }
-            let uses = uses_of(stmt, &mut stack);
+            let uses = uses_of(parts.len(), stmt, &mut stack);
             parts.push(Part { stmt, declares, uses, effects: !purity.statement_is_pure(stmt), default_value, declarator: None, on: None });
         }
         (parts, cond.found.into_inner())
@@ -1132,8 +1148,9 @@ fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linke
         let (mut parts, mut conditionals) = (Vec::new(), Vec::new());
         for ((more, found), read) in made {
             read.into_iter().for_each(crate::purity::note_read);
+            let before: usize = parts.len();
             parts.extend(more);
-            conditionals.extend(found);
+            conditionals.extend(found.into_iter().map(|c| Conditional { part: c.part + before, ..c }));
         }
         (parts, conditionals)
     };
