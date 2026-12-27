@@ -1786,6 +1786,39 @@ fn empty_if(a: &parser::Parsed, defines: &crate::define::Defines, cons: NodeId, 
     empty(cons) && alt.is_none_or(empty)
 }
 
+/// What a sum ends in when that is a string: the sum before it (none when all of it is constant), the text, and how many constants make it.
+/// `x + 1 + "a" + 2` is `x + 1` and then `a2`: from the first constant that is a string on, `+` only puts texts together. (`inlined`: the
+/// declarators of the names whose value is written where they are read.)
+fn string_tail(parsed: &parser::Parsed, defines: &crate::define::Defines, n: NodeId, inlined: &HashMap<NodeId, NodeId>) -> Option<(Option<NodeId>, String, usize)> {
+    use crate::define::Const;
+    let ast = &parsed.ast;
+    let constant = |n: NodeId| {
+        let written = match inlined.get(&n).map(|d| &ast[*d].kind) {
+            Some(NodeKind::VarDeclarator { init: Some(init), .. }) => *init,
+            _ => n,
+        };
+        defines.fold(ast, &parsed.semantic, written)
+    };
+    // The constants at the end, last first, each with what is before it.
+    let (mut at, mut run) = (n, Vec::new());
+    loop {
+        match ast[at].kind {
+            NodeKind::Binary { op: crate::ast::BinOp::Add, left, right } if at == n || !ast[at].has(flags::PARENTHESIZED) => {
+                let Some(value) = constant(right) else { break };
+                run.push((Some(left), value));
+                at = left;
+            }
+            _ => {
+                run.extend(constant(at).map(|value| (None, value)));
+                break;
+            }
+        }
+    }
+    let first = run.iter().rposition(|(_, value)| matches!(value, Const::Str(_)))?;
+    let text = run[..=first].iter().rev().map(|(_, value)| value.to_text()).collect::<Option<String>>()?;
+    Some((run[first].0, text, first + 1))
+}
+
 /// The `if` at `items[at]` and the statements after it, written as the `return` of the conditional `joined`: the pairs to compare, and how many statements
 /// after the `if` it took. `None` when the shapes differ.
 fn join_returns_model(a: &parser::Parsed, b: &parser::Parsed, items: &[Side], at: usize, joined: NodeId) -> Option<(Vec<(Side, Side)>, usize)> {
@@ -2664,6 +2697,16 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                 (NodeKind::Binary { op, left, .. }, NodeKind::Assign { op: crate::ast::AssignOp::Op(ob), target, value }) if op == ob && !options.old_assign && crate::compress::assigns_itself(&a.ast, &a.semantic, x, &|_| true).is_some() => {
                     stack.push((Side::node(*left), Side::node(*target)));
                     stack.push((Side::node(crate::compress::assigns_itself(&a.ast, &a.semantic, x, &|_| true).expect("a value")), Side::node(*value)));
+                    continue;
+                }
+                // `x + "a" + "b"` as `x + "ab"`: the same text after the same sum.
+                (NodeKind::Binary { op: crate::ast::BinOp::Add, .. }, NodeKind::Binary { op: crate::ast::BinOp::Add, .. })
+                    if syntax && string_tail(&a, &da, x, &inlined_uses).is_some_and(|(head, text, parts)| parts > 1 && string_tail(&b, &db, y, &no_inlined).is_some_and(|(before, other, _)| other == text && before.is_some() == head.is_some())) =>
+                {
+                    let (from, to) = (string_tail(&a, &da, x, &inlined_uses).expect("a string"), string_tail(&b, &db, y, &no_inlined).expect("a string"));
+                    if let (Some(from), Some(to)) = (from.0, to.0) {
+                        stack.push((Side::node(from), Side::node(to)));
+                    }
                     continue;
                 }
                 (NodeKind::Binary { op, left, right }, NodeKind::Binary { op: ob, left: lb, right: rb }) => {
@@ -3706,7 +3749,7 @@ mod tests {
 
     #[test]
     fn property_names_lose_their_quotes() {
-        assert_eq!(syntax("a['b']; a?.['c']; a['d-e']; x = { 'k': 1, 'k-k': 2 }"), "a.b;a?.c;a['d-e'];x={k:1,\"k-k\":2}");
+        assert_eq!(syntax("a['b']; a?.['c']; a['d-e']; x = { 'k': 1, 'k-k': 2 }"), "a.b;a?.c;a[\"d-e\"];x={k:1,\"k-k\":2}");
     }
 
     #[test]
@@ -3829,13 +3872,40 @@ mod tests {
     }
 
     #[test]
+    fn strings_in_a_sum_are_joined() {
+        assert_eq!(syntax("f(x + 'a' + 'b', x + 1 + 2 + 'a' + 3)"), "f(x+\"ab\",x+1+2+\"a3\")");
+        verify("function f(x) { const n = 256; return x + '(' + n + ')' + '$'; }", &ALL).unwrap();
+    }
+
+    /// The check of a sum: the text after the last part that is not known, and what is before it.
+    #[test]
+    fn a_sum_ends_in_one_text() {
+        let tail = |source: &str| {
+            let parsed = parser::parse(source, ParseOptions::new(true)).unwrap();
+            let NodeKind::Program(list) = parsed.ast[parsed.ast.root].kind else { unreachable!() };
+            let NodeKind::ExprStmt(e) = parsed.ast[parsed.ast.list(list)[0]].kind else { unreachable!() };
+            let defines = crate::define::Defines::default();
+            string_tail(&parsed, &defines, e, &HashMap::default()).map(|(head, text, _)| (head.map_or(String::new(), |head| source[parsed.ast[head].span.start as usize..parsed.ast[head].span.end as usize].to_string()), text))
+        };
+        let is = |head: &str, text: &str| Some((head.to_string(), text.to_string()));
+        assert_eq!(tail("x + 'a' + 'b'"), is("x", "ab"));
+        assert_eq!(tail("x + 1 + 2 + 'a' + 3"), is("x + 1 + 2", "a3"));
+        assert_eq!(tail("x + 'a' + y + 'b'"), is("x + 'a' + y", "b"));
+        assert_eq!(tail("x + 'a' - 1 + 'b'"), is("x + 'a' - 1", "b"));
+        assert_eq!(tail("'a' + 1 + 'b'"), is("", "a1b"));
+        assert_eq!(tail("1 + 2 + 'b'"), is("1 + 2", "b"));
+        assert_eq!(tail("x + 1 + 2"), None);
+        assert_eq!(tail("x + 'a' + y"), None);
+    }
+
+    #[test]
     fn trailing_commas_go_but_holes_stay() {
         assert_eq!(syntax("f(a, b,); x = {a: 1, b: 2,}; y = [1, 2,]; z = [1, , ]; w = [, ]; function g(a, b,) {}"), "f(a,b);x={a:1,b:2};y=[1,2];z=[1,,];w=[,];function g(a,b){}");
     }
 
     #[test]
     fn a_number_key_in_brackets_is_a_plain_key() {
-        assert_eq!(syntax("x = {[0]: 'a', [1.5]: 'b', ['s']: 'c', [k]: 'd'}"), "x={0:'a',1.5:'b',['s']:'c',[k]:'d'}");
+        assert_eq!(syntax("x = {[0]: 'a', [1.5]: 'b', ['s']: 'c', [k]: 'd'}"), "x={0:\"a\",1.5:\"b\",[\"s\"]:\"c\",[k]:\"d\"}");
     }
 
     #[test]
