@@ -1070,7 +1070,7 @@ fn drop_empty_rules(css: &str) -> String {
 }
 
 /// The end of a `url(...)` whose `(` is at `open`: after the `)`, which a quoted address may hold inside its quotes.
-fn url_end(text: &str, open: usize) -> usize {
+pub(crate) fn url_end(text: &str, open: usize) -> usize {
     let b = text.as_bytes();
     let mut i = open + 1;
     while i < b.len() && b[i].is_ascii_whitespace() {
