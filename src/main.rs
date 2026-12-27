@@ -2411,6 +2411,10 @@ fn run_build(job: &Job) -> Outcome {
     // A browser asks for a source map when its developer tools are open: the server makes it then, and most builds never do.
     let making_maps = job.serve.as_ref().is_some_and(|state| state.making_maps());
     let map_later = job.serve.is_some() && bundle_options.sourcemap == rathkit_pack::bundle::SourceMapMode::Linked && plugin_host.is_none() && job.metafile.is_none() && options.federation.is_none();
+    if making_maps {
+        // What is kept with the modules is for the builds without a map, which are most of them.
+        bundle_options.keep_scans = false;
+    }
     if map_later && !making_maps {
         bundle_options.sourcemap = rathkit_pack::bundle::SourceMapMode::None;
         bundle_options.map_later = true;
@@ -2482,15 +2486,15 @@ fn run_build(job: &Job) -> Outcome {
             }
             Err(_) if making_maps => {}
             Ok(output) => {
-                let mut files = Vec::new();
-                for f in &output.files {
-                    files.push((f.name.clone(), f.data.clone().unwrap_or_else(|| f.code.clone().into_bytes())));
-                    if let Some(map) = &f.map {
-                        files.push((format!("{}.map", f.name), map.clone().into_bytes()));
-                    }
-                }
                 let entries = output.chunks.iter().filter(|c| c.is_entry).filter_map(|c| c.facade_module.as_ref().map(|m| (std::path::PathBuf::from(m), c.file.clone()))).collect();
                 state.maps_later(if map_later { output.files.iter().filter(|f| f.data.is_none()).map(|f| format!("{}.map", f.name)).collect() } else { Default::default() });
+                let mut files = Vec::new();
+                for f in output.files {
+                    if let Some(map) = f.map {
+                        files.push((format!("{}.map", f.name), map.into_bytes()));
+                    }
+                    files.push((f.name, f.data.unwrap_or_else(|| f.code.into_bytes())));
+                }
                 state.publish(files, entries);
                 if let Some(modules) = output.hmr.as_ref().filter(|_| !state.modules_published_early()) {
                     state.publish_modules(modules);
@@ -2997,7 +3001,10 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                 // A change inside a module (or a few) is sent now, from those files alone; the build follows.
                 let one = |path: &std::path::PathBuf| rathkit_pack::bundle::hot_module(&job.cwd, path, &job.options, &job.bundle_options, &|p| state.module_is_esm(p));
                 if let Some(fresh) = changed.iter().map(|(p, _)| one(p)).collect::<Option<Vec<_>>>() {
-                    state.send_ahead(&fresh);
+                    if state.send_ahead(&fresh) {
+                        // The build that follows takes every core: the page (or what passes the message on to it) has its turn first.
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                    }
                 }
             }
         }

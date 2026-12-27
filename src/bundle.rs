@@ -267,7 +267,7 @@ pub struct Options {
     pub keep_scans: bool,
     /// With `hmr`: called with every module as soon as they are written, before the files of the build are finished (the source
     /// map is the longest part), so a page can be told of the change at once.
-    pub on_modules: Option<std::sync::Arc<dyn Fn(&[HmrModule]) + Send + Sync>>,
+    pub on_modules: Option<std::sync::Arc<dyn Fn(&[std::sync::Arc<HmrModule>]) + Send + Sync>>,
     /// Write a source map for each output file.
     pub sourcemap: SourceMapMode,
     /// With `SourceMapMode::None`: write the files as with `Linked`, naming a map that is made when it is asked for (the development server).
@@ -439,7 +439,7 @@ pub struct Output {
     /// What each script chunk is made of, in the order of `files`.
     pub chunks: Vec<ChunkInfo>,
     /// With `Options::hmr`: every module as a hot update sends it.
-    pub hmr: Option<Vec<HmrModule>>,
+    pub hmr: Option<Vec<std::sync::Arc<HmrModule>>>,
 }
 
 /// What a script chunk is made of, as plugins ask to know it.
@@ -1256,6 +1256,17 @@ impl<'a> Bundler<'a> {
         let mut written = vec![false; graph.modules.len()];
         included.iter().for_each(|id| written[id.index()] = true);
         let beside = written_as_read && crate::par::worth_it(graph.modules.len(), uncut_bytes(graph, layout, &written));
+        // A program one module of which cannot be written alone is not tried again in the next build of a server.
+        static NUMBERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.registry && !self.mapping && !NUMBERED.load(std::sync::atomic::Ordering::Relaxed) && !graph.modules.iter().any(|m| self.included(m.id) && m.parsed.as_ref().is_some_and(|p| p.waits)) {
+            if written_as_read {
+                self.cuts = written_cuts(graph, layout, self.target, &written);
+            }
+            if let Some(done) = self.run_registry_by_module(&included, options) {
+                return done.map(Emitted::Done);
+            }
+            NUMBERED.store(self.keep_scans, std::sync::atomic::Ordering::Relaxed);
+        }
         let target = self.target;
         let scan = || {
             if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
@@ -3442,13 +3453,7 @@ impl<'a> Bundler<'a> {
 
     fn scan(&mut self, id: ModuleId) {
         let module = self.graph.module(id);
-        let Some(parsed) = module.parsed.as_ref() else {
-            // JSON: the value becomes `module.exports`.
-            self.register(Key::Require(id), None);
-            self.code.insert(id, Code::Wrapped { edits: Vec::new(), json: true, require_cases: None });
-            return;
-        };
-        let key = self.keep_scans.then(|| self.scan_digest(module));
+        let key = (self.keep_scans && module.parsed.is_some()).then(|| self.scan_digest(module));
         if let Some(salt) = key {
             // A scan kept from the last build stands if nothing it depends on changed.
             let kept = module.memo.scan.lock().unwrap().take();
@@ -3467,6 +3472,18 @@ impl<'a> Bundler<'a> {
                 _ => {}
             }
         }
+        self.scan_anew(id, key);
+    }
+
+    /// Scans a module; with a `key`, notes what it takes to keep the scan (`scans_to_keep`) if it can be kept.
+    fn scan_anew(&mut self, id: ModuleId, key: Option<u64>) {
+        let module = self.graph.module(id);
+        let Some(parsed) = module.parsed.as_ref() else {
+            // JSON: the value becomes `module.exports`.
+            self.register(Key::Require(id), None);
+            self.code.insert(id, Code::Wrapped { edits: Vec::new(), json: true, require_cases: None });
+            return;
+        };
         // To keep the scan, what it does to the bundler is recorded: it must not have used the counters that number temporaries, made an
         // error, or added an alias, which are the bundle's and not the module's.
         let before = key.map(|_| (self.temp_count, self.temps.len(), self.errors.len(), self.alias_values.len(), std::mem::take(&mut self.helpers)));

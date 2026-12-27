@@ -28,6 +28,7 @@ struct Segment {
     prev_end: u32,
     pos: u32,
     eof_asi: bool,
+    waits: bool,
 }
 
 enum Slot {
@@ -160,7 +161,7 @@ impl Ahead {
             return None;
         }
         let pos = p.lexer.pos();
-        Some(Segment { ast: p.ast, sb: p.sb, statements, tokens: p.tokens, asi: p.asi, legal: p.lexer.legal, droppable: p.lexer.droppable, tok: p.tok, prev_end: p.prev_end, pos, eof_asi: p.eof_asi })
+        Some(Segment { ast: p.ast, sb: p.sb, statements, tokens: p.tokens, asi: p.asi, legal: p.lexer.legal, droppable: p.lexer.droppable, tok: p.tok, prev_end: p.prev_end, pos, eof_asi: p.eof_asi, waits: p.waits })
     }
 
     /// The segment that starts at number `i`, once it is made. One that no one has started on is left to the caller.
@@ -257,7 +258,7 @@ impl Parser<'_> {
             return false;
         }
         let Some(segment) = ahead.take(i) else { return false };
-        let Segment { ast, sb, statements, mut tokens, asi, legal, droppable, tok, prev_end, pos, eof_asi } = *segment;
+        let Segment { ast, sb, statements, mut tokens, asi, legal, droppable, tok, prev_end, pos, eof_asi, waits } = *segment;
         // A name that is declared already may not be declared again: the parser finds the error itself.
         let atoms = std::sync::Arc::new(self.ast.adopt_names(&ast));
         if !self.sb.accepts(&sb, &atoms) {
@@ -286,6 +287,7 @@ impl Parser<'_> {
         self.lexer.reset(pos);
         (self.tok, self.prev_end) = (tok, prev_end);
         self.eof_asi |= eof_asi;
+        self.waits |= waits;
         true
     }
 }
