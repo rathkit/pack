@@ -2408,21 +2408,17 @@ fn run_build(job: &Job) -> Outcome {
     if let Some(federation) = &options.federation {
         federation.remember(&bundle_options);
     }
-    if let (Some(state), true) = (&job.serve, bundle_options.hmr) {
+    // A browser asks for a source map when its developer tools are open: the server makes it then, and most builds never do.
+    let making_maps = job.serve.as_ref().is_some_and(|state| state.making_maps());
+    let map_later = job.serve.is_some() && bundle_options.sourcemap == rathkit_pack::bundle::SourceMapMode::Linked && plugin_host.is_none() && job.metafile.is_none() && options.federation.is_none();
+    if map_later && !making_maps {
+        bundle_options.sourcemap = rathkit_pack::bundle::SourceMapMode::None;
+        bundle_options.map_later = true;
+    }
+    if let (Some(state), true, false) = (&job.serve, bundle_options.hmr, making_maps) {
         let state = state.clone();
         let ready = state.clone();
         bundle_options.on_modules = Some(std::sync::Arc::new(move |modules| ready.modules_ready(modules)));
-        // The first build answers the page before its source map is made, when nothing changes the files after the build.
-        if plugin_host.is_none() && job.metafile.is_none() && options.federation.is_none() {
-            let state = state.clone();
-            bundle_options.on_files = Some(std::sync::Arc::new(move |files, entries| {
-                let mut named = Vec::new();
-                for f in files {
-                    named.push((f.name.clone(), f.data.clone().unwrap_or_else(|| f.code.clone().into_bytes())));
-                }
-                state.publish_early(named, entries.to_vec());
-            }));
-        }
     }
     // The map of a build that writes one file, and that nothing else reads, goes to the disk while the code is minified.
     let map_file = match (outfile, outdir) {
@@ -2479,6 +2475,12 @@ fn run_build(job: &Job) -> Outcome {
     // The dev server keeps the build in memory instead of writing it.
     if let Some(state) = &job.serve {
         match result {
+            // The code is what the pages have already.
+            Ok(output) if making_maps => {
+                state.add_files(output.files.into_iter().filter_map(|f| f.map.map(|map| (format!("{}.map", f.name), map.into_bytes()))).collect());
+                outcome.ok = true;
+            }
+            Err(_) if making_maps => {}
             Ok(output) => {
                 let mut files = Vec::new();
                 for f in &output.files {
@@ -2488,6 +2490,7 @@ fn run_build(job: &Job) -> Outcome {
                     }
                 }
                 let entries = output.chunks.iter().filter(|c| c.is_entry).filter_map(|c| c.facade_module.as_ref().map(|m| (std::path::PathBuf::from(m), c.file.clone()))).collect();
+                state.maps_later(if map_later { output.files.iter().filter(|f| f.data.is_none()).map(|f| format!("{}.map", f.name)).collect() } else { Default::default() });
                 state.publish(files, entries);
                 if let Some(modules) = output.hmr.as_ref().filter(|_| !state.modules_published_early()) {
                     state.publish_modules(modules);
@@ -2498,7 +2501,6 @@ fn run_build(job: &Job) -> Outcome {
                 let text = diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n");
                 eprintln!("error: {text}");
                 outcome.error = Some(text);
-                state.finish_pending();
             }
         }
         if let Some(cache) = &job.options.cache {
@@ -2848,6 +2850,17 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                     }
                 }
             }
+        }
+        // A page wants a source map: it is made from the modules that are kept, as they were for the files the pages have.
+        if let Some(state) = job.serve.as_ref().filter(|state| state.take_map_request()) {
+            if let Some(cache) = &job.options.cache {
+                cache.changes_are_known(Some(Default::default()));
+            }
+            run_build(&job);
+            if let Some(cache) = &job.options.cache {
+                cache.changes_are_known(None);
+            }
+            state.maps_made();
         }
         // `Some` when events name the files to look at, `None` when all are looked at.
         let mut candidates: Option<std::collections::HashSet<std::path::PathBuf>> = None;

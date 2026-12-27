@@ -55,8 +55,20 @@ pub struct ServeState {
     early: Mutex<Early>,
     /// Closed while an update that is out is ahead of the files a page would load; files wait on it.
     gate: (Mutex<bool>, std::sync::Condvar),
-    /// True from `publish_early` until the build is published: a file that is not there yet (the source map, or what a worker copies) is waited for.
-    unfinished: (Mutex<bool>, std::sync::Condvar),
+    /// The source maps that are made when one of them is asked for.
+    maps: (Mutex<Maps>, std::sync::Condvar),
+}
+
+#[derive(Default)]
+struct Maps {
+    /// The maps the files of the last build name and that are not made.
+    later: std::collections::HashSet<String>,
+    /// A page has asked for one.
+    asked: bool,
+    /// The build in progress is for the maps.
+    making: bool,
+    /// How many times they were made (or could not be).
+    rounds: u64,
 }
 
 /// A module of the last build without its code.
@@ -113,7 +125,7 @@ struct Early {
 
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), unfinished: (Mutex::new(false), std::sync::Condvar::new()) })
+        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), shapes: Mutex::new((HashMap::new(), false)), rests: Mutex::new(HashMap::new()), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -122,46 +134,43 @@ impl ServeState {
         *self.entries.lock().unwrap() = entries;
         *self.last_error.lock().unwrap() = None;
         self.open_gate();
-        self.finish_pending();
     }
 
-    /// The files of the first build, except what is still being made (the source map): a page can be answered now. A file that is asked for
-    /// and is not there waits for `publish` (or `finish_pending`). Once there is a build the pages hold, a later one is published whole.
-    pub fn publish_early(&self, files: Vec<(String, Vec<u8>)>, entries: Vec<(PathBuf, String)>) {
-        {
-            let mut held = self.files.lock().unwrap();
-            if !held.is_empty() {
-                return;
-            }
-            *held = files.into_iter().collect();
-        }
-        *self.entries.lock().unwrap() = entries;
-        *self.last_error.lock().unwrap() = None;
-        *self.unfinished.0.lock().unwrap() = true;
-        self.open_gate();
+    /// The source maps that the files just published name and that are made only for a page that asks. Those of the build before are gone.
+    pub fn maps_later(&self, names: std::collections::HashSet<String>) {
+        self.maps.0.lock().unwrap().later = names;
     }
 
-    /// Nothing more is coming for a build published early (it is published whole, or it failed).
-    pub fn finish_pending(&self) {
-        *self.unfinished.0.lock().unwrap() = false;
-        self.unfinished.1.notify_all();
-    }
-
-    /// Waits (ten seconds at most) for a build that was published early to be whole; false when there was none.
-    fn wait_for_pending(&self) -> bool {
-        let mut open = self.unfinished.0.lock().unwrap();
-        if !*open {
+    /// Asks for the map of that name and waits for it (thirty seconds at most); false when there is none to be made.
+    fn ask_for_map(&self, name: &str) -> bool {
+        let mut maps = self.maps.0.lock().unwrap();
+        if !maps.later.contains(name) {
             return false;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while *open {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            open = self.unfinished.1.wait_timeout(open, left).unwrap().0;
-        }
+        maps.asked = true;
+        crate::watch::interrupt();
+        let round = maps.rounds;
+        let _ = self.maps.1.wait_timeout_while(maps, std::time::Duration::from_secs(30), |maps| maps.rounds == round).unwrap();
         true
+    }
+
+    /// Whether a page waits for a map; the build that follows is for the maps, until `maps_made`.
+    pub fn take_map_request(&self) -> bool {
+        let mut maps = self.maps.0.lock().unwrap();
+        maps.making = std::mem::take(&mut maps.asked);
+        maps.making
+    }
+
+    pub fn making_maps(&self) -> bool {
+        self.maps.0.lock().unwrap().making
+    }
+
+    /// The maps are in the files (`add_files`), or could not be made.
+    pub fn maps_made(&self) {
+        let mut maps = self.maps.0.lock().unwrap();
+        maps.making = false;
+        maps.rounds += 1;
+        self.maps.1.notify_all();
     }
 
     /// A rebuild is about to start for these files. With `--hmr`, the update for pages is sent when the modules are written and not
@@ -844,9 +853,8 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
     // An output file.
     state.wait_for_files();
     let found = state.files.lock().unwrap().get(name).cloned();
-    // A build published early: what is not there yet is on its way.
     let found = match found {
-        None if !(name.is_empty() || name.ends_with('/') || name.ends_with(".html")) && state.wait_for_pending() => state.files.lock().unwrap().get(name).cloned(),
+        None if state.ask_for_map(name) => state.files.lock().unwrap().get(name).cloned(),
         other => other,
     };
     if let Some(bytes) = found {
