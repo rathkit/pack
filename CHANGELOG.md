@@ -28,6 +28,8 @@ about stability.
   (36,182 bytes instead of 38,592; gzip and bytes are the same).
 - Short names are handed out with the letters in a better order: 125 of 200 packages are smaller with gzip and 33 are larger, by 0.02% on average.
 - `--minify` writes more constants of the top level where they are read: `-1`, `0 / 0` (`NaN`), `1 / 0` and what is worked out from another constant (`MAX - 1`), as it did for `7` and `1 << 4`. lodash is 84 bytes smaller with gzip.
+- A function that another module only hands on (`[make].map(...)`, `use(make)`) stays with the module that declares it. It was moved next to that use, where it cannot be written in place.
+- In a bundle of many small modules the short names follow the order of the modules, which compresses better: the monorepo app is 6.6% smaller with brotli and tsapp500 2.3% (0.5% and 0.1% with gzip).
 - `--minify` writes a string in brackets (`map['[object Array]']`) with double quotes like the others, so that equal strings are equal text: 33 of 200 packages are smaller with gzip and none is larger; lodash is 100 bytes smaller with
   brotli.
 - `--minify` writes strings beside each other as one wherever they are in a sum (`x + "a" + "b"`), and a string constant is written into the sums that read it where that is no longer.

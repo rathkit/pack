@@ -989,6 +989,19 @@ fn in_declaration_order_by_length(list: &mut [usize], names: &[String]) {
     }
 }
 
+/// `list` is as for `in_declaration_order_by_length`, before it. In a bundle of many small modules few of the uses are of a one-letter name (here
+/// less than a quarter), whichever declarations get those. Which ones do matters little for the length, and what matters is that the names
+/// go on in one module as in the last. So for those numbers of uses with the same power of two count as the same, and declaration order decides.
+fn alike_where_few_uses_are_short(list: &mut [usize], names: &[String], uses: impl Fn(usize) -> u32) {
+    let short = names.iter().take_while(|n| n.len() == 1).count();
+    let sum = |list: &[usize]| list.iter().map(|&i| uses(i) as u64).sum::<u64>();
+    if short < list.len() && sum(&list[..short]) * 4 < sum(list) {
+        list.sort_unstable_by_key(|&i| (std::cmp::Reverse(uses(i).checked_ilog2()), i));
+        // (Between two letters and three the length counts as before.)
+        list[short..].sort_by_key(|&i| std::cmp::Reverse(uses(i)));
+    }
+}
+
 /// The order in which the declarations of a body (`list`, by the names they have in the source) take the names `chosen`, when what a body before it
 /// declares under the same name has one of those: the declaration takes that one. Two builds of one library in a bundle (React has two
 /// of its renderer for the server) have many functions in common, which are then the same text in both, and compress to almost nothing.
@@ -1165,6 +1178,9 @@ fn top_level<'a>(summaries: &[&'a Summary<'a>], piece_groups: &[usize], layout: 
                 break candidate;
             })
             .collect();
+        if scope == 0 {
+            alike_where_few_uses_are_short(&mut list, &chosen, |i| groups[i].uses);
+        }
         in_declaration_order_by_length(&mut list, &chosen);
         if scope > 1 {
             let list_names: Vec<&str> = list.iter().map(|&i| groups[i].name).collect();
@@ -1797,5 +1813,27 @@ export { counter as total, bump };
         in_declaration_order_by_length(&mut list, &names);
         // Each keeps a name of the length it had, and within a length the earlier declaration takes the earlier name.
         assert_eq!(list, [1, 3, 5, 0, 2, 4]);
+    }
+
+    #[test]
+    fn many_declarations_with_few_uses_each_take_the_short_names_in_order() {
+        let names: Vec<String> = (0..20).map(|i| if i < 2 { "e".to_string() } else { "ee".to_string() }).collect();
+        // The one used 9 times stays first; of those used 2 and 3 times the first declared is next.
+        let uses = |i: usize| [2, 3, 2, 9, 3][i % 5] / if i > 4 && i % 5 == 3 { 4 } else { 1 };
+        let by_uses = || {
+            let mut list: Vec<usize> = (0..20).collect();
+            list.sort_by_key(|&i| std::cmp::Reverse(uses(i)));
+            list
+        };
+        let mut list = by_uses();
+        assert_eq!(list[..2], [3, 1]);
+        alike_where_few_uses_are_short(&mut list, &names, uses);
+        assert_eq!(list[..2], [3, 0]);
+        assert!(list[2..].is_sorted_by_key(|&i| std::cmp::Reverse(uses(i))));
+        // Where the short names have most of the uses, they go to the most used.
+        let much = |i: usize| if i == 3 || i == 1 { 40 + i as u32 } else { uses(i) };
+        let mut list = by_uses();
+        alike_where_few_uses_are_short(&mut list, &names, much);
+        assert_eq!(list, by_uses());
     }
 }
