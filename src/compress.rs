@@ -2276,7 +2276,7 @@ struct Shared<'a> {
 /// The plan, and (for the first plan of a text) the names that would be unused once the reads the plan leaves out are not counted.
 #[allow(clippy::too_many_arguments)]
 fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers: &[u32], legacy: bool, shared_top: Option<&Outside>, shared: &Shared, extra: &Unused, gone: &[(u32, u32)], unnamed: bool, strict: bool) -> (Plan, Option<Unused>) {
-    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), null_forms: Vec::new(), lacks: shared.lacks, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), merged_guards: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default() };
+    let mut ctx = Ctx { typeofs: Vec::new(), own_assigns: Vec::new(), null_forms: Vec::new(), lacks: shared.lacks, locals: shared.locals, lets: shared.lets, legacy, strict, shared_top, defines: crate::define::Defines::default().with_idents(shared.values.clone()).with_builtins(!legacy), source, ast, sem, tokens, tok_start_at: shared.starts.clone(), tok_end_at: shared.ends.clone(), barriers, parent: &shared.tree.parent, actions: Slots::new(Action::Keep, tokens.len()), locked: Slots::new(false, tokens.len()), dead: Vec::new(), gone: Slots::new(false, tokens.len()), folded: Vec::new(), kept_semi: Vec::new(), done: Default::default(), visited: Default::default(), as_expr: Default::default(), levels: Default::default(), inlined: Default::default(), seq_returns: Default::default(), closers: Slots::new(0, tokens.len()), bangs: Slots::new(false, tokens.len()), aliased: Default::default(), landings: Default::default(), bodies: Slots::new(u32::MAX, tokens.len()), listed: Default::default(), joined_ifs: Default::default(), merged_guards: Default::default(), consumed: Default::default(), removed: Default::default(), texts: Vec::new(), texts_from: 0, text_index: Default::default(), dropped: Vec::new(), moved: Default::default(), collapsed: Vec::new(), collapsed_calls: Vec::new(), collapsed_outer: Vec::new(), stands: Default::default(), place: Default::default(), away: Default::default(), starts_as: Default::default(), rescued: Default::default(), arrow_decls: Default::default(), emptied: Default::default(), renames: shared.renames, anchor_at: Default::default(), swaps: Default::default(), zero_tests: Default::default() };
     for &(from, to) in gone {
         let (from, to) = (ctx.first_tok(from), ctx.last_tok(to) + 1);
         ctx.leave_out(from, to);
@@ -2587,6 +2587,8 @@ struct Ctx<'a> {
     dropped: Vec<NodeId>,
     anchor_at: crate::fxhash::FastMap<usize, usize>,
     swaps: crate::fxhash::FastMap<usize, (usize, usize, usize)>,
+    /// `(a & 16) === 0` written as `!(a & 16)`: its two parentheses (see `opposite_zero_test`).
+    zero_tests: crate::fxhash::FastMap<NodeId, (usize, usize)>,
     /// The first tokens of the values `move_values` takes to where a name is read.
     moved: crate::fxhash::FastSet<usize>,
     /// Parameters that take the name of their argument (see `collapsible_calls`).
@@ -2662,6 +2664,7 @@ impl<'a> Ctx<'a> {
             dropped: Vec::new(),
             anchor_at: Default::default(),
             swaps: Default::default(),
+            zero_tests: Default::default(),
             moved: self.moved.clone(),
             collapsed: Vec::new(),
             collapsed_calls: self.collapsed_calls.clone(),
@@ -4504,6 +4507,18 @@ impl Ctx<'_> {
                         self.levels.insert(n, 5);
                         return true;
                     }
+                } else if let Some((inner_open, inner_close)) = (!keeps_parens && ce_precedence >= 2).then(|| self.opposite_zero_test(test)).flatten() {
+                    // `if ((a & 16) === 0) b();` is `a&16||b();`.
+                    let Some(closer) = self.paren_closer(cons, ce_precedence >= 6) else { return false };
+                    for i in [if_tok, open, inner_open, inner_close] {
+                        self.force(i, Action::Skip);
+                    }
+                    self.force_text(close, if closer.is_some() { "||(" } else { "||" });
+                    if let Some(semi) = closer {
+                        self.set_closer(semi);
+                    }
+                    self.levels.insert(n, 5);
+                    return true;
                 } else if test_precedence >= 6 && !keeps_parens && ce_precedence >= 2 {
                     if self.if_own_assign(n, test, cons, ce, "&&=") {
                         return true;
@@ -4999,8 +5014,9 @@ impl Ctx<'_> {
             (NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }, false) => {
                 let nullish = matches!(ast[self.standing(arg)].kind, NodeKind::Binary { op: crate::ast::BinOp::Nullish, .. }) && !ast[arg].has(flags::PARENTHESIZED);
                 let bang = self.first_tok(ast[test].span.start);
-                if self.precedence(arg) >= 6 && !nullish && !self.starts_statement_badly(arg) && self.is(bang, Punct::Bang) { Some(bang) } else { None }
+                if self.precedence(arg) >= 6 && !nullish && !self.starts_statement_badly(arg) && self.is(bang, Punct::Bang) { Some((bang, bang)) } else { None }
             }
+            (_, false) => self.opposite_zero_test(test),
             _ => None,
         };
         // `a||rest` needs `a` to bind at least as tight as `||` (and not be `??`); `a&&rest` needs it tighter.
@@ -5016,8 +5032,9 @@ impl Ctx<'_> {
         // The jump and its `;` are not written; the `if` becomes the condition.
         self.force(if_tok, Action::Skip);
         self.force(open, Action::Skip);
-        if let Some(bang) = negated {
-            self.force(bang, Action::Skip);
+        if let Some((from, to)) = negated {
+            self.force(from, Action::Skip);
+            self.force(to, Action::Skip);
         }
         self.force(jump_tok, Action::Skip);
         self.force(jump_semi, Action::Skip);
@@ -5083,6 +5100,7 @@ impl Ctx<'_> {
         }
         if equal {
             self.force_text(open, "!(");
+            self.zero_tests.insert(n, (open, close));
         } else if self.parent[n.index()].is_some_and(|p| !matches!(self.ast[p].kind, NodeKind::Unary { .. })) {
             // The bit operation binds tighter than `&&`, `||`, `?:` and the condition's own parentheses.
             self.force(open, Action::Skip);
@@ -5091,6 +5109,16 @@ impl Ctx<'_> {
         for i in from..to {
             self.force(i, Action::Skip);
         }
+    }
+
+    /// The parentheses of the bit operation when `test` is `(a & 16) === 0`, written as `!(a & 16)`: without them it is the opposite test.
+    fn opposite_zero_test(&mut self, test: NodeId) -> Option<(usize, usize)> {
+        let (operand, _, equal) = bit_zero_test(self.ast, test)?;
+        if !equal || self.starts_statement_badly(operand) {
+            return None;
+        }
+        self.zero_bit_test(test);
+        self.zero_tests.get(&test).copied()
     }
 
     /// Whether only the truthiness of `n` is used: a condition, an operand of `!`, a statement of its own, or an operand of `&&` or `||` that is.
@@ -5890,18 +5918,33 @@ impl Ctx<'_> {
         let ast = self.ast;
         for &n in order {
             let NodeKind::Conditional { test, cons, alt } = ast[n].kind else { continue };
-            let NodeKind::Unary { op: UnaryOp::Not, arg } = ast[test].kind else { continue };
+            let Some(arg) = opposite(ast, test) else { continue };
             if ast[n].has(flags::PARENTHESIZED) || ast[test].has(flags::PARENTHESIZED) || ast[cons].has(flags::PARENTHESIZED) || ast[alt].has(flags::PARENTHESIZED) || matches!(ast[arg].kind, NodeKind::Unary { op: UnaryOp::Not, .. }) {
                 continue;
             }
+            // What goes: the `!`, or the two parentheses of `!(a & 16)` that `(a & 16) === 0` is written as.
+            let zero = self.zero_tests.get(&test).copied();
             let bang = self.first_tok(ast[test].span.start);
             let (x0, x1) = (self.first_tok(ast[cons].span.start), self.last_tok(ast[cons].span.end) + 1);
             let (y0, y1) = (self.first_tok(ast[alt].span.start), self.last_tok(ast[alt].span.end) + 1);
             let plain = (x0..y1).all(|i| !self.locked[i] && !matches!(self.actions[i], Action::Skip | Action::Text(_)));
-            if !self.is(bang, Punct::Bang) || self.actions[bang] != Action::Keep || self.locked[bang] || self.bangs[bang] || !self.is(x1, Punct::Colon) || y0 != x1 + 1 || !plain || x0 == 0 || !self.is(x0 - 1, Punct::Question) || self.swaps.contains_key(&x0) {
+            let stands = match zero {
+                Some((open, close)) => matches!(self.actions[open], Action::Text(_)) && self.actions[close] == Action::Keep && !self.locked[close] && !self.starts_statement_badly(arg),
+                None => self.is(bang, Punct::Bang) && self.actions[bang] == Action::Keep && !self.locked[bang] && !self.bangs[bang],
+            };
+            if !stands || !self.is(x1, Punct::Colon) || y0 != x1 + 1 || !plain || x0 == 0 || !self.is(x0 - 1, Punct::Question) || self.swaps.contains_key(&x0) {
                 continue;
             }
-            self.force(bang, Action::Skip);
+            let (from, to) = zero.unwrap_or((bang, bang));
+            self.force(from, Action::Skip);
+            self.force(to, Action::Skip);
+            // The parentheses that the `!` needed: `!(a && b) ? c : d` is `a && b ? d : c`.
+            let (open, close) = (bang + 1, self.last_tok(ast[arg].span.end) + 1);
+            let around = zero.is_none() && ast[arg].has(flags::PARENTHESIZED) && self.first_tok(ast[arg].span.start) == open + 1 && self.is(open, Punct::LParen) && self.is(close, Punct::RParen);
+            if around && self.precedence(arg) > 3 && !self.starts_statement_badly(arg) && [open, close].iter().all(|&i| !self.locked[i] && self.actions[i] == Action::Keep) {
+                self.force(open, Action::Skip);
+                self.force(close, Action::Skip);
+            }
             self.swaps.insert(x0, (y0, y1, x1));
         }
     }
@@ -6911,8 +6954,27 @@ pub(crate) fn bit_zero_test(ast: &Ast, n: NodeId) -> Option<(NodeId, bool, bool)
     };
     // Written in parentheses: the operators bind more loosely than a comparison, so they are there when the operand is one of them.
     let NodeKind::Binary { op: BitAnd | BitOr | BitXor, left: l, right: r } = ast[operand].kind else { return None };
-    let number = |x: NodeId| matches!(ast[x].kind, NodeKind::Num(_)) && !ast[x].has(flags::PARENTHESIZED);
+    let number = |x: NodeId| is_number(ast, x);
     (ast[operand].has(flags::PARENTHESIZED) && (number(l) || number(r))).then_some((operand, zero_first, matches!(op, StrictEq | Eq)))
+}
+
+/// A number written out, or arithmetic on nothing but numbers (`16 | 2`, `1 << 4`).
+fn is_number(ast: &Ast, x: NodeId) -> bool {
+    use crate::ast::BinOp::*;
+    match ast[x].kind {
+        NodeKind::Num(_) => true,
+        NodeKind::Unary { op: UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot, arg } => is_number(ast, arg),
+        NodeKind::Binary { op: Add | Sub | Mul | Div | Rem | Exp | BitAnd | BitOr | BitXor | Shl | Shr | UShr, left, right } => is_number(ast, right) && is_number(ast, left),
+        _ => false,
+    }
+}
+
+/// The test that is true where `test` is false, when it is a part of it: `a` for `!a`, and `a & 16` for `(a & 16) === 0`.
+pub(crate) fn opposite(ast: &Ast, test: NodeId) -> Option<NodeId> {
+    match ast[test].kind {
+        NodeKind::Unary { op: UnaryOp::Not, arg } => Some(arg),
+        _ => bit_zero_test(ast, test).and_then(|(operand, _, equal)| equal.then_some(operand)),
+    }
 }
 
 /// For `a || (a = b)`, `a && (a = b)` and `a ?? (a = b)`: the value `b`. `a` is a name, or a property of `this` or of a name that keeps its

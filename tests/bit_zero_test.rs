@@ -11,7 +11,7 @@ fn small(source: &str) -> String {
 #[test]
 fn a_mask_compared_with_zero_is_not() {
     assert_eq!(small("export function f(a) { if ((a.flags & 16) === 0) return 1; return 0 === (a.x | 4) }"), "export function f(e){return!(e.flags&16)?1:!(e.x|4)}");
-    assert_eq!(small("export function f(a) { return [(a & 2) == 0, (a ^ 3) === 0 ? 1 : 2] }"), "export function f(e){return[!(e&2),!(e^3)?1:2]}");
+    assert_eq!(small("export function f(a) { return [(a & 2) == 0, (a ^ 3) === 0 ? 1 : 2] }"), "export function f(e){return[!(e&2),e^3?2:1]}");
 }
 
 #[test]
@@ -36,4 +36,32 @@ fn a_mask_that_is_only_tested_is_the_mask() {
 fn a_guard_that_is_a_mask_test_joins_the_guard_before_it() {
     let source = "export function check(returnValue, created, name, promise, parent) { if (returnValue === undefined && created !== null && wFR) { if (parent !== undefined && parent._r()) return; if ((promise._bitField & 65535) === 0) return; if (name) name = name + ' '; warn(name) } }";
     assert_eq!(small(source), "export function check(e,t,n,r,i){if(e===void 0&&t!==null&&wFR){if(i!==void 0&&i._r()||!(r._bitField&65535))return;n&&=n+\" \";warn(n)}}");
+}
+
+#[test]
+fn a_mask_of_several_numbers_is_a_mask() {
+    assert_eq!(small("export function f(a) { return [(a & (16 | 2)) === 0, (a & (1 << 4 | 2)) != 0 ? 1 : 2] }"), "export function f(e){return[!(e&(18)),e&(18)?1:2]}");
+}
+
+#[test]
+fn a_test_for_no_bits_is_turned_around() {
+    for (source, made) in [
+        ("export function f(a) { if ((a.f & 16) === 0) { g(a) } }", "export function f(e){e.f&16||g(e)}"),
+        ("export function f(a) { if (0 == (a.f & (16 | 2))) { g(a) } }", "export function f(e){e.f&(18)||g(e)}"),
+        ("export function f(a) { if ((a.f & 16) === 0) a.b = 1; }", "export function f(e){e.f&16||(e.b=1)}"),
+        ("export function f(a) { if ((a.f & 16) === 0) return; g(a); }", "export function f(e){e.f&16&&g(e)}"),
+        ("export function f(a) { for (const b of a) { if ((b.f & 16) === 0) continue; g(b); h(b); } }", "export function f(e){for(let t of e)t.f&16&&(g(t),h(t))}"),
+        ("export function f(a) { return (a.f & 16) === 0 ? g(a) : h(a) }", "export function f(e){return e.f&16?h(e):g(e)}"),
+        // (A second look, which a bundle gets, turns this around too.)
+        ("export function f(a) { if ((a.f & 16) === 0) g(a); else h(a) }", "export function f(e){!(e.f&16)?g(e):h(e)}"),
+        ("export function f(a) { return !(a.f & 16) ? g(a) : h(a) }", "export function f(e){return e.f&16?h(e):g(e)}"),
+        ("export function f(a, b) { return !(a && b) ? g(a) : h(a) }", "export function f(e,t){return e&&t?h(e):g(e)}"),
+        ("export function f(a, b) { return !(a, b) ? g(a) : h(a) }", "export function f(e,t){return(e,t)?h(e):g(e)}"),
+        ("export function f(a) { if ((a.f & 16) !== 0) { g(a) } }", "export function f(e){e.f&16&&g(e)}"),
+        // The operand would begin a statement as a function.
+        ("export function f() { if ((function () { return g() }() & 16) === 0) h() }", ""),
+    ] {
+        let got = small(source);
+        assert!(made.is_empty() || got == made, "{source}: {got}");
+    }
 }

@@ -36,6 +36,7 @@ about stability.
 - `--minify` writes a string in brackets (`map['[object Array]']`) with double quotes like the others, so that equal strings are equal text: 33 of 200 packages are smaller with gzip and none is larger; lodash is 100 bytes smaller with
   brotli.
 - `--minify` writes strings beside each other as one wherever they are in a sum (`x + "a" + "b"`), and a string constant is written into the sums that read it where that is no longer.
+- `--minify` turns a test for no bits around where that is shorter: `if ((a.flags & 16) === 0) b()` is `a.flags&16||b()`, and `(a.flags & 16) === 0 ? b : c` is `a.flags&16?c:b`, also when the mask is several numbers (`16 | 2`).
 - `--minify` writes a second name (`var castRest = baseRest`) as the first, and declares a constant that several modules have once. lodash is smaller than any other tool's again, by every measure.
 - The development server makes a source map when the browser asks for it (its developer tools are open), and not with every build. It takes less memory (three.js 38 MB instead of 49, an app of 1,500 modules 180 MB instead of
   222) and starts sooner (three.js 29 ms instead of 37, React 16 instead of 20).

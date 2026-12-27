@@ -2171,11 +2171,7 @@ fn guard_pairs(a: &parser::Parsed, b: &parser::Parsed, test: NodeId, cons: NodeI
     }
     let mut to = Vec::new();
     flatten_sequence(&b.ast, right, &mut to);
-    let condition = match (op, &a.ast[test].kind) {
-        (LogAnd, NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }) => *arg,
-        (LogOr, _) => test,
-        _ => return None,
-    };
+    let condition = if op == LogAnd { crate::compress::opposite(&a.ast, test)? } else { test };
     if from.len() != to.len() {
         return None;
     }
@@ -2531,8 +2527,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             }
             // `!a ? b : c` is `a ? c : b`.
             if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Conditional { test: t2, cons: c2, alt: a2 }) = (&nx.kind, &ny.kind) {
-                if let NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } = a.ast[*test].kind {
-                    if !matches!(b.ast[*t2].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) {
+                if let Some(arg) = crate::compress::opposite(&a.ast, *test) {
+                    if crate::compress::opposite(&b.ast, *t2).is_none() {
                         stack.push((Side::node(arg), Side::node(*t2)));
                         stack.push((Side::node(*cons), Side::node(*a2)));
                         stack.push((Side::node(*alt), Side::node(*c2)));
@@ -2606,8 +2602,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         }
                     }
                     (NodeKind::Binary { op: crate::ast::BinOp::LogOr, left, right }, None) => {
-                        if let (Some(body), NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg }) = (sequence_of(&a, &b, &da, *cons, *right), &a.ast[*test].kind) {
-                            stack.push((Side::node(*arg), Side::node(*left)));
+                        if let (Some(body), Some(arg)) = (sequence_of(&a, &b, &da, *cons, *right), crate::compress::opposite(&a.ast, *test)) {
+                            stack.push((Side::node(arg), Side::node(*left)));
                             stack.extend(body.into_iter().map(|(x, y)| (Side::node(x), Side::node(y))));
                             continue;
                         }
