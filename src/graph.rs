@@ -110,6 +110,9 @@ impl std::ops::Deref for Tree {
     fn deref(&self) -> &Parsed {
         self.held.get_or_init(|| {
             let (source, options) = self.again.as_ref().expect("a tree that was let go can be made again");
+            if std::env::var_os("RATHKIT_TIMING").is_some() {
+                eprintln!("  a tree that was let go is made again ({} KB)", source.len() / 1024);
+            }
             Box::new(parse(source, *options).expect("it was parsed before"))
         })
     }
@@ -175,6 +178,9 @@ pub struct Memo {
     pub frozen: crate::frozen::Kept,
     /// The constants of the module, with a digest of what they were worked out from (see `topconst`).
     pub constants: Mutex<Option<(u64, Arc<Vec<crate::topconst::Candidate>>)>>,
+    /// What is known of the names that have a second one, and of the default exports that are values (see `topconst`).
+    pub named: Mutex<crate::fxhash::FastMap<crate::semantic::SymbolId, crate::topconst::Named>>,
+    pub default_values: std::sync::OnceLock<Vec<crate::topconst::DefaultValue>>,
     /// The functions of a big CommonJS module that are used once (see `bundle`).
     pub used_once: std::sync::OnceLock<Arc<Vec<crate::bundle::UsedOnce>>>,
     /// Where the module is cut for the minifier, with the edits it was worked out for (see `bundle`).
