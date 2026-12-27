@@ -1371,8 +1371,10 @@ pub(crate) fn collapse_shape(locals: &Locals, call: NodeId, func: NodeId) -> Opt
         };
         let literal = matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_));
         if here.is_empty() {
-            // A name that is not read is still evaluated by the call (a name not yet declared throws).
-            if literal || matches!(ast[arg].kind, NodeKind::This) {
+            // A name that is not read is still evaluated by the call (a name not yet declared throws, which a parameter in front of it is not).
+            let has_value = matches!(ast[arg].kind, NodeKind::Ident(_))
+                && sem.symbol_of(arg).map(|s| sem.symbol(s)).is_some_and(|s| s.kind == SymbolKind::Param && s.flags & symbol_flags::DYNAMIC == 0 && s.decl.is_some_and(|d| ast[d].span.end <= ast[call].span.start));
+            if literal || has_value || matches!(ast[arg].kind, NodeKind::This) {
                 continue;
             }
             return None;

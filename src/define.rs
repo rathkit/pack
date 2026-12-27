@@ -322,6 +322,11 @@ impl Defines {
         table.get(&sem.symbol_of(object)?)?.get(crate::frozen::member_name(ast, node)?)
     }
 
+    /// The value of the name `node` when it is an import of a constant (see `frozen`).
+    fn imported_constant(&self, sem: &Semantic, node: NodeId) -> Option<&Const> {
+        self.frozen.as_ref()?.get(&sem.symbol_of(node)?)?.get(crate::frozen::ITSELF)
+    }
+
     /// The definition that `node` is an instance of: a name nothing declares, or a chain of
     /// property reads on one, written as a definition's key.
     pub fn lookup(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<&Define> {
@@ -386,6 +391,7 @@ impl Defines {
                 Some(value) => Some(value.clone()),
                 None => self.lookup(ast, sem, node)?.value.clone(),
             },
+            NodeKind::Ident(_) if self.imported_constant(sem, node).is_some() => self.imported_constant(sem, node).cloned(),
             NodeKind::Ident(_) | NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
             NodeKind::Unary { op, arg } => match op {
                 UnaryOp::Not => Some(Const::Bool(!self.value(ast, sem, arg, full, depth + 1)?.truthy())),
