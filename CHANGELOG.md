@@ -20,6 +20,7 @@ about stability.
 
 ### Changed
 
+- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 - Output that is not minified leaves out more of what means nothing: parentheses that change nothing (`(a = b), (c = d)`), the second name of `{ a: a }`, the semicolon in `{ return a; }`, what types leave behind (`constructor( a,  b)`),
   and the line breaks inside objects, lists of variables and short bodies of an `if` or a loop when nothing in them needs a line of its own (a function of several lines and a comment that stays do). The program is the same. React is
   2.2% smaller (2.8% with gzip and with brotli), date-fns and tsapp500 2.1%, zod 1.9%, monorepo 1.2%, three.js 1.0%; no measured workload has more bytes.

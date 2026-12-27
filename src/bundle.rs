@@ -6461,8 +6461,8 @@ impl Bundler<'_> {
             }
             let _ = writeln!(out, "export {{ {} }};", list.join(", "));
         }
-        // With a file for each module, a file keeps only the helpers it uses (they are written for all, at first).
-        if self.preserve && helper_end > helper_start {
+        // Of several files, each keeps only the helpers it uses (they are written for all, at first).
+        if (self.preserve || self.plan.chunks.len() > 1) && helper_end > helper_start {
             let region = out[helper_start..helper_end].to_string();
             let rest_before = &out[..helper_start];
             let rest_after = &out[helper_end..];
