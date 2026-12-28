@@ -28,7 +28,7 @@ fn read_some(client: &mut TcpStream) -> String {
 
 #[test]
 fn an_update_for_modules_goes_out_before_the_build_is_done_and_files_wait_for_it() {
-    let state = ServeState::new(std::env::temp_dir(), None);
+    let state = ServeState::new(std::env::temp_dir(), None, Vec::new());
     // The first build has no update to send.
     state.publish_modules(&[module("/p/a.js", "1"), module("/p/b.js", "1")]);
     let mut page = listener(&state);
@@ -48,7 +48,7 @@ fn an_update_for_modules_goes_out_before_the_build_is_done_and_files_wait_for_it
 #[test]
 fn a_style_sheet_a_file_that_is_no_module_or_a_suppressed_change_is_left_to_the_end_of_the_build() {
     for (changed, suppressed) in [("/p/style.css", false), ("/p/other.txt", false), ("/p/a.js", true)] {
-        let state = ServeState::new(std::env::temp_dir(), None);
+        let state = ServeState::new(std::env::temp_dir(), None, Vec::new());
         state.publish_modules(&[module("/p/a.js", "1"), module("/p/style.css", "1")]);
         let mut page = listener(&state);
         state.rebuild_for(vec![PathBuf::from(changed)], suppressed.then(Vec::new));
@@ -61,7 +61,7 @@ fn a_style_sheet_a_file_that_is_no_module_or_a_suppressed_change_is_left_to_the_
 
 #[test]
 fn a_build_nothing_asked_for_is_not_sent_early() {
-    let state = ServeState::new(std::env::temp_dir(), None);
+    let state = ServeState::new(std::env::temp_dir(), None, Vec::new());
     state.publish_modules(&[module("/p/a.js", "1")]);
     state.modules_ready(&[module("/p/a.js", "2")]);
     assert!(!state.modules_published_early());
@@ -69,7 +69,7 @@ fn a_build_nothing_asked_for_is_not_sent_early() {
 
 #[test]
 fn plugins_choose_the_modules_of_an_update_and_what_they_leave_out_comes_with_the_next() {
-    let state = ServeState::new(std::env::temp_dir(), None);
+    let state = ServeState::new(std::env::temp_dir(), None, Vec::new());
     state.publish_modules(&[module("/p/a.js", "1"), module("/p/b.js", "1"), module("/p/c.js", "1")]);
     let mut page = listener(&state);
     // `b` is chosen for a change to `a`: it is sent though its code is the same, and `a` is not.

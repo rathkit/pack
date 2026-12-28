@@ -109,6 +109,8 @@ jobs:
       - run: node tools/run-css.mjs
       - run: node tools/run-target.mjs
       - run: node tools/test-npm-wrapper.mjs
+      - run: node tools/check-options.mjs
+      - run: node tools/run-examples.mjs
       - run: node tools/check-promises.mjs
       - run: node tools/run-split.mjs
       # Random programs built from what the minifier's rewrites touch, run as written and minified, must print the same. The seed is the run's
@@ -136,6 +138,7 @@ jobs:
       - run: node tools/run-watch.mjs
       - run: node tools/run-proxy.mjs
       - run: node tools/run-serve-config.mjs
+      - run: node tools/run-serve-pages.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
       - run: node tools/run-unasked.mjs
@@ -269,6 +272,8 @@ jobs:
       - run: node tools/run-css.mjs
       - run: node tools/run-target.mjs
       - run: node tools/test-npm-wrapper.mjs
+      - run: node tools/check-options.mjs
+      - run: node tools/run-examples.mjs
       - run: node tools/check-promises.mjs
       - run: node tools/run-split.mjs
       - run: node tools/run-library.mjs
@@ -278,6 +283,7 @@ jobs:
       - run: node tools/run-watch.mjs
       - run: node tools/run-proxy.mjs
       - run: node tools/run-serve-config.mjs
+      - run: node tools/run-serve-pages.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
       - run: node tools/run-unasked.mjs

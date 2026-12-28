@@ -26,6 +26,8 @@ pub struct ServeState {
     files: Mutex<HashMap<String, Vec<u8>>>,
     /// Entry file (as written on the command line, relative to the project) and the output file that holds it.
     entries: Mutex<Vec<(PathBuf, String)>>,
+    /// The html pages that are entries: `/` leads to the first.
+    pages: Vec<PathBuf>,
     clients: Mutex<Vec<TcpStream>>,
     stopped: AtomicBool,
     /// The connections that are open, by number.
@@ -146,9 +148,9 @@ struct Early {
 }
 
 impl ServeState {
-    pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
+    pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>, pages: Vec<PathBuf>) -> Arc<ServeState> {
         let settings = host.as_ref().map(|h| h.info.serve.clone()).unwrap_or_default();
-        Arc::new(ServeState { cwd, host, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
+        Arc::new(ServeState { cwd, host, pages, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -990,19 +992,25 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
     }
     // A page: the project's own, or one made for the entries.
     let is_page = name.is_empty() || name.ends_with('/') || name.ends_with(".html");
+    let index = state.cwd.join("index.html");
+    if name.is_empty() && !state.pages.is_empty() && !state.pages.contains(&index) {
+        // The page is somewhere else, and what it names is relative to where it is.
+        let place = state.pages[0].strip_prefix(&state.cwd).map(|p| p.to_string_lossy().replace('\\', "/"));
+        if let Ok(place) = place {
+            let place = place.strip_suffix("index.html").unwrap_or(&place);
+            return respond(connection, 302, &[("location".into(), format!("/{}", percent_encoded(place))), ("cache-control".into(), "no-store".into())], b"");
+        }
+    }
     if is_page {
         let file = if name.is_empty() || name.ends_with('/') { format!("{name}index.html") } else { name.to_string() };
-        let html = match safe_join(&state.cwd, &file).and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(text) => text,
-            None if name.is_empty() => default_page(state),
-            None => return respond(connection, 404, &[], b"Not found"),
+        let html = match safe_join(&state.cwd, &file).and_then(|p| std::fs::read_to_string(&p).ok().map(|text| (text, p))) {
+            Some(found) => Some(found),
+            None if name.is_empty() => Some((default_page(state), index.clone())),
+            None => None,
         };
-        let html = match &state.host {
-            Some(host) => host.transform_index_html(&html, path).unwrap_or(html),
-            None => html,
-        };
-        let page = prepare_page(&html, state);
-        return respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes());
+        if let Some((html, file)) = html {
+            return respond_page(connection, state, &html, &file, path);
+        }
     }
     // Files from `public/`, then from the project.
     let exposed = *state.exposed.lock().unwrap();
@@ -1023,7 +1031,27 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
             }
         }
     }
+    // An address that is no file, opened in a browser: the page's own script decides what is shown there (a router), as with Vite.
+    let opened = request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
+    if opened && !name.rsplit('/').next().unwrap_or("").contains('.') {
+        let page = state.pages.first().unwrap_or(&index);
+        if let Ok(html) = std::fs::read_to_string(page) {
+            return respond_page(connection, state, &html, page, path);
+        }
+    }
     respond(connection, 404, &[], b"Not found")
+}
+
+/// Answers with a page of the project, `file`, for the address `path`.
+fn respond_page(connection: &mut Connection, state: &ServeState, html: &str, file: &Path, path: &str) -> std::io::Result<()> {
+    let transformed = state.host.as_ref().and_then(|host| host.transform_index_html(html, path).ok());
+    let page = prepare_page(transformed.as_deref().unwrap_or(html), file.parent().unwrap_or(&state.cwd), state);
+    respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes())
+}
+
+/// A path as it is written in an address.
+fn percent_encoded(path: &str) -> String {
+    path.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// A page for entries that come with none: their script, their style sheets and the reload client.
@@ -1043,9 +1071,23 @@ fn default_page(state: &ServeState) -> String {
 }
 
 /// Points an html file's scripts at the built files, and adds the style sheets and the reload client.
-fn prepare_page(html: &str, state: &ServeState) -> String {
+fn prepare_page(html: &str, page_dir: &Path, state: &ServeState) -> String {
     let entries = state.entries.lock().unwrap().clone();
     let mut out = html.to_string();
+    // What the page names, from where the page is. A style sheet that is built is among those added below, so its own tag goes.
+    let real_path = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let built: Vec<(PathBuf, &String)> = entries.iter().map(|(entry, file)| (real_path(entry), file)).collect();
+    let find = |src: &str| {
+        let wanted = real_path(&crate::html::target(src, page_dir, &state.cwd));
+        built.iter().find(|(entry, _)| *entry == wanted).map(|(_, file)| *file)
+    };
+    let scripts = crate::html::module_scripts(&out).into_iter().filter_map(|s| find(&s.src).map(|file| (s.start, s.end, format!("/{file}"))));
+    let sheets = crate::html::style_sheets(&out).into_iter().filter(|s| find(&s.src).is_some()).map(|s| (s.tag_start, s.tag_end, String::new()));
+    let mut edits: Vec<(usize, usize, String)> = scripts.chain(sheets).collect();
+    edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+    for (start, end, text) in edits {
+        out.replace_range(start..end, &text);
+    }
     // `<script type="module" src="/src/main.ts">` names an entry; the built file replaces it.
     for (entry, file) in &entries {
         // The project's folder and the entry may be written differently (Windows short names, a symlinked folder): compare the real ones.

@@ -12,6 +12,15 @@ pub struct ScriptRef {
     pub tag_end: usize,
 }
 
+/// Where a page's reference leads: from the project's folder if it starts with `/`, and from the page's own folder otherwise.
+pub fn target(src: &str, page_dir: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+    let src = src.split(['?', '#']).next().unwrap_or(src);
+    match src.strip_prefix('/') {
+        Some(rooted) => crate::graph::absolute(cwd, rooted),
+        None => crate::graph::absolute(page_dir, src),
+    }
+}
+
 /// The module scripts of a page that point at local files, in order.
 pub fn module_scripts(html: &str) -> Vec<ScriptRef> {
     references(html, "<script", |attrs| {

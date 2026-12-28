@@ -20,6 +20,12 @@ about stability.
 
 ### Added
 
+- `rkp serve` takes html pages, as `rkp bundle` does: `rkp serve index.html --hmr`. The page was taken for a text file, and its scripts were served as they were written.
+  An address that is no file shows the page, for a router in it, and an edited page loads again.
+- `@rathkit/pack/client`: types for imported pictures, text, CSS modules and workers, `import.meta.env` and `import.meta.hot`.
+- `rkp --help`, `rkp bundle --help` and `rkp serve --help` print the commands and every option with what it does. An option that does not exist names the one that was probably meant.
+- `AGENTS.md` in the npm package: how to set up each kind of project and what differs from other bundlers, for coding agents. `examples/` has whole projects.
+- Every option with a value can be written `--name=VALUE`, and `--name:VALUE` if it can be given more than once. `--alias`, `--define`, `--loader`, `--environment` and 11 others took only some of the forms.
 - `rkp serve` reads `port`, `strictPort`, `host`, `https`, `headers`, `allowedHosts`, `cors`, `hmr.overlay` and `open` of `server` in a Vite config, and has `--open`.
 - `rkp serve` reads `server.proxy` of a Vite config: requests are passed on to another server, with event streams, WebSockets, `rewrite`, `bypass` and `configure`. It was left out without a word.
 - `--ssr` builds a program for a server, as `vite build --ssr` does: `import.meta.env.SSR` is true, installed packages stay outside the bundle (`ssr.noExternal` and `ssr.external` change that), and class names and file names are those of the build for the page. `--environment NAME` builds an environment of a Vite config, and plugins get `this.environment`, `options.ssr`, `isSsrBuild` and `applyToEnvironment`.
@@ -118,6 +124,8 @@ about stability.
 
 ### Fixed
 
+- The `rkp` command of the npm package passes on the signals it gets: when it was stopped, `rkp serve` went on and kept its port.
+- The `errors` and `warnings` of `build()` hold the messages that name a file and a line, which were left out: a build that failed on a missing import had no errors in its `BuildError`.
 - `rkp serve --https` on Node 22: a request for a WebSocket no longer ends the process that speaks TLS.
 - `rkp serve --hmr`: `import.meta.hot.invalidate()` hands an update on to what imports the module. It ran the module itself again, without end when it was called from `accept`, as Vite's guide shows it.
   `prune()` calls its callback when nothing imports the module any more, and `decline()` has no effect, as in Vite; it made the page reload.

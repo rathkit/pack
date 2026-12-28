@@ -1,0 +1,10 @@
+{
+  "name": "example-library",
+  "version": "1.0.0",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "build": "rkp bundle src/index.ts --outdir dist --format esm,cjs --packages external --dts-bundle --sourcemap --write-exports"
+  },
+  "devDependencies": { "@rathkit/pack": "next", "typescript": "^5.0.0" }
+}

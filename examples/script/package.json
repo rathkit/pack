@@ -1,0 +1,7 @@
+{
+  "name": "example-script",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "devDependencies": { "@rathkit/pack": "next" }
+}

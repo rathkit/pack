@@ -131,7 +131,7 @@ try {
   await build({ entries: 'missing.js', outfile: 'dist/x.mjs' });
   check(false, 'a missing entry did not fail');
 } catch (error) {
-  check(error instanceof BuildError && error.errors.length > 0 && error.status !== 0, 'BuildError ' + error);
+  check(error instanceof BuildError && error.errors.length > 0 && error.status !== 0 && error.message === error.errors.join('\n'), 'BuildError ' + error);
 }
 try {
   await build({ entries: 'api-main.js', outfile: 'dist/y.mjs', minfy: true });

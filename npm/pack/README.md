@@ -11,6 +11,9 @@ pnpm add -D @rathkit/pack@next
 
 Versions with a suffix such as `0.2.0-beta.0` are published under the `next` tag, never `latest`.
 
+`pnpm exec rkp bundle --help` lists every option. [AGENTS.md](AGENTS.md) says how to set up each kind of project and what differs from other bundlers, for coding
+agents and for people in a hurry; whole projects are in [examples](https://github.com/rathkit/pack/tree/main/examples).
+
 ## Command line
 
 ```

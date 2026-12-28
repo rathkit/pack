@@ -50,7 +50,7 @@ fn project(name: &str) -> (std::path::PathBuf, std::sync::Arc<ServeState>, u16) 
     std::fs::create_dir_all(dir.join("public")).unwrap();
     std::fs::write(dir.join("public/a.txt"), "first").unwrap();
     std::fs::write(dir.join("public/large.txt"), "x".repeat(300_000)).unwrap();
-    let state = ServeState::new(dir.clone(), None);
+    let state = ServeState::new(dir.clone(), None, Vec::new());
     let port = rathkit_pack::serve::start(state.clone(), "127.0.0.1", 0).unwrap();
     (dir, state, port)
 }
@@ -137,10 +137,10 @@ fn a_stopped_server_leaves_its_address_to_the_next() {
     client.send("GET /a.txt HTTP/1.1\r\nhost: localhost\r\n\r\n");
     std::thread::sleep(std::time::Duration::from_millis(50));
     std::fs::write(dir.join("public/a.txt"), "second").unwrap();
-    let again = ServeState::new(dir.clone(), None);
+    let again = ServeState::new(dir.clone(), None, Vec::new());
     assert_eq!(rathkit_pack::serve::start(again.clone(), "127.0.0.1", port).unwrap(), port);
     // A server that is running is not taken over.
-    assert!(rathkit_pack::serve::start(ServeState::new(dir.clone(), None), "127.0.0.1", port).is_err());
+    assert!(rathkit_pack::serve::start(ServeState::new(dir.clone(), None, Vec::new()), "127.0.0.1", port).is_err());
     assert_eq!(client.read(true).2, "second");
     again.stop();
     let _ = std::fs::remove_dir_all(&dir);

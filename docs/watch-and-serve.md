@@ -28,6 +28,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
   be run (a plugin is not installed, Node is too old, it needs to write) the text is used as before, and `--no-run` never runs it. `--write` adds the commands to the `scripts` of package.json as `build:rkp` and `dev:rkp` (`build:rkp-vite`, ... when there
   are several tools; an esbuild script `x` becomes `x:rkp`), and never changes a script that is there.
 - `rkp serve ENTRY... [--port N] [--host H]` is a development server with the same options as `bundle`.
+  An ENTRY can be an html page, as for `bundle`: the scripts and style sheets it names are built, and `/` leads to the first page when that is in a folder. An
+  address that is no file shows that page, so a router in it can answer. With scripts as entries, `/` is the project's `index.html`, or else an empty page with
+  `<div id="app">` and `<div id="root">`.
   The build stays in memory (a source map is made when the browser asks for it) and is served over HTTP, together with your `index.html` (its entry
   `<script src>` is pointed at the built file; the style sheets and the reload client are added), `public/` and
   the project's files. A rebuild tells open pages: style sheet edits are swapped in place, anything else reloads
@@ -100,3 +103,4 @@ Part of the [Rathkit Pack](../README.md) documentation.
 | The error overlay: shown over a page that goes on, and gone with the fix | `tools/run-hmr.mjs`, in a browser |
 | React Fast Refresh, and hot updates of Vue and Svelte components | `tools/run-hmr.mjs`, in a browser |
 | A changed config: the server starts again at the same address | `tools/run-serve.mjs` |
+| Html pages as entries, several of them, in folders, with a router | `tools/run-serve-pages.mjs` |

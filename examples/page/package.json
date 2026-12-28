@@ -1,0 +1,11 @@
+{
+  "name": "example-page",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "rkp serve index.html --hmr",
+    "build": "rkp bundle index.html --outdir dist --minify --sourcemap --splitting --platform-browser"
+  },
+  "dependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" },
+  "devDependencies": { "@rathkit/pack": "next" }
+}
