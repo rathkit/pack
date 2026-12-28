@@ -2590,6 +2590,28 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     continue;
                 }
             }
+            // `!(a === b)` is `a !== b`.
+            if let (Some((arg, inverse, _)), NodeKind::Binary { op, left, right }) = (crate::compress::negated_equality(&a.ast, x), &ny.kind) {
+                if let (true, NodeKind::Binary { left: from, right: to, .. }) = (*op == inverse, a.ast[arg].kind) {
+                    stack.push((Side::node(from), Side::node(*left)));
+                    stack.push((Side::node(to), Side::node(*right)));
+                    continue;
+                }
+            }
+            // `a ? a : b` is `a || b`, and `a ? b : a` is `a && b`.
+            if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Binary { op, left, right }) = (&nx.kind, &ny.kind) {
+                let same = |e: NodeId| matches!((a.ast[*test].kind, a.ast[e].kind), (NodeKind::Ident(_), NodeKind::Ident(_))) && crate::compress::same_declared(&a.semantic, *test, e);
+                let other = match op {
+                    crate::ast::BinOp::LogOr if same(*cons) => Some(*alt),
+                    crate::ast::BinOp::LogAnd if same(*alt) => Some(*cons),
+                    _ => None,
+                };
+                if let Some(other) = other {
+                    stack.push((Side::node(*test), Side::node(*left)));
+                    stack.push((Side::node(other), Side::node(*right)));
+                    continue;
+                }
+            }
             // `!a ? b : c` is `a ? c : b`.
             if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Conditional { test: t2, cons: c2, alt: a2 }) = (&nx.kind, &ny.kind) {
                 if let (Some(arg), false) = (crate::compress::opposite(&a.ast, *test), double_nots.contains_key(test)) {
@@ -3255,7 +3277,11 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                                     // `x === null || x === void 0` is `x == null`.
                                     pairs.push((Side::node(owner), Side::node(y)));
                                     i += 2;
-                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || matches!(a.ast[x].kind, NodeKind::Ident(_) | NodeKind::Call { .. }) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind)
+                                    // `!!a` is `a` there, and `!(a === b)` is `a !== b`.
+                                    || matches!(a.ast[x].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } if matches!(a.ast[arg].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }))
+                                    || crate::compress::negated_equality(&a.ast, x).is_some_and(|(_, inverse, _)| matches!(b.ast[y].kind, NodeKind::Binary { op, .. } if op == inverse))
+                                    || matches!(a.ast[x].kind, NodeKind::Ident(_) | NodeKind::Call { .. }) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
                                     pairs.push((Side::node(x), Side::node(y)));
                                     i += 1;
                                 } else {
@@ -3456,7 +3482,7 @@ mod tests {
         assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
         assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
         // A switch keeps its other cases, and a label what is inside it.
-        assert_eq!(syntax("function f(a) { switch (a) { case 1: return 2; g(); case 3: h(); break; g(); } }"), "function f(a){switch(a){case 1:return 2;case 3:h();break}}");
+        assert_eq!(syntax("function f(a) { switch (a) { case 1: return 2; g(); case 3: h(); break; g(); } }"), "function f(a){switch(a){case 1:return 2;case 3:h()}}");
         // What declares a name is found by the rest of the function, run or not.
         assert_eq!(syntax("function f() { return g(); function g() { return 1; } }"), "function f(){return g();function g(){return 1}}");
         assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
@@ -4028,6 +4054,39 @@ mod tests {
         verify(moved, &options).unwrap_or_else(|e| panic!("{e}"));
         // A body that becomes an expression keeps its meaning, and a statement does not start with `function`.
         for source in ["if (!!a) b()", "if (!!a) b(); else c()", "if (!!(a, b)) c()", "if (!!function () {}.a) b()", "if (!!{}.a && b) c()", "function f() { if (!!a) return 1; return 2 }", "function f() { if (!!a) return; b(); c() }", "x = () => { if (!!a) return b; return c }", "x = !!a ? true : b", "x = !!a ? false : b"] {
+            syntax(source);
+        }
+    }
+
+    #[test]
+    fn a_jump_to_what_follows_anyway_is_left_out() {
+        assert_eq!(syntax("switch(a){case 1:b();break;case 2:c();break}d()"), "switch(a){case 1:b();break;case 2:c()}d()");
+        assert_eq!(syntax("switch(a){case 1:b();break;default:{let e=f();c(e,e);break}}d()"), "switch(a){case 1:b();break;default:{let e=f();c(e,e)}}d()");
+        assert_eq!(syntax("switch(a){case 1:b();break;default:break}d()"), "switch(a){case 1:b();break;default:}d()");
+        assert_eq!(syntax("for(;a;){b();while(c){let e=f();c(e,e);continue}d();continue}"), "for(;a;){b();while(c){let e=f();c(e,e)}d()}");
+        // One that goes somewhere else stays, and so does the only statement of a block.
+        assert_eq!(syntax("for(;;){b();break}"), "for(;;){b();break}");
+        assert_eq!(syntax("for(;;)switch(a){case 1:b();continue}"), "for(;;)switch(a){case 1:b();continue}");
+        assert_eq!(syntax("x:switch(a){case 1:b();break x}"), "x:switch(a){case 1:b();break x}");
+        assert_eq!(syntax("switch(a){case 1:for(;;){b();break}case 2:c();break;case 3:d()}"), "switch(a){case 1:for(;;){b();break}case 2:c();break;case 3:d()}");
+        for source in ["for(;a;){continue}", "for(;a;){const b=1;continue}", "switch(a){case 1:{break}}", "switch(a){case 1:if(b)break;c();break}", "do{a();continue}while(b)"] {
+            syntax(source);
+        }
+    }
+
+    #[test]
+    fn a_conditional_that_gives_its_own_test() {
+        assert_eq!(syntax("function f(a,b){x=a?a:b;y=a?b:a;z=(a?a:b).c}"), "function f(a,b){x=a||b;y=a&&b;z=(a||b).c}");
+        // Not a value that may be worked out twice, not a global that is not declared, and not beside an operator that needs parentheses.
+        assert_eq!(syntax("function f(a,b){x=a.b?a.b:b;y=c?c:b;z=a?a:b?1:2;w=a?a:b??1}"), "function f(a,b){x=a.b?a.b:b;y=c?c:b;z=a?a:b?1:2;w=a?a:b??1}");
+    }
+
+    #[test]
+    fn a_comparison_that_is_negated_says_the_opposite() {
+        assert_eq!(syntax("if(!(a===b))throw c;x=!(a==b)&&d;y=!(a!==b)?1:2;while(!(a!=b))c()"), "if(a!==b)throw c;x=a!=b&&d;y=a!==b?2:1;while(a==b)c()");
+        assert_eq!(syntax("function f(a,b){return !(a===b)}"), "function f(a,b){return a!==b}");
+        assert_eq!(syntax("x=1+!(a===b);y=!!(a===b);z=!(a<b);w=!(a===b)===c;v=c===!(a===b)"), "x=1+!(a===b);y=!!(a===b);z=!(a<b);w=a!==b===c;v=c===!(a===b)");
+        for source in ["function f(a,b){let c=!(a===b);return 1+c}", "export function g(a){return 1+f(a,2)}function f(a,b){return !(a===b)}", "if(!({}===a))b(),c();else throw 1", "x=!(typeof a===\"string\")&&b", "x=!(typeof a===\"undefined\")&&b", "x=!((a&4)===0)&&b", "x=!(a===null)&&b", "if(!(a===b))c()", "function f(a){if(!(a===1))return 2;return 3}", "function f(a,b){if(!(a===1))return;if(!!b.c)return;if(a&&!(b===2))return;for(;;)g()}"] {
             syntax(source);
         }
     }

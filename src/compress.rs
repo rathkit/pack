@@ -2360,6 +2360,7 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
     }
     ctx.swap_branches(&shared.tree.order);
     ctx.drop_double_nots(&shared.tree.order);
+    ctx.not_equal(&shared.tree.order);
     ctx.join_expressions(&shared.tree.order);
     ctx.called_bodies(shared.uses, &mut moves);
     ctx.texts_before_typeof();
@@ -3831,6 +3832,7 @@ impl Ctx<'_> {
                     self.dead_conditional(n, value, test, cons, alt);
                 } else {
                     self.boolean_conditional(test, cons, alt);
+                    self.same_conditional(test, cons, alt);
                     if !self.lacks.null && null_form(ast, self.sem, n).is_some() {
                         self.null_forms.push(n);
                     }
@@ -3989,6 +3991,7 @@ impl Ctx<'_> {
         self.unwrap_bare_blocks(items);
         if let Some(&last) = items.last() {
             self.drop_trailing_return(owner, last);
+            self.drop_trailing_jump(owner, last, items.len());
         }
 
         // A block of one statement may lose its braces (a loop body, a branch), and the statements must then stay one.
@@ -4107,6 +4110,103 @@ impl Ctx<'_> {
         self.leave_out(from, to);
         self.removed.insert(last);
         self.dropped.push(last);
+    }
+
+    /// The `break;` that ends the last case of a `switch`, and the `continue;` that ends the body of a loop: what follows is where they go. `last` is the
+    /// last of the `count` statements that are written of `owner`.
+    fn drop_trailing_jump(&mut self, owner: NodeId, last: NodeId, count: usize) {
+        let ast = self.ast;
+        // (A block of one statement may have lost its braces, and something has to stand there.)
+        if !matches!(ast[last].kind, NodeKind::Break(None) | NodeKind::Continue(None)) || (count < 2 && !matches!(ast[owner].kind, NodeKind::Case { .. })) || !self.ends_there(owner, last) {
+            return;
+        }
+        if self.removed.contains(&last) || self.consumed.contains(&last) || self.done.contains(&last) || self.joined_ifs.contains(&last) {
+            return;
+        }
+        let (from, to) = (self.first_tok(ast[last].span.start), self.last_tok(ast[last].span.end) + 1);
+        if (from..to).any(|i| self.actions[i] != Action::Keep || self.locked[i] || self.closers[i] != 0) {
+            return;
+        }
+        self.leave_out(from, to);
+        self.removed.insert(last);
+        self.dropped.push(last);
+    }
+
+    /// Whether the jump that ends `owner` goes to where the program is after `owner` anyway.
+    fn ends_there(&self, owner: NodeId, jump: NodeId) -> bool {
+        let ast = self.ast;
+        let breaks = matches!(ast[jump].kind, NodeKind::Break(None));
+        let mut at = owner;
+        loop {
+            let Some(p) = self.parent[at.index()] else { return false };
+            match (ast[at].kind, ast[p].kind) {
+                (NodeKind::Case { .. }, NodeKind::Switch { cases, .. }) => return breaks && ast.list(cases).last() == Some(&at),
+                (NodeKind::Block(_), NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::DoWhile { body, .. }) => return !breaks && body == at,
+                // A block in the list of another, as its last statement.
+                (NodeKind::Block(_), NodeKind::Block(list) | NodeKind::Case { body: list, .. }) if ast.list(list).last() == Some(&at) => at = p,
+                _ => return false,
+            }
+        }
+    }
+
+    /// `a ? a : b` is `a || b`, and `a ? b : a` is `a && b`, for a name that is declared: the one read or the other, the value is the same.
+    fn same_conditional(&mut self, test: NodeId, cons: NodeId, alt: NodeId) {
+        let ast = self.ast;
+        let same = |me: &Self, e: NodeId| matches!((ast[test].kind, ast[e].kind), (NodeKind::Ident(_), NodeKind::Ident(_))) && same_declared(me.sem, test, e) && !ast[e].has(flags::PARENTHESIZED);
+        let tight = |me: &Self, e: NodeId, least: u8| !ast[e].has(flags::PARENTHESIZED) && me.precedence(e) >= least;
+        if ast[test].has(flags::PARENTHESIZED) {
+            return;
+        }
+        let question = self.last_tok(ast[test].span.end) + 1;
+        let colon = self.last_tok(ast[cons].span.end) + 1;
+        let end = self.last_tok(ast[alt].span.end);
+        let (operator, gone) = if same(self, cons) && tight(self, alt, 6) {
+            ("||", question + 1..colon + 1)
+        } else if same(self, alt) && tight(self, cons, 7) {
+            ("&&", colon..end + 1)
+        } else {
+            return;
+        };
+        let first = self.first_tok(ast[test].span.start);
+        let plain = |i: usize| self.actions[i] == Action::Keep && !self.locked[i] && self.closers[i] == 0 && !self.bangs[i];
+        if gone.len() != 2 || !self.is(question, Punct::Question) || !self.is(colon, Punct::Colon) || !plain(first) || !plain(question) || !gone.clone().all(plain) {
+            return;
+        }
+        self.force_text(question, operator);
+        for i in gone {
+            self.force(i, Action::Skip);
+        }
+    }
+
+    /// `!(a === b)` is `a !== b`, where that needs no parentheses. Done last, as the rewrites of an `if` take a `!` away.
+    fn not_equal(&mut self, order: &[NodeId]) {
+        let ast = self.ast;
+        for &n in order {
+            let Some((arg, _, text)) = negated_equality(ast, n) else { continue };
+            let NodeKind::Binary { left, .. } = ast[arg].kind else { continue };
+            let Some(parent) = self.parent[n.index()] else { continue };
+            // Not a value that may be written somewhere else (one that is declared, given to a call or returned): what is around it there was decided
+            // for a `!`, which binds tighter.
+            let fits = match ast[parent].kind {
+                NodeKind::If { test, .. } | NodeKind::While { test, .. } | NodeKind::DoWhile { test, .. } => test == n,
+                NodeKind::Binary { .. } | NodeKind::Conditional { .. } | NodeKind::Assign { .. } => self.fits_as(self.precedence(arg), n, n, parent),
+                NodeKind::Return(_) => !self.away.contains(&n),
+                _ => false,
+            };
+            let (bang, open, close) = (self.first_tok(ast[n].span.start), self.first_tok(ast[arg].span.start).wrapping_sub(1), self.last_tok(ast[arg].span.end) + 1);
+            let operator = self.last_tok(ast[left].span.end) + 1;
+            let plain = |i: usize| i < self.tokens.len() && self.actions[i] == Action::Keep && !self.locked[i] && self.closers[i] == 0 && !self.bangs[i];
+            if !fits || open != bang + 1 || !self.is(bang, Punct::Bang) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || ![bang, open, operator, close].into_iter().all(plain) || self.begins_badly(left) {
+                continue;
+            }
+            if !matches!(self.text(operator), "==" | "===" | "!=" | "!==") {
+                continue;
+            }
+            for i in [bang, open, close] {
+                self.force(i, Action::Skip);
+            }
+            self.force_text(operator, text);
+        }
     }
 
     /// `if (a) return b; else c();` is `if (a) return b; c();` in a list of statements: when the first branch always leaves, the `else` is not
@@ -7228,6 +7328,24 @@ pub(crate) fn double_not(ast: &Ast, parent: &[Option<NodeId>], n: NodeId) -> Opt
             NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr, .. } => at = p,
             _ => return None,
         }
+    }
+}
+
+/// Whether two reads are of one declared name.
+pub(crate) fn same_declared(sem: &Semantic, a: NodeId, b: NodeId) -> bool {
+    sem.symbol_of(a).is_some() && sem.symbol_of(a) == sem.symbol_of(b)
+}
+
+/// The comparison in `!(a === b)`, with the operator that says the opposite.
+pub(crate) fn negated_equality(ast: &Ast, n: NodeId) -> Option<(NodeId, crate::ast::BinOp, &'static str)> {
+    use crate::ast::BinOp::*;
+    let NodeKind::Unary { op: UnaryOp::Not, arg } = ast[n].kind else { return None };
+    match ast[arg].kind {
+        NodeKind::Binary { op: Eq, .. } => Some((arg, Ne, "!=")),
+        NodeKind::Binary { op: StrictEq, .. } => Some((arg, StrictNe, "!==")),
+        NodeKind::Binary { op: Ne, .. } => Some((arg, Eq, "==")),
+        NodeKind::Binary { op: StrictNe, .. } => Some((arg, StrictEq, "===")),
+        _ => None,
     }
 }
 
