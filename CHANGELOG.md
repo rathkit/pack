@@ -109,6 +109,8 @@ about stability.
 - What a build takes from a module that stays outside it (`--external`, `--packages=external`) is one `import` statement where it can be. There was one for the module
   and one more for every name.
 - Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
+- Of a JSON file that a program only imports, the bundle has what the program reads: `import pkg from "./package.json"` and `pkg.version` is `"1.2.3"`, also
+  with `import { version }` and `import * as pkg`. It had the whole file and a CommonJS wrapper, which is left out for a file that is used whole too.
 
 ### Fixed
 
@@ -141,6 +143,7 @@ about stability.
 - An import in an installed package is the installed package, not a file of the project that `baseUrl` of `tsconfig.json` finds under the same name (`mobx` and a `mobx.jsx`). With a `vite.config` this holds for the project's own files too, because Vite does not read `baseUrl`.
 - The JSX settings of a Vite config (`esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc.jsx`) are read, and win over `tsconfig.json`. A page whose two files disagreed was built with the wrong one and stopped with `h is not defined`.
 - Modules that stay outside a build are loaded in the order the program loads them. One that a deeper module imports could come after one that the entry imports later.
+- A field `__proto__` in a JSON file is a field. It was made the prototype of the object.
 
 ## 0.6.0-beta.0 - 2026-12-26
 

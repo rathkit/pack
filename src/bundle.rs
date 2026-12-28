@@ -6752,6 +6752,8 @@ impl Bundler<'_> {
             let nest = if *json { None } else { self.nest_plan(module, edits) };
             let body = if nest.is_some() {
                 String::new()
+            } else if *json && crate::json_names::may_name_the_prototype(&module.source) {
+                format!("module.exports = JSON.parse({});", json_string(module.source.trim()))
             } else if *json {
                 let trimmed = module.source.trim();
                 let from = (trimmed.as_ptr() as usize - module.source.as_ptr() as usize) as u32;

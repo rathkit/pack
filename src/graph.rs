@@ -262,7 +262,8 @@ impl ModuleCache {
 
     /// The modules of the kept graph become the ones a walk takes from.
     fn spill(&self) {
-        let Some(graph) = self.kept.lock().unwrap().take() else { return };
+        let Some(mut graph) = self.kept.lock().unwrap().take() else { return };
+        crate::json_names::undo(&mut graph);
         let mut modules = self.modules.lock().unwrap();
         modules.clear();
         for module in graph.modules {
@@ -353,6 +354,8 @@ pub struct Graph {
     pub kept_shake: Mutex<Option<crate::shake::Answer>>,
     /// The working folder and entry points the graph was built for (when built with a cache), so a later build for the same ones may patch it.
     pub built_for: Option<(PathBuf, Vec<String>)>,
+    /// The JSON files that are modules of the values the program asks for (see `json_names`).
+    pub json_names: crate::json_names::Changed,
 }
 
 impl Graph {
@@ -525,6 +528,8 @@ pub struct GraphOptions {
     /// entries export is asked for by no one, and `import { a } from "icons"` does not read a thousand icons. Not with plugins, which are told
     /// of every module.
     pub skip_unasked: bool,
+    /// A JSON file that is only imported becomes a module of the values asked for (see `json_names`). Not where each module is a function of its own.
+    pub json_names: bool,
     /// Builds a script on its own as an ES module (for `new Worker(new URL(...))` and `?worker`).
     pub worker_builder: Option<Arc<WorkerBuilder>>,
 }
@@ -534,7 +539,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, worker_builder: None }
+        GraphOptions { minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -582,7 +587,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None })
+    Some(Graph { jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None, json_names: Default::default() })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -693,6 +698,9 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     if options.cache.is_some() {
         graph.built_for = Some((cwd.to_path_buf(), entries.to_vec()));
     }
+    if options.json_names && !graph.has_errors() {
+        crate::json_names::apply(&mut graph);
+    }
     graph
 }
 
@@ -737,6 +745,11 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         let at = *index.get(path.as_path())?;
         // Files that are copied or whose use is not told by the file itself.
         if graph.modules[at].asset.is_some() || graph.modules[at].css.is_some() {
+            return None;
+        }
+        // What a program asks of a JSON file may be more or less now.
+        let of_json = |edge: &Edge| matches!(edge, Edge::Module(to) if crate::json_names::is_json(graph, *to));
+        if options.json_names && (crate::json_names::is_json(graph, ModuleId(at as u32)) || graph.modules[at].edges.iter().any(of_json)) {
             return None;
         }
         slots.push(at);
@@ -2105,7 +2118,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None }
+    Graph { jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), built_for: None, json_names: Default::default() }
 }
 
 const NODE_BUILTINS: &[&str] = &[
