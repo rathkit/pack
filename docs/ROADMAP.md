@@ -129,10 +129,10 @@ The Nx plugin and the docs for the site: inferred tasks, executors, init, librar
 Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit, Astro, Nuxt and React Router build and run; plugin host on older Node; dev server parity.
 
 - [x] [2.3](https://github.com/rathkit/pack/issues/36) Vite server-side rendering and the Environment API subset frameworks use `P0`
-- [ ] [7.1](https://github.com/rathkit/pack/issues/37) SvelteKit builds and runs `P0`
-- [ ] [7.2](https://github.com/rathkit/pack/issues/38) Astro builds and runs `P1`
-- [ ] [7.3](https://github.com/rathkit/pack/issues/39) Nuxt builds and runs `P1`
-- [ ] [7.4](https://github.com/rathkit/pack/issues/40) React Router (Remix) builds and runs `P1`
+- [x] [7.1](https://github.com/rathkit/pack/issues/37) SvelteKit builds and runs `P0`
+- [x] [7.2](https://github.com/rathkit/pack/issues/38) Astro builds and runs `P1`
+- [x] [7.3](https://github.com/rathkit/pack/issues/39) Nuxt builds and runs `P1`
+- [x] [7.4](https://github.com/rathkit/pack/issues/40) React Router (Remix) builds and runs `P1`
 - [ ] [2.5](https://github.com/rathkit/pack/issues/41) Plugin host on Node versions older than 24 where possible `P1`
 - [ ] [1.7](https://github.com/rathkit/pack/issues/42) Dev server and HMR parity checklist: proxy, https, middleware, overlay, framework refresh `P1`
 - [ ] [4.10](https://github.com/rathkit/pack/issues/202) Make Pack easy for coding agents to pick up and use `P1`

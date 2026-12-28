@@ -19,6 +19,14 @@ if (!existsSync(join(testModules, '@rollup', 'plugin-url'))) {
 const cases = [
   { name: '@rollup/plugin-url', entry: 'use-assets.js', config: 'url.config.mjs', out: ['svg file logo-HASH.svg', 'png file pic-HASH.png', 'font inlined'] },
   { name: 'url-loader and file-loader', entry: 'use-assets.js', config: 'webpack.config.mjs', out: ['svg inlined', 'png file HASH.png', 'font file f.HASH.woff2'] },
+  {
+    name: 'file addresses', entry: 'use-addresses.js', config: 'addresses.config.mjs', out: ['beside one', 'file types.d-HASH.ts', 'nowhere.bin 2.txt', 'function'], files: [/^worker-script-.*\.js$/],
+    verify: (out) => {
+      const worker = readFileSync(filesUnder(out).find((f) => /worker-script-.*\.js$/.test(f)), 'utf8');
+      if (!worker.includes('wrapped') || worker.includes('internal:')) return `the worker is not the one the plugin makes: ${worker}`;
+      return readFileSync(join(out, 'bundle.mjs'), 'utf8').includes('internal:') ? 'the name that only the plugin knows is in the output' : null;
+    },
+  },
   { name: '@svgr/rollup', entry: 'use-component-default.jsx', config: 'svgr-rollup.config.mjs', out: ['true'] },
   { name: '@svgr/webpack', entry: 'use-component-default.jsx', config: 'webpack-svgr.config.mjs', out: ['true'] },
   { name: 'vite-plugin-svgr (?react)', entry: 'use-component.jsx', config: 'svgr-vite.config.mjs', out: ['true'] },

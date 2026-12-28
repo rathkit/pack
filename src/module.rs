@@ -465,8 +465,9 @@ impl Builder<'_> {
                                 && !self.ast[*second].has(flags::COMPUTED));
                         if let (true, NodeKind::Str(s)) = (is_meta_url, self.ast[*first].kind) {
                             let specifier = self.ast.atom(s);
-                            if specifier.starts_with("./") || specifier.starts_with("../") {
-                                let kind = if worker_urls.contains(&id) || specifier.ends_with("?rk-worker") { RequestKind::WorkerUrl } else { RequestKind::AssetUrl };
+                            let is_worker = worker_urls.contains(&id) || specifier.ends_with("?rk-worker");
+                            if specifier.starts_with("./") || specifier.starts_with("../") || names_a_file(specifier, is_worker) {
+                                let kind = if is_worker { RequestKind::WorkerUrl } else { RequestKind::AssetUrl };
                                 self.request_for(specifier, kind, Vec::new(), self.ast[*first].span);
                             }
                         }
@@ -508,6 +509,14 @@ impl Builder<'_> {
             }
         }
     }
+}
+
+/// Whether `name` in `new URL(name, import.meta.url)` can be a file though it does not start with `./`: `x.wasm` is beside the module, as an
+/// address is read. A worker may also be a path from the root of the project, or a name that a plugin knows (`internal:comlink:/app/w.ts`).
+fn names_a_file(name: &str, is_worker: bool) -> bool {
+    let of_the_web = ["http:", "https:", "data:", "blob:", "file:", "//"].iter().any(|start| name.starts_with(start));
+    let is_place = name.is_empty() || name.ends_with('/') || name.starts_with(['.', '#', '?']);
+    !of_the_web && !is_place && (is_worker || !name.contains(':') && !name.starts_with('/'))
 }
 
 #[cfg(test)]

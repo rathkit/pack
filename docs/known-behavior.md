@@ -27,7 +27,10 @@ Part of the [Rathkit Pack](../README.md) documentation.
   other bundlers.
 - `this.parse` shows a string with an unpaired surrogate (`"\ud800"`) as U+FFFD, because strings here are UTF-8.
 - Emitted chunk files are written flat (no folders), and need `--format esm`.
-- `new URL("./file.png", import.meta.url)` copies the file and points the string at the copy (a script there stays as written).
+- `new URL("./file.png", import.meta.url)` copies the file and points the string at the copy (a script there stays as written). The name may lack
+  the `./` (`new URL("x.wasm", import.meta.url)`) when there is such a file beside the module, and may be a template (`` `./img/${name}.png` ``):
+  every file it can name is copied. One that no file fits, and any in a server build, stays as written.
+  With `--format iife` `import.meta.url` is the address of the script, or of the page when the script is written in it.
 - `require.resolve("literal")` becomes the resolved path; `require(variable)` falls back to a
   `createRequire` rooted at the module's original location when `--original-paths` is set,
   and at the bundle otherwise.

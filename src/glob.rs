@@ -438,6 +438,12 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Positions of `import.meta.glob` outside strings and comments.
 fn calls(source: &str) -> Vec<usize> {
+    places(source, "import.meta.glob")
+}
+
+/// Positions of `word` outside strings and comments.
+fn places(source: &str, word: &str) -> Vec<usize> {
+    let named = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
     let bytes = source.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
@@ -459,14 +465,84 @@ fn calls(source: &str) -> Vec<usize> {
                 }
                 i += 1;
             }
-            b'i' if bytes[i..].starts_with(b"import.meta.glob") && !bytes.get(i + 16).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') => {
+            b if b == word.as_bytes()[0] && bytes[i..].starts_with(word.as_bytes()) && !bytes.get(i + word.len()).is_some_and(named) && !i.checked_sub(1).is_some_and(|before| named(&bytes[before])) => {
                 found.push(i);
-                i += 16;
+                i += word.len();
             }
             _ => i += 1,
         }
     }
     found
+}
+
+/// The end of the template literal that starts at `at`, and its pattern: every `${...}` is a `*`. `None` for one with an escape or a query, and
+/// for one that names no folder first.
+fn template_pattern(bytes: &[u8], at: usize) -> Option<(usize, String)> {
+    let mut pattern: Vec<u8> = Vec::new();
+    let mut i = at + 1;
+    let mut has_values = false;
+    loop {
+        match *bytes.get(i)? {
+            b'`' => break,
+            b'\\' | b'?' | b'#' | b'*' => return None,
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                let mut depth = 1;
+                i += 2;
+                while depth > 0 {
+                    match *bytes.get(i)? {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        // A string or another template inside is more than a name.
+                        b'`' | b'"' | b'\'' | b'/' => return None,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                has_values = true;
+                if pattern.last() != Some(&b'*') {
+                    pattern.push(b'*');
+                }
+            }
+            b => {
+                pattern.push(b);
+                i += 1;
+            }
+        }
+    }
+    let pattern = String::from_utf8(pattern).ok()?;
+    (has_values && (pattern.starts_with("./") || pattern.starts_with("../") || pattern.starts_with('/'))).then_some((i + 1, pattern))
+}
+
+/// `new URL(`./img/${name}.png`, import.meta.url)` with a table of the files it can name, each copied (as in Vite), as an `import.meta.glob` for
+/// [`rewrite`]. One that no file fits stays as written. `None` when there is none.
+pub fn url_templates(source: &str, module: &Path, root: &Path, fs: &dyn FileSystem, dirs: &mut Vec<PathBuf>) -> Option<String> {
+    let bytes = source.as_bytes();
+    let dir = module.parent().unwrap_or(Path::new("/"));
+    let blank = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let after = |i: usize, text: &str| bytes[i.min(bytes.len())..].starts_with(text.as_bytes()).then(|| blank(i + text.len()));
+    let mut out = String::new();
+    let mut last = 0;
+    for start in places(source, "new URL") {
+        let Some(open) = after(blank(start + "new URL".len()), "(").filter(|&i| bytes.get(i) == Some(&b'`')) else { continue };
+        let Some((end, pattern)) = template_pattern(bytes, open) else { continue };
+        let closed = after(blank(end), ",").and_then(|i| after(i, "import.meta.url")).filter(|&i| matches!(bytes.get(i), Some(b')' | b',')));
+        if closed.is_none() || expand(std::slice::from_ref(&pattern), dir, root, fs, dirs).map_or(true, |files| files.is_empty()) {
+            continue;
+        }
+        out.push_str(&source[last..open]);
+        out.push_str(&format!("import.meta.glob({}, {{ eager: true, import: \"default\", query: \"?url\" }})[{}]", quote(&pattern), &source[open..end]));
+        last = end;
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(&source[last..]);
+    Some(out)
 }
 
 fn quote(text: &str) -> String {
@@ -917,6 +993,14 @@ fn dynamic_pattern(parts: &[Part], rooted: bool) -> Result<String, String> {
     Ok(pattern)
 }
 
+/// Whether the argument of an `import()` has the comment that asks bundlers to leave the call alone: `/* @vite-ignore */` or `/* webpackIgnore: true */`.
+fn asks_to_be_left(argument: &str) -> bool {
+    argument.split("/*").skip(1).filter_map(|c| c.split_once("*/")).any(|(comment, _)| {
+        let words: String = comment.split_whitespace().collect();
+        words == "@vite-ignore" || words == "webpackIgnore:true"
+    })
+}
+
 /// Each `import(\`./dir/${name}.js\`)` whose path can be known (it starts with ./ or ../, a variable stands for one name, and the extension is
 /// written out) becomes a call of a function that has an `import()` of each file the pattern reaches, and chooses by the path:
 /// the same rules as `@rollup/plugin-dynamic-import-vars`. What does not fit is left as it is; `warnings` says why, for a relative path.
@@ -934,6 +1018,9 @@ pub fn rewrite_dynamic_imports(source: &str, module: &Path, root: &Path, aliases
         // One argument: it ends at the `)` that closes the call.
         let Some(end) = argument_end(source, open + 1) else { continue };
         let argument = &source[open + 1..end];
+        if asks_to_be_left(argument) {
+            continue;
+        }
         let Some(mut parts) = argument_parts(argument) else { continue };
         // `import(\`@/views/${name}.vue\`)`: the alias is written the way the program passes it at run time (the keys of the table), and the
         // files are looked for where it points.
@@ -1081,6 +1168,16 @@ mod tests {
         assert_eq!(argument_parts("n"), None);
         assert_eq!(argument_parts("`./static.js`"), None);
         assert_eq!(argument_parts("'./a' + '.js'"), None);
+    }
+
+    #[test]
+    fn an_import_that_asks_to_be_left_is() {
+        for argument in ["/* @vite-ignore */ `./x/${a}.js`", "`./x/${a}.js` /*@vite-ignore*/", "/* webpackIgnore: true */ './x/' + a", "/* one */ /* @vite-ignore */ a"] {
+            assert!(asks_to_be_left(argument), "{argument}");
+        }
+        for argument in ["`./x/${a}.js`", "/* vite-ignored */ `./x/${a}.js`", "/* webpackIgnore: false */ a", "'@vite-ignore' + a", "/* webpackChunkName: 'x' */ a"] {
+            assert!(!asks_to_be_left(argument), "{argument}");
+        }
     }
 
     #[test]

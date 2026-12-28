@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { checkPage, findBrowser } from './lib/browser-check.mjs';
+import { checkServer } from './lib/server-check.mjs';
 import { libraryCheck } from './lib/library-check.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -82,6 +83,8 @@ async function migrated(p, where, ms) {
   }
   return { ok: true, commands: commands.length };
 }
+/** The folder of the site a project builds: `site` where its config decides that, and what `--outdir` names otherwise. */
+const outputOf = (p) => p.site || p.build[p.build.indexOf('--outdir') + 1] || 'dist';
 const tail = (text, n = 12) => text.split('\n').slice(-n).join('\n');
 
 async function one(p) {
@@ -119,7 +122,7 @@ async function one(p) {
   // `css`: the style sheets the build wrote (all `.css` files under the output folder) must hold the given texts and none of the others, so a
   // sheet that was copied uncompiled (a Sass variable or a nesting rule left in it) fails.
   if (p.expect?.css) {
-    const outdir = p.build[p.build.indexOf('--outdir') + 1] || 'dist';
+    const outdir = outputOf(p);
     const sheets = [];
     const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(path.join(d, e.name)) : e.name.endsWith('.css') && sheets.push(fs.readFileSync(path.join(d, e.name), 'utf8')); };
     if (fs.existsSync(path.join(where, outdir))) walk(path.join(where, outdir));
@@ -134,8 +137,12 @@ async function one(p) {
     if (!r.ok) return { ...step('run', r), ms };
     if (!new RegExp(check.stdout, 'm').test(r.out)) return { ok: false, step: 'run', detail: `${check.args.join(' ')} printed ${JSON.stringify(r.out.slice(0, 200))}, expected /${check.stdout}/`, ms };
   }
-  if (p.kind === 'app' && browser) {
-    const outdir = p.build[p.build.indexOf('--outdir') + 1] || 'dist';
+  // `server`: the program `file` is started and asked for `pages` (path: a text the page has). Its site is not a folder of files.
+  if (p.expect?.server) {
+    const served = await checkServer(where, p.expect.server, browser);
+    if (!served.ok) return { ok: false, step: 'server', detail: served.problems.join('\n'), ms };
+  } else if (p.kind === 'app' && browser) {
+    const outdir = outputOf(p);
     const page = await checkPage(path.join(where, outdir), p.expect?.page, browser);
     if (!page.ok) return { ok: false, step: 'page', detail: `${page.problems.join('\n')}\nbody: ${page.html}${page.log.length ? '\nlog: ' + page.log.join('\n     ') : ''}`, ms };
   }

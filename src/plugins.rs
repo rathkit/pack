@@ -9,9 +9,9 @@
 //! Without a config that lists plugins nothing here runs and Node is not needed.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ use crate::graph::{Edge, Graph};
 use crate::json::Json;
 use crate::loader::quote;
 
-const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"));
+const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"));
 
 /// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
 #[derive(Debug, Default, Clone)]
@@ -43,6 +43,16 @@ pub struct HostInfo {
     pub aliases: Vec<(String, String)>,
     /// Entry points the config names (Rollup's `input`).
     pub input: Vec<String>,
+    /// The names of those entries, when the config of an environment names them.
+    pub input_names: Vec<String>,
+    /// The patterns that config has for file names: entries, other chunks, assets; and whether some are functions (`file_name`).
+    pub names: [Option<String>; 3],
+    pub asks_names: bool,
+    /// The config says how copied files are referred to (`asset_url`).
+    pub builds_urls: bool,
+    /// Files smaller than this are data URLs in what refers to them (Vite's `build.assetsInlineLimit`), and whether a function decides first (`inline_asset`).
+    pub inline_limit: usize,
+    pub asks_inline: bool,
     /// The options of a module federation plugin in the config, as JSON.
     pub federation: Option<Json>,
     /// `resolve.conditions` and `resolve.mainFields` the plugins ask for (Vite's `config` and `configEnvironment` hooks).
@@ -57,6 +67,19 @@ pub struct HostInfo {
     pub public_path: Option<String>,
     /// The cache groups of webpack's `optimization.splitChunks` the config lists (see `split_matches`).
     pub split_groups: Vec<crate::bundle::ChunkGroup>,
+    /// The groups are those of a Vite config (`output.codeSplitting`), which take style sheets, copied files and modules that `import()` loads too.
+    pub groups_take_all: bool,
+    /// How the config of an environment has its output written: the format and the global name, all in one file, all the styles in one sheet.
+    pub format: Option<String>,
+    pub global_name: Option<String>,
+    pub one_file: bool,
+    pub one_sheet: bool,
+    pub css_minify: Option<bool>,
+    /// `worker.rolldownOptions.output.entryFileNames`, and whether workers are minified: they are programs of a page, whatever is built.
+    pub worker_names: Option<String>,
+    pub worker_minify: Option<bool>,
+    /// The names of the files that a worker loads with `import()` (`worker.format: 'es'`); without one, a worker is one file.
+    pub worker_chunks: Option<String>,
     /// The host was started for style sheets alone (no config): only they are sent to it, not every script.
     pub style_only: bool,
     /// The build is for a server: `--ssr`, or an environment the config says is one.
@@ -65,6 +88,32 @@ pub struct HostInfo {
     pub emit_assets: bool,
     /// The config has something to say about which packages a server build bundles (see `server_package`).
     package_rules: bool,
+}
+
+/// How a file of the output refers to a copied file.
+pub enum AssetUrl {
+    Text(String),
+    /// An expression (`renderBuiltUrl` of a Vite config).
+    Code(String),
+    /// From the folder of the file that refers to it.
+    Relative,
+}
+
+/// The bundler's own answer to `this.resolve`.
+pub struct Found {
+    pub id: String,
+    pub external: bool,
+    /// In a server build, for a request that names a package: whether the server can load it itself, and under what name.
+    pub package: Option<(Loadable, String)>,
+}
+
+/// Whether what the output is run by finds a package by its name, from the project's folder, and reads it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Loadable {
+    Installed,
+    /// A package of the same repository, which is bundled unless the config says otherwise.
+    Linked,
+    No,
 }
 
 /// What a Vite config says about a package in a server build (`ssr.external`, `ssr.noExternal`).
@@ -96,6 +145,8 @@ pub struct CliInfo {
     pub ssr: bool,
     /// The environment of the config to build (`--environment`).
     pub environment: Option<String>,
+    /// Every environment is built, as the plugins' `buildApp` hooks ask (`--app`), with these arguments of the command line.
+    pub app: Option<Vec<String>>,
     /// Run the module federation plugin of a config (the Vite one) itself, instead of reading its options.
     pub real_federation_plugin: bool,
     /// The command is `serve` (Vite's `command`), not a build.
@@ -104,23 +155,27 @@ pub struct CliInfo {
     pub public_path: String,
 }
 
-type ResolverFn = dyn Fn(&str, Option<&str>, &str) -> Option<(String, bool)> + Send + Sync;
+type ResolverFn = dyn Fn(&str, Option<&str>, &str) -> Option<Found> + Send + Sync;
 /// Builds an entry on its own and returns the code: `(entry, global name)`. Child compilers of webpack plugins use it.
 type ChildBuilder = dyn Fn(&str, &str) -> Result<(String, Vec<(String, Vec<u8>)>), String> + Send + Sync;
-type Pending = Mutex<HashMap<String, Sender<Result<Json, String>>>>;
+/// A module as JavaScript, with a source map: `(code, id)`. `None` when it is JavaScript already, or cannot be compiled on its own.
+type CompilerFn = dyn Fn(&str, &str) -> Option<(String, String)> + Send + Sync;
+type Pending = Mutex<Option<HashMap<String, Sender<Result<Json, String>>>>>;
 
 struct Shared {
     pending: Pending,
     resolver: Mutex<Option<Arc<ResolverFn>>>,
     child_builder: Mutex<Option<Arc<ChildBuilder>>>,
+    compiler: Mutex<Option<Arc<CompilerFn>>>,
     /// Where messages plugins send to the page (`server.ws.send`) go.
     page_sink: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Box<dyn Write + Send>>,
 }
 
 pub struct PluginHost {
     shared: Arc<Shared>,
-    child: Mutex<Child>,
+    /// The Node process; none when the build is one of an app, whose process holds the plugins (see `connect`).
+    child: Mutex<Option<Child>>,
     next: AtomicU64,
     pub info: HostInfo,
 }
@@ -128,6 +183,25 @@ pub struct PluginHost {
 impl std::fmt::Debug for PluginHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginHost").field("plugins", &self.info.plugins).finish()
+    }
+}
+
+/// A chunk group as the host describes it.
+fn chunk_group(item: &Json) -> crate::bundle::ChunkGroup {
+    let text = |k: &str| item.get(k).and_then(Json::as_str).map(str::to_string);
+    let number = |k: &str| item.get(k).and_then(Json::as_f64).unwrap_or(0.0);
+    crate::bundle::ChunkGroup {
+        key: text("key").unwrap_or_default(),
+        name: text("name"),
+        chunks: match text("chunks").as_deref() {
+            Some("initial") => crate::bundle::GroupChunks::Initial,
+            Some("all") => crate::bundle::GroupChunks::All,
+            _ => crate::bundle::GroupChunks::Async,
+        },
+        priority: number("priority") as i64,
+        min_chunks: number("minChunks").max(1.0) as usize,
+        min_size: number("minSize").max(0.0) as usize,
+        enforce: item.get("enforce").and_then(Json::as_bool).unwrap_or(false),
     }
 }
 
@@ -196,7 +270,7 @@ fn chunk_json(file_name: &str, is_entry: bool, info: Option<&ChunkInfo>) -> Stri
     let modules: Vec<String> = info.modules.iter().filter(|(id, _)| !info.shaken_out.contains(id)).map(|(id, len)| format!("{}:{{\"renderedLength\":{len},\"originalLength\":{len},\"removedExports\":[],\"renderedExports\":[],\"code\":null}}", quote(id))).collect();
     let ids: Vec<String> = info.modules.iter().map(|(id, _)| id.clone()).collect();
     format!(
-        "{{\"type\":\"chunk\",\"fileName\":{},\"name\":{},\"isEntry\":{},\"isDynamicEntry\":{},\"isImplicitEntry\":false,\"facadeModuleId\":{},\"exports\":{},\"imports\":{},\"dynamicImports\":{},\"importedBindings\":{{}},\"referencedFiles\":[],\"implicitlyLoadedBefore\":[],\"modules\":{{{}}},\"moduleIds\":{},\"preliminaryFileName\":{}}}",
+        "{{\"type\":\"chunk\",\"fileName\":{},\"name\":{},\"isEntry\":{},\"isDynamicEntry\":{},\"isImplicitEntry\":false,\"facadeModuleId\":{},\"exports\":{},\"imports\":{},\"dynamicImports\":{},\"importedBindings\":{{}},\"referencedFiles\":[],\"implicitlyLoadedBefore\":[],\"modules\":{{{}}},\"moduleIds\":{},\"viteMetadata\":{{\"importedCss\":{},\"importedAssets\":{}}},\"preliminaryFileName\":{}}}",
         quote(file_name),
         quote(&info.name),
         info.is_entry,
@@ -207,6 +281,8 @@ fn chunk_json(file_name: &str, is_entry: bool, info: Option<&ChunkInfo>) -> Stri
         string_list(&info.dynamic_imports),
         modules.join(","),
         string_list(&ids),
+        string_list(info.css.as_slice()),
+        string_list(&info.assets),
         quote(file_name)
     )
 }
@@ -252,10 +328,62 @@ fn string_list(values: &[String]) -> String {
     format!("[{}]", values.iter().map(|s| quote(s)).collect::<Vec<_>>().join(","))
 }
 
+/// `rkp exec COMMAND ARGS`: runs a command of the project (`astro build`) with Vite's `createBuilder` and `build` answered by this program.
+/// The command is one of `node_modules/.bin`, or a file for Node.
+pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // (On Windows a package manager writes a script for each shell, and the one without an extension is not for this.)
+    let file_name = if cfg!(windows) { format!("{command}.cmd") } else { command.to_string() };
+    let bin = cwd.ancestors().map(|d| d.join("node_modules").join(".bin").join(&file_name)).find(|file| file.exists());
+    let dir = std::env::temp_dir().join(format!("rathkit-exec-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos())));
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs"))] {
+            std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
+        }
+    }
+    let preload = format!("--import={}", file_url(&dir.join("exec.mjs")));
+    let options = std::env::var("NODE_OPTIONS").ok().filter(|o| !o.is_empty()).map_or(preload.clone(), |o| format!("{o} {preload}"));
+    let mut child = match &bin {
+        Some(file) => Command::new(file),
+        None if cwd.join(command).is_file() => {
+            let mut node = Command::new(std::env::var_os("RATHKIT_NODE").unwrap_or_else(|| "node".into()));
+            node.arg(cwd.join(command));
+            node
+        }
+        None => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("there is no {command} in node_modules/.bin, and no such file"));
+        }
+    };
+    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).status();
+    let _ = std::fs::remove_dir_all(&dir);
+    status.map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run {command}: {e}"))
+}
+
+/// A path as a `file:` address without what an option of Node's cannot hold.
+fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut url = String::from(if text.starts_with('/') { "file://" } else { "file:///" });
+    for b in text.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => url.push(b as char),
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
+
 impl PluginHost {
     /// Starts the host and loads `config` (relative to `root`). Fails with a message that says what
     /// to fix: Node missing, a config that does not load.
     pub fn start(root: &Path, config: Option<&str>, cli: &CliInfo) -> Result<Arc<PluginHost>, String> {
+        if let Some((stdin, stdout)) = connect()? {
+            return PluginHost::talk(root, config, cli, None, stdin, stdout, None);
+        }
         // The host is too long for a command line argument, so it goes in a file: in a private folder, created
         // new, so another user of the machine cannot swap it for theirs or point it somewhere with a link.
         let host_dir = std::env::temp_dir().join(format!("rathkit-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos())));
@@ -277,6 +405,7 @@ impl PluginHost {
             .arg(&host_file)
             .current_dir(root)
             .env("RATHKIT_PUBLIC_PATH", &cli.public_path)
+            .envs(cli.app.is_some().then_some(("RATHKIT_APP", "1")))
             .envs(cli.real_federation_plugin.then_some(("RATHKIT_REAL_FEDERATION_PLUGIN", "1")))
             // `this.parse` in plugins runs this same program (`--estree`).
             .env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default())
@@ -289,7 +418,13 @@ impl PluginHost {
         let mut child = child?;
         let stdin = child.stdin.take().ok_or("no stdin for the plugin host")?;
         let stdout = child.stdout.take().ok_or("no stdout for the plugin host")?;
-        let shared = Arc::new(Shared { pending: Mutex::new(HashMap::new()), resolver: Mutex::new(None), child_builder: Mutex::new(None), page_sink: Mutex::new(None), stdin: Mutex::new(stdin) });
+        PluginHost::talk(root, config, cli, Some(child), Box::new(stdin), Box::new(stdout), Some((host_file, host_dir)))
+    }
+
+    /// Starts the talk with a host over its input and output, and has it read the config. `written`: the file (and its folder) the host was
+    /// started from, which goes once it has been read.
+    fn talk(root: &Path, config: Option<&str>, cli: &CliInfo, child: Option<Child>, stdin: Box<dyn Write + Send>, stdout: Box<dyn Read + Send>, written: Option<(PathBuf, PathBuf)>) -> Result<Arc<PluginHost>, String> {
+        let shared = Arc::new(Shared { pending: Mutex::new(Some(HashMap::new())), resolver: Mutex::new(None), child_builder: Mutex::new(None), compiler: Mutex::new(None), page_sink: Mutex::new(None), stdin: Mutex::new(stdin) });
         let (ready_tx, ready_rx) = channel::<()>();
         let reader_shared = shared.clone();
         std::thread::spawn(move || {
@@ -315,12 +450,13 @@ impl PluginHost {
                     }
                 } else if let Some(method) = message.get("method").and_then(Json::as_str) {
                     let id = message.get("id").and_then(Json::as_str).unwrap_or("").to_string();
-                    if method == "bundleEntry" {
-                        // A whole build, which asks the host for load and transform: it must not hold up this thread.
+                    if method == "bundleEntry" || method == "compile" {
+                        // A whole build, which asks the host for load and transform (it must not hold up this thread), or a module that takes a while.
+                        let method = method.to_string();
                         let shared = reader_shared.clone();
                         let params = message.get("params").cloned();
                         std::thread::spawn(move || {
-                            let reply = answer(&shared, "bundleEntry", params.as_ref());
+                            let reply = answer(&shared, &method, params.as_ref());
                             reply_to_host(&shared, &id, reply);
                         });
                     } else {
@@ -328,7 +464,7 @@ impl PluginHost {
                         reply_to_host(&reader_shared, &id, reply);
                     }
                 } else if let Some(id) = message.get("id").and_then(Json::as_str) {
-                    let slot = reader_shared.pending.lock().expect("pending").remove(id);
+                    let slot = reader_shared.pending.lock().expect("pending").as_mut().and_then(|waiting| waiting.remove(id));
                     if let Some(tx) = slot {
                         let outcome = match message.get("error") {
                             Some(error) => Err(describe_error(error)),
@@ -338,18 +474,20 @@ impl PluginHost {
                     }
                 }
             }
-            // The host is gone: nobody is going to answer.
-            for (_, tx) in reader_shared.pending.lock().expect("pending").drain() {
+            // The host is gone: nobody is going to answer, and what is asked from now on fails at once.
+            for (_, tx) in reader_shared.pending.lock().expect("pending").take().into_iter().flatten() {
                 let _ = tx.send(Err("the plugin host stopped".to_string()));
             }
         });
         let ready = ready_rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "the plugin host did not start".to_string());
-        let _ = std::fs::remove_file(&host_file);
-        let _ = std::fs::remove_dir(&host_dir);
+        if let Some((file, dir)) = written {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_dir(&dir);
+        }
         ready?;
         let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), info: HostInfo::default() };
         let params = format!(
-            "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"serve\":{}}}}}",
+            "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"app\":{},\"args\":{},\"serve\":{}}}}}",
             quote(&root.to_string_lossy()),
             opt_str(config),
             string_list(&cli.entries),
@@ -365,14 +503,24 @@ impl PluginHost {
             quote(if cli.mode.is_empty() { "production" } else { &cli.mode }),
             cli.ssr,
             opt_str(cli.environment.as_deref()),
+            cli.app.is_some(),
+            string_list(cli.app.as_deref().unwrap_or_default()),
             cli.serve,
         );
         let result = host.call("init", &params)?;
         let strings = |key: &str| -> Vec<String> { result.get(key).and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default() };
         host.info.plugins = strings("plugins");
         host.info.input = strings("input");
+        host.info.input_names = strings("inputNames");
+        if let Some(names) = result.get("names") {
+            host.info.names = ["entry", "chunk", "asset"].map(|kind| names.get(kind).and_then(Json::as_str).map(str::to_string));
+            host.info.asks_names = names.get("asks").and_then(Json::as_bool).unwrap_or(false);
+        }
         let flag = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
         (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
+        host.info.builds_urls = flag("buildsUrls");
+        host.info.asks_inline = flag("asksInline");
+        host.info.inline_limit = result.get("inlineLimit").and_then(Json::as_f64).map_or(0, |n| n.max(0.0) as usize);
         host.info.conditions = strings("conditions");
         host.info.main_fields = strings("mainFields");
         if let Some(jsx) = result.get("jsx") {
@@ -383,23 +531,18 @@ impl PluginHost {
         host.info.sourcemap = result.get("sourcemap").and_then(Json::as_str).map(str::to_string);
         host.info.public_path = result.get("publicPath").and_then(Json::as_str).map(str::to_string);
         if let Some(list) = result.get("splitGroups").and_then(Json::as_array) {
-            for item in list {
-                let text = |k: &str| item.get(k).and_then(Json::as_str).map(str::to_string);
-                let number = |k: &str| item.get(k).and_then(Json::as_f64).unwrap_or(0.0);
-                host.info.split_groups.push(crate::bundle::ChunkGroup {
-                    key: text("key").unwrap_or_default(),
-                    name: text("name"),
-                    chunks: match text("chunks").as_deref() {
-                        Some("initial") => crate::bundle::GroupChunks::Initial,
-                        Some("all") => crate::bundle::GroupChunks::All,
-                        _ => crate::bundle::GroupChunks::Async,
-                    },
-                    priority: number("priority") as i64,
-                    min_chunks: number("minChunks").max(1.0) as usize,
-                    min_size: number("minSize").max(0.0) as usize,
-                    enforce: item.get("enforce").and_then(Json::as_bool).unwrap_or(false),
-                });
-            }
+            host.info.split_groups = list.iter().map(chunk_group).collect();
+            host.info.groups_take_all = result.get("groupsTakeAll").and_then(Json::as_bool).unwrap_or(false);
+        }
+        if let Some(output) = result.get("output") {
+            let text = |key: &str| output.get(key).and_then(Json::as_str).map(str::to_string);
+            let is = |key: &str| output.get(key).and_then(Json::as_bool).unwrap_or(false);
+            (host.info.format, host.info.global_name) = (text("format"), text("name"));
+            (host.info.one_file, host.info.one_sheet) = (is("oneFile"), is("oneSheet"));
+            host.info.css_minify = output.get("cssMinify").and_then(Json::as_bool);
+            host.info.worker_names = text("workerNames");
+            host.info.worker_chunks = text("workerChunks");
+            host.info.worker_minify = output.get("workerMinify").and_then(Json::as_bool);
         }
         host.info.style_only = result.get("styleOnly").and_then(Json::as_bool).unwrap_or(false);
         host.info.federation = result.get("federation").filter(|f| !matches!(f, Json::Null)).cloned();
@@ -497,16 +640,53 @@ impl PluginHost {
         *self.shared.resolver.lock().expect("resolver") = resolver;
     }
 
+    /// What compiles a module for plugins that expect JavaScript.
+    pub fn set_compiler(&self, compiler: Option<Arc<CompilerFn>>) {
+        *self.shared.compiler.lock().expect("compiler") = compiler;
+    }
+
     fn call(&self, method: &str, params: &str) -> Result<Json, String> {
         let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = channel();
-        self.shared.pending.lock().expect("pending").insert(id.clone(), tx);
+        self.shared.pending.lock().expect("pending").as_mut().ok_or("the plugin host stopped")?.insert(id.clone(), tx);
         {
             let mut stdin = self.shared.stdin.lock().expect("stdin");
             writeln!(stdin, "{{\"id\":{},\"method\":{},\"params\":{params}}}", quote(&id), quote(method)).map_err(|e| format!("the plugin host is gone: {e}"))?;
             stdin.flush().map_err(|e| format!("the plugin host is gone: {e}"))?;
         }
         rx.recv().map_err(|_| "the plugin host stopped".to_string())?
+    }
+
+    /// `--app`: runs the plugins' `buildApp` hooks, which build the environments; done when they are.
+    pub fn build_app(&self) -> Result<(), String> {
+        self.call("buildApp", "{}").map(|_| ())
+    }
+
+    /// The pattern a function of the config gives the file of a chunk.
+    pub fn chunk_file_name(&self, info: &ChunkInfo) -> Result<Option<String>, String> {
+        let kind = if info.is_entry { "entry" } else { "chunk" };
+        let answer = self.call("fileName", &format!("{{\"kind\":\"{kind}\",\"file\":{}}}", chunk_json(&info.file, info.is_entry, Some(info))))?;
+        Ok(answer.as_str().map(str::to_string))
+    }
+
+    /// How scripts and style sheets refer to the copied file `name`.
+    pub fn asset_url(&self, name: &str) -> Result<[AssetUrl; 2], String> {
+        let answer = self.call("assetUrl", &format!("{{\"name\":{}}}", quote(name)))?;
+        Ok(["js", "css"].map(|kind| {
+            let text = |key: &str| answer.get(kind).and_then(|a| a.get(key)).and_then(Json::as_str).map(str::to_string);
+            text("runtime").map(AssetUrl::Code).or_else(|| text("url").map(AssetUrl::Text)).unwrap_or(AssetUrl::Relative)
+        }))
+    }
+
+    /// Whether the config wants `file` as a data URL; `None` leaves it to the size.
+    pub fn inline_asset(&self, file: &str) -> Result<Option<bool>, String> {
+        Ok(self.call("inlineAsset", &format!("{{\"file\":{}}}", quote(file)))?.as_bool())
+    }
+
+    /// The same for a copied file, or a style sheet.
+    pub fn asset_file_name(&self, name: &str, original: Option<&str>) -> Result<Option<String>, String> {
+        let answer = self.call("fileName", &format!("{{\"kind\":\"asset\",\"file\":{{\"name\":{},\"original\":{}}}}}", quote(name), opt_str(original)))?;
+        Ok(answer.as_str().map(str::to_string))
     }
 
     pub fn build_start(&self) -> Result<(), String> {
@@ -624,6 +804,17 @@ impl PluginHost {
         Ok(Some(Transformed { code: text("code").unwrap_or_default(), map: text("map"), module_type: text("moduleType") }))
     }
 
+    /// Tells the host of all the chunks there are, which `renderChunk` hooks are given beside the one they are asked about.
+    fn rendered_chunks(&self, files: &[OutputFile], chunks: &[ChunkInfo]) -> Result<(), String> {
+        if !self.has("renderChunk") {
+            return Ok(());
+        }
+        let info_of = |name: &str| chunks.iter().find(|c| c.file == name);
+        let list: Vec<String> = files.iter().filter(|f| is_chunk(&f.name) && f.data.is_none()).map(|f| (f, info_of(&f.name))).map(|(f, info)| chunk_json(&f.name, info.is_some_and(|i| i.is_entry), info)).collect();
+        self.call("renderedChunks", &format!("{{\"chunks\":[{}]}}", list.join(",")))?;
+        Ok(())
+    }
+
     /// `renderChunk` over all plugins. Returns the new code and map when something changed.
     pub fn render_chunk(&self, code: &str, file_name: &str, is_entry: bool, format: &str, map: Option<&str>, info: Option<&ChunkInfo>) -> Result<Option<(String, Option<String>, bool)>, String> {
         if !self.has("renderChunk") {
@@ -660,9 +851,9 @@ impl PluginHost {
         Ok(chunks)
     }
 
-    /// Runs the `test` of every cache group on the modules in one call, and returns for each path the groups (indexes into
-    /// `info.split_groups`) it matches.
-    pub fn split_matches(&self, paths: &[String]) -> Result<Vec<Vec<usize>>, String> {
+    /// Runs the `test` of every chunk group on the modules in one call, and returns the groups, for each path those it matches, and whether what
+    /// the modules of a group import is in the group with them.
+    pub fn split_matches(&self, paths: &[String]) -> Result<(Vec<crate::bundle::ChunkGroup>, Vec<Vec<usize>>, bool, bool), String> {
         let result = self.call("splitGroups", &format!("{{\"paths\":{}}}", string_list(paths)))?;
         let mut matches = vec![Vec::new(); paths.len()];
         for pair in result.get("matches").and_then(Json::as_array).unwrap_or(&[]) {
@@ -674,7 +865,10 @@ impl PluginHost {
                 }
             }
         }
-        Ok(matches)
+        // (A function that names the groups may have given more than the config lists.)
+        let groups = result.get("groups").and_then(Json::as_array).map_or_else(|| self.info.split_groups.clone(), |list| list.iter().map(chunk_group).collect());
+        let says = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
+        Ok((groups, matches, says("withImports"), says("takesEntry")))
     }
 
     /// Tells the host the shape of the finished graph: `moduleParsed` runs for each module, and
@@ -779,16 +973,37 @@ impl PluginHost {
     /// Stops Node.
     pub fn shutdown(&self) {
         let _ = self.call("shutdown", "{}");
-        let _ = self.child.lock().expect("child").wait();
+        if let Some(child) = self.child.lock().expect("child").as_mut() {
+            let _ = child.wait();
+        }
     }
 }
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            if let Some(child) = child.as_mut() {
+                let _ = child.kill();
+            }
         }
     }
+}
+
+/// What goes to a host, and what comes from it.
+type Line = (Box<dyn Write + Send>, Box<dyn Read + Send>);
+
+/// The host of the app this build is a part of, when it is one: the program that started the build says where the host listens and the word
+/// that lets the build in (`PORT:WORD` in `RATHKIT_BUILD_HOST`).
+fn connect() -> Result<Option<Line>, String> {
+    let Some(place) = std::env::var("RATHKIT_BUILD_HOST").ok().filter(|p| !p.is_empty()) else { return Ok(None) };
+    let failed = |e: std::io::Error| format!("cannot reach the plugin host of the app: {e}");
+    let (port, word) = place.split_once(':').ok_or("RATHKIT_BUILD_HOST is not PORT:WORD")?;
+    let port: u16 = port.parse().map_err(|_| "RATHKIT_BUILD_HOST is not PORT:WORD".to_string())?;
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(failed)?;
+    stream.set_nodelay(true).map_err(failed)?;
+    let mut writer = std::io::BufWriter::new(stream.try_clone().map_err(failed)?);
+    writeln!(writer, "{word}").and_then(|()| writer.flush()).map_err(failed)?;
+    Ok(Some((Box::new(writer), Box::new(stream))))
 }
 
 fn reply_to_host(shared: &Shared, id: &str, reply: Result<String, String>) {
@@ -827,9 +1042,25 @@ fn answer(shared: &Shared, method: &str, params: Option<&Json>) -> Result<String
             let resolver = shared.resolver.lock().expect("resolver").clone();
             let Some(resolver) = resolver else { return Ok("null".to_string()) };
             match resolver(source, get("importer"), get("kind").unwrap_or("import-statement")) {
-                Some((id, external)) => Ok(format!("{{\"id\":{},\"external\":{external}}}", quote(&id))),
+                Some(Found { id, external, package }) => {
+                    let (package, name) = match package {
+                        Some((Loadable::Installed, name)) => ("\"installed\"", quote(&name)),
+                        Some((Loadable::Linked, name)) => ("\"linked\"", quote(&name)),
+                        Some((Loadable::No, name)) => ("\"no\"", quote(&name)),
+                        None => ("null", "null".to_string()),
+                    };
+                    Ok(format!("{{\"id\":{},\"external\":{external},\"package\":{package},\"name\":{name}}}", quote(&id)))
+                }
                 None => Ok("null".to_string()),
             }
+        }
+        "compile" => {
+            let get = |key: &str| params.and_then(|p| p.get(key)).and_then(Json::as_str).unwrap_or("");
+            let compiler = shared.compiler.lock().expect("compiler").clone();
+            Ok(match compiler.and_then(|compile| compile(get("code"), get("id"))) {
+                Some((code, map)) => format!("{{\"code\":{},\"map\":{}}}", quote(&code), quote(&map)),
+                None => "null".to_string(),
+            })
         }
         "bundleEntry" => {
             let get = |key: &str| params.and_then(|p| p.get(key)).and_then(Json::as_str);
@@ -878,6 +1109,7 @@ fn shift_map(map: &str, lines: usize) -> String {
 ///
 /// A name with a `[hash]` has a mark in the place of the hash while `renderChunk` runs, as in Rollup: the hash is one of what the hooks leave.
 pub fn post_process(host: &PluginHost, output: &mut Output, format: &str, dir: Option<&str>) -> Result<(), String> {
+    host.rendered_chunks(&output.files, &output.chunks)?;
     render_chunks(host, &mut output.files, &output.chunks, format)?;
     output.fill_in_hashes();
     let (files, chunks) = (&mut output.files, &output.chunks);
@@ -889,6 +1121,7 @@ pub fn post_process(host: &PluginHost, output: &mut Output, format: &str, dir: O
             is_chunk: is_chunk(&f.name) && f.data.is_none(),
             // A copied file is named as it was (`logo.svg`), a chunk by its file name without the extension.
             name: Some(match &f.original {
+                _ if f.title.is_some() => f.title.clone().unwrap_or_default(),
                 Some(original) => std::path::Path::new(original).file_name().map_or(f.name.clone(), |n| n.to_string_lossy().into_owned()),
                 None => f.name.rsplit_once('.').map_or(f.name.clone(), |(s, _)| s.to_string()),
             }),
@@ -911,7 +1144,7 @@ pub fn post_process(host: &PluginHost, output: &mut Output, format: &str, dir: O
                     existing.map = item.map;
                 }
             }
-            None => files.push(OutputFile { name: item.file_name, code: item.code, map: item.map, data: item.bytes, original: item.original }),
+            None => files.push(OutputFile { name: item.file_name, code: item.code, map: item.map, data: item.bytes, original: item.original, title: None }),
         }
     }
     Ok(())

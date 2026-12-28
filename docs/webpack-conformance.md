@@ -19,7 +19,7 @@ webpack's runtime or its caches do nothing.
 |---|---|---|---|
 | `entry` (string, array, object, `{ import }`) | works | names are not kept; all entries are built. A function is not read | `cfg-entry` |
 | `mode` | works | sets `process.env.NODE_ENV` (`optimization.nodeEnv` overrides) | `cfg-mode-development`, `cfg-mode-production` |
-| `output.path`, `output.filename` | partly | the command line (`--outdir`, `--entry-names`) decides; a `/` in a name is not supported | gap 1 |
+| `output.path`, `output.filename` | partly | the command line (`--outdir`, `--entry-names`) decides | gap 1 |
 | `output.publicPath` | works | used by asset modules and file URLs | `cfg-output-publicpath` |
 | `output.assetModuleFilename` | works | `[name] [base] [ext] [path] [hash] [contenthash] [query]` | `asset-resource` |
 | `output.library`, `output.libraryTarget` | no | gap 2 | |

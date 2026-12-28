@@ -21,13 +21,45 @@ about stability.
 ### Added
 
 - `--ssr` builds a program for a server, as `vite build --ssr` does: `import.meta.env.SSR` is true, installed packages stay outside the bundle (`ssr.noExternal` and `ssr.external` change that), and class names and file names are those of the build for the page. `--environment NAME` builds an environment of a Vite config, and plugins get `this.environment`, `options.ssr`, `isSsrBuild` and `applyToEnvironment`.
+- `--app` builds every environment of a Vite config in one command, as `vite build --app` does: plugins' `buildApp` hooks decide the order and see the files of each build, and the plugins can be shared by all of them.
+- Output names may have folders (`--entry-names=js/[name].[hash]`), an entry can be given a name (`pages/home=src/home.js`, and `entryPoints: { name: file }` in the JavaScript API), and an environment of a Vite config names its files by its `input` keys, `entryFileNames`, `chunkFileNames` and `assetFileNames`.
+- `build.manifest` of a Vite config writes `.vite/manifest.json` for the environments that `--app` or `--environment` builds, and plugins see `chunk.viteMetadata`.
+- Builds of an environment (`--app`, `--environment`) take more of a Vite config: the config's own `build` settings, `base`, `publicDir`,
+  `experimental.renderBuiltUrl` and `output.paths`. A lazy page's style sheets are loaded before the page runs. A SvelteKit app with adapter-node builds
+  with `rkp bundle --app --config vite.config.js` and runs, in one script as well (`bundleStrategy` `single` and `inline`) and with a service worker.
+- An environment of a Vite config decides how its output is cut into files: `output.format` and `output.name`, `codeSplitting: false`, groups of modules (`codeSplitting.groups`, or `manualChunks` as a function),
+  `build.cssCodeSplit: false` and `build.cssMinify`.
+- Images, fonts and other files under 4 KB are written into the scripts and style sheets of a Vite app as data URLs, as `build.assetsInlineLimit` has it (a number or a function), which saves a request for each.
+- `--global-name` takes a name with dots (`site.app`).
+- `import(/* @vite-ignore */ path)` is left alone without a warning, as is one with `/* webpackIgnore: true */`.
+- `./w.js?worker` in code for a server is built as a program of the page, the same file in both builds, and `worker.rolldownOptions.output.entryFileNames` of a Vite config names it. `new Worker(new URL(...))` there stays as written, as in Vite.
+- `new URL()` and `new Worker(new URL())` find a file named without `./` (`new URL("x.wasm", import.meta.url)`), a worker by a path from the root of the project or one that a plugin resolves, and every file that a template can name
+  (`` new URL(`./img/${name}.png`, import.meta.url) ``).
 - Under `rkp serve --hmr`, the modules a Vite plugin returns from `handleHotUpdate` or `hotUpdate` are the ones swapped in the page, and `server.moduleGraph` has the modules of the last build (it was empty). A module that accepts two changed modules has its callback called once.
+- A React Router app in framework mode builds with `rkp bundle --app --config vite.config.ts` and runs. Vite plugins get TypeScript and JSX as JavaScript, as Vite gives it to them, unless they say `enforce: 'pre'`
+  (or the config says `oxc: false`); a module that none of them changes is still bundled from its source. A `config` hook gets what the hooks before it returned, and an entry can have a query (`app/root.tsx?route`).
+- `rkp exec COMMAND` runs a framework's own command and does the bundling that it asks Vite for: `rkp exec astro build` builds an Astro app, as static pages or with a server. The command is the one in
+  `node_modules/.bin`, and everything else it uses of Vite is the project's own. `rkp exec nuxt build` builds a Nuxt app; the last step, which packs the server, is Nuxt's own.
+- `./part.css?inline` is the text of the finished style sheet, as in Vite: the sheets it imports are in it, and the files it points to are data URLs. It was a data URL of the file.
+- `outputOptions` hooks of plugins are run for the environments of a Vite config, `generateBundle`, `renderChunk` and `writeBundle` get the config's output options, and `codeSplitting.groups` knows the tag `$initial`. A group takes what its modules use, not all that an index file they import passes on. The only entry of an app goes in the file of its `$initial` group, which then says what is loaded later (Nuxt prefetches that), unless `preserveEntrySignatures` forbids the file to export more.
+- `renderChunk` hooks get all the chunks of the output as `meta.chunks`, as in Rollup; it was empty. Nuxt's files import the entry as `#entry` with it.
 
 ### Changed
 
-- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
+- With `--splitting`, a CommonJS or JSON file that only `import()` loads gets a file of its own, as an ES module does. It was part of the file with the `import()`, so a library or data that a program loads when it needs it was loaded at the start.
+- With `worker.format: 'es'` in a Vite config, what a worker loads with `import()` is in files of its own, named by `worker.rolldownOptions.output.chunkFileNames`. A worker was always one file. Inline workers still are.
+- The files of an environment of a Vite config that names none are named as Vite names them: `assets/[name]-[hash]` for chunks, workers, style sheets and copied files.
+- Hooks of plugins run in the order they ask for (`order: 'pre'` and `'post'`). That was so for hooks of the config only. With a Vite config, a `resolveId` hook that comes last is asked only for what Pack did not find.
+- `this.resolve` of a package that a server build leaves to the server says it is external.
+- Groups of modules in a Vite config take style sheets too.
+- A source map that a plugin returns from `load` is followed when another plugin changes the module, and `{ mappings: '' }` names no source.
+- `import.meta.hot` is `undefined` in a build, as in Vite, so what is only for the development server is left out.
+- Minified output of several files (`--splitting`) has constants written as their values, as output of one file did: `if (DEV)` around a flag of another module is decided in every file, and what it leaves out is gone.
 - A constant that a module imports (`false`, `true`, `null`; Svelte's `DEV` and `BROWSER` are two) decides what the module uses, so `if (DEV) { report() }`
   does not keep `report`, nor does it in output that is not minified.
+- An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
+  out, with all that only it uses. So is one in a function that nothing calls.
+- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 - A `let` or `const` that nothing assigns after its declaration (`let invalid = false` in a component that never sets it) decides what is used in the same way, in any scope.
 - So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
 - A module that `import()` loads has only what its exports and its effects use, as an entry has. Everything in it was kept.
@@ -40,12 +72,9 @@ about stability.
 - Output that is not minified leaves out more of what means nothing: parentheses that change nothing (`(a = b), (c = d)`), the second name of `{ a: a }`, the semicolon in `{ return a; }`, what types leave behind (`constructor( a,  b)`),
   and the line breaks inside objects, lists of variables and short bodies of an `if` or a loop when nothing in them needs a line of its own (a function of several lines and a comment that stays do). The program is the same. React is
   2.2% smaller (2.8% with gzip and with brotli), date-fns and tsapp500 2.1%, zod 1.9%, monorepo 1.2%, three.js 1.0%; no measured workload has more bytes.
-- Minified output of several files (`--splitting`) has constants written as their values, as output of one file did: `if (DEV)` around a flag of another module is decided in every file, and what it leaves out is gone.
 - The layout of long files is worked out by several threads, and that of modules that are not in the output not at all: a plain build of TypeScript is 22% faster, three.js 13%, Vue 12%, React 6%. That of Preact takes 0.2 ms longer (4%).
 - A function that is in a minified bundle twice, because two builds of one library are in it, gets the same names in both, so that it compresses to almost nothing the second time: React with its server renderers is 6.2% smaller with brotli
   (36,182 bytes instead of 38,592; gzip and bytes are the same).
-- An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
-  out, with all that only it uses. So is one in a function that nothing calls.
 - Short names are handed out with the letters in a better order: 125 of 200 packages are smaller with gzip and 33 are larger, by 0.02% on average.
 - `--minify` writes more constants of the top level where they are read: `-1`, `0 / 0` (`NaN`), `1 / 0` and what is worked out from another constant (`MAX - 1`), as it did for `7` and `1 << 4`. lodash is 84 bytes smaller with gzip.
 - A function that another module only hands on (`[make].map(...)`, `use(make)`) stays with the module that declares it. It was moved next to that use, where it cannot be written in place.
@@ -66,7 +95,6 @@ about stability.
   222) and starts sooner (three.js 29 ms instead of 37, React 16 instead of 20).
 - `--minify` writes text with the characters it is made of (`"\u064A\u0645\u0643"` is `"يمك"`, `inv\xe1lida` is `inválida`), in strings and in templates that no tag reads. What cannot be seen, and tables of characters, stay escapes.
   A search page with its texts in 40 languages is 17% smaller (1.8% with gzip, 1.9% with brotli). Programs without such text are the same.
-- With `--splitting`, a CommonJS or JSON file that only `import()` loads gets a file of its own, as an ES module does. It was part of the file with the `import()`, so a library or data that a program loads when it needs it was loaded at the start.
 - The development server with `--hmr` writes each module as soon as it is read, on several threads, and keeps the finished modules for the next build in place of what they were made from. An app of 1,500 modules takes 98 MB instead of 180,
   starts in 69 ms instead of 93, and has its new script 30 ms after a change instead of 53. The update for the page is sent sooner too (three.js 0.9 ms instead of 1.2).
 - `--watch` takes less memory, above all with `--minify`: at most 93 MB for TypeScript instead of 180, and 34 MB for three.js instead of 45. The first rebuild of TypeScript takes 21 ms instead of 78, and each rebuild of
@@ -78,6 +106,12 @@ about stability.
 
 ### Fixed
 
+- `import("./data.json", { with: { type: "json" } })` was left as written, with a path that is not in the output. It loads the file from the bundle, as without the second argument.
+- `codeSplitting.groups` of a Vite config takes every module that a group's test fits, also one that only one entry reaches.
+- `this.resolve` finds a file whose path has a query (`./page.vue?macro=true`).
+- A server build names the file of an installed package that has no `exports` (`import "pkg/dir"` becomes `pkg/dir/index.js`), which Node needs.
+- The files that a worker copies have one address, from the worker's own folder. The same worker could be written twice, and one of the two looked for its files in a folder that was not there.
+- In a script that is no ES module (`--format iife`) `import.meta.url` is the address of the script. It was `undefined`, so `new URL("./logo.png", import.meta.url)` stopped the script with an error.
 - When two plugins changed one file, the source map of the two together led to wrong lines, and a plugin that asked for it (`getCombinedSourcemap()`) could get places below zero, which some readers refuse. Maps now go back through every plugin to the lines as written.
 - A `[hash]` in `--entry-names` or `--chunk-names` is one of the finished file and of the files it loads. It was one of the sources, so a file
   that exported more, or a script whose style sheet had changed, could keep its name, and a browser could run the old file with the new page (#393).
@@ -98,7 +132,6 @@ about stability.
 - `--minify` stopped with "octal escapes are not allowed" at a constant made of a string that ends in `\0` and one that begins with a digit.
 - `rkp migrate` for a Vite app in a folder of its own (`demo/vite.config.js`) prints commands that run in that folder, as Vite does (`cd demo && rkp bundle ...`). Before, the page's `/main.js` was looked for in the project's folder.
 - `rkp migrate` reads scripts in `build.rollupOptions.input` of a Vite config, and prints no command for an `index.html` that is not there.
-- `import("./data.json", { with: { type: "json" } })` was left as written, with a path that is not in the output. It loads the file from the bundle, as without the second argument.
 - An import in an installed package is the installed package, not a file of the project that `baseUrl` of `tsconfig.json` finds under the same name (`mobx` and a `mobx.jsx`). With a `vite.config` this holds for the project's own files too, because Vite does not read `baseUrl`.
 - The JSX settings of a Vite config (`esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc.jsx`) are read, and win over `tsconfig.json`. A page whose two files disagreed was built with the wrong one and stopped with `h is not defined`.
 

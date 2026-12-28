@@ -46,7 +46,25 @@ Part of the [Rathkit Pack](../README.md) documentation.
       the plugin's name is welcome.
   - **Vite's environments.** `--ssr` builds the environment `ssr` and `--environment NAME` another one of the config, one for each command; without either it is `client`.
     Plugins get `this.environment` (`name`, `mode`, `config`), `options.ssr` in `resolveId`, `load` and `transform`, `isSsrBuild`, `configEnvironment` (for the environment that is built)
-    and `applyToEnvironment`. Checked by `tools/run-ssr.mjs`. `builder`, `buildApp` and `sharedDuringBuild` are not there.
+    and `applyToEnvironment`. Checked by `tools/run-ssr.mjs`. 
+    `rkp bundle --app --config vite.config.js`, as `vite build --app`, builds all of them: plugins' `buildApp` hooks and the config's `builder.buildApp` get the `builder` (`environments`, `config`,
+    `build(environment)`, which answers with the finished files), and when none of them builds anything every environment is built. The plugins are the same for every build with `builder.sharedConfigBuild`
+    or `builder.sharedPlugins`; otherwise each build reads the config again, and only plugins with `sharedDuringBuild` are kept. An environment's `build.outDir`, `sourcemap`, `minify` and input are read from the
+    config. Files are
+    named as the environment's config says: the keys of an `input` object (`'entries/page': 'src/page.js'`), and `entryFileNames`, `chunkFileNames` and `assetFileNames` of
+    `rolldownOptions.output` or `rollupOptions.output`, patterns or functions. This holds with `--environment NAME` too; without either, names are those of the command line.
+    `build.manifest` writes Vite's `.vite/manifest.json` (or the file it names): which file each source became, and what that file loads; chunks have `viteMetadata` (`importedCss`,
+    `importedAssets`) in `generateBundle` and `writeBundle`. Watching an app is not there. Checked by `tools/run-app.mjs`.
+    The config's own `build` settings are those of every environment, but for `ssr`, `ssrEmitAssets` and `outDir`. `base` and `experimental.renderBuiltUrl` give the addresses of copied files,
+    in scripts and in sheets, `build.assetsInlineLimit` (4096 bytes when it is not set, or a function) which files are data URLs in what refers to them, `output.paths` the names of external packages, and `publicDir` is copied beside the output of a client environment. In a client's build `import()` of a file with
+    style sheets adds them to the page and waits for them first; a sheet the page has already is not loaded again.
+    The output of an environment can be a classic script or CommonJS (`output.format`, `output.name`) and one file (`codeSplitting: false`, `inlineDynamicImports`), with all styles in one sheet that nothing
+    loads (`build.cssCodeSplit: false`). `codeSplitting.groups` (`name` and `test` of any kind, `priority`, `minSize`, `minShareCount`, `includeDependenciesRecursively`) and `manualChunks` as a function put modules
+    in files of their own; `tags: ['$initial']` is what an entry loads at once (with the entry itself, when there is one and `preserveEntrySignatures` lets its file export more); `maxSize`, `minModuleSize`, `maxModuleSize` and `entriesAware` are left out with a warning.
+    With a `vite.config` file, plugins get TypeScript and JSX compiled to JavaScript unless they say `enforce: 'pre'`, as in Vite; `oxc: false` or `esbuild: false` turns that off. A module that no plugin
+    changes is bundled from its source, so its enums and constants are still written as values. Not compiled for plugins: decorators, a namespace with values, and an enum with a member that is not a constant.
+    A worker is built as a program of the page whichever environment starts it, and is named by `worker.rolldownOptions.output.entryFileNames`. With `worker.format: 'es'`
+    what it loads with `import()` is in files of its own (`chunkFileNames`); otherwise a worker is one file.
   - **Vite's `handleHotUpdate` and `hotUpdate`** choose what a changed file means for the page: the modules a hook returns are asked for again and sent under `--hmr` (also when their text is the
     same), `[]` leaves the page as it is, and nothing returned means the modules of the file. What a hook leaves out comes with the next update. `server.moduleGraph` has the modules of the last build
     (`getModuleById`, `getModuleByUrl`, `getModulesByFile`, `invalidateModule`, and `importers` and `importedModules` of a module); `isSelfAccepting` is always false. Checked by `tools/run-hot-update.mjs`.

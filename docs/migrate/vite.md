@@ -70,6 +70,7 @@ Read: `define`, `resolve.alias`, the JSX settings (`esbuild.jsx`, `jsxImportSour
 - **`process.env.NODE_ENV`.** `--platform=browser` makes it `"production"`; `--define:process.env.NODE_ENV='"development"'` changes it.
 - **Server builds** (`vite build --ssr src/entry-server.js`) are `rkp bundle src/entry-server.js --ssr --outdir dist/server --config vite.config.js`;
   see "Building for a server" in [building.md](../building.md). The files of `import()` are next to the entry, not in `assets/`. Not there:
-  `ssrLoadModule` of the development server, `ssrManifest`, `ssr.target: 'webworker'`, and `builder.buildApp` (one command builds one environment).
+  `ssrLoadModule` of the development server, `ssrManifest` and `ssr.target: 'webworker'`.
+- **`vite build --app`** is `rkp bundle --app --config vite.config.js`; see "Vite's environments" in [plugins.md](../plugins.md).
 - **Plugins.** Those checked in CI are listed in [plugins.md](../plugins.md) (`vite-plugin-svgr`, `vite-imagetools`, `@vitejs/plugin-vue` and
   `@sveltejs/vite-plugin-svelte` under `--hmr`, among them). A plugin not listed may work; a report with its name is welcome.

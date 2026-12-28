@@ -53,17 +53,21 @@ class BuildError extends Error {
 const KEYS = new Set(['entries', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
 
 /**
- * esbuild's spellings of options that mean what this program's do: `entryPoints` (file names; esbuild's object and `{ in, out }` forms are
- * not supported), `absWorkingDir`, `bundle: true` (this program always bundles), `charset: 'utf8'`, and the messages' `logLevel`, `color`
+ * esbuild's spellings of options that mean what this program's do: `entryPoints` (file names, `{ name: file }`, `{ in, out }`),
+ * `absWorkingDir`, `bundle: true` (this program always bundles), `charset: 'utf8'`, and the messages' `logLevel`, `color`
  * and `logLimit`, which change nothing in the output. Any other esbuild-only option is still a TypeError.
  */
 function esbuildNames(options) {
   const { entryPoints, absWorkingDir, bundle, charset, logLevel, color, logLimit, ...rest } = options;
   if (entryPoints !== undefined) {
     if (rest.entries !== undefined) throw new TypeError('rkp: give entries or entryPoints, not both');
-    const list = [].concat(entryPoints);
-    if (!list.every((e) => typeof e === 'string')) throw new TypeError('rkp: entryPoints are file names (the object and { in, out } forms are not supported)');
-    rest.entries = list;
+    // `{ name: file }` and `{ in, out }` name the file of an entry, as `name=file` does on the command line.
+    const list = Array.isArray(entryPoints) ? entryPoints : typeof entryPoints === 'object' ? Object.entries(entryPoints).map(([out, file]) => ({ in: file, out })) : [entryPoints];
+    rest.entries = list.map((e) => {
+      if (typeof e === 'string') return e;
+      if (typeof e?.in !== 'string' || typeof e.out !== 'string') throw new TypeError('rkp: entryPoints are file names, { name: file } or { in, out }');
+      return `${e.out}=${e.in}`;
+    });
   }
   if (absWorkingDir !== undefined) {
     if (rest.cwd !== undefined) throw new TypeError('rkp: give cwd or absWorkingDir, not both');
