@@ -78,9 +78,10 @@ automatically. `rkp bundle ENTRY... --watch` builds again when a file changes, a
 
 ## Requirements
 
-Rust (stable) to build. Node.js **24 or later** is needed only when plugins are used (`--config`, `.parcelrc`, `serve` with
+Rust (stable) to build. Node.js **22.15 or later** is needed only when plugins are used (`--config`, `.parcelrc`, `serve` with
 plugin hooks); plain builds never start it. An older Node is refused with a message that says so. The plugin suite,
-`--watch` and `serve` are checked on Node 24.0 and 26.12. Plugins may import `webpack`, `tapable`, `webpack-sources` and
+`--watch` and `serve` are checked on Node 22.15, 24 and 26. (Node 20 has been out of support since April 2026, and has no
+`module.registerHooks`, which the stand-ins below need.) Plugins may import `webpack`, `tapable`, `webpack-sources` and
 `@parcel/*` without installing them: stand-ins answer when the project has none.
 
 ## Zero dependencies

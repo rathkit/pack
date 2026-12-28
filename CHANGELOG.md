@@ -48,6 +48,7 @@ about stability.
 
 ### Changed
 
+- Plugins, `rkp serve` with plugins and `rkp exec` run on Node 22.15 and later; they needed 24.
 - With `--splitting`, a CommonJS or JSON file that only `import()` loads gets a file of its own, as an ES module does. It was part of the file with the `import()`, so a library or data that a program loads when it needs it was loaded at the start.
 - With `worker.format: 'es'` in a Vite config, what a worker loads with `import()` is in files of its own, named by `worker.rolldownOptions.output.chunkFileNames`. A worker was always one file. Inline workers still are.
 - The files of an environment of a Vite config that names none are named as Vite names them: `assets/[name]-[hash]` for chunks, workers, style sheets and copied files.
@@ -117,6 +118,7 @@ about stability.
 
 ### Fixed
 
+- `rkp serve --https` on Node 22: a request for a WebSocket no longer ends the process that speaks TLS.
 - `rkp serve --hmr`: `import.meta.hot.invalidate()` hands an update on to what imports the module. It ran the module itself again, without end when it was called from `accept`, as Vite's guide shows it.
   `prune()` calls its callback when nothing imports the module any more, and `decline()` has no effect, as in Vite; it made the page reload.
 - `rkp serve`: a port that another program has at `127.0.0.1` or at `[::1]` alone is an error. The server went up at the other of the two addresses, so a browser could reach either program.

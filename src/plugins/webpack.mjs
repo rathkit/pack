@@ -2180,17 +2180,19 @@ const installWebpackShims = () => {
   const keyOf = (specifier) => Object.keys(table).find((k) => table[k].match(specifier));
   const missing = (error) => ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED'].includes(error?.code);
   // Resolution is tried as usual; only when the project does not have the package does the stand-in answer.
+  // (An array, and for `require()` a set in Node 22.15.)
+  const required = (context) => [...(context.conditions ?? [])].includes('require');
   nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
       const forced = keyOf(specifier);
-      if (forced && table[forced].force) return context.conditions?.includes('require') ? { url: pathToFileURL(files[forced]).href, shortCircuit: true, format: 'commonjs' } : { url: urls[forced], shortCircuit: true, format: 'module' };
+      if (forced && table[forced].force) return required(context) ? { url: pathToFileURL(files[forced]).href, shortCircuit: true, format: 'commonjs' } : { url: urls[forced], shortCircuit: true, format: 'module' };
       try {
         return nextResolve(specifier, context);
       } catch (error) {
         const key = keyOf(specifier);
         if (!key || !missing(error)) throw error;
         // `require` gets a CommonJS file, `import` an ES module.
-        return context.conditions?.includes('require') ? { url: pathToFileURL(files[key]).href, shortCircuit: true, format: 'commonjs' } : { url: urls[key], shortCircuit: true, format: 'module' };
+        return required(context) ? { url: pathToFileURL(files[key]).href, shortCircuit: true, format: 'commonjs' } : { url: urls[key], shortCircuit: true, format: 'module' };
       }
     },
   });

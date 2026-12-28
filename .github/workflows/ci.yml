@@ -31,6 +31,8 @@ jobs:
         include:
           - { name: "ubuntu-24.04 node 24", os: ubuntu-24.04, rk: u24-x64, node: 24, browser: true, other-browsers: true, baseline: true }
           - { name: "ubuntu-24.04 node 26", os: ubuntu-24.04, rk: u24-x64, node: 26, browser: true, other-browsers: true }
+          # The oldest Node that runs plugins, to the patch: what the README states.
+          - { name: "ubuntu-24.04 node 22.15", os: ubuntu-24.04, node: "22.15.0", browser: true }
           - { name: "ubuntu-26.04 node 24", os: ubuntu-26.04, rk: u26-x64, node: 24, browser: true }
           - { name: "ubuntu-26.04 node 26", os: ubuntu-26.04, rk: u26-x64, node: 26, browser: true }
           - { name: "ubuntu-24.04-arm node 24", os: ubuntu-24.04-arm, node: 24 }

@@ -1,9 +1,13 @@
 // `rkp exec COMMAND`: loaded before a command of Node's (`astro build`). Whoever imports `vite` gets the real one with two functions that
 // Pack answers: `createBuilder` and `build`. Everything else (the dev server, `mergeConfig`, the parsers) is Vite's own.
-import { registerHooks } from 'node:module';
+import * as nodeModule from 'node:module';
 
+if (typeof nodeModule.registerHooks !== 'function') {
+  process.stderr.write(`error: rkp exec needs Node.js 22.15 or later, and this is ${process.version}.\n`);
+  process.exit(1);
+}
 const host = new URL('./host.mjs', import.meta.url).href;
-registerHooks({
+nodeModule.registerHooks({
   load(url, context, next) {
     const [file, query] = url.split('?');
     if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return next(url, context);

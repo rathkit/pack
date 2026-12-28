@@ -2,7 +2,7 @@
 // then bundled (with and without tree-shaking), and requires identical output and exit status.
 //   node tools/run-fixtures.mjs [name...]
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readdirSync, statSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { readdirSync, statSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -23,6 +23,11 @@ for (const name of names) {
   // One line a fixture on stderr, so a run that is cut off by its caller shows how far it got.
   const dir = join(fixtures, name);
   const entry = ['main.ts', 'main.tsx', 'main.js'].find((f) => existsSync(join(dir, f)));
+  // The program is run as it is, on a Node that takes TypeScript (22.18 and later do without being asked).
+  if (entry.endsWith('.ts') && !existsSync(join(dir, 'expected.txt')) && !process.features.typescript) {
+    console.log(`left out ${name}: ${process.version} does not run TypeScript`);
+    continue;
+  }
   // A fixture Node cannot run states its expected output instead.
   const stated = join(dir, 'expected.txt');
   const expected = existsSync(stated) ? { out: readFileSync(stated, 'utf8'), err: '', code: 0 } : run(entry, dir);
@@ -43,6 +48,8 @@ for (const name of names) {
     const b = spawnSync(bin, ['bundle', entry, ...(split ? ['--outdir', outDir] : ['--outfile', out]), ...flags], { cwd: dir, encoding: 'utf8', timeout: 120000 });
     // Some programs cannot be written in these formats at all.
     if (b.status !== 0 && /Top-level await|needs a global/.test(b.stderr)) continue;
+    // What the `package.json` of a project says. (Node guesses it without, and Node 22.15 does not see `f(await x)`.)
+    if (split && b.status === 0) writeFileSync(join(outDir, 'package.json'), '{ "type": "module" }');
     let problem = null;
     if (b.error?.code === 'ETIMEDOUT') problem = `the bundler did not finish in 120 seconds (${flags.join(' ') || 'default flags'})`;
     else if (b.status !== 0) problem = `bundler failed: ${b.stderr.trim()}`;

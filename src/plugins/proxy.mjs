@@ -6,11 +6,11 @@
 
 // `token` is what Rust sends with a request: a page or a program that finds the port has not been through the checks the server makes, and gets nothing.
 const proxying = { rules: null, server: null, port: 0, token: '' };
-const TOKEN = 'x-rathkit-pack-proxy';
+const OWN_HEADER = 'x-rathkit-pack-proxy';
 const hopByHop = new Set(['connection', 'keep-alive', 'transfer-encoding', 'proxy-connection']);
 const admitted = (req) => {
-  const given = req.headers[TOKEN];
-  delete req.headers[TOKEN];
+  const given = req.headers[OWN_HEADER];
+  delete req.headers[OWN_HEADER];
   return proxying.token !== '' && given === proxying.token;
 };
 

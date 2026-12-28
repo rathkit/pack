@@ -5,6 +5,7 @@
 //   entry       a file naming the entry (default main.js); `outdir` (an empty file) builds into a folder instead of one file (an HTML entry)
 //   no-entry    (an empty file) the entry comes from the config's `input`, none is given on the command line
 //   flags.json  extra command line flags (an array), `run.json` false to skip the run (output checked only),
+//   node        a file with the oldest major version of Node the plugin itself runs on (it is left out on an older one),
 //   check.mjs   default export (outdir, fixtureDir) => null | problem text, to check files the build wrote.
 // Loaders and plugins are the real packages from test-deps/ (RATHKIT_TEST_DEPS names another folder with a node_modules).
 //   node tools/run-rollup-vite-conformance.mjs [name...]
@@ -27,8 +28,14 @@ const names = readdirSync(base).filter((n) => statSync(join(base, n)).isDirector
 const tmp = mkdtempSync(join(tmpdir(), 'rvc-'));
 const json = (file, fallback) => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fallback);
 let failed = 0;
+const leftOut = [];
 for (const name of names) {
   const src = join(base, name);
+  if (Number(process.versions.node.split('.')[0]) < Number(existsSync(join(src, 'node')) ? readFileSync(join(src, 'node'), 'utf8') : 0)) {
+    leftOut.push(name);
+    console.log(`left out ${name}: its plugin needs a newer Node than ${process.version}`);
+    continue;
+  }
   const dir = join(tmp, name);
   cpSync(src, dir, { recursive: true });
   symlinkSync(testModules, join(dir, 'node_modules'), 'dir');
@@ -51,7 +58,7 @@ for (const name of names) {
   console.log(problem ? `FAIL ${name}: ${problem}` : `ok   ${name}`);
   if (problem) failed++;
 }
-console.log(failed ? `${failed} failure(s)` : `all ${names.length} Rollup and Vite conformance builds agree`);
+console.log(failed ? `${failed} failure(s)` : `all ${names.length - leftOut.length} Rollup and Vite conformance builds agree${leftOut.length ? ` (${leftOut.length} left out)` : ''}`);
 if (!failed) try { rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
 else console.log('kept', tmp);
 process.exit(failed ? 1 : 0);

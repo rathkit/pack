@@ -142,6 +142,8 @@ server.on('upgrade', (req, socket, head) => {
     one.on('close', () => other.destroy());
   }
 });
+// Node 22 asks this of every server and gives it to those of `node:http` alone: without it, a request for a WebSocket ends this process.
+server.shouldUpgradeCallback ??= () => true;
 server.on('clientError', (_error, socket) => socket.destroy());
 server.on('sessionError', () => {});
 // `localhost` is both loopback addresses on one port (see bind_listeners in src/serve.rs): the first address it resolves to is not
