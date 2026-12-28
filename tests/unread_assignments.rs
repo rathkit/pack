@@ -82,3 +82,42 @@ fn an_assignment_that_never_runs_uses_nothing() {
         assert!(out.contains("HEAVY"), "{out}");
     }
 }
+
+/// The same in a module that is loaded whole, by `import()` or `require`: what stays has its variable (`start_hydrating` of Svelte 4).
+#[test]
+fn a_module_loaded_whole_keeps_no_assignment_without_its_variable() {
+    let modules = [
+        ("let", "let flag = false; const start = () => { flag = true; }; export const init = (x) => { if (x) { start(); } flag = false; return x; };\n"),
+        ("var", "var flag; function start() { flag = 'on'; } export function init(x) { if (x) start(); else flag = null; return x; }\n"),
+        ("top", "let flag = 0; flag = 1; flag = 2; export const init = (x) => { flag = x; return x; };\n"),
+        ("property", "function Old() {} Old.made = 1; export const init = (x) => { Old.last = 'x'; return x; };\n"),
+        ("class", "let F; if (typeof Map === 'function') { F = class extends Map {}; } export const init = (x) => x;\n"),
+        ("read", "let flag = 0; export const init = (x) => { flag = x + 1; return x; }; export const last = () => flag;\n"),
+    ];
+    let loads = [
+        ("import", "import('./m.js').then((m) => console.log(m.init(1), m.init(0), m.last?.()));\n"),
+        ("require", "const m = require('./m.js'); console.log(m.init(1), m.init(0), m.last?.());\n"),
+        ("escapes", "import * as m from './m.js'; const all = [m]; console.log(all[0].init(1), all[0].init(0), all[0].last?.());\n"),
+    ];
+    for (name, module) in modules {
+        for (load, main) in loads {
+            let dir = std::env::temp_dir().join(format!("rkp-whole-{}-{name}-{load}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, text) in [("package.json", "{ \"type\": \"module\" }"), ("m.js", module), ("main.js", main)] {
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+            for flags in [&["--splitting"][..], &["--splitting", "--minify"], &[], &["--minify"]] {
+                let run = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--outdir", "out"]).args(flags).output().unwrap();
+                assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+                let file = if flags.contains(&"--splitting") { "out/main.js" } else { "out/bundle.js" };
+                let run = Command::new("node").current_dir(&dir).arg(file).output().expect("node starts");
+                let said = String::from_utf8_lossy(&run.stdout).into_owned();
+                let expected = if name == "read" { "1 0 1\n" } else { "1 0 undefined\n" };
+                assert_eq!(said, expected, "{name} {load} {flags:?}: {}", String::from_utf8_lossy(&run.stderr));
+                let _ = std::fs::remove_dir_all(dir.join("out"));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

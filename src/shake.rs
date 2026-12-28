@@ -473,9 +473,7 @@ impl Shaker<'_> {
         for index in 0..self.modules[id.index()].parts.len() {
             self.work.push(Work::Part(id, index));
         }
-        for index in 0..self.modules[id.index()].conditionals.len() {
-            self.work.push(Work::Conditional(id, index));
-        }
+        // (Its conditionals stay with what is read, as everywhere: all it exports is.)
         self.work.push(Work::AllExports(id));
     }
 
@@ -487,6 +485,8 @@ impl Shaker<'_> {
         // The parts are shared with the module's kept copy: cloning the handle avoids holding a borrow of them while queueing work.
         let parts = self.modules[id.index()].parts.clone();
         self.queue_uses(id, &parts[index].uses);
+        // (A module that is loaded whole has all of its parts, also those that nothing else reads the variable of.)
+        self.work.extend(parts[index].on.map(|on| Work::Symbol(id, on)));
         // The writes in it of what is read already (the others wait for that, see `use_symbol`).
         let module = &self.modules[id.index()];
         let first = module.conditionals.partition_point(|c| c.part < index);
@@ -504,6 +504,8 @@ impl Shaker<'_> {
         self.include(id);
         let conditionals = self.modules[id.index()].conditionals.clone();
         self.queue_uses(id, &conditionals[index].uses);
+        // What stays has the variable it writes.
+        self.work.push(Work::Symbol(id, conditionals[index].on));
     }
 
     fn queue_uses(&mut self, id: ModuleId, uses: &[Use]) {
