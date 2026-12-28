@@ -46,6 +46,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
   - **Vite's environments.** `--ssr` builds the environment `ssr` and `--environment NAME` another one of the config, one for each command; without either it is `client`.
     Plugins get `this.environment` (`name`, `mode`, `config`), `options.ssr` in `resolveId`, `load` and `transform`, `isSsrBuild`, `configEnvironment` (for the environment that is built)
     and `applyToEnvironment`. Checked by `tools/run-ssr.mjs`. `builder`, `buildApp` and `sharedDuringBuild` are not there.
-  - Vite's `handleHotUpdate` can stop or add reloads; modules are swapped in place by `--hmr` (see the development server). Not supported: webpack plugins that
+  - **Vite's `handleHotUpdate` and `hotUpdate`** choose what a changed file means for the page: the modules a hook returns are asked for again and sent under `--hmr` (also when their text is the
+    same), `[]` leaves the page as it is, and nothing returned means the modules of the file. What a hook leaves out comes with the next update. `server.moduleGraph` has the modules of the last build
+    (`getModuleById`, `getModuleByUrl`, `getModulesByFile`, `invalidateModule`, and `importers` and `importedModules` of a module); `isSelfAccepting` is always false. Checked by `tools/run-hot-update.mjs`.
+  - Not supported: webpack plugins that
     depend on webpack's own module and chunk graph internals beyond the above (for example `SplitChunksPlugin`
     settings are ignored), Parcel packagers and bundlers (the bundler's own are used).

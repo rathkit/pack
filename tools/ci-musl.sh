@@ -54,7 +54,7 @@ step version ./target/release/rkp --version
 # Without link-time optimization, as on macOS and Windows: with it, compiling the tests took 17 to 19 minutes of the job's 30. The program
 # as it is released is what the steps below run, and the Ubuntu jobs run these tests with it.
 step cargo-test cargo test --profile release-test
-for t in run-fixtures run-defines run-loaders run-plugins run-ssr run-assets run-target test-npm-wrapper check-promises run-split run-sourcemaps run-watch run-rebuild run-serve run-jsx test-federation-runtime diff-semver; do
+for t in run-fixtures run-defines run-loaders run-plugins run-ssr run-hot-update run-assets run-target test-npm-wrapper check-promises run-split run-sourcemaps run-watch run-rebuild run-serve run-jsx test-federation-runtime diff-semver; do
   step "$t" node "tools/$t.mjs"
 done
 step fuzz-bundle python3 tools/fuzz-bundle.py --count 300

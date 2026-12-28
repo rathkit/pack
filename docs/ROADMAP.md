@@ -128,7 +128,7 @@ The Nx plugin and the docs for the site: inferred tasks, executors, init, librar
 
 Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit, Astro, Nuxt and React Router build and run; plugin host on older Node; dev server parity.
 
-- [ ] [2.3](https://github.com/rathkit/pack/issues/36) Vite server-side rendering and the Environment API subset frameworks use `P0`
+- [x] [2.3](https://github.com/rathkit/pack/issues/36) Vite server-side rendering and the Environment API subset frameworks use `P0`
 - [ ] [7.1](https://github.com/rathkit/pack/issues/37) SvelteKit builds and runs `P0`
 - [ ] [7.2](https://github.com/rathkit/pack/issues/38) Astro builds and runs `P1`
 - [ ] [7.3](https://github.com/rathkit/pack/issues/39) Nuxt builds and runs `P1`

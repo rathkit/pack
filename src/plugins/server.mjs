@@ -142,6 +142,60 @@ const makeResponse = (finish) => {
   return res;
 };
 
+/** A module of the last build, as Vite's module graph shows it. The object stays the same from build to build. */
+class ModuleNode {
+  constructor(id) {
+    this.id = id;
+    this.file = id.split('?')[0];
+    const relative = path.relative(root, this.file).split(path.sep).join('/');
+    this.url = id.startsWith('\0') || !path.isAbsolute(this.file) ? `/@id/${id.replace('\0', '__x00__')}` : (relative.startsWith('..') ? `/@fs/${this.file.split(path.sep).join('/').replace(/^\//, '')}` : `/${relative}`) + id.slice(this.file.length);
+    this.type = /\.(?:css|less|s[ac]ss|styl|stylus|pcss|postcss)$/.test(this.file) ? 'css' : 'js';
+    this.importers = new Set();
+    this.importedModules = new Set();
+    this.isSelfAccepting = false;
+    this.lastHMRTimestamp = 0;
+  }
+  get info() {
+    return moduleInfo.get(this.id) ?? null;
+  }
+}
+
+/** `server.moduleGraph`: the modules of the last build. */
+const moduleGraph = {
+  idToModuleMap: new Map(),
+  urlToModuleMap: new Map(),
+  getModuleById: (id) => moduleGraph.idToModuleMap.get(id),
+  /** The modules of a file: itself, its parts (`App.vue?type=style`), and those a plugin makes from it (`addWatchFile`). */
+  getModulesByFile(file) {
+    const found = [...moduleGraph.idToModuleMap.values()].filter((m) => m.file === file || watchDeps.get(file)?.has(m.id));
+    return found.length ? new Set(found) : undefined;
+  },
+  getModuleByUrl: async (url) => moduleGraph.urlToModuleMap.get(url),
+  /** The next build asks the plugins for the module again. */
+  invalidateModule(module) {
+    if (!module?.id) return;
+    loadCache.delete(module.id);
+    transformCache.delete(module.id);
+  },
+  invalidateAll() {
+    loadCache.clear();
+    transformCache.clear();
+  },
+  ensureEntryFromUrl: async (url) => moduleGraph.urlToModuleMap.get(url) ?? { id: url, url },
+  /** A build is done: its modules take the place of those of the one before. */
+  replace(modules) {
+    const before = moduleGraph.idToModuleMap;
+    moduleGraph.idToModuleMap = new Map(modules.map((m) => [m.id, before.get(m.id) ?? new ModuleNode(m.id)]));
+    moduleGraph.urlToModuleMap = new Map([...moduleGraph.idToModuleMap.values()].map((m) => [m.url, m]));
+    const nodes = (ids) => new Set(ids.map((id) => moduleGraph.idToModuleMap.get(id)).filter(Boolean));
+    for (const m of modules) {
+      const node = moduleGraph.idToModuleMap.get(m.id);
+      node.importers = nodes([...m.importers, ...m.dynamicImporters]);
+      node.importedModules = nodes([...m.importedIds, ...m.dynamicallyImportedIds]);
+    }
+  },
+};
+
 const ensureServer = () => {
   if (dev.server) return dev.server;
   const middlewares = makeMiddlewares();
@@ -165,16 +219,6 @@ const ensureServer = () => {
   ws.clients = new Set();
   ws.close = async () => {};
   dev.messageListeners = messageListeners;
-  const moduleGraph = {
-    urlToModuleMap: new Map(),
-    idToModuleMap: new Map(),
-    getModuleById: (id) => moduleGraph.idToModuleMap.get(id),
-    getModulesByFile: (file) => (moduleGraph.idToModuleMap.has(file) ? new Set([moduleGraph.idToModuleMap.get(file)]) : undefined),
-    getModuleByUrl: async (url) => moduleGraph.urlToModuleMap.get(url),
-    invalidateModule() {},
-    invalidateAll() {},
-    ensureEntryFromUrl: async (url) => ({ id: url, url }),
-  };
   const config = viteConfig();
   dev.server = {
     middlewares,
@@ -200,6 +244,8 @@ const ensureServer = () => {
     waitForRequestsIdle: async () => {},
     pluginContainer: { resolveId: async (id, importer) => resolveId(id, importer, { kind: 'import-statement' }, null) },
   };
+  // Vite's name for what a page's modules are part of; hooks written for environments find the same things there.
+  dev.server.environments = { client: { ...environmentOf(), moduleGraph, hot: ws, pluginContainer: dev.server.pluginContainer } };
   return dev.server;
 };
 
@@ -288,24 +334,32 @@ async function transformIndexHtml(html, url = '/', built = false) {
   return pending.length ? injectTags(html, pending) : html;
 }
 
-/** A file changed: plugins' `handleHotUpdate` may change which modules update, or stop the page from reloading. */
+/**
+ * A file changed: plugins' `hotUpdate` and `handleHotUpdate` may say which modules the page gets. `modules` is null when none of
+ * them did, and else the ids they left: none keeps the page as it is.
+ */
 async function hotUpdate({ file, event }) {
   const server = ensureServer();
   server.watcher.emit(event === 'delete' ? 'unlink' : event === 'create' ? 'add' : 'change', file);
-  let suppressed = false;
-  const rel = '/' + path.relative(root, file).split(path.sep).join('/');
-  const module = { id: file, file, url: rel, type: file.endsWith('.css') ? 'css' : 'js', importers: new Set(), importedModules: new Set(), isSelfAccepting: false };
-  let modules = [module];
-  for (const plugin of plugins) {
-    const fn = handlerOf(plugin.handleHotUpdate);
-    if (!fn) continue;
-    const result = await callHook(plugin, 'handleHotUpdate', [{ file, timestamp: Date.now(), modules, read: () => fs.promises.readFile(file, 'utf8'), server }]);
-    if (Array.isArray(result)) {
-      modules = result;
-      if (result.length === 0) suppressed = true;
-    }
+  let modules = [...(moduleGraph.getModulesByFile(file) ?? [])];
+  let answered = false;
+  const timestamp = Date.now();
+  const place = (plugin) => ({ pre: 0, post: 2 })[(plugin.hotUpdate ?? plugin.handleHotUpdate)?.order] ?? 1;
+  for (const plugin of [...plugins].sort((a, b) => place(a) - place(b))) {
+    // (As in Vite, a plugin with both has the newer one called, and the older one is for a changed file, not a new or a deleted one.)
+    const name = handlerOf(plugin.hotUpdate) ? 'hotUpdate' : event === 'update' && handlerOf(plugin.handleHotUpdate) ? 'handleHotUpdate' : null;
+    if (!name) continue;
+    const result = await callHook(plugin, name, [{ type: event, file, timestamp, modules, read: () => fs.promises.readFile(file, 'utf8'), server }]);
+    if (!Array.isArray(result)) continue;
+    modules = result.filter((m) => m?.id);
+    answered = true;
   }
-  return { suppressed };
+  if (!answered) return { modules: null };
+  for (const module of modules) {
+    moduleGraph.invalidateModule(module);
+    module.lastHMRTimestamp = timestamp;
+  }
+  return { modules: [...new Set(modules.map((m) => m.id))] };
 }
 
 /** A message the page sent through `import.meta.hot.send`. */
