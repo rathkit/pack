@@ -278,15 +278,15 @@ fn never_switched(graph: &Graph, linked: &Linked, maybe: Vec<(ModuleId, Switch)>
 }
 
 /// Puts the constants that each module imports into its table.
-fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<InModule>>, tables: &mut [ModuleTable]) {
+fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<Arc<InModule>>>, tables: &mut [ModuleTable]) {
     let mut known: HashMap<(ModuleId, Named), Const> = HashMap::default();
     let mut maybe: Vec<(ModuleId, Switch)> = Vec::new();
     let itself = |value: Const| -> Props { std::iter::once((ITSELF.to_string(), value)).collect() };
-    for (module, found) in graph.modules.iter().zip(found) {
-        let Some((_, found, switches, own)) = found else { continue };
-        tables[module.id.index()].extend(own.into_iter().map(|(symbol, value)| (symbol, itself(value))));
-        known.extend(found.into_iter().map(|(name, value)| ((module.id, name), value)));
-        maybe.extend(switches.into_iter().map(|s| (module.id, s)));
+    for (module, found) in graph.modules.iter().zip(&found) {
+        let Some((_, found, switches, own)) = found.as_deref() else { continue };
+        tables[module.id.index()].extend(own.iter().map(|(symbol, value)| (*symbol, itself(value.clone()))));
+        known.extend(found.iter().map(|(name, value)| ((module.id, *name), value.clone())));
+        maybe.extend(switches.iter().map(|s| (module.id, s.clone())));
     }
     for (module, switch) in never_switched(graph, linked, maybe) {
         // (A `let` is not there to be read before its declaration has run, so what the module itself reads is the value too.)
@@ -396,7 +396,7 @@ fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
 #[derive(Default)]
 pub struct Kept {
     /// The constants others can import, and the definitions of the build that made them.
-    constants: std::sync::Mutex<Option<InModule>>,
+    constants: std::sync::Mutex<Option<Arc<InModule>>>,
     objects: std::sync::OnceLock<Objects>,
     /// Which of the names that lead to an object are used for more than to read it, and what the names were and what they may call.
     misused: std::sync::Mutex<Option<(Asked, Vec<SymbolId>)>>,
@@ -418,25 +418,26 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
 
 /// What each module has of its own: its objects, and its constants. Nothing found in one module depends on another, so when there is much to
 /// look through (a first build) it is done side by side, both in one go.
-fn look_through(graph: &Graph) -> (Vec<Option<Cow<'_, Objects>>>, Vec<Option<InModule>>) {
+fn look_through(graph: &Graph) -> (Vec<Option<Cow<'_, Objects>>>, Vec<Option<Arc<InModule>>>) {
     let settings = if graph.keeps_modules { format!("{:?}", graph.defines) } else { String::new() };
     let find = |i: usize| {
         let module = &graph.modules[i];
         let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { return (None, None) };
-        let look = || (settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines));
+        let look = || Arc::new((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines)));
         if !graph.keeps_modules {
             return (Some(Cow::Owned(objects(tree))), Some(look()));
         }
         let mut kept = module.memo.frozen.constants.lock().unwrap();
-        if kept.as_ref().is_none_or(|(of, ..)| *of != settings) {
+        if kept.as_ref().is_none_or(|k| k.0 != settings) {
             *kept = Some(look());
         }
         (Some(Cow::Borrowed(module.memo.frozen.objects.get_or_init(|| objects(tree)))), kept.clone())
     };
-    let waits = |m: &&crate::graph::Module| !graph.keeps_modules || m.memo.frozen.constants.lock().unwrap().as_ref().is_none_or(|(of, ..)| *of != settings);
-    let (count, bytes) = graph.modules.iter().filter(waits).fold((0, 0), |(n, size), m| (n + 1, size + m.source.len()));
+    // In a rebuild nearly every module has them already, and reading those costs less than starting threads.
+    let rebuild = graph.keeps_modules && graph.modules.iter().any(|m| m.memo.frozen.constants.lock().unwrap().is_some());
     let n = graph.modules.len();
-    let found = if crate::par::worth_it(count, bytes) { crate::par::map_big_first(n, |i| graph.modules[i].source.len(), find) } else { (0..n).map(find).collect() };
+    let size = |i: usize| graph.modules[i].source.len();
+    let found = if !rebuild && crate::par::worth_it(n, (0..n).map(size).sum()) { crate::par::map_big_first(n, size, find) } else { (0..n).map(find).collect() };
     found.into_iter().unzip()
 }
 
