@@ -638,6 +638,20 @@ struct Chunk {
     group: Option<usize>,
 }
 
+/// The short names in order: `a` to `z`, `A` to `Z`, `$`, `_`, then those of two characters and more.
+fn short_name(mut i: usize) -> String {
+    const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_";
+    let mut name = Vec::new();
+    loop {
+        name.push(FIRST[i % FIRST.len()]);
+        match (i / FIRST.len()).checked_sub(1) {
+            Some(rest) => i = rest,
+            None => break,
+        }
+    }
+    String::from_utf8(name).expect("letters")
+}
+
 /// How chunks refer to one another.
 struct ChunkLinks {
     /// For each chunk, the names it imports from each other chunk.
@@ -648,6 +662,8 @@ struct ChunkLinks {
     externals: Vec<Vec<Key>>,
     /// For each chunk, the chunks that must run before it, in order.
     deps: Vec<Vec<usize>>,
+    /// The name each of `exports` goes by between the files, where that is not its own (see `short_names`).
+    short: HashMap<Key, String>,
 }
 
 #[derive(Default)]
@@ -1406,7 +1422,7 @@ impl<'a> Bundler<'a> {
         // layout is made again without the group of a chunk that is in a cycle, and a warning names it. The chunks of the
         // roots alone have no cycle, so this ends.
         let mut dropped: HashSet<usize> = HashSet::default();
-        let (names, links) = loop {
+        let (names, mut links) = loop {
             self.plan = if self.preserve { self.preserve_plan(&roots, options) } else if self.splitting { self.split_plan(&roots, &dropped) } else { self.single_plan() };
             self.ready_calls.clear();
             self.federation_waits();
@@ -1423,6 +1439,9 @@ impl<'a> Bundler<'a> {
         };
         if let Err(message) = if self.preserve { Ok(()) } else { self.rename_chunks(&links, options) } {
             return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
+        }
+        if options.minify.identifiers && self.format == Format::Esm && !self.preserve && !options.hmr {
+            self.short_names(&mut links, &root_exports);
         }
         let chunk_infos = self.chunk_infos(&roots, &root_exports, &links);
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
@@ -3155,7 +3174,7 @@ impl<'a> Bundler<'a> {
                 used.entry(k).or_default().insert(c);
             }
         }
-        let mut links = ChunkLinks { imports: vec![std::collections::BTreeMap::new(); n], exports: vec![Vec::new(); n], externals: vec![Vec::new(); n], deps: vec![Vec::new(); n] };
+        let mut links = ChunkLinks { imports: vec![std::collections::BTreeMap::new(); n], exports: vec![Vec::new(); n], externals: vec![Vec::new(); n], deps: vec![Vec::new(); n], short: HashMap::default() };
         for key in &self.keys {
             let Some(chunks) = used.get(key) else { continue };
             if matches!(key, Key::External(..)) {
@@ -3222,6 +3241,33 @@ impl<'a> Bundler<'a> {
             links.deps[c] = deps;
         }
         links
+    }
+
+    /// Gives what the files of the build take from each other names of one or two letters: `export { t as a }` and `import { a as t }`, where the
+    /// minifier has already made the names inside the files short. No name is one that an entry point or `import()` gives from the same file. What
+    /// most files import gets the shortest.
+    fn short_names(&self, links: &mut ChunkLinks, root_exports: &[(ModuleId, Vec<(String, Vec<Piece>)>)]) {
+        for c in 0..links.exports.len() {
+            let taken: HashSet<&str> = root_exports.iter().filter(|(root, _)| self.plan.root_chunk.get(root) == Some(&c)).flat_map(|(_, list)| list.iter().map(|(name, _)| name.as_str())).collect();
+            let mut files: HashMap<&Key, usize> = HashMap::default();
+            for key in links.imports.iter().filter_map(|from| from.get(&c)).flatten() {
+                *files.entry(key).or_default() += 1;
+            }
+            let mut keys = links.exports[c].clone();
+            keys.sort_by_key(|key| std::cmp::Reverse(files.get(key).copied()));
+            let mut names = (0..).map(short_name).filter(|name| !taken.contains(name.as_str()) && !matches!(name.as_str(), "as" | "do" | "if" | "in" | "of"));
+            for key in &keys {
+                links.short.extend(names.next().map(|name| (key.clone(), name)));
+            }
+            // The lists are written in the order of the short names, in every file: the same text again and again.
+            links.exports[c] = keys;
+            let place: HashMap<Key, usize> = links.exports[c].iter().cloned().zip(0..).collect();
+            for from in &mut links.imports {
+                if let Some(keys) = from.get_mut(&c) {
+                    keys.sort_by_key(|key| place.get(key).copied());
+                }
+            }
+        }
     }
 
     /// Decides which ES modules run lazily: the ones `import()` or `require()` load, and
@@ -5932,7 +5978,7 @@ impl Bundler<'_> {
                 let file = json_string(&relative_specifier(&self.plan.chunks[chunk].file, &self.plan.chunks[dep].file));
                 match links.imports[chunk].get(&dep) {
                     Some(keys) => {
-                        let list: Vec<&str> = keys.iter().map(|k| names[k].as_str()).collect();
+                        let list: Vec<String> = keys.iter().map(|k| links.short.get(k).filter(|&short| *short != names[k]).map_or_else(|| names[k].clone(), |short| format!("{short} as {}", names[k]))).collect();
                         let _ = writeln!(out, "import {{ {} }} from {file};", list.join(", "));
                     }
                     None => {
@@ -6459,7 +6505,7 @@ impl Bundler<'_> {
                 })
                 .collect();
             for key in &links.exports[chunk] {
-                let entry = names[key].clone();
+                let entry = links.short.get(key).filter(|&short| *short != names[key]).map_or_else(|| names[key].clone(), |short| format!("{} as {short}", names[key]));
                 if !list.contains(&entry) {
                     list.push(entry);
                 }

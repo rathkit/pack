@@ -39,6 +39,8 @@ about stability.
 - In a bundle of many small modules the short names follow the order of the modules, which compresses better: the monorepo app is 6.6% smaller with brotli and tsapp500 2.3% (0.5% and 0.1% with gzip).
 - `--minify` writes a string in brackets (`map['[object Array]']`) with double quotes like the others, so that equal strings are equal text: 33 of 200 packages are smaller with gzip and none is larger; lodash is 100 bytes smaller with
   brotli.
+- What the files of one minified build take from each other goes by names of one or two letters (`export { t as a }`), as the names inside the files do. What an entry point or `import()` gives keeps its names, and so do
+  `--preserve-modules` and output that is not minified.
 - `--minify` writes strings beside each other as one wherever they are in a sum (`x + "a" + "b"`), and a string constant is written into the sums that read it where that is no longer.
 - `--minify` writes a second name (`var castRest = baseRest`) as the first, and declares a constant that several modules have once. lodash is smaller than any other tool's again, by every measure.
 - The development server makes a source map when the browser asks for it (its developer tools are open), and not with every build. It takes less memory (three.js 38 MB instead of 49, an app of 1,500 modules 180 MB instead of
