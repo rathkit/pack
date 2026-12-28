@@ -41,7 +41,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
   (nothing is renamed, shaken or minified), and a rebuild sends the page only the modules whose text changed:
   `import.meta.hot.accept()` (a module accepts its own new version), `accept("./dep", (mod) => ...)` and
   `accept(["./a", "./b"], ([a, b]) => ...)` (an importer accepts the new version of what it imports), `dispose(data => ...)`,
-  `data` (kept between versions), `decline()` and `invalidate()` work as in Vite. A change walks up the importers to the
+  `prune(data => ...)` (nothing imports the module any more), `data` (kept between versions), `decline()` (no effect) and `invalidate()` (the update goes on to what imports the module) work as in Vite. A change walks up the importers to the
   modules that accept it, those run again, and the page reloads when it reaches an entry that nothing accepts or when a file
   that is not a module changes; style sheets are swapped as before. What an importer reads from a replaced ES module is
   the new bindings (its exports object is the same one). React Fast Refresh is built in, and on when the project has `react` and
@@ -66,6 +66,19 @@ Part of the [Rathkit Pack](../README.md) documentation.
   back), `ws.send`, `config` and `root`. Other methods and the rest of Vite's server (`watcher`, `httpServer`, `moduleGraph`) are not there
   and say so: such a plugin goes in a config file, where it runs in the host itself. `{ module, export, options }` loads a plugin from a module where the build runs, with
   everything a config file's plugin has. These come after the plugins of the config file, which still applies.
+- `server` of a Vite config says how the server runs, where the command line does not: `port` (the next free one is taken when it is in use, unless
+  `strictPort` is set; with `https` it is that port or an error), `host` (`true` is every address), `https` (`cert` and `key` as names of files), `headers` (put on every answer of the
+  server's own), `allowedHosts` (host names beside `localhost` and addresses that are answered; `.example.com` takes in what is under it, `true` is any; it counts with
+  `https` too), `cors` (origins by name, or `true`), `hmr.overlay` (`false`: a build error goes to the browser's console) and `open` (`true` or a page; `--open` on the command
+  line, and the environment variable `BROWSER` names the program, or is `none`). Files that start with a dot, certificates and keys (`.pem`, `.key`, `.crt`, `.cer`,
+  `.der`, `.p12`, `.pfx`) outside `public/` are not served.
+- `server.proxy` of a Vite config passes requests on to another server, as in Vite: a key is what an address starts with, or a pattern when it starts
+  with `^`, and the first rule that fits is taken. A rule is a target (`'/api': 'http://localhost:3000'`) or an object with `target`,
+  `changeOrigin`, `rewrite`, `bypass`, `configure` (with the events `proxyReq`, `proxyRes`, `proxyReqWs`, `open` and `error`), `ws`, `rewriteWsOrigin`, `secure`,
+  `headers`, `auth`, `xfwd`, `prependPath`, `ignorePath`, `method`, `agent`, `localAddress`, `timeout`, `proxyTimeout`, `autoRewrite`, `hostRewrite`,
+  `protocolRewrite`, `cookieDomainRewrite`, `cookiePathRewrite` and `selfHandleResponse`. Plugins can add rules in their `config` hook, and their
+  middlewares see a request first. Answers go on while they come in, so event streams and WebSockets work, with `--https` too. A request that the server
+  would refuse (from another site, or under a foreign host name) is not passed on. A target that cannot be reached is a 500 and a message.
 - `rkp serve ... --https` (`https: true` in the JS API) serves over HTTPS: a Node.js process (so Node is needed, as for
   plugins) speaks TLS on the public port and passes requests, event streams included, to the dev server on the loopback.
   By default a self-signed certificate for `localhost`, `127.0.0.1`, `::1` (and `--host`, when it is a name or address) is
@@ -73,3 +86,17 @@ Part of the [Rathkit Pack](../README.md) documentation.
   valid for a year and made again when it is about to end; the browser asks you to trust it once. `--https-cert FILE
   --https-key FILE` (PEM; `https: { cert, key }`) use your own, such as one from mkcert. Browsers get HTTP/2 (the many module requests share one connection, and the event stream is a
   stream of it); other clients stay on HTTP/1.1.
+
+## What a Vite user expects of the development server, and what checks it
+
+| | Checked by |
+|---|---|
+| `server.proxy`: rules, event streams, WebSockets, over HTTP and HTTPS | `tools/run-proxy.mjs` |
+| `server.port`, `strictPort`, `host`, `headers`, `allowedHosts`, `cors`, `open` | `tools/run-serve-config.mjs` |
+| HTTPS, with a certificate of its own or a given one | `tools/run-https.mjs`, `tools/run-serve-config.mjs` |
+| Middlewares of plugins (`configureServer`), `transformIndexHtml` | `tools/run-serve.mjs` |
+| `handleHotUpdate` and `hotUpdate`, `server.moduleGraph` | `tools/run-hot-update.mjs` |
+| `import.meta.hot`: `accept`, `dispose`, `prune`, `data`, `decline`, `invalidate` | `tools/run-hmr.mjs` |
+| The error overlay: shown over a page that goes on, and gone with the fix | `tools/run-hmr.mjs`, in a browser |
+| React Fast Refresh, and hot updates of Vue and Svelte components | `tools/run-hmr.mjs`, in a browser |
+| A changed config: the server starts again at the same address | `tools/run-serve.mjs` |

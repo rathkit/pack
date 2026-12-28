@@ -227,3 +227,42 @@ try {
     if (process.platform !== 'win32') throw error;
   }
 }
+
+// A file added while the first build runs. The build may have listed the folder already, and its watch is not there yet: the file has to come in
+// with a rebuild. In small programs that is a matter of a millisecond, less than the clock that files are stamped with can tell.
+{
+  const rounds = process.platform === 'linux' ? 160 : 16;
+  const missed = [];
+  const round = async () => {
+    const at = mkdtempSync(join(tmpdir(), 'watch-start-'));
+    mkdirSync(join(at, 'p'));
+    writeFileSync(join(at, 'p', 'a.js'), 'export default "first";\n');
+    writeFileSync(join(at, 'main.js'), 'console.log(import.meta.glob("./p/*.js", { eager: true }));\n');
+    // What is there before the start is older than it, by any clock.
+    await new Promise((r) => setTimeout(r, 40));
+    const watcher = spawn(bin, ['bundle', 'main.js', '--outfile', 'out.js', '--no-config', '--watch'], { cwd: at, stdio: 'ignore' });
+    const over = new Promise((r) => watcher.on('exit', r));
+    const delay = Math.random() * 2;
+    for (const from = performance.now(); performance.now() - from < delay; ) await new Promise(setImmediate);
+    writeFileSync(join(at, 'p', 'b.js'), 'export default "second";\n');
+    const built = () => existsSync(join(at, 'out.js')) && readFileSync(join(at, 'out.js'), 'utf8').includes('second');
+    for (const from = Date.now(); !built() && Date.now() - from < 20000; ) await new Promise((r) => setTimeout(r, 20));
+    if (!built()) missed.push(`${delay.toFixed(2)} ms`);
+    watcher.kill('SIGKILL');
+    await over;
+    try {
+      rmSync(at, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    } catch (error) {
+      if (process.platform !== 'win32') throw error;
+    }
+  };
+  let left = rounds;
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (left-- > 0) await round();
+  }));
+  if (missed.length > 0) {
+    console.log(`FAIL a file added during the first build: ${missed.length} of ${rounds} never came in (added after ${missed.join(', ')})`);
+    process.exit(1);
+  }
+  console.log(`a file added during the first build: it came in every time (${rounds} rounds)`);
+}

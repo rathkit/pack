@@ -730,8 +730,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut config_path: Option<String> = None;
     let mut use_config = true;
     let mut watch = serve;
-    let mut port: u16 = 5173;
-    let mut host_name = String::from("localhost");
+    // (`None`: not said on the command line, so a config may say it.)
+    let mut port: Option<u16> = None;
+    let mut host_name: Option<String> = None;
+    let mut open_page: Option<String> = None;
     let mut mode = String::new();
     let mut ssr = false;
     let mut app = false;
@@ -790,14 +792,17 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--config" => config_path = it.next().cloned(),
             "--no-config" => use_config = false,
             "--watch" => watch = true,
-            "--port" => port = it.next().and_then(|p| p.parse().ok()).unwrap_or(5173),
+            "--port" => port = Some(it.next().and_then(|p| p.parse().ok()).unwrap_or(5173)),
             // --port=N, like the other flags with a value; 0 asks the system for a free port, and the line that says where the server listens names it.
-            arg if arg.starts_with("--port=") => port = arg["--port=".len()..].parse().unwrap_or(5173),
+            arg if arg.starts_with("--port=") => port = Some(arg["--port=".len()..].parse().unwrap_or(5173)),
             // --ready-file=FILE: written once the first build is done and the server is listening or the files are watched (see `write_ready`).
             arg if arg == "--ready-file" || arg.starts_with("--ready-file=") => {
                 ready_file = if arg == "--ready-file" { it.next().cloned() } else { Some(arg["--ready-file=".len()..].to_string()) };
             }
-            "--host" => host_name = it.next().cloned().unwrap_or_else(|| "localhost".into()),
+            "--host" => host_name = Some(it.next().cloned().unwrap_or_else(|| "localhost".into())),
+            // --open, --open=/page (serve): the page is opened in a browser when the server is up.
+            "--open" => open_page = Some(String::new()),
+            arg if arg.starts_with("--open=") => open_page = Some(arg["--open=".len()..].to_string()),
             // --ssr: the program is for a server. --environment NAME: the environment of a Vite config to build.
             "--ssr" => ssr = true,
             "--environment" => environment = it.next().cloned(),
@@ -1574,6 +1579,21 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     } else {
         None
     };
+    // What `server` of a Vite config says, where the command line does not.
+    let settings = plugin_host.as_ref().filter(|_| serve).map(|h| h.info.serve.clone()).unwrap_or_default();
+    let next_ports = port.is_none() && settings.port.is_some() && !settings.strict_port;
+    let port = port.or(settings.port).unwrap_or(5173);
+    let host_name = host_name.or(settings.host).unwrap_or_else(|| "localhost".into());
+    let open_page = open_page.or(settings.open).filter(|_| serve);
+    if settings.https && !https {
+        https = true;
+        if let Some((cert, key)) = settings.https_files {
+            (https_cert, https_key) = (Some(cert), Some(key));
+        }
+    }
+    if let Some(state) = serve_state.as_ref().filter(|_| !settings.cors.is_empty() || !cors_origins.is_empty()) {
+        state.allow_origins(settings.cors.iter().chain(&cors_origins).cloned().collect());
+    }
     if https && serve_state.is_none() {
         eprintln!("error: --https is for rkp serve");
         return Done::Exit(ExitCode::from(2));
@@ -1618,7 +1638,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     if let (Some(state), Some(_)) = (&serve_state, &options.federation) {
         // Pages of other dev servers load this one's files, and listen for its reloads.
         let mut origins = vec!["local".to_string()];
-        origins.extend(cors_origins.iter().cloned());
+        origins.extend(settings.cors.iter().chain(&cors_origins).cloned());
         state.allow_origins(origins);
     }
     // Workers are scripts built on their own; the files they read and the files they copy are noted for the build that asked.
@@ -1686,7 +1706,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         return Done::Exit(ExitCode::from(2));
     }
     let exports_target = write_exports.clone();
-    let job = std::sync::Arc::new(Job { allow_overwrite, cwd, entries, options, bundle_options, treeshake, outfile, outdir, host: plugin_host, config_file, watch, serve: serve_state, bind: (host_name, port), restart_files, workers, pages, metafile, list_files, depfile, ready_file, dts: dts.then(|| (dts_dir, tsconfig_path.clone(), dts_bundle)), https: https.then(|| (https_cert, https_key)), more_builds: exports_target.is_some() });
+    let job = std::sync::Arc::new(Job { allow_overwrite, cwd, entries, options, bundle_options, treeshake, outfile, outdir, host: plugin_host, config_file, watch, serve: serve_state, bind: (host_name, port), next_ports, open_page, restart_files, workers, pages, metafile, list_files, depfile, ready_file, dts: dts.then(|| (dts_dir, tsconfig_path.clone(), dts_bundle)), https: https.then(|| (https_cert, https_key)), more_builds: exports_target.is_some() });
     if let Some(host) = &job.host {
         // Child compilers of webpack plugins build one entry as a script that sets a global.
         let for_children = job.clone();
@@ -1734,6 +1754,10 @@ struct Job {
     watch: bool,
     serve: Option<std::sync::Arc<rathkit_pack::serve::ServeState>>,
     bind: (String, u16),
+    /// The port is the config's, and the next free one will do.
+    next_ports: bool,
+    /// `--open`: the address on the server to open in a browser.
+    open_page: Option<String>,
     /// Files read at startup whose change means starting again (`tsconfig.json`).
     restart_files: Vec<std::path::PathBuf>,
     workers: std::sync::Arc<WorkerLog>,
@@ -2030,6 +2054,8 @@ fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
             }
         }
         let run = Job {
+            next_ports: false,
+            open_page: None,
             allow_overwrite: job.allow_overwrite,
             cwd: job.cwd.clone(),
             entries,
@@ -2901,6 +2927,32 @@ fn write_ready(file: &std::path::Path, listening: Option<&(String, u16)>, watchi
     std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, file)).map_err(|e| format!("{name}: {e}"))
 }
 
+/// Opens a page of the server in a browser: the program that `BROWSER` names (`none` for none), or the system's own way. Once: a server that starts
+/// again after its config changed has its page open.
+fn open_in_browser(server: &str, page: &str) {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    OPENED.call_once(|| {
+        use std::process::{Command, Stdio};
+        let url = if page.contains("://") { page.to_string() } else { format!("{}{}", server, page.trim_start_matches('/')).replace("//0.0.0.0:", "//localhost:") };
+        let mut command = match std::env::var("BROWSER").ok().filter(|b| !b.is_empty()) {
+            Some(browser) if browser == "none" => return,
+            Some(browser) => Command::new(browser),
+            None if cfg!(target_os = "macos") => Command::new("open"),
+            None if cfg!(windows) => {
+                let mut explorer = Command::new("rundll32");
+                explorer.arg("url.dll,FileProtocolHandler");
+                explorer
+            }
+            None => Command::new("xdg-open"),
+        };
+        match command.arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            // Waited for on a thread of its own, so that nothing is left of it when it is over.
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(e) => eprintln!("note: could not open {url} in a browser: {e}"),
+        }
+    });
+}
+
 /// The port of the server that is starting again, and with `--https` the one behind the proxy. Zero when there was none.
 static LAST_PORTS: std::sync::Mutex<(u16, u16)> = std::sync::Mutex::new((0, 0));
 
@@ -2949,7 +3001,10 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                     }
                 }));
             }
-            None => match rathkit_pack::serve::start(state.clone(), &job.bind.0, port) {
+            None => match (0..100).map(|n| port.saturating_add(n)).find_map(|port| match rathkit_pack::serve::start(state.clone(), &job.bind.0, port) {
+                Err(e) if job.next_ports && e.kind() == std::io::ErrorKind::AddrInUse => None,
+                result => Some(result),
+            }).unwrap_or_else(|| Err(std::io::ErrorKind::AddrInUse.into())) {
                 Ok(port) => {
                     println!("rkp serving at http://{}:{port}/", job.bind.0);
                     listening = Some((format!("http://{}:{port}/", job.bind.0), port));
@@ -2983,7 +3038,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             }
         }
     }
-    let mut began = std::time::SystemTime::now();
+    let mut began = rathkit_pack::watch::file_clock();
     let mut outcome = run_tracked(&job);
     if let Some(state) = &job.serve {
         if let Some(message) = &outcome.error {
@@ -3011,6 +3066,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     // system's clock for files is up to some milliseconds behind. An event that comes in after the build can tell.
     let mut fresh: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     remember(&outcome, &mut stamps, began);
+    if let (Some(page), Some((url, _))) = (&job.open_page, &listening) {
+        open_in_browser(url, page);
+    }
     if let Some(file) = &job.ready_file {
         if let Err(message) = write_ready(&job.cwd.join(file), listening.as_ref(), stamps.len(), outcome.ok) {
             eprintln!("error: --ready-file: {message}");
@@ -3190,7 +3248,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             stamps.insert(path.clone(), stamp(path));
         }
         let started = Instant::now();
-        began = std::time::SystemTime::now();
+        began = rathkit_pack::watch::file_clock();
         if let Some(state) = &job.serve {
             state.rebuild_for(changed.iter().map(|(p, _)| p.clone()).collect(), chosen);
             if job.bundle_options.hmr && job.host.is_none() && !looked_again && !suppressed {
@@ -3271,7 +3329,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
 const NO_FILES: (std::time::SystemTime, u64) = (std::time::UNIX_EPOCH, u64::MAX);
 
 /// The stamps to keep after a build: those already known stay; a file seen for the first time gets the stamp it has now, unless
-/// it was written after the build began (the build may have read it before), in which case it gets one no real file has,
+/// it was written after the build began or at the same tick of the files' clock (the build may have read it before), in which case it gets one no real file has,
 /// so the next look finds it changed. So does a file that is gone by now: the build read it. Only the `optional` ones may be missing from the
 /// start (a file a plugin waits for, a folder a glob names). `fresh` gets the files seen for the first time.
 fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, optional: &std::collections::HashSet<&std::path::PathBuf>, began: std::time::SystemTime, fresh: &mut std::collections::HashSet<std::path::PathBuf>) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
@@ -3280,7 +3338,7 @@ fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: 
         let kept = known.get(path).cloned().unwrap_or_else(|| {
             fresh.insert(path.clone());
             match stamp(path) {
-                Some((modified, _)) if modified > began => Some(NO_FILES),
+                Some((modified, _)) if modified >= began => Some(NO_FILES),
                 None if !optional.contains(path) => Some(NO_FILES),
                 now => now,
             }
@@ -3314,11 +3372,14 @@ mod tests {
         let (known, none) = (std::collections::HashMap::new(), std::collections::HashSet::new());
         let paths = [before.clone(), during.clone()];
         // The build began after `before` was written and before `during` was.
-        let began = std::fs::metadata(&before).unwrap().modified().unwrap();
+        let began = std::fs::metadata(&before).unwrap().modified().unwrap() + Duration::from_millis(20);
         std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(5)).unwrap();
         let next = carry_stamps(paths.iter(), &known, &none, began, &mut Default::default());
         assert_eq!(next[&before], stamp(&before));
         assert_ne!(next[&during], stamp(&during), "a file changed during the build must look changed");
+        // The files' clock moves in steps: a file with the very time the build began at may have been written after the build read it.
+        std::fs::File::options().write(true).open(&during).unwrap().set_modified(began).unwrap();
+        assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
         // A build that began later sees both as they are.
         let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(60), &mut Default::default());
         assert_eq!(later[&during], stamp(&during));

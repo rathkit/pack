@@ -170,6 +170,48 @@ try {
   check(dropped && dropped.removed.some((k) => k.endsWith('extra.js')), 'a module that is gone is reported', JSON.stringify(dropped));
   check((await globalThis.__rathkit_hmr.update(dropped)) === true, 'and the update is applied without it', JSON.stringify({ dropped, log: globalThis.log.slice(-4) }));
 
+  // `invalidate()`: a module that has accepted its update finds that it cannot take it, and the update goes on to what imports it.
+  const change = async (name, text) => {
+    const wait = next('hmr');
+    write(name, text);
+    return globalThis.__rathkit_hmr.update(await wait);
+  };
+  const strict = (limit, message = '') => `export const limit = ${limit};\nglobalThis.log.push('strict ran ' + limit);\nif (import.meta.hot) import.meta.hot.accept((m) => { globalThis.log.push('strict accepted ' + m.limit); if (m.limit > 9) import.meta.hot.invalidate(${message}); });\n`;
+  const user = (more) => `import { limit } from './strict.js';\nglobalThis.log.push('user ran ' + limit);\nif (import.meta.hot) { ${more} }\n`;
+  write('strict.js', strict(1));
+  write('user.js', user("import.meta.hot.accept(); import.meta.hot.decline();"));
+  const loaded = globalThis.log.length;
+  await change('label.js', readFileSync(join(dir, 'label.js'), 'utf8').replace('export const label', "import './user.js';\nexport const label"));
+  check(globalThis.log.slice(loaded).includes('user ran 1'), 'two more modules', JSON.stringify(globalThis.log.slice(loaded)));
+  const logged = async (doing, n) => {
+    const from = globalThis.log.length;
+    const reloads = globalThis.reloaded ?? 0;
+    const applied = await doing();
+    await until(() => globalThis.log.length >= from + n || (globalThis.reloaded ?? 0) > reloads);
+    // Long enough for an update that calls for itself to be seen.
+    await new Promise((r) => setTimeout(r, 60));
+    return `${applied}: ${globalThis.log.slice(from).join(', ')}${(globalThis.reloaded ?? 0) > reloads ? ', reload' : ''}`;
+  };
+  const taken = await logged(() => change('strict.js', strict(2)), 2);
+  check(taken === 'true: strict ran 2, strict accepted 2', 'an update the module takes', taken);
+  const refused = await logged(() => change('strict.js', strict(10, "'too much'")), 3);
+  check(refused === 'true: strict ran 10, strict accepted 10, user ran 10', 'invalidate(): the module runs once, and then what imports it', refused);
+  const declined = await logged(() => change('user.js', user("import.meta.hot.decline(); import.meta.hot.accept();")), 1);
+  check(declined === 'true: user ran 10', 'decline() has no effect, as in Vite', declined);
+  await logged(() => change('user.js', user("import.meta.hot.accept('./strict.js', (m) => globalThis.log.push('user was told ' + m.limit));")), 1);
+  const told = await logged(() => change('strict.js', strict(11)), 3);
+  check(told === 'true: strict ran 11, strict accepted 11, user was told 11', 'invalidate(): an importer that accepts the module is told', told);
+  await logged(() => change('user.js', user('import.meta.hot.accept(() => import.meta.hot.invalidate());')), 1);
+  // label.js accepts itself, and user.js has nothing else that imports it: the update stops there.
+  const up = await logged(() => change('strict.js', strict(12)), 4);
+  check(/^true: strict ran 12, strict accepted 12, user ran 12, label disposed, label accepted \S+$/.test(up), 'invalidate() twice in a row goes up twice', up);
+
+  // `prune()`: a module that nothing imports any more cleans up.
+  await logged(() => change('strict.js', "export const limit = 1;\nif (import.meta.hot) { import.meta.hot.data.kept = 'data'; import.meta.hot.dispose(() => globalThis.log.push('strict disposed')); import.meta.hot.prune((data) => globalThis.log.push('strict pruned ' + data.kept)); import.meta.hot.accept(); }\n"), 0);
+  const pruned = await logged(() => change('label.js', readFileSync(join(dir, 'label.js'), 'utf8').replace("import './user.js';\n", '')), 4);
+  check(pruned.includes('strict disposed, strict pruned data') && pruned.startsWith('true'), 'prune() is called when nothing imports the module', pruned);
+  globalThis.reloaded = 0;
+
   // 3. lib.cjs is imported by main.js, which accepts nothing about it: the change reaches an entry, so the page reloads.
   const wait3 = next('hmr');
   write('lib.cjs', readFileSync(join(dir, 'lib.cjs'), 'utf8').replace('"h"', '"H"'));
@@ -348,6 +390,18 @@ for (const name of ['rxjs', 'lodash', 'three']) {
       write2(site, 'view.js', "export const text = () => 'two';\n");
       check(await until(async () => (await evaluate("document.getElementById('out')?.textContent")) === 'two|a'), 'a module its importer accepts is replaced in the page');
       check((await evaluate('window.__page')) === page, 'and the page was not reloaded');
+
+      // A build error is shown over the page, which goes on as it was, and goes away with the fix.
+      const over = () => evaluate("[...document.body.children].find((e) => e.textContent.startsWith('Build error'))?.textContent ?? ''");
+      check((await over()) === '', 'no build error is shown when there is none');
+      write2(site, 'view.js', "export const text = () => 'broken;\n");
+      check(await until(async () => /view\.js/.test(await over())), 'a build error is shown over the page, with the file it is in', String(await over()));
+      check((await evaluate("document.getElementById('out')?.textContent")) === 'two|a' && (await evaluate('window.__page')) === page, 'and the page goes on as it was');
+      write2(site, 'view.js', "export const text = () => 'mended';\n");
+      check(await until(async () => (await evaluate("document.getElementById('out')?.textContent")) === 'mended|a'), 'the fix is applied', String(await over()));
+      check((await over()) === '' && (await evaluate('window.__page')) === page, 'and takes the error away, without a reload', String(await over()));
+      write2(site, 'view.js', "export const text = () => 'two';\n");
+      check(await until(async () => (await evaluate("document.getElementById('out')?.textContent")) === 'two|a'), 'the page is as before');
 
       write2(site, 'style.css', 'body { color: rgb(4, 5, 6); }\n');
       check(await until(async () => (await evaluate("getComputedStyle(document.body).color")) === 'rgb(4, 5, 6)'), 'a style sheet is swapped');

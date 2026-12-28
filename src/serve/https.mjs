@@ -127,6 +127,21 @@ const server = http2.createSecureServer({ cert, key, allowHTTP1: true }, (req, r
   // A page that goes away ends its request to the server (an event stream would otherwise stay).
   res.on('close', () => forward.destroy());
 });
+// A WebSocket (a rule of `server.proxy` passes it on): browsers ask for one over HTTP/1.1, and it goes through as it is.
+server.on('upgrade', (req, socket, head) => {
+  const forward = net.connect(upstream.port, upstream.host, () => {
+    const lines = [`${req.method} ${req.url} HTTP/1.1`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) if (!/^x-forwarded-proto$/i.test(req.rawHeaders[i])) lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+    forward.write(lines.join('\r\n') + '\r\nx-forwarded-proto: https\r\n\r\n');
+    forward.write(head);
+    forward.pipe(socket).pipe(forward);
+  });
+  forward.setNoDelay(true);
+  for (const [one, other] of [[socket, forward], [forward, socket]]) {
+    one.on('error', () => other.destroy());
+    one.on('close', () => other.destroy());
+  }
+});
 server.on('clientError', (_error, socket) => socket.destroy());
 server.on('sessionError', () => {});
 // `localhost` is both loopback addresses on one port (see bind_listeners in src/serve.rs): the first address it resolves to is not

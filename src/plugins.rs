@@ -21,7 +21,7 @@ use crate::graph::{Edge, Graph};
 use crate::json::Json;
 use crate::loader::quote;
 
-const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"));
+const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"));
 
 /// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
 #[derive(Debug, Default, Clone)]
@@ -82,6 +82,8 @@ pub struct HostInfo {
     pub worker_chunks: Option<String>,
     /// The host was started for style sheets alone (no config): only they are sent to it, not every script.
     pub style_only: bool,
+    /// `server` of the config, for `rkp serve`.
+    pub serve: ServerSettings,
     /// The build is for a server: `--ssr`, or an environment the config says is one.
     pub server: bool,
     /// `build.ssrEmitAssets` (or an environment's `build.emitAssets`): a server build writes its style sheets and copied files too.
@@ -545,6 +547,9 @@ impl PluginHost {
             host.info.worker_minify = output.get("workerMinify").and_then(Json::as_bool);
         }
         host.info.style_only = result.get("styleOnly").and_then(Json::as_bool).unwrap_or(false);
+        if let Some(serve) = result.get("serve") {
+            host.info.serve = ServerSettings::of(serve);
+        }
         host.info.federation = result.get("federation").filter(|f| !matches!(f, Json::Null)).cloned();
         if let Some(Json::Object(hooks)) = result.get("hooks") {
             host.info.hooks = hooks.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect();
@@ -575,30 +580,38 @@ impl PluginHost {
         *self.shared.page_sink.lock().expect("sink") = sink;
     }
 
-    /// `configureServer` for the plugins; whether any added a middleware.
-    pub fn configure_server(&self, port: u16, host: &str) -> Result<bool, String> {
+    /// `configureServer` for the plugins: whether any added a middleware, and what `server.proxy` of the config passes on.
+    pub fn configure_server(&self, port: u16, host: &str) -> Result<(bool, Option<ProxyRules>), String> {
         let result = self.call("configureServer", &format!("{{\"port\":{port},\"host\":{}}}", quote(host)))?;
-        Ok(result.get("middlewares").and_then(Json::as_bool).unwrap_or(false))
+        let proxy = result.get("proxy").and_then(|p| {
+            Some(ProxyRules {
+                port: p.get("port")?.as_f64()? as u16,
+                token: p.get("token")?.as_str()?.to_string(),
+                prefixes: p.get("prefixes")?.as_array()?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                ask: p.get("ask").and_then(Json::as_bool).unwrap_or(false),
+            })
+        });
+        Ok((result.get("middlewares").and_then(Json::as_bool).unwrap_or(false), proxy))
+    }
+
+    /// What a rule of `server.proxy` that is a pattern or has `bypass` says about a request.
+    pub fn proxy_decision(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<ProxyDecision, String> {
+        let list: Vec<String> = headers.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v))).collect();
+        let result = self.call("proxyDecision", &format!("{{\"method\":{},\"url\":{},\"headers\":{{{}}},\"body\":{}}}", quote(method), quote(url), list.join(","), quote(&crate::loader::base64(body))))?;
+        if result.get("proxy").and_then(Json::as_bool) == Some(true) {
+            return Ok(ProxyDecision::Pass);
+        }
+        if let Some(url) = result.get("url").and_then(Json::as_str) {
+            return Ok(ProxyDecision::Here(url.to_string()));
+        }
+        Ok(answer_of(&result).map_or(ProxyDecision::None, |(status, headers, body)| ProxyDecision::Answer(status, headers, body)))
     }
 
     /// A request through the plugins' middlewares: `(status, headers, body)` if one answered.
     pub fn serve_request(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> Result<Option<(u16, Vec<(String, String)>, Vec<u8>)>, String> {
         let list: Vec<String> = headers.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v))).collect();
         let result = self.call("serveRequest", &format!("{{\"method\":{},\"url\":{},\"headers\":{{{}}},\"body\":{}}}", quote(method), quote(url), list.join(","), quote(&crate::loader::base64(body))))?;
-        if result.get("handled").and_then(Json::as_bool) != Some(true) {
-            return Ok(None);
-        }
-        let status = result.get("status").and_then(Json::as_f64).unwrap_or(200.0) as u16;
-        let mut out = Vec::new();
-        if let Some(Json::Object(map)) = result.get("headers") {
-            for (k, v) in map {
-                if let Some(v) = v.as_str() {
-                    out.push((k.clone(), v.to_string()));
-                }
-            }
-        }
-        let body = crate::loader::base64_decode(result.get("body").and_then(Json::as_str).unwrap_or(""));
-        Ok(Some((status, out, body)))
+        Ok(answer_of(&result))
     }
 
     /// Plugins' `transformIndexHtml`.
@@ -1182,6 +1195,79 @@ fn render_chunks(host: &PluginHost, files: &mut [OutputFile], chunks: &[ChunkInf
         }
     }
     Ok(())
+}
+
+/// What `server` of a Vite config says about the development server itself. A flag of the command line comes before what is said here.
+#[derive(Debug, Default, Clone)]
+pub struct ServerSettings {
+    pub port: Option<u16>,
+    /// With a port of the config that is taken, the next free one is used, unless this is set.
+    pub strict_port: bool,
+    pub host: Option<String>,
+    pub https: bool,
+    /// The names of the certificate's file and the key's.
+    pub https_files: Option<(String, String)>,
+    /// Put on every answer that is the server's own.
+    pub headers: Vec<(String, String)>,
+    /// Host names that are answered beside local ones and addresses: `*` is any, `.name` is `name` and what is under it.
+    pub allowed_hosts: Vec<String>,
+    pub cors: Vec<String>,
+    /// `hmr.overlay: false`: a build error is not shown over the page.
+    pub no_overlay: bool,
+    /// The page to open in a browser when the server is up.
+    pub open: Option<String>,
+}
+
+impl ServerSettings {
+    fn of(json: &Json) -> ServerSettings {
+        let is = |name: &str| json.get(name).and_then(Json::as_bool).unwrap_or(false);
+        let text = |name: &str| json.get(name).and_then(Json::as_str).map(str::to_string);
+        let list = |name: &str| -> Vec<String> { json.get(name).and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect() };
+        let pair = |v: &Json| Some((v.as_array()?.first()?.as_str()?.to_string(), v.as_array()?.get(1)?.as_str()?.to_string()));
+        ServerSettings {
+            port: json.get("port").and_then(Json::as_f64).filter(|p| (0.0..65536.0).contains(p)).map(|p| p as u16),
+            strict_port: is("strictPort"),
+            host: text("host"),
+            https: is("https"),
+            https_files: json.get("httpsFiles").and_then(pair),
+            headers: json.get("headers").and_then(Json::as_array).unwrap_or(&[]).iter().filter_map(pair).collect(),
+            allowed_hosts: list("allowedHosts"),
+            cors: list("cors"),
+            no_overlay: json.get("overlay").and_then(Json::as_bool) == Some(false),
+            open: text("open"),
+        }
+    }
+}
+
+/// What `server.proxy` passes on: requests whose address starts with one of `prefixes` go to the proxy at `port` on the loopback, with `token`. With
+/// `ask`, there are patterns or functions among the rules, and only the host can tell.
+pub struct ProxyRules {
+    pub port: u16,
+    pub token: String,
+    pub prefixes: Vec<String>,
+    pub ask: bool,
+}
+
+pub enum ProxyDecision {
+    /// No rule is about it.
+    None,
+    Pass,
+    /// It is answered here, as a request for this address.
+    Here(String),
+    Answer(u16, Vec<(String, String)>, Vec<u8>),
+}
+
+/// `{ handled, status, headers, body }` of the host, when it answered a request.
+fn answer_of(result: &Json) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
+    if result.get("handled").and_then(Json::as_bool) != Some(true) {
+        return None;
+    }
+    let status = result.get("status").and_then(Json::as_f64).unwrap_or(200.0) as u16;
+    let mut headers = Vec::new();
+    if let Some(Json::Object(map)) = result.get("headers") {
+        headers.extend(map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))));
+    }
+    Some((status, headers, crate::loader::base64_decode(result.get("body").and_then(Json::as_str).unwrap_or(""))))
 }
 
 #[cfg(test)]

@@ -13,7 +13,9 @@ const __r = (() => {
   const hotData = Object.create(null);
   const accepts = Object.create(null);
   const disposers = Object.create(null);
-  const declined = Object.create(null);
+  const pruners = Object.create(null);
+  // The modules that called `invalidate()` since the last update of the server.
+  const invalidated = new Set();
   const refreshable = Object.create(null);
   // `export * from`: the exports of a module, to those it passes on. They are gone through again when one of these gets more names.
   const stars = new Map();
@@ -45,7 +47,7 @@ const __r = (() => {
     const module = { id, exports, loaded: false };
     cache[id] = module;
     delete accepts[id];
-    delete declined[id];
+    delete pruners[id];
     // A module that registers components tells the Fast Refresh runtime which module they are from while it runs (and, with no runtime in
     // the page, its registrations do nothing).
     const runtime = refreshable[id] ? globalThis.__rathkit_refresh : undefined;
@@ -146,12 +148,20 @@ const __r = (() => {
       dispose(callback) {
         (disposers[id] ||= []).push(callback);
       },
-      prune() {},
-      decline() {
-        declined[id] = true;
+      prune(callback) {
+        (pruners[id] ||= []).push(callback);
       },
-      invalidate() {
-        Promise.resolve(propagate([id])).then((ok) => ok || location.reload());
+      // (Has no effect in Vite either: `invalidate()` is what says that an update cannot be taken.)
+      decline() {},
+      // The module cannot take its update after all: it goes on to what imports it, as if the module had not accepted it. After the update
+      // that is being applied, whose callbacks this is called from.
+      invalidate(message) {
+        console.log('[rkp] invalidated: ' + id + (message ? ': ' + message : ''));
+        const again = invalidated.has(id);
+        invalidated.add(id);
+        Promise.resolve()
+          .then(() => !again && propagate([], id))
+          .then((ok) => ok || location.reload());
       },
       on(event, callback) {
         const c = client(id);
@@ -189,16 +199,29 @@ const __r = (() => {
     }, 16);
   };
 
+  // Calls what a module gave to `dispose` or `prune`, once.
+  const tell = (callbacks, id, name) => {
+    const list = callbacks[id];
+    delete callbacks[id];
+    for (const callback of list || []) {
+      try {
+        callback((hotData[id] ||= {}));
+      } catch (error) {
+        console.error('[rkp] ' + name + ' failed in ' + id, error);
+      }
+    }
+  };
+
   // The modules that must run again for the changed ones to take effect, up to the ones that accept the change. False when a change
   // reaches an entry that nothing accepts, and the page has to reload.
-  const propagate = (changed) => {
+  // `from` is a module that called `invalidate()`: it has run, and the change goes on to what imports it.
+  const propagate = (changed, from) => {
     const rerun = new Set();
     const boundaries = [];
     // (Two changed modules may reach the same one that accepts them: it is told once.)
     const reached = (b) => boundaries.some((o) => o.module === b.module && o.dep === b.dep) || boundaries.push(b);
     const walk = (id, seen) => {
       if (!cache[id]) return true;
-      if (declined[id]) return false;
       const accepted = accepts[id];
       const refreshing = refreshable[id] && components(cache[id].exports);
       if ((accepted && accepted.self) || refreshing) {
@@ -206,9 +229,13 @@ const __r = (() => {
         reached({ module: id, self: true, callbacks: accepted && accepted.self ? accepted.callbacks.slice() : [], refresh: refreshing });
         return true;
       }
-      const parents = importers[id];
-      if (!parents || !parents.size || seen.has(id)) return false;
+      if (!importers[id] || !importers[id].size || seen.has(id)) return false;
       rerun.add(id);
+      return up(id, seen);
+    };
+    const up = (id, seen) => {
+      const parents = importers[id];
+      if (!parents || !parents.size) return false;
       const next = new Set(seen).add(id);
       for (const parent of parents) {
         if (!cache[parent]) continue;
@@ -222,17 +249,8 @@ const __r = (() => {
       return true;
     };
     for (const id of changed) if (!walk(id, new Set())) return false;
-    for (const id of rerun) {
-      const list = disposers[id];
-      delete disposers[id];
-      for (const dispose of list || []) {
-        try {
-          dispose((hotData[id] ||= {}));
-        } catch (error) {
-          console.error('[rkp] dispose failed in ' + id, error);
-        }
-      }
-    }
+    if (from !== undefined && !up(from, new Set())) return false;
+    for (const id of rerun) tell(disposers, id, 'dispose');
     for (const id of rerun) delete cache[id];
     const finish = () => {
       for (const b of boundaries) {
@@ -318,6 +336,7 @@ const __r = (() => {
     },
     // A message from the server: the modules that changed (their new text, imports and the specifiers they use), and the ones gone.
     update(message) {
+      invalidated.clear();
       const changed = [];
       const more = [];
       for (const id of Object.keys(message.modules || {})) {
@@ -336,6 +355,9 @@ const __r = (() => {
         if (cache[id] && !m.more) changed.push(id);
       }
       for (const id of message.removed || []) {
+        // What nothing imports any more cleans up after itself.
+        tell(disposers, id, 'dispose');
+        tell(pruners, id, 'prune');
         delete defs[id];
         delete kinds[id];
         delete deps[id];

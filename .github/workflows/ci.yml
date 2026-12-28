@@ -132,6 +132,8 @@ jobs:
       - run: node tools/run-migrate.mjs
       - run: node tools/run-sourcemaps.mjs
       - run: node tools/run-watch.mjs
+      - run: node tools/run-proxy.mjs
+      - run: node tools/run-serve-config.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
       - run: node tools/run-unasked.mjs
@@ -272,6 +274,8 @@ jobs:
       - run: node tools/run-migrate.mjs
       - run: node tools/run-sourcemaps.mjs
       - run: node tools/run-watch.mjs
+      - run: node tools/run-proxy.mjs
+      - run: node tools/run-serve-config.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
       - run: node tools/run-unasked.mjs

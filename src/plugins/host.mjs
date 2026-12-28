@@ -75,7 +75,7 @@ let configPath;
 /** Vite's environment of this build: `client` for a page, `ssr` or another one of the config for a server. `options` is what the config says about it. */
 let environment = { name: 'client', server: false, options: {} };
 /** What is read of a Vite config with what the plugins' `config` hooks add to it. */
-const MERGED = ['ssr', 'environments', 'build', 'builder', 'experimental', 'base', 'publicDir', 'logLevel', 'worker'];
+const MERGED = ['ssr', 'environments', 'build', 'builder', 'experimental', 'base', 'publicDir', 'logLevel', 'worker', 'server'];
 let settings = {};
 /** Plugins in the order a hook of theirs asks for (`order: 'pre'` or `'post'`). */
 const inHookOrder = (list, name) => {
@@ -374,7 +374,7 @@ const resolvedSettings = () => ({
   configFile: configPath,
   inlineConfig: { root, mode: cli.mode ?? 'production', configFile: configPath },
   ssr: settings.ssr ?? {},
-  server: { hmr: true, middlewareMode: false },
+  server: { hmr: true, ...settings.server, middlewareMode: false },
   logger: { info: (m) => log('info', m), warn: (m) => log('warn', m), warnOnce: (m) => log('warn', m), error: (m) => log('error', m), clearScreen() {}, hasWarned: false },
   css: {},
   esbuild: {},
@@ -1717,7 +1717,7 @@ async function init(params) {
       // (Vite hands its hooks a config that has the sections the command line fills in; plugins write to them without checking.)
       // What the hooks before it returned is in it: a plugin may wrap the `builder.buildApp` of another (React Router does).
       const so = { ...config, ...Object.fromEntries(MERGED.filter((key) => settings[key] !== undefined).map((key) => [key, settings[key]])) };
-      const given = { ...so, root, build: { ...(so.build ?? {}) }, server: { ...(config.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
+      const given = { ...so, root, build: { ...(so.build ?? {}) }, server: { ...(so.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
       const returned = await hook.call(createContext(plugin), given, { command, mode, isSsrBuild: !!cli.ssr });
       if (returned) for (const key of MERGED) settings[key] = mergeSettings(settings[key], returned[key]);
       if (returned?.define) configOptions.define = { ...configOptions.define, ...returned.define };
@@ -1886,6 +1886,7 @@ async function init(params) {
     federation: federationOptions ? JSON.parse(JSON.stringify(federationOptions, (key, value) => (typeof value === 'function' && key === 'afterGenerate' ? String(value) : typeof value === 'function' || value instanceof Promise ? undefined : value instanceof RegExp ? { __regexp: value.source, flags: value.flags } : value))) : null,
     plugins: plugins.map((p) => p.name ?? 'anonymous'),
     styleOnly: !params.config,
+    serve: cli.serve ? serverSettings(settings.server) : null,
     server: environment.server,
     emitAssets: environment.server && own.build?.emitAssets === true,
     packageRules: environment.server && (own.resolve?.external === true || own.resolve?.noExternal === true || toArray(own.resolve?.external ?? []).length + toArray(own.resolve?.noExternal ?? []).length > 0),

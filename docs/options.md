@@ -8,7 +8,7 @@ rkp bundle [NAME=]ENTRY... [--outfile FILE | --outdir DIR --splitting] [--no-tre
     [--minify | --minify-whitespace --minify-identifiers --minify-syntax] [--keep-names | --no-keep-names]
     [--sourcemap[=inline|external]] [--no-sources-content]
     [--config FILE | --no-config] [--mode NAME] [--watch]
-rkp serve ENTRY... [--port N] [--host H] [--ready-file FILE] [the options above] [--define KEY=VALUE]... [--loader .ext=NAME]... [--asset-names T] [--public-path P] [--external NAME]... [--condition NAME]... [--main-field NAME]...
+rkp serve ENTRY... [--port N] [--host H] [--open[=/PAGE]] [--ready-file FILE] [the options above] [--define KEY=VALUE]... [--loader .ext=NAME]... [--asset-names T] [--public-path P] [--external NAME]... [--condition NAME]... [--main-field NAME]...
     [--alias NAME=PATH]... [--tsconfig FILE | --no-tsconfig]
     [--jsx automatic|classic] [--jsx-import-source S] [--jsx-factory F] [--jsx-fragment F]
     [--experimental-decorators] [--decorator-metadata] [--strict-null-checks] [--original-paths] [--platform-browser] [--ssr] [--environment NAME | --app] [--mode M] [--env-dir D] [--env-prefix P]... [--no-env-files]

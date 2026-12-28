@@ -420,6 +420,32 @@ mod imp {
 
 pub use imp::Notifier;
 
+/// The time now, by the clock that files are stamped with. Linux takes a file's time from a clock that moves on only every few milliseconds, so
+/// what is written after a moment can have a time before it by the precise clock.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub fn file_clock() -> std::time::SystemTime {
+    #[repr(C)]
+    struct TimeSpec {
+        seconds: i64,
+        nanos: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: i32, to: *mut TimeSpec) -> i32;
+    }
+    const REALTIME_COARSE: i32 = 5;
+    let mut now = TimeSpec { seconds: 0, nanos: 0 };
+    // The call only fills in the two numbers.
+    if unsafe { clock_gettime(REALTIME_COARSE, &mut now) } != 0 || now.seconds < 0 {
+        return std::time::SystemTime::now();
+    }
+    std::time::UNIX_EPOCH + std::time::Duration::new(now.seconds as u64, now.nanos as u32)
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub fn file_clock() -> std::time::SystemTime {
+    std::time::SystemTime::now()
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -465,6 +491,18 @@ mod tests {
         std::fs::remove_file(&a).unwrap();
         assert!(collect(&mut n).contains(&a));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_is_never_stamped_before_the_files_clock() {
+        let file = temp("clock").join("a.js");
+        for i in 0..200 {
+            let before = file_clock();
+            std::fs::write(&file, i.to_string()).unwrap();
+            let stamped = std::fs::metadata(&file).unwrap().modified().unwrap();
+            assert!(stamped >= before, "written after {before:?}, stamped {stamped:?}");
+        }
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 
     #[test]
