@@ -61,6 +61,8 @@ pub struct Linked {
     pub diagnostics: Vec<Diagnostic>,
     /// The objects nothing writes (`frozen`), worked out the first time something asks.
     frozen: std::sync::OnceLock<crate::frozen::Frozen>,
+    /// What it is after each round of tree shaking that showed more to be constant; the last that is there counts.
+    settled: [std::sync::OnceLock<crate::frozen::Frozen>; crate::shake::ROUNDS],
     /// By module, what `exports` found.
     exports: std::sync::OnceLock<Vec<std::sync::OnceLock<Vec<(String, Binding)>>>>,
 }
@@ -68,7 +70,20 @@ pub struct Linked {
 impl Linked {
     /// The objects of the bundle that nothing writes, with the values of their properties that are known.
     pub fn frozen(&self, graph: &Graph) -> &crate::frozen::Frozen {
+        self.settled.iter().rev().find_map(|round| round.get()).unwrap_or_else(|| self.first_frozen(graph))
+    }
+
+    /// `frozen` as it was before the program was shaken.
+    pub(crate) fn first_frozen(&self, graph: &Graph) -> &crate::frozen::Frozen {
         self.frozen.get_or_init(|| crate::frozen::analyze(graph, self))
+    }
+
+    /// Another `frozen` from here on. False when there have been as many as there can be.
+    pub(crate) fn settle(&self, frozen: crate::frozen::Frozen) -> bool {
+        match self.settled.iter().find(|round| round.get().is_none()) {
+            Some(round) => round.set(frozen).is_ok(),
+            None => false,
+        }
     }
 
     /// The names `import * as ns` would expose from `module`, sorted, and what each refers to. Following the names of a module that is made of

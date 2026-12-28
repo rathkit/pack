@@ -141,8 +141,48 @@ pub fn shake(graph: &Graph, linked: &Linked) -> Shaken {
     shake_entries(graph, linked, true)
 }
 
+/// How often a program is shaken at the most (see `shake_entries`).
+pub const ROUNDS: usize = 8;
+
 /// `entry_exports` false: nobody reads what the entries export (an iife with no global name), so only their effects are kept.
+///
+/// What is left out can show that a variable never changes (see `frozen::settle`), which leads to more that is left out. Then the program is
+/// shaken again: only modules that read such a variable are looked at anew.
 pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Shaken {
+    if graph.keeps_modules {
+        // A rebuild begins with what the last build came to, which nearly always holds.
+        let before = std::mem::take(&mut *graph.kept_settled.lock().unwrap());
+        if let Some(frozen) = linked.first_frozen(graph).as_before(&before, graph, linked) {
+            linked.settle(frozen);
+        }
+    }
+    let mut made: Vec<Option<Tables>> = Vec::new();
+    let mut enums = None;
+    loop {
+        let shaken = shake_once(graph, linked, entry_exports, enums.take(), &mut made);
+        let frozen = linked.frozen(graph);
+        let Some(next) = frozen.settle(linked.first_frozen(graph), graph, linked, &shaken.modules) else {
+            if graph.keeps_modules {
+                *graph.kept_settled.lock().unwrap() = frozen.settled();
+            }
+            return shaken;
+        };
+        // The parts of a module that reads none of them are what they were.
+        for (i, made) in made.iter_mut().enumerate() {
+            if frozen.modules.get(i) != next.modules.get(i) {
+                *made = None;
+            }
+        }
+        if !linked.settle(next) {
+            // More could be known, but what is known holds; if it does not, nothing is taken to be known. (Neither was ever seen.)
+            return if linked.frozen(graph).holds(&shaken.modules) { shaken } else { keep_everything(graph) };
+        }
+        enums = Some(shaken.enums);
+    }
+}
+
+/// One round. `before` has the parts of the modules from the round before, where they are still right, and has them all afterwards.
+fn shake_once(graph: &Graph, linked: &Linked, entry_exports: bool, enums: Option<EnumTable>, before: &mut Vec<Option<Tables>>) -> Shaken {
     // The `const` and function declarations of every module, so that a purity check can follow an imported name to its value or its body.
     let declared = |i: usize| {
         let module = &graph.modules[i];
@@ -151,7 +191,9 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     // In a rebuild almost every module has its tables already, and reading them costs less than starting threads.
     let rebuild = graph.keeps_modules && graph.modules.iter().any(|m| m.memo.declared.get().is_some());
     let n = graph.modules.len();
-    let (enums, declared): (EnumTable, Vec<&crate::purity::Declared>) = if !rebuild && crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) {
+    let (enums, declared): (EnumTable, Vec<&crate::purity::Declared>) = if let Some(enums) = enums {
+        (enums, (0..n).map(declared).collect())
+    } else if !rebuild && crate::par::worth_it(n, graph.modules.iter().map(|m| m.source.len()).sum()) {
         // The table of objects that nothing writes is asked for by every thread below. Made by the first of them, the others would wait for it.
         let tables = || crate::par::join(|| EnumTable::build(graph), || linked.frozen(graph)).0;
         crate::par::join(tables, || crate::par::map(n, declared))
@@ -172,7 +214,8 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     // What was kept is looked up first, on this thread: threads are started only for the modules that have to be split up again, and in a
     // rebuild those are few.
     let kept: Vec<Result<usize, u64>> = (0..n).map(|i| settings.map_or(Err(0), |settings| kept_parts(graph, linked, i, settings))).collect();
-    let missing: Vec<usize> = (0..n).filter(|&i| kept[i].is_err()).collect();
+    before.resize_with(n, || None);
+    let missing: Vec<usize> = (0..n).filter(|&i| kept[i].is_err() && before[i].is_none()).collect();
     let build = |k: usize| -> Tables {
         let i = missing[k];
         let of_module = || {
@@ -197,9 +240,10 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     let built: Vec<Tables> = (0..n)
         .map(|i| match kept[i] {
             Ok(_) => graph.modules[i].memo.shaken.lock().unwrap().as_ref().expect("looked at above").tables.clone(),
-            Err(_) => made.next().expect("one for each module that was not kept"),
+            Err(_) => before[i].take().unwrap_or_else(|| made.next().expect("one for each module that was not kept")),
         })
         .collect();
+    *before = built.iter().cloned().map(Some).collect();
     let mut modules = Vec::with_capacity(n);
     let (mut by_symbol, mut cond_by_symbol) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for (module, by, cond) in built {

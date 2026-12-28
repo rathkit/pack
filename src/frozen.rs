@@ -18,6 +18,10 @@
 //! A `let` or `const` of any scope that nothing assigns after its declaration is its value in the same way, where it is declared
 //! (`let invalid = false` in a component that never sets it). It cannot be read before the declaration has run.
 //!
+//! The same again for a `let` whose every other write is in statements that tree shaking leaves out (`settle`): Svelte's `current_renderer` is
+//! `null` in a page, as `push_renderer`, which sets it, is called only behind a flag that is off. That is known once the program has been
+//! shaken, so what comes of it needs another round.
+//!
 //! The result is a table by module and symbol (the declaration's, and each import that leads to it) to the properties with a value that can be
 //! written in place of the read.
 
@@ -42,7 +46,23 @@ pub type ModuleTable = HashMap<SymbolId, Props>;
 #[derive(Debug, Default)]
 pub struct Frozen {
     pub modules: Vec<Arc<ModuleTable>>,
+    /// What may turn out to be constant when the program has been shaken.
+    late: Arc<Vec<(ModuleId, Late)>>,
+    /// Which of `late` are taken to be constant in `modules`.
+    settled: Vec<usize>,
 }
+
+/// A `let` at the top of a module that begins as a constant and is assigned in functions of the module.
+#[derive(Clone, Debug)]
+struct Late {
+    symbol: SymbolId,
+    value: Const,
+    /// The statements at the top of the module that assign it, besides its declaration.
+    by: Vec<NodeId>,
+}
+
+/// Which variables were taken to be constant in the last build of a graph, for the next to begin with.
+pub type Settled = Vec<(ModuleId, SymbolId, Const)>;
 
 impl Frozen {
     /// Whether any module has a frozen object.
@@ -180,7 +200,7 @@ enum Named {
 type Constants = Vec<(Named, Const)>;
 type Own = Vec<(SymbolId, Const)>;
 /// What was found in a module, and the definitions it was found with.
-type InModule = (String, Constants, Vec<Switch>, Own);
+type InModule = (String, Constants, Vec<Switch>, Own, Vec<Late>);
 
 /// Files with fewer nodes than this are looked through by one thread.
 const MANY_NODES: usize = 32 * 1024;
@@ -283,7 +303,7 @@ fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<Arc<InModule>
     let mut maybe: Vec<(ModuleId, Switch)> = Vec::new();
     let itself = |value: Const| -> Props { std::iter::once((ITSELF.to_string(), value)).collect() };
     for (module, found) in graph.modules.iter().zip(&found) {
-        let Some((_, found, switches, own)) = found.as_deref() else { continue };
+        let Some((_, found, switches, own, _)) = found.as_deref() else { continue };
         tables[module.id.index()].extend(own.iter().map(|(symbol, value)| (*symbol, itself(value.clone()))));
         known.extend(found.iter().map(|(name, value)| ((module.id, *name), value.clone())));
         maybe.extend(switches.iter().map(|s| (module.id, s.clone())));
@@ -392,6 +412,141 @@ fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
     found
 }
 
+/// The variables of a module that are constant if some of its statements are not in the bundle.
+fn late(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Late> {
+    let (ast, sem) = (&tree.ast, &tree.semantic);
+    let NodeKind::Program(body) = ast[ast.root].kind else { return Vec::new() };
+    if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 {
+        return Vec::new();
+    }
+    let mut found: Vec<Late> = Vec::new();
+    // Whether the declaration is a write.
+    let mut declared: Vec<u32> = Vec::new();
+    for &stmt in ast.list(body) {
+        let declaration = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            _ => stmt,
+        };
+        let NodeKind::VarDecl { kind: VarKind::Let, decls } = ast[declaration].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+            let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
+            let s = sem.symbol(symbol);
+            if s.writes <= init.is_some() as u32 || s.flags & symbol_flags::DYNAMIC != 0 {
+                continue;
+            }
+            let value = match init {
+                Some(init) => defines.eval(ast, sem, init).filter(replaceable),
+                None => Some(Const::Undefined),
+            };
+            if let Some(value) = value {
+                found.push(Late { symbol, value, by: Vec::new() });
+                declared.push(init.is_some() as u32);
+            }
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    let of: HashMap<SymbolId, usize> = found.iter().enumerate().map(|(i, l)| (l.symbol, i)).collect();
+    let stmts = ast.list(body);
+    let writes = crate::par::gather(ast.node_count(), MANY_NODES, |range| {
+        let ids = range.map(|i| ast.node_id(i + 1)).filter(|&n| matches!(ast[n].kind, NodeKind::Ident(_)) && ast[n].has(flags::ASSIGNED));
+        ids.filter_map(|n| Some((*of.get(&sem.symbol_of(n)?)?, n))).collect()
+    });
+    let mut counted = vec![0u32; found.len()];
+    for (at, n) in writes {
+        let start = ast[n].span.start;
+        let after = stmts.partition_point(|&s| ast[s].span.start <= start);
+        counted[at] += 1;
+        if after > 0 && !found[at].by.contains(&stmts[after - 1]) {
+            found[at].by.push(stmts[after - 1]);
+        }
+    }
+    // Every write has to be one of those: another kind (a declaration written twice, a loop's variable) is not looked into.
+    let mut at = 0;
+    found.retain(|late| {
+        at += 1;
+        sem.symbol(late.symbol).writes == counted[at - 1] + declared[at - 1]
+    });
+    found
+}
+
+impl Frozen {
+    /// Which variables are constant, now that it is known what is in the bundle: every statement that writes one is a declaration that is left out.
+    /// (Not a statement that is left out because nothing reads what it writes: that may be so only because the reads became the value.)
+    fn constant_in(&self, shaken: &[Arc<crate::shake::ModuleShake>]) -> Vec<usize> {
+        let gone = |module: &crate::shake::ModuleShake, stmt: NodeId| {
+            let mut parts = module.parts.iter().zip(&module.live).filter(|(part, _)| part.stmt == stmt).peekable();
+            parts.peek().is_some() && parts.all(|(part, live)| !live && part.on.is_none() && !part.effects)
+        };
+        let constant = |(module, late): &(ModuleId, Late)| {
+            let module = &shaken[module.index()];
+            module.included && late.by.iter().all(|&stmt| gone(module, stmt))
+        };
+        (0..self.late.len()).filter(|&i| constant(&self.late[i])).collect()
+    }
+
+    /// The table for another round of tree shaking, and the modules it is another one for. `None` when this one holds and there is no more to know.
+    /// `first` is the table that takes nothing to be constant.
+    pub fn settle(&self, first: &Frozen, graph: &Graph, linked: &Linked, shaken: &[Arc<crate::shake::ModuleShake>]) -> Option<Frozen> {
+        if self.late.is_empty() {
+            return None;
+        }
+        let constant = self.constant_in(shaken);
+        // What was taken to be constant from the last build is not any more: from the beginning.
+        if !self.settled.iter().all(|i| constant.contains(i)) {
+            return Some(Frozen { modules: first.modules.clone(), late: self.late.clone(), settled: Vec::new() });
+        }
+        // One that nothing in the bundle reads would change nothing.
+        let read = |i: &usize| shaken[self.late[*i].0.index()].demanded.contains(&self.late[*i].1.symbol);
+        let more: Vec<usize> = constant.into_iter().filter(|i| !self.settled.contains(i) && read(i)).collect();
+        if std::env::var_os("RATHKIT_TIMING").is_some() && !more.is_empty() {
+            let named = |&i: &usize| graph.modules[self.late[i].0.index()].parsed.as_ref().map_or(String::new(), |tree| tree.name_of(self.late[i].1.symbol).to_string());
+            eprintln!("  never change: {}", more.iter().map(named).collect::<Vec<_>>().join(", "));
+        }
+        (!more.is_empty()).then(|| self.with(more, graph, linked))
+    }
+
+    /// Whether what is taken to be constant is so in a program shaken with it.
+    pub fn holds(&self, shaken: &[Arc<crate::shake::ModuleShake>]) -> bool {
+        let constant = self.constant_in(shaken);
+        self.settled.iter().all(|i| constant.contains(i))
+    }
+
+    fn with(&self, more: Vec<usize>, graph: &Graph, linked: &Linked) -> Frozen {
+        let itself = |value: &Const| -> Props { std::iter::once((ITSELF.to_string(), value.clone())).collect() };
+        let known: HashMap<(ModuleId, SymbolId), &Const> = more.iter().map(|&i| ((self.late[i].0, self.late[i].1.symbol), &self.late[i].1.value)).collect();
+        let mut modules = self.modules.clone();
+        for (&(module, symbol), value) in &known {
+            Arc::make_mut(&mut modules[module.index()]).insert(symbol, itself(value));
+        }
+        let (component, _) = crate::topconst::components(graph);
+        for (m, imports) in linked.links.imports.iter().enumerate() {
+            for (&symbol, binding) in imports {
+                let Binding::Symbol { module, symbol: target } = *binding else { continue };
+                // A module of the cycle may run before the variable is there.
+                if let Some(value) = known.get(&(module, target)).filter(|_| component[m] != component[module.index()]) {
+                    Arc::make_mut(&mut modules[m]).insert(symbol, itself(value));
+                }
+            }
+        }
+        let mut settled = self.settled.clone();
+        settled.extend(more);
+        Frozen { modules, late: self.late.clone(), settled }
+    }
+
+    /// The table that takes to be constant what was so in the last build, where that is still a candidate.
+    pub fn as_before(&self, before: &Settled, graph: &Graph, linked: &Linked) -> Option<Frozen> {
+        let again: Vec<usize> = (0..self.late.len()).filter(|&i| before.iter().any(|(m, s, v)| *m == self.late[i].0 && *s == self.late[i].1.symbol && *v == self.late[i].1.value)).collect();
+        (!again.is_empty()).then(|| self.with(again, graph, linked))
+    }
+
+    pub fn settled(&self) -> Settled {
+        self.settled.iter().map(|&i| (self.late[i].0, self.late[i].1.symbol, self.late[i].1.value.clone())).collect()
+    }
+}
+
 /// What was found in a module, for the next build that has the same module.
 #[derive(Default)]
 pub struct Kept {
@@ -408,12 +563,13 @@ type Asked = Vec<(SymbolId, Vec<String>)>;
 /// The frozen objects of the bundle and the constants its modules import. Empty when there are none.
 pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
     let (objects, constants) = look_through(graph);
+    let late: Vec<(ModuleId, Late)> = graph.modules.iter().zip(&constants).filter_map(|(m, found)| Some((m.id, found.as_deref()?))).flat_map(|(id, found)| found.4.iter().map(move |l| (id, l.clone()))).collect();
     let mut tables = frozen_objects(graph, linked, objects);
     add_constants(graph, linked, constants, &mut tables);
-    if tables.iter().all(|t| t.is_empty()) {
+    if tables.iter().all(|t| t.is_empty()) && late.is_empty() {
         return Frozen::default();
     }
-    Frozen { modules: tables.into_iter().map(Arc::new).collect() }
+    Frozen { modules: tables.into_iter().map(Arc::new).collect(), late: Arc::new(late), settled: Vec::new() }
 }
 
 /// What each module has of its own: its objects, and its constants. Nothing found in one module depends on another, so when there is much to
@@ -423,7 +579,7 @@ fn look_through(graph: &Graph) -> (Vec<Option<Cow<'_, Objects>>>, Vec<Option<Arc
     let find = |i: usize| {
         let module = &graph.modules[i];
         let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { return (None, None) };
-        let look = || Arc::new((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines)));
+        let look = || Arc::new((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines), late(tree, &graph.defines)));
         if !graph.keeps_modules {
             return (Some(Cow::Owned(objects(tree))), Some(look()));
         }

@@ -111,6 +111,8 @@ about stability.
 - Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 - Of a JSON file that a program only imports, the bundle has what the program reads: `import pkg from "./package.json"` and `pkg.version` is `"1.2.3"`, also
   with `import { version }` and `import * as pkg`. It had the whole file and a CommonJS wrapper, which is left out for a file that is used whole too.
+- A variable that only code left out of the bundle would change is its first value, and what it decides goes with it. In a page made with Svelte nothing sets
+  a custom renderer, so the code for one is not in the bundle.
 
 ### Fixed
 
