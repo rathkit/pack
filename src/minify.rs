@@ -3589,6 +3589,26 @@ mod tests {
         }
     }
 
+    /// `{ return 1 }` at the end of an arrow function's body: its `}` stands for a `;`, which nothing after the function wants.
+    #[test]
+    fn an_arrow_whose_last_statement_is_a_block_ends_without_a_semicolon() {
+        let f = "k => { if (k) { return 1 } else { return 2 } }";
+        for (source, expected) in [
+            (format!("const f = {f}; const g = h(); f(g, g, f)"), "let r=e=>e?1:2,i=h();r(i,i,r)"),
+            (format!("const f = {f}\nconst g = h(); f(g, g, f)"), "let r=e=>e?1:2,i=h();r(i,i,r)"),
+            (format!("a.f = {f}; h()"), "a.f=e=>e?1:2;h()"),
+            (format!("h({f}, [{f}], {{ f: {f}, g: {f} }})"), "h(e=>e?1:2,[e=>e?1:2],{f:e=>e?1:2,g:e=>e?1:2})"),
+            (format!("if (h) {{ a.f = {f} }} b()"), "h&&(a.f=e=>e?1:2);b()"),
+            (format!("if (h) {{ a.f = {f} }} else {{ a.g = {f} }} b()"), "h?a.f=e=>e?1:2:a.g=e=>e?1:2;b()"),
+            (format!("h ? {f} : {f}; `${{{f}}}`"), "h?e=>e?1:2:e=>e?1:2;`${e=>e?1:2}`"),
+            (format!("for (a = {f}; ; ) b()"), "for(a=e=>{return e?1:2};;)b()"),
+            (format!("h(...[{f}])"), "h(...[e=>e?1:2])"),
+        ] {
+            verify(&source, &SYNTAX).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            assert_eq!(minify(&source, &SYNTAX).unwrap(), expected, "{source}");
+        }
+    }
+
     #[test]
     fn declarations_that_never_run_go_when_nothing_else_mentions_them() {
         assert_eq!(syntax("function f(e) { return e.a; let k = e.b; const [q] = e; class Z { x = k } var v = 5; e.c(k, q, Z, v) }"), "function f(e){return e.a}");

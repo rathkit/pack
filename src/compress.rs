@@ -3818,7 +3818,7 @@ impl Ctx<'_> {
             }
             NodeKind::Case { body, .. } => self.rewrite_statements(n, ast.list(body)),
             NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::ExprStmt(_) if self.leave_out_idle(n) => {}
-            NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.arrow_expression(n, body),
+            NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.written_arrow_body(n, body),
             NodeKind::Function { body, .. } if self.arrow_decls.contains(&n) => self.written_arrow_body(n, body),
             NodeKind::Function { name: None, .. } if !node.has(flags::ARROW) && !node.has(flags::DECL) => self.iife_arrow(n),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
@@ -6458,7 +6458,7 @@ impl Ctx<'_> {
         self.written_arrow_body(f, body);
     }
 
-    /// The body of a function that was made an arrow function: `{ return y }` is `y`. What ended the last statement is not written either, as nothing
+    /// The body of an arrow function: `{ return y }` is `y`. What ended the last statement is not written either, as nothing
     /// follows it (the statement the arrow stands in has its own end).
     fn written_arrow_body(&mut self, f: NodeId, body: NodeId) {
         self.arrow_expression(f, body);
