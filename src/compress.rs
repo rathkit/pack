@@ -7645,7 +7645,7 @@ mod tests {
     fn whole_numbers_left_alone_have_no_shorter_spelling() {
         let edges = (1..=15).flat_map(|n| {
             let top = 10u64.pow(n);
-            [top - 1, top, top + 1, top - 100, top + 100, top - 10, top + 10, top / 2, top / 8 * 3]
+            [top - 1, top, top + 1, top.saturating_sub(100), top + 100, top - 10, top + 10, top / 2, top / 8 * 3]
         });
         for n in (0..200_000).chain(edges) {
             let text = n.to_string();
