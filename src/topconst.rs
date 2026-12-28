@@ -737,8 +737,10 @@ fn default_values(module: &crate::graph::Module) -> &[DefaultValue] {
     })
 }
 
-/// The constants of the bundle that are written as their values: the table of what to write where.
-pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) -> TopConsts {
+/// The constants of the bundle that are written as their values: the table of what to write where. `one_file`: the output is one file that one
+/// entry runs, so when each module runs is known. With several files a value is as good where it is read (the module that declares it has run,
+/// in whichever file it is), but the first of several equal constants may be in a file that the others' files do not load.
+pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken, one_file: bool) -> TopConsts {
     // What leaves the bundle by name: those constants stay as they are.
     let exposed = crate::paramconst::exposed_modules(graph);
     let mut leaves: HashSet<(ModuleId, SymbolId)> = HashSet::default();
@@ -848,7 +850,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
             readers.entry((*at, *target)).or_default().push((importer.id, symbol, tree.reads_of_import(symbol)));
         }
     }
-    let turns = turns(graph);
+    let turns = if one_file { turns(graph) } else { vec![None; graph.modules.len()] };
     // The constants that keep their names, by when they are declared.
     let mut kept = Vec::new();
     let mut seconds: HashMap<(ModuleId, SymbolId), Second> = HashMap::default();
