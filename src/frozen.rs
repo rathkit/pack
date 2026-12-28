@@ -21,6 +21,7 @@
 //! The result is a table by module and symbol (the declaration's, and each import that leads to it) to the properties with a value that can be
 //! written in place of the read.
 
+use std::borrow::Cow;
 use crate::ast::{Ast, NodeId, NodeKind, PropKind, VarKind, flags};
 use crate::define::{Const, Defines};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
@@ -178,6 +179,8 @@ enum Named {
 }
 type Constants = Vec<(Named, Const)>;
 type Own = Vec<(SymbolId, Const)>;
+/// What was found in a module, and the definitions it was found with.
+type InModule = (String, Constants, Vec<Switch>, Own);
 
 /// Files with fewer nodes than this are looked through by one thread.
 const MANY_NODES: usize = 32 * 1024;
@@ -275,27 +278,15 @@ fn never_switched(graph: &Graph, linked: &Linked, maybe: Vec<(ModuleId, Switch)>
 }
 
 /// Puts the constants that each module imports into its table.
-fn add_constants(graph: &Graph, linked: &Linked, tables: &mut [ModuleTable]) {
-    let settings = if graph.keeps_modules { format!("{:?}", graph.defines) } else { String::new() };
+fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<InModule>>, tables: &mut [ModuleTable]) {
     let mut known: HashMap<(ModuleId, Named), Const> = HashMap::default();
     let mut maybe: Vec<(ModuleId, Switch)> = Vec::new();
     let itself = |value: Const| -> Props { std::iter::once((ITSELF.to_string(), value)).collect() };
-    for module in &graph.modules {
-        let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { continue };
-        if !graph.keeps_modules {
-            known.extend(constants(module, tree, &graph.defines).into_iter().map(|(name, value)| ((module.id, name), value)));
-            maybe.extend(switches(tree, &graph.defines).into_iter().map(|s| (module.id, s)));
-            tables[module.id.index()].extend(own_constants(tree, &graph.defines).into_iter().map(|(symbol, value)| (symbol, itself(value))));
-            continue;
-        }
-        let mut kept = module.memo.frozen.constants.lock().unwrap();
-        if kept.as_ref().is_none_or(|(of, ..)| *of != settings) {
-            *kept = Some((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines)));
-        }
-        let Some((_, found, switches, own)) = kept.as_ref() else { continue };
-        tables[module.id.index()].extend(own.iter().map(|(symbol, value)| (*symbol, itself(value.clone()))));
-        known.extend(found.iter().map(|(name, value)| ((module.id, *name), value.clone())));
-        maybe.extend(switches.iter().map(|s| (module.id, s.clone())));
+    for (module, found) in graph.modules.iter().zip(found) {
+        let Some((_, found, switches, own)) = found else { continue };
+        tables[module.id.index()].extend(own.into_iter().map(|(symbol, value)| (symbol, itself(value))));
+        known.extend(found.into_iter().map(|(name, value)| ((module.id, name), value)));
+        maybe.extend(switches.into_iter().map(|s| (module.id, s)));
     }
     for (module, switch) in never_switched(graph, linked, maybe) {
         // (A `let` is not there to be read before its declaration has run, so what the module itself reads is the value too.)
@@ -405,7 +396,7 @@ fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
 #[derive(Default)]
 pub struct Kept {
     /// The constants others can import, and the definitions of the build that made them.
-    constants: std::sync::Mutex<Option<(String, Constants, Vec<Switch>, Own)>>,
+    constants: std::sync::Mutex<Option<InModule>>,
     objects: std::sync::OnceLock<Objects>,
     /// Which of the names that lead to an object are used for more than to read it, and what the names were and what they may call.
     misused: std::sync::Mutex<Option<(Asked, Vec<SymbolId>)>>,
@@ -416,23 +407,46 @@ type Asked = Vec<(SymbolId, Vec<String>)>;
 
 /// The frozen objects of the bundle and the constants its modules import. Empty when there are none.
 pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
-    let mut tables = frozen_objects(graph, linked);
-    add_constants(graph, linked, &mut tables);
+    let (objects, constants) = look_through(graph);
+    let mut tables = frozen_objects(graph, linked, objects);
+    add_constants(graph, linked, constants, &mut tables);
     if tables.iter().all(|t| t.is_empty()) {
         return Frozen::default();
     }
     Frozen { modules: tables.into_iter().map(Arc::new).collect() }
 }
 
-fn frozen_objects(graph: &Graph, linked: &Linked) -> Vec<ModuleTable> {
+/// What each module has of its own: its objects, and its constants. Nothing found in one module depends on another, so when there is much to
+/// look through (a first build) it is done side by side, both in one go.
+fn look_through(graph: &Graph) -> (Vec<Option<Cow<'_, Objects>>>, Vec<Option<InModule>>) {
+    let settings = if graph.keeps_modules { format!("{:?}", graph.defines) } else { String::new() };
+    let find = |i: usize| {
+        let module = &graph.modules[i];
+        let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { return (None, None) };
+        let look = || (settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines));
+        if !graph.keeps_modules {
+            return (Some(Cow::Owned(objects(tree))), Some(look()));
+        }
+        let mut kept = module.memo.frozen.constants.lock().unwrap();
+        if kept.as_ref().is_none_or(|(of, ..)| *of != settings) {
+            *kept = Some(look());
+        }
+        (Some(Cow::Borrowed(module.memo.frozen.objects.get_or_init(|| objects(tree)))), kept.clone())
+    };
+    let waits = |m: &&crate::graph::Module| !graph.keeps_modules || m.memo.frozen.constants.lock().unwrap().as_ref().is_none_or(|(of, ..)| *of != settings);
+    let (count, bytes) = graph.modules.iter().filter(waits).fold((0, 0), |(n, size), m| (n + 1, size + m.source.len()));
+    let n = graph.modules.len();
+    let found = if crate::par::worth_it(count, bytes) { crate::par::map_big_first(n, |i| graph.modules[i].source.len(), find) } else { (0..n).map(find).collect() };
+    found.into_iter().unzip()
+}
+
+fn frozen_objects(graph: &Graph, linked: &Linked, found: Vec<Option<Cow<'_, Objects>>>) -> Vec<ModuleTable> {
     let mut tables: Vec<ModuleTable> = vec![ModuleTable::default(); graph.modules.len()];
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::default();
-    for module in &graph.modules {
-        let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { continue };
-        let own;
-        let found = if graph.keeps_modules { module.memo.frozen.objects.get_or_init(|| objects(tree)) } else { own = objects(tree); &own };
-        for (symbol, props, callable) in found {
+    for (module, found) in graph.modules.iter().zip(&found) {
+        let Some(found) = found else { continue };
+        for (symbol, props, callable) in found.iter() {
             by_symbol.insert((module.id, *symbol), candidates.len());
             candidates.push(Candidate { props: props.clone(), callable: callable.clone(), bad: false });
         }
