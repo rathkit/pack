@@ -203,7 +203,9 @@ impl Purity<'_> {
             },
             NodeKind::Binary { op, left, right } => match op {
                 BinOp::StrictEq | BinOp::StrictNe | BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish => self.expr_is_pure(left) && self.expr_is_pure(right),
-                BinOp::In | BinOp::InstanceOf => false,
+                // `"WeakMap" in globals`: the global object answers without running anything.
+                BinOp::In => matches!(ast[left].kind, NodeKind::Str(_)) && self.is_global_object(right),
+                BinOp::InstanceOf => false,
                 // Other operators call `valueOf`/`toString` on objects, so both sides must be
                 // plain numbers or strings.
                 _ => self.is_primitive(left) && self.is_primitive(right),
@@ -221,6 +223,23 @@ impl Purity<'_> {
                     && matches!(ast[quasi].kind, NodeKind::Template { exprs, .. } if ast.list(exprs).iter().all(|&e| self.expr_is_pure(e)))
             }
             _ => false,
+        }
+    }
+
+    /// `globalThis`, or a name at the top of a module for what `typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : global` gives.
+    fn is_global_object(&self, id: NodeId) -> bool {
+        const NAMES: &[&str] = &["globalThis", "window", "self", "global"];
+        fn names_one(at: &Purity, id: NodeId) -> bool {
+            match at.ast[id].kind {
+                NodeKind::Ident(name) => at.semantic.symbol_of(id).is_none() && NAMES.contains(&at.ast.atom(name)),
+                NodeKind::Conditional { cons, alt, .. } => names_one(at, cons) && names_one(at, alt),
+                _ => false,
+            }
+        }
+        let NodeKind::Ident(name) = self.ast[id].kind else { return false };
+        match self.semantic.symbol_of(id) {
+            None => self.ast.atom(name) == "globalThis",
+            Some(sym) => self.with_const(sym, names_one).unwrap_or(false),
         }
     }
 

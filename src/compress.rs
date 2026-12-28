@@ -7760,7 +7760,7 @@ pub(crate) fn template_as_string(token: &str) -> Option<String> {
 
 /// A string token with the characters its escapes stand for: `"\u00e9\u{1f600}"` is `"é😀"`, as the output keeps text that is not ASCII
 /// anyway. What cannot be seen in an editor (a space other than ` `, a mark that joins or turns text, half of a pair) stays an escape, and
-/// so does ASCII. Only text is written so: mostly one script, with letters inside a word or several that go up and down. A table of characters (what may stand in a
+/// so does ASCII. Only text is written so: mostly one script, with letters inside a word or several that go up and down, or as many ASCII letters. A table of characters (what may stand in a
 /// name, by range) goes up nearly every time, and its escapes compress better than the characters. `None` when there is nothing to change.
 fn plain_characters(token: &str) -> Option<String> {
     if !(token.contains("\\u") || token.contains("\\x")) {
@@ -7789,6 +7789,10 @@ fn plain_characters(token: &str) -> Option<String> {
     let mut together = 0usize;
     let script = |c: char| (c as u32 >> 8).min(0x30);
     let mut in_word = false;
+    // `\u00c0-\u00d6` is a range of characters.
+    let mut ranged = false;
+    // Kana, Han and Hangul.
+    let mut east = 0usize;
     while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
         let escape = &rest[at + 1..];
@@ -7806,6 +7810,8 @@ fn plain_characters(token: &str) -> Option<String> {
                 let letter = |b: &u8| b.is_ascii_alphabetic();
                 in_word |= out.len() > 2 && out.as_bytes()[..out.len() - c.len_utf8()].iter().rev().take(2).filter(|b| letter(b)).count() == 2;
                 in_word |= after.as_bytes().iter().take(2).filter(|b| letter(b)).count() == 2;
+                ranged |= after.starts_with('-');
+                east += matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}') as usize;
                 rest = after;
                 match c.cmp(&last) {
                     std::cmp::Ordering::Less => down += 1,
@@ -7823,7 +7829,11 @@ fn plain_characters(token: &str) -> Option<String> {
     }
     out.push_str(rest);
     let count = up + down;
-    (count > 0 && together * 2 >= count - 1 && (in_word || count > 2 && down * 3 >= up - 1)).then_some(out)
+    // `S\u0171r\xe9s`, `m\xe9s`: Latin text, whose accents are of several blocks, has more letters without one.
+    let latin = || !ranged && out.bytes().filter(u8::is_ascii_alphabetic).count() >= count;
+    // `\u691c\u7d22`: a word of East Asian writing, or a short one of another script (`\u062a\u0635\u0641\u064a\u0627\u062a`), which goes down somewhere.
+    let word = !ranged && together * 2 >= count - 1 && (east > 1 && east == count || count > 3 && count <= 12 && down > 0);
+    (count > 0 && (word || together * 2 >= count - 1 && (in_word || count > 2 && down * 3 >= up - 1) || latin())).then_some(out)
 }
 
 /// How a string token is written: as a template where that may stand and is shorter, or with `requote`. `None` when it is that already.

@@ -30,6 +30,10 @@ about stability.
   does not keep `report`, nor does it in output that is not minified.
 - A `let` or `const` that nothing assigns after its declaration (`let invalid = false` in a component that never sets it) decides what is used in the same way, in any scope.
 - So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
+- A module that `import()` loads has only what its exports and its effects use, as an entry has. Everything in it was kept.
+- A call of a function that does nothing or only makes a value, whose result nothing takes, is left out inside functions too, with all that its arguments use:
+  `onMount(() => { ... })` in a build for a server, where `onMount` is empty. Constants that a library declares with `var` are followed as those with `const` are.
+- With `--minify`, more text is written with its characters and not their escapes: Latin text with accents of several blocks, and short Chinese, Japanese and Korean words.
 - What comes after a statement that always leaves (`if (!DEV) return;` in a finished program) is left out of the function, with all that only it uses, also in output that is not minified: Svelte without minifying is 1% smaller with gzip.
 - A class that nothing uses is left out also when it has a member named with a symbol (`[Symbol.iterator]() {}`) or extends `URL`, `EventTarget` or another class that browsers and servers have, and so is the
   call of a `const make = () => ({ ... })` whose result nothing uses, as that of a `function` was.

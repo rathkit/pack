@@ -50,7 +50,8 @@ pub struct Part {
 #[derive(Clone, Debug)]
 pub struct Conditional {
     pub stmt: NodeId,
-    pub on: SymbolId,
+    /// `None` for a call that does nothing (`onMount(() => { .. })` where that is an empty function): it never stays.
+    pub on: Option<SymbolId>,
     /// The part it is in, by its place in `ModuleShake::parts`. (The conditionals of a module are in the order of these.)
     pub part: usize,
     pub uses: Vec<Use>,
@@ -353,7 +354,9 @@ fn parts_by_symbol(module: &ModuleShake) -> BySymbol {
 fn conditionals_by_symbol(module: &ModuleShake) -> BySymbol {
     let mut map = BySymbol::default();
     for (index, c) in module.conditionals.iter().enumerate() {
-        map.entry(c.on).or_default().push(index);
+        if let Some(on) = c.on {
+            map.entry(on).or_default().push(index);
+        }
     }
     map
 }
@@ -469,11 +472,8 @@ impl Shaker<'_> {
         if std::mem::replace(&mut self.full[id.index()], true) {
             return;
         }
+        // As for an entry: what does something, and all it exports with what that uses.
         self.work.push(Work::Module(id));
-        for index in 0..self.modules[id.index()].parts.len() {
-            self.work.push(Work::Part(id, index));
-        }
-        // (Its conditionals stay with what is read, as everywhere: all it exports is.)
         self.work.push(Work::AllExports(id));
     }
 
@@ -485,13 +485,11 @@ impl Shaker<'_> {
         // The parts are shared with the module's kept copy: cloning the handle avoids holding a borrow of them while queueing work.
         let parts = self.modules[id.index()].parts.clone();
         self.queue_uses(id, &parts[index].uses);
-        // (A module that is loaded whole has all of its parts, also those that nothing else reads the variable of.)
-        self.work.extend(parts[index].on.map(|on| Work::Symbol(id, on)));
         // The writes in it of what is read already (the others wait for that, see `use_symbol`).
         let module = &self.modules[id.index()];
         let first = module.conditionals.partition_point(|c| c.part < index);
         for (at, c) in module.conditionals.iter().enumerate().skip(first).take_while(|(_, c)| c.part == index) {
-            if module.demanded.contains(&c.on) {
+            if c.on.is_some_and(|on| module.demanded.contains(&on)) {
                 self.work.push(Work::Conditional(id, at));
             }
         }
@@ -505,7 +503,7 @@ impl Shaker<'_> {
         let conditionals = self.modules[id.index()].conditionals.clone();
         self.queue_uses(id, &conditionals[index].uses);
         // What stays has the variable it writes.
-        self.work.push(Work::Symbol(id, conditionals[index].on));
+        self.work.extend(conditionals[index].on.map(|on| Work::Symbol(id, on)));
     }
 
     fn queue_uses(&mut self, id: ModuleId, uses: &[Use]) {
@@ -902,7 +900,12 @@ let mut uses = Vec::new();
             if let Some((on, value)) = conditional_write(ast, semantic, root, c.fresh, c.purity, node).or_else(|| c.class_of_checked(ast, semantic, root, node)) {
                 let mut inner = Vec::new();
                 let uses = collect_uses(ast, semantic, root, defines, enums, id, value, &mut inner, cond);
-                c.found.borrow_mut().push(Conditional { stmt: node, on, part: c.part.get(), uses });
+                c.found.borrow_mut().push(Conditional { stmt: node, on: Some(on), part: c.part.get(), uses });
+                continue;
+            }
+            // A call whose value nothing takes, of a function that only makes one: what its arguments use is not used by it.
+            if matches!(ast[node].kind, NodeKind::ExprStmt(e) if matches!(ast[e].kind, NodeKind::Call { .. } | NodeKind::New { .. }) && c.purity.expr_is_pure(e)) {
+                c.found.borrow_mut().push(Conditional { stmt: node, on: None, part: c.part.get(), uses: Vec::new() });
                 continue;
             }
         }
@@ -987,7 +990,8 @@ let mut uses = Vec::new();
     uses
 }
 
-/// The `const` declarations of an ES module's top level that name one plain name, by symbol: the initializer.
+/// The `const` declarations of an ES module's top level that name one plain name, by symbol: the initializer. Also a `let` or `var` that nothing
+/// assigns after it (a library that was bundled already has only `var`).
 fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
     let mut consts = HashMap::default();
@@ -1000,10 +1004,15 @@ fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
             NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
             _ => stmt,
         };
-        if let NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } = ast[declaration].kind {
+        if let NodeKind::VarDecl { kind, decls } = ast[declaration].kind {
+            use crate::semantic::{scope_flags, symbol_flags};
+            let stands = |sym: &SymbolId| {
+                let symbol = semantic.symbol(*sym);
+                kind == crate::ast::VarKind::Const || symbol.writes == 1 && symbol.flags & symbol_flags::DYNAMIC == 0 && semantic.scope(symbol.scope).flags & scope_flags::HAS_EVAL == 0
+            };
             for &d in ast.list(decls) {
                 if let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind {
-                    if let Some(sym) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| semantic.symbol_of(target)).flatten() {
+                    if let Some(sym) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| semantic.symbol_of(target)).flatten().filter(stands) {
                         consts.insert(sym, init);
                     }
                 }

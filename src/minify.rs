@@ -3699,6 +3699,9 @@ mod tests {
         assert_eq!(syntax(r#"x = f(`inv\xe1lida ${y} \u064A\u0645\u0643 ${z} caf\xe9`, `caf\xe9`, String.raw`caf\xe9`);"#), r#"x=f(`inválida ${y} يمك ${z} café`,"café",String.raw`caf\xe9`)"#);
         // ASCII, what cannot be seen, half of a pair, and an escaped backslash stay as they are.
         assert_eq!(syntax(r#"x = f("\u064A\u0645\u0643\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9");"#), r#"x=f("يمك\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9")"#);
+        // Latin text with accents of several blocks, short words, and words of East Asian writing.
+        assert_eq!(syntax(r#"x = f("Sz\u0171r\xE9s", "m\xE9s", "B\u1ED9 l\u1ECDc", "\u691C\u7D22", "\uAC80\uC0C9", "\u062A\u0635\u0641\u064A\u0627\u062A");"#), r#"x=f("Szűrés","més","Bộ lọc","検索","검색","تصفيات")"#);
+        assert_eq!(syntax(r#"x = f("\u3400-\u4DBF", "a\xDF-\xF6");"#), r#"x=f("\u3400-\u4DBF","a\xDF-\xF6")"#);
         // Characters that go up nearly every time are a table; patterns and directives are not strings.
         assert_eq!(syntax(r#"x = f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374", "\xe9", "\u2242\u0338");"#), r#"x=f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374","\xe9","\u2242\u0338")"#);
         assert_eq!(syntax(r#"function f() { "use caf\u00e9"; return /caf\u00e9/ }"#), r#"function f(){"use caf\u00e9";return/caf\u00e9/}"#);
