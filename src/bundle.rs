@@ -281,6 +281,8 @@ pub struct Options {
     /// Where the map of the one output file goes, when nothing but that file needs it: it is written there while the code is minified, and the output
     /// has no map (`MapFile::keep` puts it in place). When it cannot be, the output has the map as ever.
     pub map_file: Option<std::sync::Arc<crate::mapfile::MapFile>>,
+    /// Plugins change the files yet: names keep the marks of their hashes until `Output::fill_in_hashes` is called.
+    pub hash_later: bool,
     /// The name of the one output file without splitting, which a linked map is named after.
     pub file_name: Option<String>,
     /// Serve mode: `import.meta.hot` is the page's hot API (`globalThis.__rathkit_hot`) instead of nothing.
@@ -386,7 +388,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default(), hash_later: false }
     }
 }
 
@@ -396,8 +398,8 @@ macro_rules! borrow_again {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
-        drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
+        drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, apart,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, format, global_name, globals, wrapped, splitting,
         module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -443,6 +445,93 @@ pub struct Output {
 }
 
 impl Output {
+    /// Puts the hashes in the names of the files, and in every text that has such a name. The hash of a file is one of its text and of the texts of
+    /// all the files it loads, directly or through others, so a name changes when anything that runs with the file does. (The style sheet of
+    /// a script is named with it, and is part of what is hashed.)
+    pub fn fill_in_hashes(&mut self) {
+        let (files, infos) = (&mut self.files, &mut self.chunks);
+        let count = infos.len();
+        if !infos.iter().any(|info| marks_in(&info.file).next().is_some()) {
+            return;
+        }
+        let mut texts: Vec<Vec<&str>> = vec![Vec::new(); count];
+        for file in files.iter().filter(|f| f.data.is_none()) {
+            if let Some(c) = marks_in(&file.name).next().map(|(_, c)| c).filter(|&c| c < count) {
+                texts[c].push(&file.code);
+            }
+        }
+        // The text of each with the marks left out, and the files whose marks are in it, in the order they are met.
+        let (mut own, mut loads): (Vec<u64>, Vec<Vec<usize>>) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for (c, texts) in texts.iter().enumerate() {
+            let (mut hash, mut list) = (0xcbf29ce484222325, Vec::new());
+            for text in texts {
+                let mut from = 0;
+                for (at, other) in marks_in(text) {
+                    hash = hash_text(hash, &text[from..at]);
+                    from = at + MARK_LENGTH;
+                    if other != c && other < count && !list.contains(&other) {
+                        list.push(other);
+                    }
+                }
+                hash = hash_text(hash, &text[from..]);
+            }
+            own.push(hash);
+            loads.push(list);
+        }
+        let mut names: Vec<String> = Vec::with_capacity(count);
+        let mut used: HashSet<String> = HashSet::default();
+        for c in 0..count {
+            let (mut seen, mut list) = (vec![false; count], vec![c]);
+            seen[c] = true;
+            let mut next = 0;
+            let mut hash = 0u64;
+            while let Some(&at) = list.get(next) {
+                next += 1;
+                hash = hash_text(hash ^ own[at], "");
+                for &other in &loads[at] {
+                    if !std::mem::replace(&mut seen[other], true) {
+                        list.push(other);
+                    }
+                }
+            }
+            // Two files of the same text are two files.
+            let file = &infos[c].file;
+            let mut text = digits(hash);
+            while !used.insert(file.replace(&mark_of(c), &text)) {
+                hash = hash_text(hash, "again");
+                text = digits(hash);
+            }
+            names.push(text);
+        }
+        let fill = |text: &mut String| {
+            let mut places = marks_in(text).filter(|(_, c)| *c < count).peekable();
+            if places.peek().is_none() {
+                return;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut from = 0;
+            for (at, c) in places {
+                out.push_str(&text[from..at]);
+                out.push_str(&names[c]);
+                from = at + MARK_LENGTH;
+            }
+            out.push_str(&text[from..]);
+            *text = out;
+        };
+        for file in files {
+            fill(&mut file.name);
+            if file.data.is_none() {
+                fill(&mut file.code);
+            }
+            file.map.as_mut().map(fill);
+        }
+        for info in infos {
+            fill(&mut info.file);
+            fill(&mut info.name);
+            info.imports.iter_mut().chain(&mut info.dynamic_imports).for_each(fill);
+        }
+    }
+
     /// The text of the main file: the only one without splitting, otherwise the first entry's.
     pub fn code(&self) -> &str {
         self.files.first().map_or("", |f| &f.code)
@@ -472,6 +561,61 @@ pub struct ChunkInfo {
     /// Chunks and external modules it may import later.
     pub dynamic_imports: Vec<String>,
     pub exports: Vec<String>,
+}
+
+/// What stands for the hash of chunk `c` in the names and texts of files until it is known: as long as a hash, and not something a program says.
+fn mark_of(c: usize) -> String {
+    let digit = |n: usize| b"0123456789abcdefghijklmnopqrstuvwxyz"[n % 36] as char;
+    format!("{MARK}{}{}{}{}~!", digit(c / 46656), digit(c / 1296), digit(c / 36), digit(c))
+}
+/// A file name for people to read while its hash is not known.
+pub fn without_marks(name: &str) -> String {
+    match marks_in(name).next() {
+        Some((at, _)) => format!("{}[hash]{}", &name[..at], &name[at + MARK_LENGTH..]),
+        None => name.to_string(),
+    }
+}
+
+const MARK: &str = "!~";
+const MARK_LENGTH: usize = 8;
+
+/// The marks in `text`: where each is, and its chunk.
+fn marks_in(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let bytes = text.as_bytes();
+    text.match_indices(MARK).filter_map(move |(at, _)| {
+        let mark = bytes.get(at..at + MARK_LENGTH).filter(|mark| mark.ends_with(b"~!"))?;
+        let number = mark[2..6].iter().try_fold(0usize, |n, b| match b {
+            b'0'..=b'9' => Some(n * 36 + (b - b'0') as usize),
+            b'a'..=b'z' => Some(n * 36 + (b - b'a') as usize + 10),
+            _ => None,
+        })?;
+        Some((at, number))
+    })
+}
+
+/// `hash` with `text` added to it, eight bytes at a time. The same on every machine.
+fn hash_text(mut hash: u64, text: &str) -> u64 {
+    let mut add = |word: u64| hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95);
+    let words = text.as_bytes().chunks_exact(8);
+    let mut last = [0u8; 8];
+    last[..words.remainder().len()].copy_from_slice(words.remainder());
+    let end = u64::from_le_bytes(last);
+    words.for_each(|word| add(u64::from_le_bytes(word.try_into().expect("eight bytes"))));
+    add(end);
+    add(text.len() as u64);
+    hash ^= hash >> 32;
+    hash = hash.wrapping_mul(0x9e3779b97f4a7c15);
+    hash ^ (hash >> 29)
+}
+
+/// Eight letters and digits for a hash.
+fn digits(mut hash: u64) -> String {
+    let mut text = String::new();
+    for _ in 0..MARK_LENGTH {
+        text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(hash % 36) as usize] as char);
+        hash /= 36;
+    }
+    text
 }
 
 /// Builds the bundle for `graph`, keeping what `shaken` says to keep.
@@ -776,11 +920,15 @@ struct Bundler<'a> {
     preserve: bool,
     preserve_root: Option<std::path::PathBuf>,
     preserve_entries: usize,
+    /// The CommonJS and JSON modules that `import()` loads into a chunk of their own (see `find_apart`).
+    apart: HashSet<ModuleId>,
     /// The chunk being written, which a relative `import()` is written from.
     emitting: usize,
     /// The temporaries rewritten code uses, each declared once at the top of the chunk of the module that uses it.
     temps: Vec<(ModuleId, String)>,
     temp_count: u32,
+    /// Names of files have marks in them that hashes take the place of.
+    hashed: bool,
     entry_names: Vec<Option<String>>,
     federation: Option<std::sync::Arc<crate::federation::Federation>>,
     /// Module federation: chunks whose code reads shared packages and remotes wait for the runtime to have loaded them
@@ -1218,10 +1366,12 @@ impl<'a> Bundler<'a> {
             preserve: false,
             preserve_root: None,
             preserve_entries: 0,
+            apart: HashSet::default(),
             emitting: 0,
             temps: Vec::new(),
             temp_count: 0,
             entry_names: Vec::new(),
+            hashed: false,
             federation: None,
             ready_calls: HashMap::default(),
             format: Format::Esm,
@@ -1293,6 +1443,7 @@ impl<'a> Bundler<'a> {
         self.tla_possible = !self.target.supports(crate::target::Feature::TopLevelAwait) && self.target.supports(crate::target::Feature::Generator) && !self.splitting && !options.hmr && (self.format == Format::Esm || (self.format == Format::Iife && self.global_name.is_none()));
         // Scan every module that will be emitted, collecting edits and the names they need.
         let included: Vec<ModuleId> = graph.modules.iter().filter(|m| self.included(m.id)).map(|m| m.id).collect();
+        self.apart = self.find_apart();
         self.keep_scans = options.keep_scans && self.federation.is_none() && !self.registry;
         if self.keep_scans {
             self.scan_salt = self.compute_scan_salt();
@@ -1442,7 +1593,7 @@ impl<'a> Bundler<'a> {
             }
             break (names, links);
         };
-        if let Err(message) = if self.preserve { Ok(()) } else { self.rename_chunks(&links, options) } {
+        if let Err(message) = if self.preserve { Ok(()) } else { self.rename_chunks(options) } {
             return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
         }
         if options.minify.identifiers && self.format == Format::Esm && !self.preserve && !options.hmr {
@@ -1507,7 +1658,11 @@ impl<'a> Bundler<'a> {
         let legal = self.legal_files(&files, options, &settings);
         files.extend(legal);
         files.extend(self.style_and_asset_files(&settings, options)?);
-        Ok(Output { files, chunks: chunk_infos, hmr: None })
+        let mut output = Output { files, chunks: chunk_infos, hmr: None };
+        if self.hashed && !options.hash_later {
+            output.fill_in_hashes();
+        }
+        Ok(output)
     }
 
     /// With module federation, what a chunk of the application reads from a shared package or a remote is there only once the
@@ -1590,86 +1745,14 @@ impl<'a> Bundler<'a> {
         self.out_extensions.iter().find(|(from, _)| from == default).map_or_else(|| default.to_string(), |(_, to)| to.clone())
     }
 
-    /// Names the chunks by the templates, once it is known which chunks load which: `[hash]` is a hash of the text of the modules in a chunk
-    /// and of the hashes of the chunks it loads (statically or with `import()`), so a name changes when anything it runs does, and a
-    /// chunk is named after what it loads before it is. (A chunk that loads itself through others is hashed without them at that point.)
-    fn rename_chunks(&mut self, links: &ChunkLinks, options: &Options) -> Result<(), String> {
+    /// Names the chunks by the templates. Where a `[hash]` goes the name has a mark of the chunk: the hash is one of the finished text, which has
+    /// the names of other files in it, so the marks are replaced when all of it is there (see `fill_in_hashes`).
+    fn rename_chunks(&mut self, options: &Options) -> Result<(), String> {
         let (entry_template, chunk_template) = (options.entry_template.as_deref(), options.chunk_template.as_deref());
         if entry_template.is_none() && chunk_template.is_none() && self.out_extensions.is_empty() {
             return Ok(());
         }
         let n = self.plan.chunks.len();
-        let graph = self.graph;
-        let mut loads: Vec<Vec<usize>> = links.deps.clone();
-        for (c, chunk) in self.plan.chunks.iter().enumerate() {
-            for &m in &chunk.modules {
-                for (request, edge) in graph.module(m).record.requests.iter().zip(&graph.module(m).edges) {
-                    if let (RequestKind::Dynamic, Edge::Module(t)) = (request.kind, edge) {
-                        if let Some(&d) = self.plan.root_chunk.get(t) {
-                            if d != c && !loads[c].contains(&d) {
-                                loads[c].push(d);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // What the files are made with besides their modules' text.
-        let mut salt: u64 = 0xcbf29ce484222325;
-        let mix = |hash: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *hash = (*hash ^ b as u64).wrapping_mul(0x100000001b3);
-            }
-        };
-        mix(&mut salt, format!("{:?}{:?}{:?}", self.format, options.minify.whitespace, options.minify.identifiers).as_bytes());
-        mix(&mut salt, format!("{:?}{:?}{}", options.banner_js, options.footer_js, options.minify.syntax).as_bytes());
-        let own: Vec<u64> = self
-            .plan
-            .chunks
-            .iter()
-            .map(|chunk| {
-                let mut h = salt;
-                for &m in &chunk.modules {
-                    let module = graph.module(m);
-                    mix(&mut h, module.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().as_bytes());
-                    mix(&mut h, module.source.as_bytes());
-                    mix(&mut h, &[0]);
-                }
-                h
-            })
-            .collect();
-        // The final hash of each chunk: its own, then those of the chunks it loads (a chunk met again on the way is left out).
-        fn settle(c: usize, loads: &[Vec<usize>], own: &[u64], done: &mut Vec<Option<u64>>, active: &mut Vec<bool>) -> u64 {
-            if let Some(h) = done[c] {
-                return h;
-            }
-            active[c] = true;
-            let mut h = own[c];
-            let mut deps: Vec<u64> = Vec::new();
-            for &d in &loads[c] {
-                if !active[d] {
-                    deps.push(settle(d, loads, own, done, active));
-                }
-            }
-            deps.sort_unstable();
-            for d in deps {
-                h = (h ^ d).wrapping_mul(0x100000001b3).rotate_left(7);
-            }
-            active[c] = false;
-            done[c] = Some(h);
-            h
-        }
-        let mut done = vec![None; n];
-        let mut active = vec![false; n];
-        let hashes: Vec<u64> = (0..n).map(|c| settle(c, &loads, &own, &mut done, &mut active)).collect();
-        let digits = |mut h: u64| {
-            let mut text = String::new();
-            for _ in 0..8 {
-                text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(h % 36) as usize] as char);
-                h /= 36;
-            }
-            text
-        };
         let mut used: HashSet<String> = HashSet::default();
         let ext = self.out_extension(".js");
         for c in 0..n {
@@ -1678,7 +1761,7 @@ impl<'a> Bundler<'a> {
             let stem = chunk.file.strip_suffix(old_ext).unwrap_or(&chunk.file).to_string();
             let template = if chunk.given { None } else if chunk.is_entry { entry_template } else { chunk_template };
             let base = match template {
-                Some(t) => t.replace("[name]", &chunk.base).replace("[hash]", &digits(hashes[c])),
+                Some(t) => t.replace("[name]", &chunk.base).replace("[hash]", &mark_of(c)),
                 None => stem,
             };
             if base.contains('/') || base.contains('\\') || base.is_empty() {
@@ -1691,9 +1774,18 @@ impl<'a> Bundler<'a> {
                 name = format!("{base}-{counter}{ext}");
                 counter += 1;
             }
+            self.hashed |= name.contains(MARK);
             self.plan.chunks[c].file = name;
         }
         Ok(())
+    }
+
+    /// The name a map has for its file. (A map inside the file is not text that a hash can be put in later.)
+    fn name_in_map(&self, file: &str, options: &Options) -> String {
+        match marks_in(file).next() {
+            Some((at, _)) if options.sourcemap == SourceMapMode::Inline => format!("{}{}", file[..at].trim_end_matches(['-', '.', '_']), &file[at + MARK_LENGTH..]),
+            _ => file.to_string(),
+        }
     }
 
     /// What each chunk holds and how it connects to the others.
@@ -1928,7 +2020,7 @@ impl<'a> Bundler<'a> {
                         let (source_line, source_column) = inputs.entry(id).or_insert_with(|| crate::sourcemap::Positions::new(&sheet.text)).at(source);
                         builder.add(line, column, Some(crate::sourcemap::Origin { source: slot, line: source_line, column: source_column, name: None }));
                     }
-                    let json = builder.finish(&name);
+                    let json = builder.finish(&self.name_in_map(&name, options));
                     match options.sourcemap {
                         SourceMapMode::Linked => {
                             let _ = write!(out, "/*# sourceMappingURL={name}.map */\n");
@@ -2075,7 +2167,7 @@ impl<'a> Bundler<'a> {
         let preparing = std::time::Instant::now();
         // About how long the segments of a map are: they are made later.
         let room = text.len();
-        let to_file = options.map_file.as_ref().filter(|to| self.plan.chunks.len() == 1 && matches!(options.sourcemap, SourceMapMode::Linked | SourceMapMode::External) && options.sources_content && options.banner_js.is_none() && to.begin());
+        let to_file = options.map_file.as_ref().filter(|to| !self.hashed && self.plan.chunks.len() == 1 && matches!(options.sourcemap, SourceMapMode::Linked | SourceMapMode::External) && options.sources_content && options.banner_js.is_none() && to.begin());
         let much = to_file.is_none() && options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
         let escape = || {
             let started = std::time::Instant::now();
@@ -2115,7 +2207,7 @@ impl<'a> Bundler<'a> {
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
         }
-        let map = self.map_of(&file, &code, &anchors, &spans, marks, options, &mut prep);
+        let map = self.map_of(&self.name_in_map(&file, options), &code, &anchors, &spans, marks, options, &mut prep);
         code = self.with_legal_comments(code, c, &file, options, settings);
         code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
         let map_name = format!("{}.map", file.rsplit_once('/').map_or(file.as_str(), |(_, name)| name));
@@ -2707,7 +2799,37 @@ impl<'a> Bundler<'a> {
         out
     }
 
-    /// Entries, and with splitting every ES module that `import()` loads.
+    /// The CommonJS and JSON modules that `import()` loads and nothing else does before: each gets a chunk of its own, like an ES module. One
+    /// that an entry has anyway (it imports or requires it, itself or through others) stays in the entry's chunk, where nothing waits for it.
+    fn find_apart(&self) -> HashSet<ModuleId> {
+        let graph = self.graph;
+        let mut lazy: HashSet<ModuleId> = HashSet::default();
+        if !self.splitting || self.registry || self.preserve || self.federation.is_some() {
+            return lazy;
+        }
+        let edges = |id: ModuleId| {
+            let module = graph.module(id);
+            module.record.requests.iter().zip(&module.edges).filter_map(|(request, edge)| if let Edge::Module(target) = edge { Some((request.kind, *target)) } else { None })
+        };
+        for module in graph.modules.iter().filter(|m| self.included(m.id)) {
+            lazy.extend(edges(module.id).filter(|&(kind, t)| kind == RequestKind::Dynamic && graph.module(t).kind != ModuleKind::Esm && self.included(t)).map(|(_, t)| t));
+        }
+        if lazy.is_empty() {
+            return lazy;
+        }
+        let mut seen: HashSet<ModuleId> = HashSet::default();
+        let mut stack = graph.entries.clone();
+        while let Some(id) = stack.pop() {
+            if seen.insert(id) {
+                lazy.remove(&id);
+                stack.extend(edges(id).filter(|&(kind, t)| kind != RequestKind::Dynamic && self.included(t)).map(|(_, t)| t));
+                stack.extend(self.bound_modules(id));
+            }
+        }
+        lazy
+    }
+
+    /// Entries, and with splitting every module that `import()` loads into a chunk of its own.
     fn roots(&self) -> Vec<ModuleId> {
         let graph = self.graph;
         let mut roots = graph.entries.clone();
@@ -2719,7 +2841,7 @@ impl<'a> Bundler<'a> {
                 }
                 for (request, edge) in module.record.requests.iter().zip(&module.edges) {
                     if let (Edge::Module(target), RequestKind::Dynamic) = (edge, request.kind) {
-                        if graph.module(*target).kind == ModuleKind::Esm && self.included(*target) && !roots.contains(target) && !dynamic.contains(target) {
+                        if self.starts_chunk(request.kind, *target) && self.included(*target) && !roots.contains(target) && !dynamic.contains(target) {
                             dynamic.push(*target);
                         }
                     }
@@ -2854,7 +2976,7 @@ impl<'a> Bundler<'a> {
                 bits[index / 64] |= 1 << (index % 64);
                 let module = graph.module(id);
                 for (request, edge) in module.record.requests.iter().zip(&module.edges) {
-                    // `import()` of an ES module starts a root of its own.
+                    // What `import()` loads may be a root of its own.
                     if let Edge::Module(target) = edge {
                         if !self.starts_chunk(request.kind, *target) && self.included(*target) {
                             stack.push(*target);
@@ -3130,10 +3252,9 @@ impl<'a> Bundler<'a> {
         modules
     }
 
-    /// Whether loading `target` this way starts a chunk of its own: `import()` of an ES module. A
-    /// CommonJS module `import()` loads is part of the chunk that asks for it.
+    /// Whether loading `target` this way starts a chunk of its own: `import()` of an ES module, or of another that `find_apart` found.
     fn starts_chunk(&self, kind: RequestKind, target: ModuleId) -> bool {
-        kind == RequestKind::Dynamic && self.graph.module(target).kind == ModuleKind::Esm
+        kind == RequestKind::Dynamic && (self.graph.module(target).kind == ModuleKind::Esm || self.apart.contains(&target))
     }
 
     fn in_chunk(&self, module: ModuleId, chunk: usize) -> bool {
@@ -3571,6 +3692,7 @@ impl<'a> Bundler<'a> {
         fork.global_name = self.global_name.clone();
         fork.globals = self.globals.clone();
         fork.splitting = self.splitting;
+        fork.apart = self.apart.clone();
         fork.single_name = self.single_name.clone();
         fork.single_given = self.single_given;
         fork.mapping = self.mapping;
@@ -3761,6 +3883,10 @@ impl<'a> Bundler<'a> {
         (self.preserve, self.preserve_entries, self.splitting, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
         format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
+        // (Which modules have a chunk of their own decides how `import()` of them is written.)
+        let mut apart: Vec<&std::path::Path> = self.apart.iter().map(|&m| graph.module(m).path.as_path()).collect();
+        apart.sort_unstable();
+        apart.hash(&mut h);
         h.finish()
     }
 
@@ -3794,6 +3920,11 @@ impl<'a> Bundler<'a> {
                             }
                         }
                     }
+                }
+                _ if self.apart.contains(&root) => {
+                    let key = Key::Require(root);
+                    self.register(key.clone(), Some(root));
+                    out.push(("default".to_string(), vec![Piece::Name(key), Piece::Text("()".into())]));
                 }
                 _ => {
                     self.helpers.to_default = true;
@@ -4411,6 +4542,12 @@ impl<'a> Scanner<'_, 'a> {
         if self.bundler.splitting && kind == RequestKind::Dynamic && target_kind == ModuleKind::Esm {
             return Some(vec![Piece::DynamicChunk(target)]);
         }
+        if self.bundler.splitting && self.bundler.starts_chunk(kind, target) {
+            // The chunk has what the module exports as its `default`; `import()` always follows Node's rules for CommonJS.
+            self.bundler.helpers.to_ns = true;
+            let made = if self.bundler.legacy { ".then(function (m) { return __toNs(m.default, 1); })" } else { ".then((m) => __toNs(m.default, 1))" };
+            return Some(vec![Piece::DynamicChunk(target), Piece::Text(made.into())]);
+        }
         let value = if target_kind == ModuleKind::Esm {
             // A lazily initialized module has to run before anything is read from it.
             let key = Key::Namespace(target);
@@ -4876,7 +5013,8 @@ impl<'a> Scanner<'_, 'a> {
                     }
                 }
             }
-            NodeKind::ImportCall { source, options: None } => {
+            // (`{ with: { type: "json" } }` says what the file is, which the bundle knows.)
+            NodeKind::ImportCall { source, options } if options.is_none_or(|o| matches!(ast[o].kind, NodeKind::Object(_))) => {
                 if let NodeKind::Str(spec) = ast[source].kind {
                     if let Some(pieces) = self.federated_import(&ast.atom(spec).to_string()) {
                         self.push(node, pieces);

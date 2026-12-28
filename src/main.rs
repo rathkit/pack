@@ -2462,6 +2462,7 @@ fn run_build(job: &Job) -> Outcome {
         _ => None,
     };
     bundle_options.map_file = map_file.clone();
+    bundle_options.hash_later = plugin_host.as_ref().is_some_and(|host| host.has("renderChunk"));
     let mut result = rathkit_pack::bundle::bundle_once(&mut graph, &linked, &shaken, &bundle_options);
     if let Ok(output) = &mut result {
         // What the workers copy goes beside the rest.
@@ -2485,7 +2486,7 @@ fn run_build(job: &Job) -> Outcome {
     let result = match (result, plugin_host) {
         (Ok(mut output), Some(host)) => {
             let dir = outdir.clone().or_else(|| outfile.as_ref().and_then(|f| std::path::Path::new(f).parent().map(|p| p.to_string_lossy().into_owned())));
-            match rathkit_pack::plugins::post_process(host, &mut output.files, &output.chunks, format, dir.as_deref()) {
+            match rathkit_pack::plugins::post_process(host, &mut output, format, dir.as_deref()) {
                 Ok(()) => {
                     written_names = output.files.iter().map(|f| f.name.clone()).collect();
                     Ok(output)

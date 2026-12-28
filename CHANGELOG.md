@@ -49,6 +49,7 @@ about stability.
   222) and starts sooner (three.js 29 ms instead of 37, React 16 instead of 20).
 - `--minify` writes text with the characters it is made of (`"\u064A\u0645\u0643"` is `"يمك"`, `inv\xe1lida` is `inválida`), in strings and in templates that no tag reads. What cannot be seen, and tables of characters, stay escapes.
   A search page with its texts in 40 languages is 17% smaller (1.8% with gzip, 1.9% with brotli). Programs without such text are the same.
+- With `--splitting`, a CommonJS or JSON file that only `import()` loads gets a file of its own, as an ES module does. It was part of the file with the `import()`, so a library or data that a program loads when it needs it was loaded at the start.
 - The development server with `--hmr` writes each module as soon as it is read, on several threads, and keeps the finished modules for the next build in place of what they were made from. An app of 1,500 modules takes 98 MB instead of 180,
   starts in 69 ms instead of 93, and has its new script 30 ms after a change instead of 53. The update for the page is sent sooner too (three.js 0.9 ms instead of 1.2).
 - `--watch` takes less memory, above all with `--minify`: at most 93 MB for TypeScript instead of 180, and 34 MB for three.js instead of 45. The first rebuild of TypeScript takes 21 ms instead of 78, and each rebuild of
@@ -59,6 +60,9 @@ about stability.
 ### Fixed
 
 - When two plugins changed one file, the source map of the two together led to wrong lines, and a plugin that asked for it (`getCombinedSourcemap()`) could get places below zero, which some readers refuse. Maps now go back through every plugin to the lines as written.
+- A `[hash]` in `--entry-names` or `--chunk-names` is one of the finished file and of the files it loads. It was one of the sources, so a file
+  that exported more, or a script whose style sheet had changed, could keep its name, and a browser could run the old file with the new page (#393).
+- That hash is made after the `renderChunk` hooks of plugins. A file that only a hook had changed kept its name (#405).
 - A string with half of a surrogate pair (`"\ud83d"`) was read as U+FFFD, and what was worked out from it was wrong: `"\ud83d" === "\ude00"` came to `true`, and `"\ud83d" + "\ude00"` to two U+FFFD with `--minify`. Such a string now stays as
   it is written.
 - `--minify` with the automatic JSX runtime left out the declaration of a `Fragment` that is a constant (`export const Fragment = "F"`), and the bundle ended with a `ReferenceError`.
@@ -69,6 +73,7 @@ about stability.
 - `--minify` stopped with "octal escapes are not allowed" at a constant made of a string that ends in `\0` and one that begins with a digit.
 - `rkp migrate` for a Vite app in a folder of its own (`demo/vite.config.js`) prints commands that run in that folder, as Vite does (`cd demo && rkp bundle ...`). Before, the page's `/main.js` was looked for in the project's folder.
 - `rkp migrate` reads scripts in `build.rollupOptions.input` of a Vite config, and prints no command for an `index.html` that is not there.
+- `import("./data.json", { with: { type: "json" } })` was left as written, with a path that is not in the output. It loads the file from the bundle, as without the second argument.
 - An import in an installed package is the installed package, not a file of the project that `baseUrl` of `tsconfig.json` finds under the same name (`mobx` and a `mobx.jsx`). With a `vite.config` this holds for the project's own files too, because Vite does not read `baseUrl`.
 - The JSX settings of a Vite config (`esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc.jsx`) are read, and win over `tsconfig.json`. A page whose two files disagreed was built with the wrong one and stopped with `h is not defined`.
 
