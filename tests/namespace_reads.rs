@@ -41,3 +41,28 @@ fn a_namespace_member_that_is_read_or_called_stays() {
     assert_eq!(expected, got, "{out}");
     assert!(out.contains("LONG_DESCRIBE_"), "{out}");
 }
+
+#[test]
+fn a_question_for_a_name_of_a_namespace_keeps_none_of_its_exports() {
+    let (out, expected, got) = bundle(&[
+        ("lib.mjs", "export const big = () => 'BIG_UNUSED';\nexport const useId = () => 'UID';\nexport * from './more.mjs';\nexport default 1;\n"),
+        ("more.mjs", "export const far = () => 'FAR_UNUSED';\n"),
+        ("main.mjs", "import * as ns from './lib.mjs';\nlet id;\nif ('useId' in ns) id = ns.useId?.();\nelse id = 'NO_SUCH_NAME';\nconsole.log(id, 'far' in ns, 'default' in ns, 'none' in ns, 'toString' in ns, !('big' in ns));\n"),
+    ]);
+    assert_eq!(expected, got, "{out}");
+    for gone in ["BIG_UNUSED", "FAR_UNUSED", "NO_SUCH_NAME", " in "] {
+        assert!(!out.contains(gone), "{gone}: {out}");
+    }
+}
+
+#[test]
+fn a_question_only_the_program_can_answer_is_asked() {
+    // `star` may have any name of the CommonJS module; `local` is no namespace; the `star` of `ask` is another variable; `name` is not written out.
+    let (out, expected, got) = bundle(&[
+        ("c.cjs", "exports.fromCommonJs = 1;\n"),
+        ("star.mjs", "export * from './c.cjs';\nexport const own = 1;\n"),
+        ("main.mjs", "import * as star from './star.mjs';\nconst local = { a: 1 };\nconst ask = (star) => 'own' in star;\nconst name = ['own'][0];\nconsole.log('own' in star, 'nothing' in star, 'a' in local, 'b' in local, ask({}), name in star);\n"),
+    ]);
+    assert_eq!(expected, got, "{out}");
+    assert!(out.contains("\"nothing\"in"), "{out}");
+}

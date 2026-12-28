@@ -3239,12 +3239,13 @@ impl<'a> Bundler<'a> {
                             modules.extend(resolve_export(self.graph, *target, name).and_then(|b| self.binding_module(&b)));
                         }
                     }
+                    Use::Has(symbol, name) if matches!(self.linked.binding(id, *symbol), Some(Binding::Namespace(t)) if crate::link::has_export(self.graph, *t, name).is_some()) => {}
                     Use::Path(symbol, names) => {
                         if let Some(Binding::Namespace(target)) = self.linked.binding(id, *symbol) {
                             modules.extend(crate::shake::follow_namespaces(self.graph, *target, names).and_then(|(b, _)| self.binding_module(&b)));
                         }
                     }
-                    Use::Symbol(symbol) => {
+                    Use::Symbol(symbol) | Use::Has(symbol, _) => {
                         if let Some(Binding::Namespace(target)) = self.linked.binding(id, *symbol) {
                             modules.extend(self.linked.exports(self.graph, *target).iter().filter_map(|(_, binding)| self.binding_module(binding)));
                             modules.extend(self.starred_commonjs(*target));
@@ -4931,6 +4932,17 @@ impl<'a> Scanner<'_, 'a> {
                 let text = self.inlined_enum_member(node, object, prop).unwrap();
                 self.push(node, vec![Piece::Text(text)]);
                 return;
+            }
+            // `"name" in ns`: known when the bundle is made.
+            NodeKind::Binary { op: crate::ast::BinOp::In, .. } if !wrapped && !self.bundler.registry => {
+                if let Some((sym, name)) = crate::shake::name_in(ast, self.semantic, node) {
+                    if let Some(Binding::Namespace(target)) = self.bundler.linked.binding(self.module.id, sym) {
+                        if let Some(has) = crate::link::has_export(self.bundler.graph, *target, &name) {
+                            self.push(node, vec![Piece::Text(if has { "true" } else { "false" }.into())]);
+                            return;
+                        }
+                    }
+                }
             }
             NodeKind::Member { object, prop } if !wrapped && !self.bundler.registry && !ast[node].has(flags::COMPUTED) => {
                 if let (NodeKind::Ident(_), NodeKind::PropName(name)) = (ast[object].kind, ast[prop].kind) {
