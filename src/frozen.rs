@@ -197,7 +197,7 @@ enum Named {
     Symbol(SymbolId),
     Default(NodeId),
 }
-type Constants = Vec<(Named, Const)>;
+type Constants = Vec<(Named, Const, bool)>;
 type Own = Vec<(SymbolId, Const)>;
 /// What was found in a module, and the definitions it was found with.
 type InModule = (String, Constants, Vec<Switch>, Own, Vec<Late>);
@@ -257,7 +257,7 @@ fn constants(module: &crate::graph::Module, tree: &crate::parser::Parsed, define
     let value = |node: NodeId| defines.eval(ast, sem, node).filter(replaceable);
     for export in &module.record.exports {
         if let ExportSource::DefaultValue(node) = export.source {
-            found.extend(value(node).map(|v| (Named::Default(node), v)));
+            found.extend(value(node).map(|v| (Named::Default(node), v, false)));
         }
     }
     for &stmt in ast.list(body) {
@@ -271,7 +271,7 @@ fn constants(module: &crate::graph::Module, tree: &crate::parser::Parsed, define
             let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
             let s = sem.symbol(symbol);
             if s.writes == 1 && s.flags & symbol_flags::DYNAMIC == 0 {
-                found.extend(value(init).map(|v| (Named::Symbol(symbol), v)));
+                found.extend(value(init).map(|v| (Named::Symbol(symbol), v, matches!(s.kind, SymbolKind::Let | SymbolKind::Const))));
             }
         }
     }
@@ -299,19 +299,20 @@ fn never_switched(graph: &Graph, linked: &Linked, maybe: Vec<(ModuleId, Switch)>
 
 /// Puts the constants that each module imports into its table.
 fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<Arc<InModule>>>, tables: &mut [ModuleTable]) {
-    let mut known: HashMap<(ModuleId, Named), Const> = HashMap::default();
+    // With whether it is a `let` or `const`.
+    let mut known: HashMap<(ModuleId, Named), (Const, bool)> = HashMap::default();
     let mut maybe: Vec<(ModuleId, Switch)> = Vec::new();
     let itself = |value: Const| -> Props { std::iter::once((ITSELF.to_string(), value)).collect() };
     for (module, found) in graph.modules.iter().zip(&found) {
         let Some((_, found, switches, own, _)) = found.as_deref() else { continue };
         tables[module.id.index()].extend(own.iter().map(|(symbol, value)| (*symbol, itself(value.clone()))));
-        known.extend(found.iter().map(|(name, value)| ((module.id, *name), value.clone())));
+        known.extend(found.iter().map(|(name, value, lexical)| ((module.id, *name), (value.clone(), *lexical))));
         maybe.extend(switches.iter().map(|s| (module.id, s.clone())));
     }
     for (module, switch) in never_switched(graph, linked, maybe) {
         // (A `let` is not there to be read before its declaration has run, so what the module itself reads is the value too.)
         tables[module.index()].insert(switch.symbol, itself(switch.value.clone()));
-        known.insert((module, Named::Symbol(switch.symbol)), switch.value);
+        known.insert((module, Named::Symbol(switch.symbol)), (switch.value, true));
     }
     if known.is_empty() {
         return;
@@ -324,8 +325,8 @@ fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<Arc<InModule>
                 Binding::DefaultValue { module, node } => (module, Named::Default(node)),
                 _ => continue,
             };
-            // A module of the cycle may run before the constant is there.
-            if let Some(value) = known.get(&(at, name)).filter(|_| component[m] != component[at.index()]) {
+            // A module of the cycle may run before the constant is there. (A `let` or `const` cannot be read then: that is an error.)
+            if let Some((value, _)) = known.get(&(at, name)).filter(|(_, lexical)| *lexical || component[m] != component[at.index()]) {
                 tables[m].insert(symbol, itself(value.clone()));
             }
         }
@@ -505,7 +506,7 @@ impl Frozen {
             let named = |&i: &usize| graph.modules[self.late[i].0.index()].parsed.as_ref().map_or(String::new(), |tree| tree.name_of(self.late[i].1.symbol).to_string());
             eprintln!("  never change: {}", more.iter().map(named).collect::<Vec<_>>().join(", "));
         }
-        (!more.is_empty()).then(|| self.with(more, graph, linked))
+        (!more.is_empty()).then(|| self.with(more, linked))
     }
 
     /// Whether what is taken to be constant is so in a program shaken with it.
@@ -514,19 +515,18 @@ impl Frozen {
         self.settled.iter().all(|i| constant.contains(i))
     }
 
-    fn with(&self, more: Vec<usize>, graph: &Graph, linked: &Linked) -> Frozen {
+    fn with(&self, more: Vec<usize>, linked: &Linked) -> Frozen {
         let itself = |value: &Const| -> Props { std::iter::once((ITSELF.to_string(), value.clone())).collect() };
         let known: HashMap<(ModuleId, SymbolId), &Const> = more.iter().map(|&i| ((self.late[i].0, self.late[i].1.symbol), &self.late[i].1.value)).collect();
         let mut modules = self.modules.clone();
         for (&(module, symbol), value) in &known {
             Arc::make_mut(&mut modules[module.index()]).insert(symbol, itself(value));
         }
-        let (component, _) = crate::topconst::components(graph);
         for (m, imports) in linked.links.imports.iter().enumerate() {
             for (&symbol, binding) in imports {
                 let Binding::Symbol { module, symbol: target } = *binding else { continue };
-                // A module of the cycle may run before the variable is there.
-                if let Some(value) = known.get(&(module, target)).filter(|_| component[m] != component[module.index()]) {
+                // (Also in a cycle of modules: a `let` cannot be read before it is there.)
+                if let Some(value) = known.get(&(module, target)) {
                     Arc::make_mut(&mut modules[m]).insert(symbol, itself(value));
                 }
             }
@@ -537,9 +537,9 @@ impl Frozen {
     }
 
     /// The table that takes to be constant what was so in the last build, where that is still a candidate.
-    pub fn as_before(&self, before: &Settled, graph: &Graph, linked: &Linked) -> Option<Frozen> {
+    pub fn as_before(&self, before: &Settled, linked: &Linked) -> Option<Frozen> {
         let again: Vec<usize> = (0..self.late.len()).filter(|&i| before.iter().any(|(m, s, v)| *m == self.late[i].0 && *s == self.late[i].1.symbol && *v == self.late[i].1.value)).collect();
-        (!again.is_empty()).then(|| self.with(again, graph, linked))
+        (!again.is_empty()).then(|| self.with(again, linked))
     }
 
     pub fn settled(&self) -> Settled {

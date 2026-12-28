@@ -152,7 +152,7 @@ pub fn shake_entries(graph: &Graph, linked: &Linked, entry_exports: bool) -> Sha
     if graph.keeps_modules {
         // A rebuild begins with what the last build came to, which nearly always holds.
         let before = std::mem::take(&mut *graph.kept_settled.lock().unwrap());
-        if let Some(frozen) = linked.first_frozen(graph).as_before(&before, graph, linked) {
+        if let Some(frozen) = linked.first_frozen(graph).as_before(&before, linked) {
             linked.settle(frozen);
         }
     }

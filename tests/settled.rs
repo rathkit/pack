@@ -27,6 +27,10 @@ fn scratch(name: &str) -> PathBuf {
     for (file, text) in [("state.js", STATE), ("flag.js", FLAG), ("uses.js", USES)] {
         std::fs::write(dir.join(file), text).unwrap();
     }
+    let ring = "import { early } from './ring2.js';\nexport let w = null;\nexport const off = false;\nexport var late = true;\nexport function set(v) { w = v; }\nconsole.log(early);\n";
+    let ring2 = "import { w, off, late, set } from './ring.js';\nexport const early = late ? 'late' : 'early';\nexport const use = () => (w || off ? 'createText' : 'none' + late);\nexport const unused = () => set(1);\n";
+    std::fs::write(dir.join("ring.js"), ring).unwrap();
+    std::fs::write(dir.join("ring2.js"), ring2).unwrap();
     dir.canonicalize().unwrap()
 }
 
@@ -50,6 +54,8 @@ fn a_variable_is_constant_only_when_nothing_in_the_bundle_changes_it() {
         (format!("import {{ mount, cross }} from './uses.js'; {R} console.log(mount({{ t: 1, r }}), cross({{ t: 2, r }}));"), true),
         (format!("import {{ text }} from './uses.js'; import {{ push }} from './state.js'; {R} console.log(text(1)); push(r); console.log(text(2));"), true),
         (format!("import {{ text }} from './uses.js'; import * as state from './state.js'; {R} const name = 'push'; console.log(text(1)); state[name](r); console.log(text(2));"), true),
+        // Modules that import each other, with a `let`, a `const` and a `var` (which can be read before it has its value).
+        ("import './ring.js'; import { use } from './ring2.js'; console.log(use());".into(), false),
         // In the entry: a statement, a method, a loop, a function that is called or handed on, and one that is not.
         ("export let w = null; w = { x: 1 }; const use = () => (w ? 'createText' + w.x : 'none'); console.log(use());".into(), true),
         ("let w = null; class K { go() { w = { x: 1 }; } } const use = () => (w ? 'createText' + w.x : 'none'); console.log(use()); new K().go(); console.log(use()); export {};".into(), true),

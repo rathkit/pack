@@ -59,7 +59,6 @@ about stability.
   does not keep `report`, nor does it in output that is not minified.
 - An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
   out, with all that only it uses. So is one in a function that nothing calls.
-- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 - A `let` or `const` that nothing assigns after its declaration (`let invalid = false` in a component that never sets it) decides what is used in the same way, in any scope.
 - So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
 - A module that `import()` loads has only what its exports and its effects use, as an entry has. Everything in it was kept.
