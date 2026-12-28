@@ -51,7 +51,9 @@ step zero-deps node tools/check-zero-deps.mjs
 step sbom bash -c 'node tools/make-sbom.mjs /tmp/sbom.cdx.json && node -e "process.exit(require(process.argv[1]).components.length)" /tmp/sbom.cdx.json'
 step build cargo build --release
 step version ./target/release/rkp --version
-step cargo-test cargo test --release
+# Without link-time optimization, as on macOS and Windows: with it, compiling the tests took 17 to 19 minutes of the job's 30. The program
+# as it is released is what the steps below run, and the Ubuntu jobs run these tests with it.
+step cargo-test cargo test --profile release-test
 for t in run-fixtures run-defines run-loaders run-plugins run-ssr run-assets run-target test-npm-wrapper check-promises run-split run-sourcemaps run-watch run-rebuild run-serve run-jsx test-federation-runtime diff-semver; do
   step "$t" node "tools/$t.mjs"
 done
