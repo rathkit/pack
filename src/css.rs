@@ -1505,6 +1505,9 @@ fn refine_value(property: &str, value: &str) -> String {
         Some(rest) => (rest.trim_end(), "!important"),
         None => (value, ""),
     };
+    if property == "unicode-range" {
+        return format!("{}{important}", shorter_unicode_range(body));
+    }
     let mut body = trim_numbers(body);
     if property == "line-height" {
         body = shorter_line_height(body);
@@ -1586,6 +1589,9 @@ fn refine_value(property: &str, value: &str) -> String {
     }
     if property == "font-family" || property == "font" {
         body = unquote_fonts(&body);
+    }
+    if property == "src" {
+        body = tight_sources(&double_quotes(body));
     }
     if body.contains(" / ") || body.contains('(') && body.contains(" * ") {
         body = tight_operators(&body);
@@ -2520,8 +2526,8 @@ fn zero_lengths_at_top(value: &str) -> String {
 fn unquote_fonts(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(at) = rest.find('"') {
-        let Some(len) = rest[at + 1..].find('"') else { break };
+    while let Some(at) = rest.find(['"', '\'']) {
+        let Some(len) = rest[at + 1..].find(rest.as_bytes()[at] as char) else { break };
         let name = &rest[at + 1..at + 1 + len];
         let words_ok = !name.is_empty()
             && name.split(' ').all(|w| {
@@ -2546,6 +2552,94 @@ fn unquote_fonts(value: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Strings in double quotes, whichever they were written with: the fonts of a sheet then compress better. (One with a quote or an escape in it stays.)
+fn double_quotes(value: String) -> String {
+    if !value.contains('\'') {
+        return value;
+    }
+    let b = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let (mut from, mut i) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            // An address without quotes may have one in it.
+            b'(' if after_word(&value, i, "url") && !value[i + 1..].trim_start().starts_with(['"', '\'']) => i = url_end(&value, i),
+            q @ (b'"' | b'\'') => {
+                let start = i + 1;
+                i = start;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if q == b'\'' && i < b.len() && !value[start..i].contains(['"', '\\']) {
+                    out.push_str(&value[from..start - 1]);
+                    out.push('"');
+                    out.push_str(&value[start..i]);
+                    out.push('"');
+                    from = i + 1;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&value[from..]);
+    out
+}
+
+/// The `src` of a font: no space between an address and what is said of it (`url(a.woff2)format("woff2")`).
+fn tight_sources(value: &str) -> String {
+    let b = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let (mut from, mut i) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'(' if after_word(value, i, "url") => {
+                i = url_end(value, i);
+                if value[i..].starts_with(" format(") || value[i..].starts_with(" tech(") {
+                    out.push_str(&value[from..i]);
+                    from = i + 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&value[from..]);
+    out
+}
+
+/// The characters of a font: `U+0460-052F` is `U+460-52F`, and `U+1F00-1FFF` is `U+1F??`.
+fn shorter_unicode_range(value: &str) -> String {
+    let one = |part: &str| -> Option<String> {
+        let digits = part.trim().strip_prefix("U+").or_else(|| part.trim().strip_prefix("u+"))?;
+        let hex = |t: &str| (1..=6).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit());
+        let bare = |t: &str| Some(t.trim_start_matches('0')).filter(|t| !t.is_empty()).unwrap_or("0").to_string();
+        let Some((first, last)) = digits.split_once('-') else {
+            return hex(digits).then(|| format!("U+{}", bare(digits)));
+        };
+        if !hex(first) || !hex(last) {
+            return None;
+        }
+        let (first, last) = (bare(first), bare(last));
+        let padded = format!("{first:0>width$}", width = last.len());
+        // The last digits that go from all `0` to all `F`, behind the same digits.
+        let any = padded.bytes().rev().zip(last.bytes().rev()).take_while(|&(a, b)| a == b'0' && b.eq_ignore_ascii_case(&b'F')).count();
+        let same = last.len() - any;
+        if any > 0 && padded.len() == last.len() && padded[..same].eq_ignore_ascii_case(&last[..same]) {
+            return Some(format!("U+{}{}", &last[..same], "?".repeat(any)));
+        }
+        Some(format!("U+{first}-{last}"))
+    };
+    value.split(',').map(|part| one(part).unwrap_or_else(|| part.to_string())).collect::<Vec<_>>().join(",")
 }
 
 /// `minify_text`, also saying where the given offsets of `text` ended up (increasing offsets in,
@@ -2706,6 +2800,19 @@ mod tests {
     fn minify_keeps_quoted_urls_whole() {
         let css = minify_text("a { background: url( \"data:x;t='(1) 2'  )\" ) ; b: 1 }");
         assert_eq!(css, "a{background:url(\"data:x;t='(1) 2'  )\");b:1}");
+    }
+
+    #[test]
+    fn fonts_are_written_short() {
+        let face = |text: &str| minify_text(&format!("@font-face{{{text}}}")).trim_start_matches("@font-face{").trim_end_matches('}').to_string();
+        assert_eq!(face("font-family:'Inter Variable'"), "font-family:Inter Variable");
+        assert_eq!(face("font-family:'serif', 'A 1', \"It's\", 'Fira Code', 'a\"b'"), "font-family:'serif','A 1',\"It's\",Fira Code,'a\"b'");
+        assert_eq!(face("src: url(a.woff2) format('woff2'), url('b) format(.woff') format(\"woff\") tech(variations), local('A B')"), "src:url(a.woff2)format(\"woff2\"),url(\"b) format(.woff\")format(\"woff\") tech(variations),local(\"A B\")");
+        let range = |text: &str| face(&format!("unicode-range:{text}")).trim_start_matches("unicode-range:").to_string();
+        assert_eq!(range("U+0460-052F, U+20B4,U+0000-00FF,u+1f00-1fff"), "U+460-52F,U+20B4,U+??,U+1f??");
+        assert_eq!(range("U+0,U+0000,U+0-10FFFF,U+0100-02FF,U+0-F,U+10-1F,U+0025-00FF"), "U+0,U+0,U+0-10FFFF,U+100-2FF,U+?,U+1?,U+25-FF");
+        assert_eq!(range("U+4??,U+0???,U+F0000-FFFFF"), "U+4??,U+0???,U+F????");
+        assert_eq!(minify_text("a{content:'\\'';quotes:'\"' 'x';background:url(it\\'s.png)}b{content:'x'}"), "a{content:'\\'';quotes:'\"' 'x';background:url(it\\'s.png)}b{content:'x'}");
     }
 
     #[test]

@@ -75,6 +75,8 @@ about stability.
   68 are smaller and none is larger.
 - The declarations of a rule in a minified style sheet are put in the order that is smallest with gzip, where that changes nothing on the page: what sets a part of the same (`margin` and `margin-top`) keeps its order. A script that
   lists the declarations of a rule sees them in that order. Files up to 64 KB, without a source map. 124 of 156 real style sheets are smaller with gzip, none is larger.
+- `--minify` writes fonts in style sheets shorter: names without single quotes as it did without double ones, `U+0460-052F` as `U+460-52F`, `U+1F00-1FFF` as
+  `U+1F??`, and `src` with no space before `format()` and with one kind of quotes.
 - A line height in a minified style sheet has no more digits than browsers keep of it: `1.4285714286` is `1.42857143`.
 
 ### Fixed
