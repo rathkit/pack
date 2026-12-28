@@ -31,6 +31,8 @@ about stability.
 - The layout of long files is worked out by several threads, and that of modules that are not in the output not at all: a plain build of TypeScript is 22% faster, three.js 13%, Vue 12%, React 6%. That of Preact takes 0.2 ms longer (4%).
 - A function that is in a minified bundle twice, because two builds of one library are in it, gets the same names in both, so that it compresses to almost nothing the second time: React with its server renderers is 6.2% smaller with brotli
   (36,182 bytes instead of 38,592; gzip and bytes are the same).
+- An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
+  out, with all that only it uses. So is one in a function that nothing calls.
 - Short names are handed out with the letters in a better order: 125 of 200 packages are smaller with gzip and 33 are larger, by 0.02% on average.
 - `--minify` writes more constants of the top level where they are read: `-1`, `0 / 0` (`NaN`), `1 / 0` and what is worked out from another constant (`MAX - 1`), as it did for `7` and `1 << 4`. lodash is 84 bytes smaller with gzip.
 - A function that another module only hands on (`[make].map(...)`, `use(make)`) stays with the module that declares it. It was moved next to that use, where it cannot be written in place.
