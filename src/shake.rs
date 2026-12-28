@@ -575,6 +575,8 @@ impl Shaker<'_> {
             return;
         }
         self.work.extend(self.linked.exports(self.graph, id).iter().map(|(_, binding)| Work::Binding(binding.clone())));
+        // (And all of the CommonJS modules it has an `export *` of.)
+        self.work.extend(crate::link::open_stars(self.graph, id).into_iter().filter_map(|star| if let crate::link::OpenStar::CommonJs(m) = star { Some(Work::Full(m)) } else { None }));
     }
 }
 

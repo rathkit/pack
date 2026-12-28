@@ -167,6 +167,38 @@ pub fn resolve_export(graph: &Graph, module: ModuleId, name: &str) -> Option<Bin
     }
 }
 
+/// Where an `export *` of a module leads when its names are known only to the running program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenStar {
+    CommonJs(ModuleId),
+    External(String),
+}
+
+/// What `module` has an `export *` of, itself or through the ES modules it has an `export *` of, whose names are not known: CommonJS modules and
+/// those outside the bundle. In the order of the source, each once.
+pub fn open_stars(graph: &Graph, module: ModuleId) -> Vec<OpenStar> {
+    let (mut found, mut seen, mut stack) = (Vec::new(), Vec::new(), vec![Edge::Module(module)]);
+    while let Some(edge) = stack.pop() {
+        let star = match edge {
+            Edge::Module(id) if graph.module(id).kind == ModuleKind::Esm => {
+                if !seen.contains(&id) {
+                    seen.push(id);
+                    let module = graph.module(id);
+                    stack.extend(module.record.star_exports.iter().rev().map(|&request| module.edges[request].clone()));
+                }
+                continue;
+            }
+            Edge::Module(id) if graph.module(id).kind == ModuleKind::CommonJs => OpenStar::CommonJs(id),
+            Edge::External(spec) => OpenStar::External(spec),
+            _ => continue,
+        };
+        if !found.contains(&star) {
+            found.push(star);
+        }
+    }
+    found
+}
+
 /// The names `import * as ns` would expose from `module`, sorted. Ambiguous `export *`
 /// names are left out, as the specification does, and `default` is never inherited.
 pub fn export_names(graph: &Graph, module: ModuleId) -> Vec<String> {

@@ -394,7 +394,7 @@ impl Default for Options {
 macro_rules! borrow_again {
     ($b:expr, $graph:expr, $linked:expr, $shaken:expr, $between:block) => {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
-        param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, pending_ns, helpers, errors,
+        param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries,
         emitting, temps, temp_count, entry_names, federation, ready_calls, format, global_name, globals, wrapped, splitting,
@@ -746,6 +746,9 @@ struct Bundler<'a> {
     key_refs: crate::fxhash::FastMap<Key, Vec<Option<ModuleId>>>,
     code: HashMap<ModuleId, Code>,
     ns_entries: HashMap<ModuleId, Vec<(String, Vec<Piece>)>>,
+    /// Of the modules with a namespace object, and of the roots: what they have an `export *` of whose names only the running program knows, with
+    /// the text for its namespace.
+    open_stars: HashMap<ModuleId, Vec<(crate::link::OpenStar, Vec<Piece>)>>,
     pending_ns: Vec<ModuleId>,
     helpers: Helpers,
     errors: Vec<Diagnostic>,
@@ -1193,6 +1196,7 @@ impl<'a> Bundler<'a> {
             key_refs: Default::default(),
             code: HashMap::default(),
             ns_entries: HashMap::default(),
+            open_stars: HashMap::default(),
             pending_ns: Vec::new(),
             helpers: Helpers::default(),
             errors: Vec::new(),
@@ -1373,6 +1377,7 @@ impl<'a> Bundler<'a> {
             let linked = self.linked;
             let entries = linked.exports(graph, id).iter().map(|(name, binding)| (name.clone(), self.binding_pieces(Some(id), binding))).collect();
             self.ns_entries.insert(id, entries);
+            self.note_open_stars(id);
         }
         if !self.errors.is_empty() {
             return Err(std::mem::take(&mut self.errors));
@@ -2839,6 +2844,7 @@ impl<'a> Bundler<'a> {
             // What the root exports may be declared in a module it reaches only through files of re-exports.
             if graph.module(root).kind == ModuleKind::Esm {
                 stack.extend(self.linked.exports(graph, root).iter().filter_map(|(_, binding)| self.binding_module(binding)));
+                stack.extend(self.starred_commonjs(root));
             }
             while let Some(id) = stack.pop() {
                 let bits = &mut reach[id.index()];
@@ -3115,6 +3121,7 @@ impl<'a> Bundler<'a> {
                     Use::Symbol(symbol) => {
                         if let Some(Binding::Namespace(target)) = self.linked.binding(id, *symbol) {
                             modules.extend(self.linked.exports(self.graph, *target).iter().filter_map(|(_, binding)| self.binding_module(binding)));
+                            modules.extend(self.starred_commonjs(*target));
                         }
                     }
                 }
@@ -3312,6 +3319,11 @@ impl<'a> Bundler<'a> {
                 self.wrapped.insert(id);
                 self.helpers.esm = true;
                 self.register(Key::Init(id), None);
+                for first in self.lazy_first(id) {
+                    if let Item::RunCommonJs(m) = first {
+                        self.register(Key::Require(m), Some(id));
+                    }
+                }
             } else {
                 forced.push(id);
             }
@@ -3320,6 +3332,31 @@ impl<'a> Bundler<'a> {
     }
 
     // ---- ordering ------------------------------------------------------------------------
+
+    /// What a module that starts lazily has to start before its own statements run: the modules it imports, in their order. One that was shaken
+    /// out is walked through.
+    fn lazy_first(&self, id: ModuleId) -> Vec<Item> {
+        let graph = self.graph;
+        let imports = |id: ModuleId| {
+            let module = graph.module(id);
+            module.record.requests.iter().zip(&module.edges).rev().filter_map(|(r, e)| if let (Edge::Module(t), RequestKind::Static) = (e, r.kind) { Some(*t) } else { None })
+        };
+        let (mut first, mut seen, mut stack) = (Vec::new(), vec![id], imports(id).collect::<Vec<_>>());
+        while let Some(id) = stack.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let module = graph.module(id);
+            match module.kind {
+                ModuleKind::Esm if !self.included(id) => stack.extend(imports(id)),
+                ModuleKind::Esm => first.push(Item::RunLazy(id)),
+                ModuleKind::CommonJs if self.included(id) && !module.path.starts_with(crate::federation::ROOT) => first.push(Item::RunCommonJs(id)),
+                _ => {}
+            }
+        }
+        first
+    }
 
     /// Modules in the order they execute: each module after the ones it imports, as the
     /// specification orders them. Modules that were shaken out are walked through (their own
@@ -3383,6 +3420,29 @@ impl<'a> Bundler<'a> {
     }
 
     // ---- scanning ------------------------------------------------------------------------
+
+    fn note_open_stars(&mut self, id: ModuleId) {
+        if self.open_stars.contains_key(&id) {
+            return;
+        }
+        let stars: Vec<_> = crate::link::open_stars(self.graph, id)
+            .into_iter()
+            .map(|star| {
+                let binding = match &star {
+                    crate::link::OpenStar::CommonJs(m) => Binding::Namespace(*m),
+                    crate::link::OpenStar::External(spec) => Binding::External { specifier: spec.clone(), name: ImportName::Namespace },
+                };
+                let pieces = self.binding_pieces(Some(id), &binding);
+                (star, pieces)
+            })
+            .collect();
+        self.open_stars.insert(id, stars);
+    }
+
+    /// The CommonJS modules that `module` has an `export *` of.
+    fn starred_commonjs(&self, module: ModuleId) -> impl Iterator<Item = ModuleId> + use<'_, 'a> {
+        crate::link::open_stars(self.graph, module).into_iter().filter_map(|star| if let crate::link::OpenStar::CommonJs(m) = star { Some(m) } else { None }).filter(|m| self.included(*m))
+    }
 
     fn register(&mut self, key: Key, from: Option<ModuleId>) {
         use std::collections::hash_map::Entry;
@@ -3718,6 +3778,21 @@ impl<'a> Bundler<'a> {
                     let linked = self.linked;
                     for (name, binding) in linked.exports(graph, root) {
                         out.push((name.clone(), self.binding_pieces(Some(root), binding)));
+                    }
+                    // An ES module passes on the names of a module outside the bundle with an `export *` of its own.
+                    // The names of a CommonJS module have to be listed: those its source shows.
+                    if self.format != Format::Esm {
+                        self.note_open_stars(root);
+                    } else {
+                        for star in crate::link::open_stars(graph, root) {
+                            let crate::link::OpenStar::CommonJs(from) = star else { continue };
+                            for name in crate::cjs_exports::names_in_source(graph, from) {
+                                if !out.iter().any(|(other, _)| *other == name) {
+                                    let binding = Binding::CommonJs { module: from, name: ImportName::Named(name.clone()) };
+                                    out.push((name, self.binding_pieces(Some(root), &binding)));
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -4911,7 +4986,7 @@ const RESERVED: &[&str] = &[
     "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false",
     "finally", "for", "function", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected",
     "public", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield", "async", "of",
-    "arguments", "eval", "undefined", "NaN", "Infinity", "require", "module", "exports", "__cjs", "__toDefault", "__toNs", "__ns", "__createRequire",
+    "arguments", "eval", "undefined", "NaN", "Infinity", "require", "module", "exports", "__cjs", "__toDefault", "__toNs", "__ns", "__star", "__createRequire",
     "__filename", "__dirname", "__fileURLToPath", "__pathDirname", "__esm", "__req", "__decorate", "__param", "__metadata",
     "__esDecorate", "__runInitializers", "__setFunctionName", "__propKey",
     // Globals that the helpers written into a bundle use: a top-level name of a module (lodash has `var Symbol = root.Symbol`) must not hide them.
@@ -5320,6 +5395,8 @@ const HELPER_ASYNC_GEN: &str = "var __await = function (v, close) { this.v = v; 
 const HELPER_SPREAD: &str = "var __hasOwn = Object.prototype.hasOwnProperty;\nvar __propIsEnum = Object.prototype.propertyIsEnumerable;\nvar __defNormal = (obj, key, value) => key in obj ? Object.defineProperty(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;\nvar __spreadValues = (a, b) => { for (var prop in b || (b = {})) if (__hasOwn.call(b, prop)) __defNormal(a, prop, b[prop]); if (Object.getOwnPropertySymbols) for (var prop of Object.getOwnPropertySymbols(b)) { if (__propIsEnum.call(b, prop)) __defNormal(a, prop, b[prop]); } return a; };\nvar __spreadProps = (a, b) => { for (var key of Reflect.ownKeys(b)) Object.defineProperty(a, key, Object.getOwnPropertyDescriptor(b, key)); return a; };\nvar __objRest = (source, exclude) => { exclude = exclude.map((k) => typeof k === 'symbol' ? k : '' + k); var target = {}; for (var prop in source) if (__hasOwn.call(source, prop) && exclude.indexOf(prop) < 0) target[prop] = source[prop]; if (source != null && Object.getOwnPropertySymbols) for (var prop of Object.getOwnPropertySymbols(source)) { if (exclude.indexOf(prop) < 0 && __propIsEnum.call(source, prop)) target[prop] = source[prop]; } return target; };\n";
 const HELPER_CLASS_PRIVATE: &str = "var __typeError = (msg) => { throw TypeError(msg); };\nvar __defNormalProp = (obj, key, value) => key in obj ? Object.defineProperty(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;\nvar __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== \"symbol\" ? key + \"\" : key, value);\nvar __accessCheck = (obj, member, msg) => member.has(obj) || __typeError(\"Cannot \" + msg);\nvar __privateGet = (obj, member, getter) => (__accessCheck(obj, member, \"read from private field\"), getter ? getter.call(obj) : member.get(obj));\nvar __privateAdd = (obj, member, value) => member.has(obj) ? __typeError(\"Cannot add the same private member more than once\") : member instanceof WeakSet ? member.add(obj) : member.set(obj, value);\nvar __privateSet = (obj, member, value, setter) => (__accessCheck(obj, member, \"write to private field\"), setter ? setter.call(obj, value) : member.set(obj, value), value);\nvar __privateMethod = (obj, member, method) => (__accessCheck(obj, member, \"access private method\"), method);\nvar __privateWrapper = (obj, member, setter, getter) => ({ set _(value) { __privateSet(obj, member, value, setter); }, get _() { return __privateGet(obj, member, getter); } });\nvar __privateIn = (member, obj) => Object(obj) !== obj ? __typeError('Cannot use the \"in\" operator on this value') : member.has(obj);\n";
 const HELPER_TO_DEFAULT: &str = "var __toDefault = (e, node) => e && !node && e.__esModule ? e.default : e;\n";
+/// Gives `t` the names of `n` that it has not (`export *`), but for `default`.
+const HELPER_STAR: &str = "var __star = (t, n) => { for (let k in n) if (k != \"default\" && !Object.prototype.hasOwnProperty.call(t, k)) Object.defineProperty(t, k, { get: () => n[k], enumerable: true }); };\n";
 const HELPER_TO_NS: &str = "var __toNs = (e, node) => { if (!node && e && e.__esModule) return e; var t = Object.create(null, { [Symbol.toStringTag]: { value: \"Module\" } }); if (e && (typeof e == \"object\" || typeof e == \"function\")) for (let k of new Set(e.__esModule ? [...Object.keys(e), \"__esModule\"] : Object.keys(e))) if (k != \"default\") Object.defineProperty(t, k, { get: () => e[k], enumerable: true }); return Object.defineProperty(t, \"default\", { value: e, enumerable: true }); };\n";
 const HELPER_REQ: &str = "var __req = (f, url) => { var r; var load = () => r || (r = __createRequire(url)); return Object.assign((id) => f(id, load()), { cache: Object.create(null), extensions: Object.create(null), resolve: (...a) => load().resolve(...a), main: void 0 }); };\n";
 const HELPER_STD_DECORATORS: &str = "var __esDecorate = function (ctor, descriptorIn, decorators, contextIn, initializers, extraInitializers) { function accept(f) { if (f !== void 0 && typeof f !== \"function\") throw new TypeError(\"Function expected\"); return f; } var kind = contextIn.kind, key = kind === \"getter\" ? \"get\" : kind === \"setter\" ? \"set\" : \"value\"; var target = !descriptorIn && ctor ? contextIn[\"static\"] ? ctor : ctor.prototype : null; var descriptor = descriptorIn || (target ? Object.getOwnPropertyDescriptor(target, contextIn.name) : {}); var _, done = false; for (var i = decorators.length - 1; i >= 0; i--) { var context = {}; for (var p in contextIn) context[p] = p === \"access\" ? {} : contextIn[p]; for (var p in contextIn.access) context.access[p] = contextIn.access[p]; context.addInitializer = function (f) { if (done) throw new TypeError(\"Cannot add initializers after decoration has completed\"); extraInitializers.push(accept(f || null)); }; var result = (0, decorators[i])(kind === \"accessor\" ? { get: descriptor.get, set: descriptor.set } : descriptor[key], context); if (kind === \"accessor\") { if (result === void 0) continue; if (result === null || typeof result !== \"object\") throw new TypeError(\"Object expected\"); if (_ = accept(result.get)) descriptor.get = _; if (_ = accept(result.set)) descriptor.set = _; if (_ = accept(result.init)) initializers.unshift(_); } else if (_ = accept(result)) { if (kind === \"field\") initializers.unshift(_); else descriptor[key] = _; } } if (target) Object.defineProperty(target, contextIn.name, descriptor); done = true; };\nvar __runInitializers = function (thisArg, initializers, value) { var useValue = arguments.length > 2; for (var i = 0; i < initializers.length; i++) { value = useValue ? initializers[i].call(thisArg, value) : initializers[i].call(thisArg); } return useValue ? value : void 0; };\nvar __setFunctionName = function (f, name, prefix) { if (typeof name === \"symbol\") name = name.description ? \"[\".concat(name.description, \"]\") : \"\"; return Object.defineProperty(f, \"name\", { configurable: true, value: prefix ? \"\".concat(prefix, \" \", name) : name }); };\nvar __propKey = function (x) { return typeof x === \"symbol\" ? x : \"\".concat(x); };\n";
@@ -6071,6 +6148,10 @@ impl Bundler<'_> {
             out.push_str(if self.legacy { es5_helpers::TO_NS } else { HELPER_TO_NS });
         }
         let has_ns = self.keys.iter().any(|k| matches!(k, Key::Namespace(_)));
+        let starred = self.open_stars.values().any(|stars| !stars.is_empty());
+        if starred {
+            out.push_str(if self.legacy { es5_helpers::STAR } else { HELPER_STAR });
+        }
         if has_ns {
             out.push_str(if self.legacy { es5_helpers::NS } else { HELPER_NS });
         }
@@ -6081,6 +6162,9 @@ impl Bundler<'_> {
             let _ = writeln!(out, "var {};", temps.join(", "));
         }
         let mut default_only = false;
+        // The roots of this file that pass on names nobody knows yet.
+        let star_roots: Vec<ModuleId> = if cjs_entry.is_some() || format == Format::Iife && self.global_name.is_none() { Vec::new() } else { self.plan.chunks[chunk].roots.iter().copied().filter(|r| graph.module(*r).kind == ModuleKind::Esm).collect() };
+        let root_stars = format != Format::Esm && star_roots.iter().any(|r| self.open_stars.get(r).is_some_and(|s| !s.is_empty()));
         let mut default_value: Option<String> = None;
         if format != Format::Esm {
             if format == Format::Cjs {
@@ -6106,11 +6190,11 @@ impl Bundler<'_> {
             let target = if format == Format::Cjs { "exports" } else { "__exports" };
             // An iife with no global name has nobody to hand its exports to.
             // `Auto`: an entry that only has a default export is the value itself, assigned when the modules have run.
-            default_only = format == Format::Cjs && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && links.exports[chunk].is_empty() && matches!(exports, [(name, _)] if name == "default");
+            default_only = format == Format::Cjs && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && links.exports[chunk].is_empty() && !root_stars && matches!(exports, [(name, _)] if name == "default");
             if default_only {
                 default_value = Some(self.text_of(&exports[0].1, names));
             }
-            if (!exports.is_empty() || !links.exports[chunk].is_empty()) && cjs_entry.is_none() && !default_only && (format != Format::Iife || self.global_name.is_some()) {
+            if (!exports.is_empty() || root_stars || !links.exports[chunk].is_empty()) && cjs_entry.is_none() && !default_only && (format != Format::Iife || self.global_name.is_some()) {
                 out.push_str(if self.legacy { es5_helpers::EXPORT } else { HELPER_EXPORT });
                 if format == Format::Iife {
                     out.push_str("var __exports = {};\n");
@@ -6280,6 +6364,25 @@ impl Bundler<'_> {
             let _ = writeln!(out, "var {} = __ns({{ {} }});", names[key], fields.join(", "));
             cuts.push(out.len());
         }
+        // The names only the running program knows are copied when the module that has them has run: at once for one outside the bundle or in
+        // another file, and after its own turn for a CommonJS module (for a namespace of a module that starts lazily, when that starts).
+        let (mut stars_after, mut lazy_stars): (HashMap<ModuleId, Vec<String>>, HashMap<ModuleId, Vec<String>>) = Default::default();
+        let own_turn: HashSet<ModuleId> = order.iter().filter_map(|item| if let Item::RunCommonJs(m) = item { Some(*m) } else { None }).filter(|m| self.in_chunk(*m, chunk)).collect();
+        let targets = self.keys.iter().filter_map(|key| if let Key::Namespace(id) = key { Some((*id, names[key].clone())) } else { None }).filter(|(id, _)| graph.module(*id).kind == ModuleKind::Esm && self.in_chunk(*id, chunk));
+        let exported = star_roots.iter().filter(|_| root_stars).map(|r| (*r, if format == Format::Cjs { "exports".to_string() } else { "__exports".to_string() }));
+        for (id, target) in targets.chain(exported) {
+            for (star, pieces) in self.open_stars.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let line = format!("__star({target}, {});\n", self.text_of(pieces, names));
+                match star {
+                    crate::link::OpenStar::CommonJs(_) if self.wrapped.contains(&id) => lazy_stars.entry(id).or_default().push(line),
+                    crate::link::OpenStar::CommonJs(m) if own_turn.contains(m) => stars_after.entry(*m).or_default().push(line),
+                    _ => {
+                        out.push_str(&line);
+                        cuts.push(out.len());
+                    }
+                }
+            }
+        }
         // ES modules that start lazily: hoisted declarations, hoisted functions, an init function.
         for module in &graph.modules {
             if !self.wrapped.contains(&module.id) || !self.in_chunk(module.id, chunk) {
@@ -6289,14 +6392,16 @@ impl Bundler<'_> {
             let mut hoisted: Vec<String> = Vec::new();
             let mut functions = String::new();
             let mut body = String::new();
-            for dep in module.record.requests.iter().zip(&module.edges).filter_map(|(r, e)| match (e, r.kind) {
-                (Edge::Module(t), RequestKind::Static) if self.wrapped.contains(t) => Some(*t),
-                _ => None,
-            }) {
-                let line = format!("{}();\n", names[&Key::Init(dep)]);
-                if !body.contains(&line) {
-                    body.push_str(&line);
-                }
+            for first in self.lazy_first(module.id) {
+                let key = match first {
+                    Item::RunLazy(m) if self.wrapped.contains(&m) => Key::Init(m),
+                    Item::RunCommonJs(m) => Key::Require(m),
+                    _ => continue,
+                };
+                let _ = writeln!(body, "{}();", names[&key]);
+            }
+            for line in lazy_stars.remove(&module.id).unwrap_or_default() {
+                body.push_str(&line);
             }
             for stmt in &code.stmts {
                 let text = self.render_stmt_body(module.id, stmt, names);
@@ -6414,6 +6519,10 @@ impl Bundler<'_> {
                     };
                     let _ = writeln!(out, "{prefix}{}();", names[&Key::Require(*id)]);
                     cuts.push(out.len());
+                    for line in stars_after.remove(id).unwrap_or_default() {
+                        out.push_str(&line);
+                        cuts.push(out.len());
+                    }
                 }
                 Item::RunLazy(id) => {
                     let _ = writeln!(out, "{}();", names[&Key::Init(*id)]);
@@ -6472,6 +6581,12 @@ impl Bundler<'_> {
             let mut listed: Vec<String> = exports.iter().map(|(name, _)| name.clone()).chain(links.exports[chunk].iter().map(|k| names[k].clone())).filter(|n| is_identifier_name(n) && n != "default").collect();
             listed.sort();
             listed.dedup();
+            // (`...require("x")` is how Node is told of the names of another module.)
+            for star in star_roots.iter().flat_map(|r| self.open_stars.get(r)).flatten() {
+                if let (crate::link::OpenStar::External(spec), _) = star {
+                    listed.push(format!("...require({})", json_string(spec)));
+                }
+            }
             if !listed.is_empty() {
                 let _ = writeln!(out, "0 && (module.exports = {{ {} }});", listed.join(", "));
                 cuts.push(out.len());
@@ -6488,7 +6603,7 @@ impl Bundler<'_> {
         }
         let mut tail = None;
         if format == Format::Iife {
-            if self.global_name.is_some() && !exports.is_empty() && cjs_entry.is_none() {
+            if self.global_name.is_some() && (!exports.is_empty() || root_stars) && cjs_entry.is_none() {
                 out.push_str("return __exports;\n");
             }
             tail = Some(out.len());
@@ -6511,6 +6626,17 @@ impl Bundler<'_> {
                 }
             }
             let _ = writeln!(out, "export {{ {} }};", list.join(", "));
+        }
+        if format == Format::Esm {
+            let mut passed: Vec<String> = Vec::new();
+            for star in star_roots.iter().flat_map(|r| crate::link::open_stars(graph, *r)) {
+                if let crate::link::OpenStar::External(spec) = star {
+                    if !passed.contains(&spec) {
+                        let _ = writeln!(out, "export * from {};", json_string(&spec));
+                        passed.push(spec);
+                    }
+                }
+            }
         }
         // Of several files, each keeps only the helpers it uses (they are written for all, at first).
         if (self.preserve || self.plan.chunks.len() > 1) && helper_end > helper_start {

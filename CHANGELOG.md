@@ -61,6 +61,10 @@ about stability.
 - A string with half of a surrogate pair (`"\ud83d"`) was read as U+FFFD, and what was worked out from it was wrong: `"\ud83d" === "\ude00"` came to `true`, and `"\ud83d" + "\ude00"` to two U+FFFD with `--minify`. Such a string now stays as
   it is written.
 - `--minify` with the automatic JSX runtime left out the declaration of a `Fragment` that is a constant (`export const Fragment = "F"`), and the bundle ended with a `ReferenceError`.
+- A module that starts lazily (`import()` in a build of one file, `require()` of an ES module) runs the CommonJS modules it imports, in their
+  order, before its own code. `import "./setup.cjs"` in such a module was in the bundle and never ran.
+- `export *` of a CommonJS module or of one outside the bundle passes its names on: `import * as ns`, `import()` and the exports of an entry
+  left them out without a word.
 - `--minify` stopped with "octal escapes are not allowed" at a constant made of a string that ends in `\0` and one that begins with a digit.
 - `rkp migrate` for a Vite app in a folder of its own (`demo/vite.config.js`) prints commands that run in that folder, as Vite does (`cd demo && rkp bundle ...`). Before, the page's `/main.js` was looked for in the project's folder.
 - `rkp migrate` reads scripts in `build.rollupOptions.input` of a Vite config, and prints no command for an `index.html` that is not there.
