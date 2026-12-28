@@ -252,7 +252,7 @@ impl Purity<'_> {
 
     /// `f(x)` where `f` is a function (see `with_function`) whose body only makes a value: it returns, or declares names with initializers
     /// that only make values. Nothing else runs when the arguments are free of effects, so the call can go when its result is not used. A
-    /// function that is async or a generator, or has parameters that are not plain names, is not followed.
+    /// function that is async or a generator, or has parameters that are not plain names (with a plain value as the default), is not followed.
     fn is_pure_function_call(&self, id: NodeId) -> bool {
         let ast = self.ast;
         let NodeKind::Call { callee, args } = ast[id].kind else { return false };
@@ -356,7 +356,20 @@ impl Purity<'_> {
         if ast[function].has(flags::ASYNC) || ast[function].has(flags::GENERATOR) {
             return false;
         }
-        if !ast.list(params).iter().all(|&p| matches!(ast[p].kind, NodeKind::BindingIdent(_))) {
+        // `options = {}`: a default that names nothing, since a later parameter has no value yet when it is worked out.
+        let plain = |v: NodeId| match ast[v].kind {
+            NodeKind::Object(list) | NodeKind::Array(list) => ast.list(list).is_empty(),
+            NodeKind::Function { .. } => true,
+            NodeKind::Unary { op: UnaryOp::Not | UnaryOp::Neg | UnaryOp::Void, arg } => matches!(ast[arg].kind, NodeKind::Num(_)),
+            NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Bool(_) | NodeKind::Null => true,
+            _ => false,
+        };
+        let simple = |p: NodeId| match ast[p].kind {
+            NodeKind::BindingIdent(_) => true,
+            NodeKind::AssignPattern { target, default } => matches!(ast[target].kind, NodeKind::BindingIdent(_)) && plain(default),
+            _ => false,
+        };
+        if !ast.list(params).iter().all(|&p| simple(p)) {
             return false;
         }
         // An arrow function with an expression body is that expression.
@@ -364,10 +377,19 @@ impl Purity<'_> {
             return self.expr_is_pure(body);
         }
         let NodeKind::Block(list) = ast[body].kind else { return false };
+        // The statements of the body, with those of a block in it (`{ function f() {} return f }`) in the block's place.
+        let mut statements: Vec<NodeId> = Vec::new();
+        let mut waiting: Vec<NodeId> = ast.list(list).iter().rev().copied().collect();
+        while let Some(s) = waiting.pop() {
+            match ast[s].kind {
+                NodeKind::Block(inner) => waiting.extend(ast.list(inner).iter().rev()),
+                _ => statements.push(s),
+            }
+        }
         // What the body makes itself: a function it declares, or a name it gives an object, array or function. Setting a property of one of
         // these changes nothing outside the call, as long as nothing runs in between that could hand it to other code.
         let mut made: Vec<SymbolId> = Vec::new();
-        for &s in ast.list(list) {
+        for &s in &statements {
             match ast[s].kind {
                 NodeKind::Function { name: Some(n), .. } => made.extend(self.semantic.symbol_of(n)),
                 NodeKind::VarDecl { decls, .. } => {
@@ -381,7 +403,7 @@ impl Purity<'_> {
                 _ => {}
             }
         }
-        ast.list(list).iter().all(|&s| match ast[s].kind {
+        statements.iter().all(|&s| match ast[s].kind {
             NodeKind::Return(value) => value.is_none_or(|v| self.expr_is_pure(v)),
             NodeKind::Function { .. } => true,
             NodeKind::VarDecl { decls, .. } => ast.list(decls).iter().all(|&d| {
@@ -695,6 +717,9 @@ mod tests {
             "const a = (function () { var o = {}; o.k = 1; o.j = [2]; return o })();",
             "const b = (x => { function f() {} f.tag = x; return f })(1);",
             "const c = (x => x)(1);",
+            "const d = (function (o = {}) { { function f() { return o } return f } })();",
+            "const e = ((a = 1, b = [], c = () => a, d = !0) => ({ a, b, c }))();",
+            "const f = (function () { { { let o = {}; o.k = 1; return o } } })();",
         ] {
             assert!(pure(src), "{src}");
         }
@@ -705,6 +730,12 @@ mod tests {
             "const d = (function () { var o = {}; o.k = side(); return o })();",
             "const e = (function () { var o = make(); o.k = 1; return o })();",
             "const f = (function () { function f() {} f[k] = 1; return f })();",
+            "const g = ((a = side()) => a)();",
+            "const h = ((a = b, b) => a)();",
+            "const i = (({ a } = {}) => a)();",
+            "const j = (function () { { side(); } return 1 })();",
+            "const k = ((a = `${b}`, b) => a)();",
+            "const l = ((a = !b, b) => a)();",
         ] {
             assert!(!pure(src), "{src}");
         }

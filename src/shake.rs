@@ -65,6 +65,8 @@ pub enum Use {
     /// `ns.a.b` (or deeper), where `ns` may be a namespace import and `a` a namespace that `ns` re-exports (`export * as a`): only that
     /// export of the innermost namespace is needed. The names are in order and there are at least two.
     Path(SymbolId, Vec<String>),
+    /// `"name" in ns`, where `ns` may be a namespace import: no export is needed where the answer is known (see `link::has_export`).
+    Has(SymbolId, String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -517,6 +519,10 @@ impl Shaker<'_> {
                     }
                     _ => self.work.push(Work::Symbol(id, *symbol)),
                 },
+                Use::Has(symbol, name) => match self.linked.binding(id, *symbol) {
+                    Some(Binding::Namespace(target)) if crate::link::has_export(self.graph, *target, name).is_some() => self.work.push(Work::Module(*target)),
+                    _ => self.work.push(Work::Symbol(id, *symbol)),
+                },
                 Use::Path(symbol, names) => match self.linked.binding(id, *symbol) {
                     Some(Binding::Namespace(target)) => match follow_namespaces(self.graph, *target, names) {
                         Some((binding, _)) => self.work.push(Work::Binding(binding)),
@@ -576,6 +582,14 @@ impl Shaker<'_> {
         }
         self.work.extend(self.linked.exports(self.graph, id).iter().map(|(_, binding)| Work::Binding(binding.clone())));
     }
+}
+
+/// `"name" in a`: the identifier and the name.
+pub(crate) fn name_in(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, node: NodeId) -> Option<(SymbolId, String)> {
+    use crate::ast::NodeKind;
+    let NodeKind::Binary { op: crate::ast::BinOp::In, left, right } = ast[node].kind else { return None };
+    let (NodeKind::Str(name), NodeKind::Ident(_)) = (ast[left].kind, ast[right].kind) else { return None };
+    semantic.symbol_of(right).map(|symbol| (symbol, ast.atom(name).to_string()))
 }
 
 /// `a.b.c` with plain property names: the base identifier and the names, outermost last (at least two).
@@ -854,7 +868,7 @@ fn value_is_free(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, fr
 fn name_bytes(u: &Use) -> impl Iterator<Item = u8> + '_ {
     let names: &[String] = match u {
         Use::Symbol(_) => &[],
-        Use::Member(_, name) => std::slice::from_ref(name),
+        Use::Member(_, name) | Use::Has(_, name) => std::slice::from_ref(name),
         Use::Path(_, names) => names,
     };
     names.iter().enumerate().flat_map(|(i, name)| (i > 0).then_some(b'.').into_iter().chain(name.bytes()))
@@ -900,6 +914,14 @@ let mut uses = Vec::new();
                     }
                 }
                 continue;
+            }
+            NodeKind::Binary { op: crate::ast::BinOp::In, .. } => {
+                if let Some((symbol, name)) = name_in(ast, semantic, node) {
+                    if semantic.symbol(symbol).scope == root {
+                        uses.push(Use::Has(symbol, name));
+                        continue;
+                    }
+                }
             }
             NodeKind::Member { object: outer, .. } if matches!(ast[outer].kind, NodeKind::Member { .. }) && !written.contains(&node) => {
                 if let Some((symbol, names)) = member_path(ast, semantic, node) {
@@ -952,7 +974,7 @@ let mut uses = Vec::new();
     // By symbol, then by the name or the path as it is written.
     uses.sort_by(|a, b| {
         let symbol = |u: &Use| match u {
-            Use::Symbol(s) | Use::Member(s, _) | Use::Path(s, _) => s.index(),
+            Use::Symbol(s) | Use::Member(s, _) | Use::Path(s, _) | Use::Has(s, _) => s.index(),
         };
         symbol(a).cmp(&symbol(b)).then_with(|| name_bytes(a).cmp(name_bytes(b)))
     });

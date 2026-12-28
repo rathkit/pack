@@ -167,6 +167,16 @@ pub fn resolve_export(graph: &Graph, module: ModuleId, name: &str) -> Option<Bin
     }
 }
 
+/// Whether `import * as ns` of `module` has `name` (`"name" in ns`), or `None` where only the running program knows: the name may come from
+/// a CommonJS module or one outside the bundle, or the module that would have it was not read.
+pub fn has_export(graph: &Graph, module: ModuleId, name: &str) -> Option<bool> {
+    match (Linker { graph }).resolve_export(module, name, &mut Vec::new()) {
+        Lookup::Found(binding) => (!binding.is_weak()).then_some(true),
+        Lookup::NotFound | Lookup::Ambiguous => Some(false),
+        Lookup::Unasked => None,
+    }
+}
+
 /// The names `import * as ns` would expose from `module`, sorted. Ambiguous `export *`
 /// names are left out, as the specification does, and `default` is never inherited.
 pub fn export_names(graph: &Graph, module: ModuleId) -> Vec<String> {
