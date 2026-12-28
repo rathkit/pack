@@ -2,6 +2,8 @@ pub mod ast;
 pub mod cache;
 pub mod css;
 mod css_fold;
+mod css_order;
+mod gzip_size;
 pub mod define;
 pub mod dts;
 pub mod dump;

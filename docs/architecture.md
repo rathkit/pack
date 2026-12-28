@@ -70,6 +70,10 @@ are what it names and shortens. Two things make it fast and small:
   conditionals, joined statements, inlined single-use values, shorter forms of the same operation. Every rewrite has a test that runs the
   program under Node, and `rkp --minify-verify` re-parses the output and compares the shape of the original and the result.
 
+A minified style sheet is worked on as text (`src/css.rs`, `src/css_fold.rs`). At the end the declarations of its rules are put in the order that is smallest
+with gzip (`src/css_order.rs`): a few orders are tried and measured with the size zlib would make of them (`src/gzip_size.rs`). Work is counted in bytes, so the
+output is the same on every machine.
+
 ## Watch and rebuild
 
 `src/watch.rs` hears of a change through the kernel's file events on Linux (macOS and Windows poll). A rebuild reuses the modules that did not

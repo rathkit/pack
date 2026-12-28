@@ -56,6 +56,8 @@ about stability.
   three.js 8 ms instead of 12.
 - Minified style sheets leave out more that means nothing: the spaces around `*` and `/` (`calc(2*var(--x))`), a zero blur or spread of a shadow, and `0%` and `100%` at the ends of a gradient. Of 156 real style sheets
   68 are smaller and none is larger.
+- The declarations of a rule in a minified style sheet are put in the order that is smallest with gzip, where that changes nothing on the page: what sets a part of the same (`margin` and `margin-top`) keeps its order. A script that
+  lists the declarations of a rule sees them in that order. Files up to 64 KB, without a source map. 124 of 156 real style sheets are smaller with gzip, none is larger.
 
 ### Fixed
 

@@ -1973,6 +1973,10 @@ impl<'a> Bundler<'a> {
                         body.push('\n');
                     }
                 }
+                // Of all sheets together: that is the text that is compressed.
+                if tight {
+                    body = crate::css_order::order(body);
+                }
                 let mut out = String::new();
                 // `@charset` has to be the first thing in the file.
                 if let Some(charset) = hoisted.iter().find(|h| h.starts_with("@charset")) {
