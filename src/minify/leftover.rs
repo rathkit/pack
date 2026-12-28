@@ -190,6 +190,13 @@ impl Notes {
 
     /// A text that a rewrite put where a token was: a few tokens of its own.
     pub fn text(&mut self, at: usize, text: &str) {
+        // A part of a template that has taken constants in.
+        match (text.as_bytes(), text.ends_with("${")) {
+            ([b'`', ..], true) => return self.push(at, K::Head),
+            ([b'}', _, ..], true) => return self.push(at, K::Middle),
+            ([b'}', .., b'`'], false) => return self.push(at, K::Tail),
+            _ => {}
+        }
         let bytes = text.as_bytes();
         let mut i = 0;
         while let Some(&b) = bytes.get(i) {

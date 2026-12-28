@@ -52,6 +52,8 @@ about stability.
   `--preserve-modules` and output that is not minified.
 - `"name" in ns`, where `ns` is `import * as ns`, is written as `true` or `false` when the bundle knows, and does not keep every export of the module. reka-ui asks Vue so: a small Nuxt UI app is 4% smaller with gzip, with the next change.
 - A call of a function that only makes a value (`const useData = makeUseData()`) goes with a name nothing reads also when the function has parameters with a plain default (`options = {}`) or its body has a block in it.
+- `--minify` writes four more things shorter: `!!a` in a condition is `a`, `(new A(b)).c` is `new A(b).c`, a class field that is given `undefined` has no value,
+  and a constant in a template is part of its text (`` `<!--${"[?"}${n}-->` ``). 46 of 200 packages are smaller with gzip and one is 2 bytes larger.
 - `--minify` writes strings beside each other as one wherever they are in a sum (`x + "a" + "b"`), and a string constant is written into the sums that read it where that is no longer.
 - `--minify` turns a test for no bits around where that is shorter: `if ((a.flags & 16) === 0) b()` is `a.flags&16||b()`, and `(a.flags & 16) === 0 ? b : c` is `a.flags&16?c:b`, also when the mask is several numbers (`16 | 2`).
 - `--minify` writes a second name (`var castRest = baseRest`) as the first, and declares a constant that several modules have once. lodash is smaller than any other tool's again, by every measure.

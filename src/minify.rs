@@ -2193,6 +2193,36 @@ pub(crate) fn ends_with_brace(ast: &crate::ast::Ast, mut s: NodeId) -> bool {
     }
 }
 
+/// The texts of a template and the expressions between them, with the constants that can stand in the text as part of it.
+fn joined_template(parsed: &parser::Parsed, defines: &crate::define::Defines, quasis: crate::ast::List, exprs: crate::ast::List) -> (Vec<String>, Vec<NodeId>) {
+    let ast = &parsed.ast;
+    // As written, which decides what can stand after it, and what it says, which is compared.
+    let part = |q: NodeId| match ast[q].kind {
+        NodeKind::TemplateElement { raw, cooked } => (ast.atom(raw), cooked.map_or(ast.atom(raw), |c| ast.atom(c))),
+        _ => ("", ""),
+    };
+    let quasis = ast.list(quasis);
+    let (raw, text) = part(quasis[0]);
+    let (mut raw, mut texts, mut left) = (raw.to_string(), vec![text.to_string()], Vec::new());
+    for (&e, &q) in ast.list(exprs).iter().zip(&quasis[1..]) {
+        let next = part(q);
+        match defines.fold(ast, &parsed.semantic, e).and_then(|v| v.to_text()).filter(|c| crate::compress::stands_in_template(&raw, c)) {
+            Some(constant) => {
+                raw = format!("{raw}{constant}{}", next.0);
+                let last = texts.last_mut().expect("a text");
+                last.push_str(&constant);
+                last.push_str(next.1);
+            }
+            None => {
+                left.push(e);
+                raw = next.0.to_string();
+                texts.push(next.1.to_string());
+            }
+        }
+    }
+    (texts, left)
+}
+
 fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, legacy: bool, inlined: &HashMap<NodeId, NodeId>, unused: &crate::compress::Unused, defines: &crate::define::Defines) -> Vec<Side> {
     let ast = &parsed.ast;
     if let Some(list) = &side.declarators {
@@ -2213,6 +2243,12 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
         // `case 1: default:` is `default:`.
         let gone = crate::compress::redundant_cases(ast, cases);
         kids.retain(|k| !gone.contains(k));
+    }
+    // A field that is given `undefined` is one without a value.
+    if let (true, NodeKind::ClassField { value: Some(value), .. }) = (syntax, ast[side.id].kind) {
+        if crate::compress::is_undefined(ast, &parsed.semantic, value) {
+            kids.retain(|k| *k != value);
+        }
     }
     let is_list = matches!(ast[side.id].kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. });
     if !(syntax && is_list) {
@@ -2387,6 +2423,13 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))).with_builtins(!options.legacy) } else { crate::define::Defines::default() };
     let db = crate::define::Defines::default().with_builtins(syntax && !options.legacy);
+    // (Before what is moved or left out is taken from the lists: the parts of it are compared where they are written.)
+    let double_nots: HashMap<NodeId, NodeId> = if syntax {
+        let tree = crate::compress::walk(&a.ast);
+        tree.order.iter().filter_map(|&n| Some((n, crate::compress::double_not(&a.ast, &tree.parent, n)?))).collect()
+    } else {
+        HashMap::default()
+    };
     if syntax {
         drop_silent_else(source, &mut a);
         drop_unreachable(&mut a, &da);
@@ -2414,6 +2457,13 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             NodeKind::Function { params, body, .. } if args.is_empty() && params.is_empty() && matches!(ast[body].kind, NodeKind::Block(_)) => Some(body),
             _ => None,
         }
+    };
+    let is_double_not = |ast: &Ast, n: NodeId| {
+        let not = |n: NodeId| match ast[n].kind {
+            NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => Some(arg),
+            _ => None,
+        };
+        not(n).and_then(not).is_some()
     };
     let mut stack = vec![(Side::node(a.ast.root), Side::node(b.ast.root))];
     'pairs: while let Some((mut sx, sy)) = stack.pop() {
@@ -2461,6 +2511,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         sx = Side::node(if takes_right { right } else { left });
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
+                    // `!!a` where only its being true or not is asked.
+                    NodeKind::Unary { .. } if double_nots.contains_key(&sx.id) && !is_double_not(&b.ast, sy.id) => sx = Side::node(double_nots[&sx.id]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
                     // A parameter that the call gives nothing.
                     NodeKind::Ident(_) if missing.contains(&sx.id) => match ny.kind {
@@ -2525,9 +2577,22 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     continue;
                 }
             }
+            // Constants of a template that are part of its text.
+            if let (NodeKind::Template { quasis: qa, exprs: ea }, NodeKind::Template { quasis: qb, exprs: eb }) = (&nx.kind, &ny.kind) {
+                if qa.len() != qb.len() {
+                    // A constant that is still read by its name is in the text of neither.
+                    let named = db.clone().with_idents(std::sync::Arc::new(crate::compress::local_values(&b.ast, &b.semantic, &crate::compress::walk(&b.ast))));
+                    let ((ta, ea), (tb, eb)) = (joined_template(&a, &da, *qa, *ea), joined_template(&b, &named, *qb, *eb));
+                    if ta != tb || ea.len() != eb.len() {
+                        return Err(format!("the template at {} has another text: {ta:?} became {tb:?}", nx.span.start));
+                    }
+                    stack.extend(ea.into_iter().zip(eb).map(|(x, y)| (Side::node(x), Side::node(y))));
+                    continue;
+                }
+            }
             // `!a ? b : c` is `a ? c : b`.
             if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Conditional { test: t2, cons: c2, alt: a2 }) = (&nx.kind, &ny.kind) {
-                if let Some(arg) = crate::compress::opposite(&a.ast, *test) {
+                if let (Some(arg), false) = (crate::compress::opposite(&a.ast, *test), double_nots.contains_key(test)) {
                     if crate::compress::opposite(&b.ast, *t2).is_none() {
                         stack.push((Side::node(arg), Side::node(*t2)));
                         stack.push((Side::node(*cons), Side::node(*a2)));
@@ -3948,6 +4013,46 @@ mod tests {
         assert!(kept.contains("#count"), "{kept}");
         let with_eval = minify("class A { #x = 1; get() { return eval('this.#x'); } }", &options).unwrap();
         assert!(with_eval.contains("#x"), "{with_eval}");
+    }
+
+    #[test]
+    fn two_nots_in_a_condition() {
+        assert_eq!(syntax("if (!!a) throw b; while (!!a.b) c(); for (; !!a;) c(); do c(); while (!!a)"), "if(a)throw b;while(a.b)c();for(;a;)c();do c();while(a)");
+        assert_eq!(syntax("x = !!a ? b : c; y = !!!a; z = !!!!a; w = !(!!a && !!b)"), "x=a?b:c;y=!a;z=!!a;w=!(a&&b)");
+        assert_eq!(syntax("if (!!a && (b || !!c)) throw d"), "if(a&&(b||c))throw d");
+        // What it is is asked.
+        assert_eq!(syntax("x = !!a; y = !!a && b; f(!!a); z = !!a === b; w = a ? !!b : c"), "x=!!a;y=!!a&&b;f(!!a);z=!!a===b;w=a?!!b:c");
+        // In a function that is written where it is used.
+        let moved = "function f(a, b) { var x = !!a.c ? b : 1; return [x, x] } export function g(a) { for (const k of a) if (!!k) h(f(k, a), function () { return !!a ? 1 : 2 }) }";
+        let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+        verify(moved, &options).unwrap_or_else(|e| panic!("{e}"));
+        // A body that becomes an expression keeps its meaning, and a statement does not start with `function`.
+        for source in ["if (!!a) b()", "if (!!a) b(); else c()", "if (!!(a, b)) c()", "if (!!function () {}.a) b()", "if (!!{}.a && b) c()", "function f() { if (!!a) return 1; return 2 }", "function f() { if (!!a) return; b(); c() }", "x = () => { if (!!a) return b; return c }", "x = !!a ? true : b", "x = !!a ? false : b"] {
+            syntax(source);
+        }
+    }
+
+    #[test]
+    fn a_new_object_is_read_without_parentheses() {
+        assert_eq!(syntax("x = (new A(1)).b; y = (new A(1)).b(2); (new a.b(1))[c]"), "x=new A(1).b;y=new A(1).b(2);new a.b(1)[c]");
+        assert_eq!(syntax("x = (new A).b; new (new A(1)).b(2)"), "x=(new A).b;new(new A(1)).b(2)");
+    }
+
+    #[test]
+    fn a_field_of_undefined_has_no_value() {
+        assert_eq!(syntax("class A { a = void 0; #b = undefined; static c = void 0; ['d'] = void 0; e = null }"), "class A{a;#b;static c;[\"d\"];e=null}");
+        assert_eq!(syntax("class A { get = void 0; static = void 0; async = void 0; b() {} }"), "class A{get=void 0;static=void 0;async=void 0;b(){}}");
+        assert_eq!(syntax("class A { a = void 0\n b() {} }"), "class A{a;b(){}}");
+        assert_eq!(syntax("function f(undefined) { return class { a = undefined } }"), "function f(undefined){return class{a=undefined}}");
+    }
+
+    #[test]
+    fn constants_in_a_template_are_its_text() {
+        assert_eq!(syntax("x = `<${'[?'}${n}-->`; y = `${a}${1}${'b'}c${d}`; z = `${a}${'b'}`"), "x=`<[?${n}-->`;y=`${a}1bc${d}`;z=`${a}b`");
+        // A constant that keeps its name, beside one that does not.
+        assert_eq!(syntax("function f(){let U='[^/]',V=`[^./]`;return[`(${U}${V}${U}*)`,U,V]}"), "function f(){let U=\"[^/]\",V=\"[^./]\";return[`([^/]${V}[^/]*)`,U,V]}");
+        // Not where it would be read as something else, and not what a tag is called with.
+        assert_eq!(syntax("x = `${a}$${'{b}'}`; y = `${a}\\0${1}`; z = tag`${a}${'b'}`; w = `${a}${'`'}`"), "x=`${a}$${\"{b}\"}`;y=`${a}\\0${1}`;z=tag`${a}${\"b\"}`;w=`${a}${\"`\"}`");
     }
 
     #[test]
