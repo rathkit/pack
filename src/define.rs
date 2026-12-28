@@ -322,6 +322,11 @@ impl Defines {
         table.get(&sem.symbol_of(object)?)?.get(crate::frozen::member_name(ast, node)?)
     }
 
+    /// The value of the name `node` when it is an import of a constant (see `frozen`).
+    fn imported_constant(&self, sem: &Semantic, node: NodeId) -> Option<&Const> {
+        self.frozen.as_ref()?.get(&sem.symbol_of(node)?)?.get(crate::frozen::ITSELF)
+    }
+
     /// The definition that `node` is an instance of: a name nothing declares, or a chain of
     /// property reads on one, written as a definition's key.
     pub fn lookup(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<&Define> {
@@ -386,6 +391,7 @@ impl Defines {
                 Some(value) => Some(value.clone()),
                 None => self.lookup(ast, sem, node)?.value.clone(),
             },
+            NodeKind::Ident(_) if self.imported_constant(sem, node).is_some() => self.imported_constant(sem, node).cloned(),
             NodeKind::Ident(_) | NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
             NodeKind::Unary { op, arg } => match op {
                 UnaryOp::Not => Some(Const::Bool(!self.value(ast, sem, arg, full, depth + 1)?.truthy())),
@@ -530,6 +536,40 @@ impl Defines {
                 skips_right.then_some(Dead { node: right, replacement: "0" })
             }
             _ => None,
+        }
+    }
+
+    /// The statements of a block, or of a `case`, that can never run because one before them always leaves: a `return`, or an `if` with a constant
+    /// condition that does. None when something else refers to what they declare: functions and `var`s are there before the block runs.
+    pub fn dead_rest<'a>(&self, ast: &'a Ast, sem: &Semantic, node: NodeId) -> Option<&'a [NodeId]> {
+        let list = match ast[node].kind {
+            NodeKind::Block(list) | NodeKind::Case { body: list, .. } => ast.list(list),
+            _ => return None,
+        };
+        let (_, before) = list.split_last()?;
+        let at = before.iter().position(|&s| self.leaves(ast, sem, s, 0))?;
+        let rest = &list[at + 1..];
+        // Nothing but functions: they are written after the `return` to be used before it (all of TypeScript's checker is).
+        if rest.iter().all(|&s| matches!(ast[s].kind, NodeKind::Function { .. } | NodeKind::Empty)) {
+            return None;
+        }
+        (!crate::compress::names_escape(ast, sem, rest)).then_some(rest)
+    }
+
+    /// Whether nothing after the statement `s` in its list ever runs.
+    fn leaves(&self, ast: &Ast, sem: &Semantic, s: NodeId, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ast[s].kind {
+            NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::Break(_) | NodeKind::Continue(_) => true,
+            // (Its last statement tells: what follows one that leaves is rarely written, and goes when this block is looked at.)
+            NodeKind::Block(list) => ast.list(list).last().is_some_and(|&s| self.leaves(ast, sem, s, depth + 1)),
+            NodeKind::If { test, cons, alt } => {
+                let (first, second) = (self.leaves(ast, sem, cons, depth + 1), alt.is_some_and(|a| self.leaves(ast, sem, a, depth + 1)));
+                (first && second) || ((first || second) && self.truthiness(ast, sem, test) == Some(first))
+            }
+            _ => false,
         }
     }
 }

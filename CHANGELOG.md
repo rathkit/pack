@@ -26,6 +26,17 @@ about stability.
 ### Changed
 
 - Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
+- A constant that a module imports (`false`, `true`, `null`; Svelte's `DEV` and `BROWSER` are two) decides what the module uses, so `if (DEV) { report() }`
+  does not keep `report`, nor does it in output that is not minified.
+- A `let` or `const` that nothing assigns after its declaration (`let invalid = false` in a component that never sets it) decides what is used in the same way, in any scope.
+- So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
+- A module that `import()` loads has only what its exports and its effects use, as an entry has. Everything in it was kept.
+- A call of a function that does nothing or only makes a value, whose result nothing takes, is left out inside functions too, with all that its arguments use:
+  `onMount(() => { ... })` in a build for a server, where `onMount` is empty. Constants that a library declares with `var` are followed as those with `const` are.
+- With `--minify`, more text is written with its characters and not their escapes: Latin text with accents of several blocks, and short Chinese, Japanese and Korean words.
+- What comes after a statement that always leaves (`if (!DEV) return;` in a finished program) is left out of the function, with all that only it uses, also in output that is not minified: Svelte without minifying is 1% smaller with gzip.
+- A class that nothing uses is left out also when it has a member named with a symbol (`[Symbol.iterator]() {}`) or extends `URL`, `EventTarget` or another class that browsers and servers have, and so is the
+  call of a `const make = () => ({ ... })` whose result nothing uses, as that of a `function` was.
 - Output that is not minified leaves out more of what means nothing: parentheses that change nothing (`(a = b), (c = d)`), the second name of `{ a: a }`, the semicolon in `{ return a; }`, what types leave behind (`constructor( a,  b)`),
   and the line breaks inside objects, lists of variables and short bodies of an `if` or a loop when nothing in them needs a line of its own (a function of several lines and a comment that stays do). The program is the same. React is
   2.2% smaller (2.8% with gzip and with brotli), date-fns and tsapp500 2.1%, zod 1.9%, monorepo 1.2%, three.js 1.0%; no measured workload has more bytes.
@@ -43,6 +54,11 @@ about stability.
   brotli.
 - What the files of one minified build take from each other goes by names of one or two letters (`export { t as a }`), as the names inside the files do. What an entry point or `import()` gives keeps its names, and so do
   `--preserve-modules` and output that is not minified.
+- `"name" in ns`, where `ns` is `import * as ns`, is written as `true` or `false` when the bundle knows, and does not keep every export of the module. reka-ui asks Vue so: a small Nuxt UI app is 4% smaller with gzip, with the next change.
+- A call of a function that only makes a value (`const useData = makeUseData()`) goes with a name nothing reads also when the function has parameters with a plain default (`options = {}`) or its body has a block in it.
+- `--minify` writes four more things shorter: `!!a` in a condition is `a`, `(new A(b)).c` is `new A(b).c`, a class field that is given `undefined` has no value,
+  and a constant in a template is part of its text (`` `<!--${"[?"}${n}-->` ``). 46 of 200 packages are smaller with gzip and one is 2 bytes larger.
+- `--minify` leaves out the `break` that ends a `switch` and the `continue` that ends a loop, and writes `a ? a : b` as `a || b` and `!(a === b)` as `a !== b`.
 - `--minify` writes strings beside each other as one wherever they are in a sum (`x + "a" + "b"`), and a string constant is written into the sums that read it where that is no longer.
 - `--minify` turns a test for no bits around where that is shorter: `if ((a.flags & 16) === 0) b()` is `a.flags&16||b()`, and `(a.flags & 16) === 0 ? b : c` is `a.flags&16?c:b`, also when the mask is several numbers (`16 | 2`).
 - `--minify` writes a second name (`var castRest = baseRest`) as the first, and declares a constant that several modules have once. lodash is smaller than any other tool's again, by every measure.
@@ -66,6 +82,12 @@ about stability.
 - A `[hash]` in `--entry-names` or `--chunk-names` is one of the finished file and of the files it loads. It was one of the sources, so a file
   that exported more, or a script whose style sheet had changed, could keep its name, and a browser could run the old file with the new page (#393).
 - That hash is made after the `renderChunk` hooks of plugins. A file that only a hook had changed kept its name (#405).
+- `--minify` could write a `;` too many, a syntax error, after an arrow function that ends with an `if` whose `else` returns:
+  `const f = k => { if (k) { return 1 } else { return 2 } }; const g = 1;` became `let f=k=>k?1:2;,g=1`.
+- `--minify` could write a syntax error for two `if`s in a row with the same body, when that body ends with an `if` and a `return`
+  (`if (a) { if (p) return f(1); return f(); } if (b) { if (p) return f(1); return f(); }`).
+- `--minify` left out the parentheses around `void 0` and `1/0` where a function that returns `undefined` or `Infinity` was called in a sum or for
+  a property: `f() ** 2` became `void 0**2`, a syntax error, and `2 / f()` became `2/1/0`.
 - A string with half of a surrogate pair (`"\ud83d"`) was read as U+FFFD, and what was worked out from it was wrong: `"\ud83d" === "\ude00"` came to `true`, and `"\ud83d" + "\ude00"` to two U+FFFD with `--minify`. Such a string now stays as
   it is written.
 - `--minify` with the automatic JSX runtime left out the declaration of a `Fragment` that is a constant (`export const Fragment = "F"`), and the bundle ended with a `ReferenceError`.

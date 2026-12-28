@@ -67,3 +67,21 @@ fn a_name_that_has_no_value_yet_is_given_to_the_function() {
     let kept = small("function f(p, q) { return g(p) && q } export function run(a) { const r = () => f(a, c); r(); const c = 4; return [c, r] }").unwrap();
     assert!(kept.contains("=>e(") || kept.contains("(e,t)=>"), "{kept}");
 }
+
+#[test]
+fn undefined_and_infinity_keep_together() {
+    for name in ["undefined", "Infinity"] {
+        for place in ["f() ** 2", "2 ** f()", "2 / f()", "f() / 2", "f() * 0", "-f()", "typeof f()", "f() + 1", "1 - f()", "f() === f()", "f() ?? 1", "f() || 3", "[f(), a]", "a ? f() : 1", "(() => { try { return f().length } catch (e) { return e.name } })()", "g(4)", "h(4)"] {
+            let source = format!("function f() {{ return {name} }} function g(p) {{ return 2 / k(p) }} function k(p) {{ return {name} }} function h(q) {{ return m({name}) }} function m(p) {{ return p ** 2 }} export function run(a) {{ return {place} }}");
+            let made = small(&source).unwrap_or_else(|e| panic!("{source}\n{e}"));
+            // The same value when it runs.
+            let value = |text: &str| {
+                let program = format!("{}; console.log(run(1));", text.replace("export ", ""));
+                let run = std::process::Command::new("node").args(["-e", &program]).output().expect("node starts");
+                assert!(run.status.success(), "{program}\n{}", String::from_utf8_lossy(&run.stderr));
+                String::from_utf8_lossy(&run.stdout).into_owned()
+            };
+            assert_eq!(value(&made), value(&source), "{source}\n{made}");
+        }
+    }
+}

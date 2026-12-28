@@ -1371,8 +1371,10 @@ pub(crate) fn collapse_shape(locals: &Locals, call: NodeId, func: NodeId) -> Opt
         };
         let literal = matches!(ast[arg].kind, NodeKind::Num(_) | NodeKind::Str(_) | NodeKind::Null | NodeKind::Bool(_));
         if here.is_empty() {
-            // A name that is not read is still evaluated by the call (a name not yet declared throws).
-            if literal || matches!(ast[arg].kind, NodeKind::This) {
+            // A name that is not read is still evaluated by the call (a name not yet declared throws, which a parameter in front of it is not).
+            let has_value = matches!(ast[arg].kind, NodeKind::Ident(_))
+                && sem.symbol_of(arg).map(|s| sem.symbol(s)).is_some_and(|s| s.kind == SymbolKind::Param && s.flags & symbol_flags::DYNAMIC == 0 && s.decl.is_some_and(|d| ast[d].span.end <= ast[call].span.start));
+            if literal || has_value || matches!(ast[arg].kind, NodeKind::This) {
                 continue;
             }
             return None;
@@ -2357,6 +2359,8 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
     }
     ctx.swap_branches(&shared.tree.order);
+    ctx.drop_double_nots(&shared.tree.order);
+    ctx.not_equal(&shared.tree.order);
     ctx.join_expressions(&shared.tree.order);
     ctx.called_bodies(shared.uses, &mut moves);
     ctx.texts_before_typeof();
@@ -2846,6 +2850,25 @@ impl Ctx<'_> {
         }
         // The value stands where the call stood: what is written around it was decided for a call.
         let value = self.standing(value);
+        // `undefined` and `Infinity` are names here, and `void 0` and `1/0` in the output.
+        if let NodeKind::Ident(name) = ast[value].kind {
+            let written = match ast.atom(name) {
+                _ if self.sem.symbol_of(value).is_some() => 0,
+                "undefined" => 1,
+                "Infinity" => 2,
+                _ => 0,
+            };
+            let holds = match ast[parent].kind {
+                NodeKind::Member { object, .. } => object == call,
+                NodeKind::Binary { op: crate::ast::BinOp::Exp, left, .. } if written == 1 => left == call,
+                NodeKind::Binary { op, .. } => written == 2 && !matches!(op, crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr | crate::ast::BinOp::Nullish),
+                NodeKind::Unary { .. } => written == 2,
+                _ => false,
+            };
+            if written != 0 && holds {
+                return Some(false);
+            }
+        }
         Some(self.fits(value, call, parent) && !matches!(ast[value].kind, NodeKind::Sequence(_) | NodeKind::Yield { .. }) || match ast[value].kind {
             NodeKind::Ident(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::Template { .. } | NodeKind::Array(_) => true,
             NodeKind::Member { .. } | NodeKind::Call { .. } => !self.has_chain_or_new(value),
@@ -3671,6 +3694,7 @@ impl Ctx<'_> {
             }
             // The parts of any other template (but a tag can read how its template is written).
             NodeKind::Template { quasis, .. } if !self.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::TaggedTemplate { .. })) => {
+                self.constants_in_template(n);
                 for &part in ast.list(quasis) {
                     let i = self.first_tok(ast[part].span.start);
                     if self.tokens.get(i).is_some_and(|t| matches!(t.kind, Kind::NoSubTemplate | Kind::TemplateHead | Kind::TemplateMiddle | Kind::TemplateTail)) && self.actions.get(i) == Some(&Action::Keep) {
@@ -3718,6 +3742,16 @@ impl Ctx<'_> {
                 if k > 0 && self.is(k - 1, Punct::LBracket) && self.is(k + 1, Punct::RBracket) && self.tokens[k].kind == Kind::Number {
                     self.set(k - 1, Action::Skip);
                     self.set(k + 1, Action::Skip);
+                }
+            }
+            // `#a = void 0` is `#a`: a field without a value is `undefined`. Not one whose name would be read as the start of the member after it.
+            NodeKind::ClassField { key, value: Some(value) } if is_undefined(ast, self.sem, value) && !ast[value].has(flags::PARENTHESIZED) => {
+                let (from, to) = (self.first_tok(ast[value].span.start) - 1, self.last_tok(ast[value].span.end));
+                let word = matches!(ast[key].kind, NodeKind::PropName(_)) && matches!(self.text(self.last_tok(ast[key].span.end)), "get" | "set" | "static" | "async" | "accessor");
+                if self.is(from, Punct::Eq) && !word {
+                    for i in from..=to {
+                        self.force(i, Action::Skip);
+                    }
                 }
             }
             NodeKind::Switch { cases, .. } => {
@@ -3784,7 +3818,7 @@ impl Ctx<'_> {
             }
             NodeKind::Case { body, .. } => self.rewrite_statements(n, ast.list(body)),
             NodeKind::Return(_) | NodeKind::Throw(_) | NodeKind::ExprStmt(_) if self.leave_out_idle(n) => {}
-            NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.arrow_expression(n, body),
+            NodeKind::Function { body, .. } if node.has(flags::ARROW) && !node.has(flags::EXPR_BODY) => self.written_arrow_body(n, body),
             NodeKind::Function { body, .. } if self.arrow_decls.contains(&n) => self.written_arrow_body(n, body),
             NodeKind::Function { name: None, .. } if !node.has(flags::ARROW) && !node.has(flags::DECL) => self.iife_arrow(n),
             NodeKind::Return(Some(arg)) => self.return_nothing(n, arg),
@@ -3798,6 +3832,7 @@ impl Ctx<'_> {
                     self.dead_conditional(n, value, test, cons, alt);
                 } else {
                     self.boolean_conditional(test, cons, alt);
+                    self.same_conditional(test, cons, alt);
                     if !self.lacks.null && null_form(ast, self.sem, n).is_some() {
                         self.null_forms.push(n);
                     }
@@ -3956,6 +3991,7 @@ impl Ctx<'_> {
         self.unwrap_bare_blocks(items);
         if let Some(&last) = items.last() {
             self.drop_trailing_return(owner, last);
+            self.drop_trailing_jump(owner, last, items.len());
         }
 
         // A block of one statement may lose its braces (a loop body, a branch), and the statements must then stay one.
@@ -4012,6 +4048,8 @@ impl Ctx<'_> {
             self.force_text(close_a, "||");
             self.force(if_b, Action::Skip);
             self.force(if_b + 1, Action::Skip);
+            // (Its statements are still looked at, and what they become is not written.)
+            self.leave_out(body.start, body.end);
             for k in body {
                 self.force(k, Action::Skip);
             }
@@ -4074,6 +4112,103 @@ impl Ctx<'_> {
         self.leave_out(from, to);
         self.removed.insert(last);
         self.dropped.push(last);
+    }
+
+    /// The `break;` that ends the last case of a `switch`, and the `continue;` that ends the body of a loop: what follows is where they go. `last` is the
+    /// last of the `count` statements that are written of `owner`.
+    fn drop_trailing_jump(&mut self, owner: NodeId, last: NodeId, count: usize) {
+        let ast = self.ast;
+        // (A block of one statement may have lost its braces, and something has to stand there.)
+        if !matches!(ast[last].kind, NodeKind::Break(None) | NodeKind::Continue(None)) || (count < 2 && !matches!(ast[owner].kind, NodeKind::Case { .. })) || !self.ends_there(owner, last) {
+            return;
+        }
+        if self.removed.contains(&last) || self.consumed.contains(&last) || self.done.contains(&last) || self.joined_ifs.contains(&last) {
+            return;
+        }
+        let (from, to) = (self.first_tok(ast[last].span.start), self.last_tok(ast[last].span.end) + 1);
+        if (from..to).any(|i| self.actions[i] != Action::Keep || self.locked[i] || self.closers[i] != 0) {
+            return;
+        }
+        self.leave_out(from, to);
+        self.removed.insert(last);
+        self.dropped.push(last);
+    }
+
+    /// Whether the jump that ends `owner` goes to where the program is after `owner` anyway.
+    fn ends_there(&self, owner: NodeId, jump: NodeId) -> bool {
+        let ast = self.ast;
+        let breaks = matches!(ast[jump].kind, NodeKind::Break(None));
+        let mut at = owner;
+        loop {
+            let Some(p) = self.parent[at.index()] else { return false };
+            match (ast[at].kind, ast[p].kind) {
+                (NodeKind::Case { .. }, NodeKind::Switch { cases, .. }) => return breaks && ast.list(cases).last() == Some(&at),
+                (NodeKind::Block(_), NodeKind::For { body, .. } | NodeKind::ForIn { body, .. } | NodeKind::ForOf { body, .. } | NodeKind::While { body, .. } | NodeKind::DoWhile { body, .. }) => return !breaks && body == at,
+                // A block in the list of another, as its last statement.
+                (NodeKind::Block(_), NodeKind::Block(list) | NodeKind::Case { body: list, .. }) if ast.list(list).last() == Some(&at) => at = p,
+                _ => return false,
+            }
+        }
+    }
+
+    /// `a ? a : b` is `a || b`, and `a ? b : a` is `a && b`, for a name that is declared: the one read or the other, the value is the same.
+    fn same_conditional(&mut self, test: NodeId, cons: NodeId, alt: NodeId) {
+        let ast = self.ast;
+        let same = |me: &Self, e: NodeId| matches!((ast[test].kind, ast[e].kind), (NodeKind::Ident(_), NodeKind::Ident(_))) && same_declared(me.sem, test, e) && !ast[e].has(flags::PARENTHESIZED);
+        let tight = |me: &Self, e: NodeId, least: u8| !ast[e].has(flags::PARENTHESIZED) && me.precedence(e) >= least;
+        if ast[test].has(flags::PARENTHESIZED) {
+            return;
+        }
+        let question = self.last_tok(ast[test].span.end) + 1;
+        let colon = self.last_tok(ast[cons].span.end) + 1;
+        let end = self.last_tok(ast[alt].span.end);
+        let (operator, gone) = if same(self, cons) && tight(self, alt, 6) {
+            ("||", question + 1..colon + 1)
+        } else if same(self, alt) && tight(self, cons, 7) {
+            ("&&", colon..end + 1)
+        } else {
+            return;
+        };
+        let first = self.first_tok(ast[test].span.start);
+        let plain = |i: usize| self.actions[i] == Action::Keep && !self.locked[i] && self.closers[i] == 0 && !self.bangs[i];
+        if gone.len() != 2 || !self.is(question, Punct::Question) || !self.is(colon, Punct::Colon) || !plain(first) || !plain(question) || !gone.clone().all(plain) {
+            return;
+        }
+        self.force_text(question, operator);
+        for i in gone {
+            self.force(i, Action::Skip);
+        }
+    }
+
+    /// `!(a === b)` is `a !== b`, where that needs no parentheses. Done last, as the rewrites of an `if` take a `!` away.
+    fn not_equal(&mut self, order: &[NodeId]) {
+        let ast = self.ast;
+        for &n in order {
+            let Some((arg, _, text)) = negated_equality(ast, n) else { continue };
+            let NodeKind::Binary { left, .. } = ast[arg].kind else { continue };
+            let Some(parent) = self.parent[n.index()] else { continue };
+            // Not a value that may be written somewhere else (one that is declared, given to a call or returned): what is around it there was decided
+            // for a `!`, which binds tighter.
+            let fits = match ast[parent].kind {
+                NodeKind::If { test, .. } | NodeKind::While { test, .. } | NodeKind::DoWhile { test, .. } => test == n,
+                NodeKind::Binary { .. } | NodeKind::Conditional { .. } | NodeKind::Assign { .. } => self.fits_as(self.precedence(arg), n, n, parent),
+                NodeKind::Return(_) => !self.away.contains(&n),
+                _ => false,
+            };
+            let (bang, open, close) = (self.first_tok(ast[n].span.start), self.first_tok(ast[arg].span.start).wrapping_sub(1), self.last_tok(ast[arg].span.end) + 1);
+            let operator = self.last_tok(ast[left].span.end) + 1;
+            let plain = |i: usize| i < self.tokens.len() && self.actions[i] == Action::Keep && !self.locked[i] && self.closers[i] == 0 && !self.bangs[i];
+            if !fits || open != bang + 1 || !self.is(bang, Punct::Bang) || !self.is(open, Punct::LParen) || !self.is(close, Punct::RParen) || ![bang, open, operator, close].into_iter().all(plain) || self.begins_badly(left) {
+                continue;
+            }
+            if !matches!(self.text(operator), "==" | "===" | "!=" | "!==") {
+                continue;
+            }
+            for i in [bang, open, close] {
+                self.force(i, Action::Skip);
+            }
+            self.force_text(operator, text);
+        }
     }
 
     /// `if (a) return b; else c();` is `if (a) return b; c();` in a list of statements: when the first branch always leaves, the `else` is not
@@ -5595,7 +5730,7 @@ impl Ctx<'_> {
                 } else if slot == object {
                     // `(1).x` would read `1.x`; `(new A).x` is `new A.x`; chains end where the parentheses end;
                     // and under `new`, `new (f()).x()` is not `new f().x()`.
-                    matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::This | NodeKind::Str(_) | NodeKind::Array(_) | NodeKind::Template { .. }) || (matches!(ast[n].kind, NodeKind::Member { .. } | NodeKind::Call { .. }) && !self.has_chain_or_new(n) && !self.under_new(parent))
+                    matches!(ast[n].kind, NodeKind::Ident(_) | NodeKind::This | NodeKind::Str(_) | NodeKind::Array(_) | NodeKind::Template { .. }) || (matches!(ast[n].kind, NodeKind::Member { .. } | NodeKind::Call { .. } | NodeKind::New { .. }) && !self.has_chain_or_new(n) && !self.under_new(parent))
                 } else {
                     false
                 }
@@ -5961,6 +6096,58 @@ impl Ctx<'_> {
         }
     }
 
+    /// `if (!!a)` is `if (a)`: see `double_not`. Done last, as the rewrites of an `if` and of a conditional take a `!` away or put one in front.
+    fn drop_double_nots(&mut self, order: &[NodeId]) {
+        for &n in order {
+            let Some(value) = double_not(self.ast, &self.parent, n) else { continue };
+            let first = self.first_tok(self.ast[n].span.start);
+            let plain = |i: usize| self.is(i, Punct::Bang) && self.actions[i] == Action::Keep && !self.locked[i] && !self.bangs[i] && self.closers[i] == 0;
+            if plain(first) && plain(first + 1) && !self.begins_badly(value) {
+                self.force(first, Action::Skip);
+                self.force(first + 1, Action::Skip);
+            }
+        }
+    }
+
+    /// `` `<!--${"[?"}${n}-->` `` is `` `<!--[?${n}-->` ``: a constant in a template is part of its text, where it is written the same way there.
+    fn constants_in_template(&mut self, n: NodeId) {
+        let ast = self.ast;
+        let NodeKind::Template { quasis, exprs } = ast[n].kind else { return };
+        let (quasis, exprs) = (ast.list(quasis), ast.list(exprs));
+        let parts: Vec<usize> = quasis.iter().map(|&q| self.first_tok(ast[q].span.start)).collect();
+        let is_part = |i: usize| matches!(self.tokens[i].kind, Kind::TemplateHead | Kind::TemplateMiddle | Kind::TemplateTail) && self.actions[i] == Action::Keep && !self.locked[i];
+        if exprs.is_empty() || !parts.iter().all(|&i| is_part(i)) {
+            return;
+        }
+        // The part that is being written, with the constants after it and the parts after those: one token, as the text of a template is.
+        let (mut head, mut written) = (parts[0], self.text(parts[0]).to_string());
+        let mut grown = false;
+        for (k, &e) in exprs.iter().enumerate() {
+            let (at, next) = (parts[k] + 1, parts[k + 1]);
+            let after = self.text(next).to_string();
+            let constant = (at + 1 == next && matches!(self.tokens[at].kind, Kind::Ident | Kind::String | Kind::Number | Kind::Keyword(_)))
+                .then(|| self.defines.fold(ast, self.sem, e).and_then(|v| v.to_text()))
+                .flatten()
+                // A name whose declaration may stay is read where that is no longer than its value.
+                .filter(|c| self.tokens[at].kind != Kind::Ident || self.locked[at] || c.len() <= 4);
+            let text = written.strip_suffix("${").expect("a template goes on after its text");
+            if let Some(constant) = constant.filter(|c| stands_in_template(text, c)) {
+                written = format!("{text}{constant}{}", &after[1..]);
+                self.force(at, Action::Skip);
+                self.force(next, Action::Skip);
+                grown = true;
+                continue;
+            }
+            if grown {
+                self.force_text(head, &plain_characters(&written).unwrap_or(written));
+            }
+            (head, written, grown) = (next, after, false);
+        }
+        if grown {
+            self.force_text(head, &plain_characters(&written).unwrap_or(written));
+        }
+    }
+
     /// `a(); b();` is `a(), b();`: the `;` between two expression statements that stand next to each other is a `,`. Done last, when every
     /// rewrite has had its say about the statements around (an `if` that became a conditional, an arrow function that became its value).
     fn join_expressions(&mut self, order: &[NodeId]) {
@@ -6273,7 +6460,7 @@ impl Ctx<'_> {
         self.written_arrow_body(f, body);
     }
 
-    /// The body of a function that was made an arrow function: `{ return y }` is `y`. What ended the last statement is not written either, as nothing
+    /// The body of an arrow function: `{ return y }` is `y`. What ended the last statement is not written either, as nothing
     /// follows it (the statement the arrow stands in has its own end).
     fn written_arrow_body(&mut self, f: NodeId, body: NodeId) {
         self.arrow_expression(f, body);
@@ -7125,8 +7312,53 @@ pub(crate) fn null_form(ast: &Ast, sem: &Semantic, n: NodeId) -> Option<NullForm
     }
 }
 
+/// The value of `!!value`, where only its being true or not is asked: the condition of an `if`, a loop or a conditional, what `!` negates, and the
+/// operands of `&&` and `||` there.
+pub(crate) fn double_not(ast: &Ast, parent: &[Option<NodeId>], n: NodeId) -> Option<NodeId> {
+    let not = |n: NodeId| match ast[n].kind {
+        NodeKind::Unary { op: UnaryOp::Not, arg } => Some(arg),
+        _ => None,
+    };
+    let inner = not(n)?;
+    let value = not(inner).filter(|_| !ast[inner].has(flags::PARENTHESIZED))?;
+    let mut at = n;
+    loop {
+        let p = parent[at.index()]?;
+        match ast[p].kind {
+            NodeKind::Unary { op: UnaryOp::Not, .. } => return Some(value),
+            NodeKind::If { test, .. } | NodeKind::Conditional { test, .. } | NodeKind::While { test, .. } | NodeKind::DoWhile { test, .. } | NodeKind::For { test: Some(test), .. } => return (test == at).then_some(value),
+            NodeKind::Binary { op: crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr, .. } => at = p,
+            _ => return None,
+        }
+    }
+}
+
+/// Whether two reads are of one declared name.
+pub(crate) fn same_declared(sem: &Semantic, a: NodeId, b: NodeId) -> bool {
+    sem.symbol_of(a).is_some() && sem.symbol_of(a) == sem.symbol_of(b)
+}
+
+/// The comparison in `!(a === b)`, with the operator that says the opposite.
+pub(crate) fn negated_equality(ast: &Ast, n: NodeId) -> Option<(NodeId, crate::ast::BinOp, &'static str)> {
+    use crate::ast::BinOp::*;
+    let NodeKind::Unary { op: UnaryOp::Not, arg } = ast[n].kind else { return None };
+    match ast[arg].kind {
+        NodeKind::Binary { op: Eq, .. } => Some((arg, Ne, "!=")),
+        NodeKind::Binary { op: StrictEq, .. } => Some((arg, StrictNe, "!==")),
+        NodeKind::Binary { op: Ne, .. } => Some((arg, Eq, "==")),
+        NodeKind::Binary { op: StrictNe, .. } => Some((arg, StrictEq, "===")),
+        _ => None,
+    }
+}
+
+/// Whether `constant` reads as itself after `text` in a template, whatever comes next: nothing in it is escaped, and the two do not make an escape
+/// or the start of an expression together.
+pub(crate) fn stands_in_template(text: &str, constant: &str) -> bool {
+    !constant.contains(['\\', '`', '$', '\r']) && !text.ends_with('$') && !text.ends_with("\\0")
+}
+
 /// `void 0`, or the global `undefined`.
-fn is_undefined(ast: &Ast, sem: &Semantic, x: NodeId) -> bool {
+pub(crate) fn is_undefined(ast: &Ast, sem: &Semantic, x: NodeId) -> bool {
     match ast[x].kind {
         NodeKind::Unary { op: UnaryOp::Void, arg } => matches!(ast[arg].kind, NodeKind::Num(_)),
         NodeKind::Ident(a) => ast.atom(a) == "undefined" && sem.symbol_of(x).is_none() && !ast[x].has(flags::ASSIGNED),
@@ -7240,6 +7472,61 @@ pub(crate) fn var_escapes(ast: &Ast, sem: &Semantic, root: NodeId) -> bool {
         let symbol = sem.symbol(sym);
         symbol.reads > reads || symbol.writes > writes
     })
+}
+
+/// Whether something outside these statements of a block may refer to a name that they declare, or that cannot be told.
+pub(crate) fn names_escape(ast: &Ast, sem: &Semantic, statements: &[NodeId]) -> bool {
+    use crate::semantic::{scope_flags, symbol_flags};
+    // Reads and writes of each name inside.
+    let mut inside: crate::fxhash::FastMap<crate::semantic::SymbolId, (u32, u32)> = Default::default();
+    let mut stack: Vec<(NodeId, bool)> = statements.iter().map(|&s| (s, true)).collect();
+    while let Some((n, own)) = stack.pop() {
+        let name = match ast[n].kind {
+            NodeKind::VarDecl { kind, decls } if own || kind == VarKind::Var => {
+                for &d in ast.list(decls) {
+                    let NodeKind::VarDeclarator { target, init } = ast[d].kind else { return true };
+                    let (NodeKind::BindingIdent(_), Some(sym)) = (ast[target].kind, sem.symbol_of(target)) else { return true };
+                    inside.entry(sym).or_default().1 += init.is_some() as u32;
+                }
+                None
+            }
+            // A function declared in a block inside may be a name of the whole function in code that is not strict.
+            NodeKind::Function { name, .. } if ast[n].has(flags::DECL) => {
+                if !own {
+                    return true;
+                }
+                name
+            }
+            NodeKind::Class { name, .. } if own => name,
+            NodeKind::TsEnum { .. } | NodeKind::TsNamespace { .. } => return true,
+            _ => None,
+        };
+        if let Some(name) = name {
+            let Some(sym) = sem.symbol_of(name) else { return true };
+            inside.entry(sym).or_default();
+        }
+        if !matches!(ast[n].kind, NodeKind::Function { .. } | NodeKind::Class { .. }) {
+            ast.for_each_child(n, |c| stack.push((c, false)));
+        }
+    }
+    if inside.is_empty() {
+        return false;
+    }
+    if inside.keys().any(|&sym| sem.symbol(sym).flags & (symbol_flags::DYNAMIC | symbol_flags::EXPORTED) != 0 || sem.scope(sem.symbol(sym).scope).flags & scope_flags::HAS_EVAL != 0) {
+        return true;
+    }
+    // Every mention of the names inside, in functions too.
+    let mut stack = statements.to_vec();
+    while let Some(n) = stack.pop() {
+        if matches!(ast[n].kind, NodeKind::Ident(_)) {
+            if let Some(counts) = sem.symbol_of(n).and_then(|s| inside.get_mut(&s)) {
+                counts.1 += ast[n].has(flags::ASSIGNED) as u32;
+                counts.0 += (!ast[n].has(flags::ASSIGNED) || ast[n].has(flags::READ_ALSO)) as u32;
+            }
+        }
+        ast.for_each_child(n, |c| stack.push(c));
+    }
+    inside.iter().any(|(&sym, &(reads, writes))| sem.symbol(sym).reads > reads || sem.symbol(sym).writes > writes)
 }
 
 fn is_plain_identifier(text: &str) -> bool {
@@ -7360,7 +7647,7 @@ mod tests {
     fn whole_numbers_left_alone_have_no_shorter_spelling() {
         let edges = (1..=15).flat_map(|n| {
             let top = 10u64.pow(n);
-            [top - 1, top, top + 1, top - 100, top + 100, top - 10, top + 10, top / 2, top / 8 * 3]
+            [top - 1, top, top + 1, top.saturating_sub(100), top + 100, top - 10, top + 10, top / 2, top / 8 * 3]
         });
         for n in (0..200_000).chain(edges) {
             let text = n.to_string();
@@ -7473,7 +7760,7 @@ pub(crate) fn template_as_string(token: &str) -> Option<String> {
 
 /// A string token with the characters its escapes stand for: `"\u00e9\u{1f600}"` is `"é😀"`, as the output keeps text that is not ASCII
 /// anyway. What cannot be seen in an editor (a space other than ` `, a mark that joins or turns text, half of a pair) stays an escape, and
-/// so does ASCII. Only text is written so: mostly one script, with letters inside a word or several that go up and down. A table of characters (what may stand in a
+/// so does ASCII. Only text is written so: mostly one script, with letters inside a word or several that go up and down, or as many ASCII letters. A table of characters (what may stand in a
 /// name, by range) goes up nearly every time, and its escapes compress better than the characters. `None` when there is nothing to change.
 fn plain_characters(token: &str) -> Option<String> {
     if !(token.contains("\\u") || token.contains("\\x")) {
@@ -7489,11 +7776,7 @@ fn plain_characters(token: &str) -> Option<String> {
         };
         digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u32::from_str_radix(digits, 16).ok()).flatten().map(|n| (n, after))
     }
-    let shown = |c: char| {
-        // (As a string's second character: a mark that goes on the letter before it is no reason to escape.)
-        let text = String::from_iter(['a', c]);
-        !c.is_ascii() && !text.escape_debug().skip(1).any(|e| e == '\\')
-    };
+    let shown = |c: char| !c.is_ascii() && crate::unicode::is_seen(c);
     let mut out = String::with_capacity(token.len());
     let mut rest = token;
     // How often the next character is a higher one, and a lower one.
@@ -7502,6 +7785,10 @@ fn plain_characters(token: &str) -> Option<String> {
     let mut together = 0usize;
     let script = |c: char| (c as u32 >> 8).min(0x30);
     let mut in_word = false;
+    // `\u00c0-\u00d6` is a range of characters.
+    let mut ranged = false;
+    // Kana, Han and Hangul.
+    let mut east = 0usize;
     while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
         let escape = &rest[at + 1..];
@@ -7519,6 +7806,8 @@ fn plain_characters(token: &str) -> Option<String> {
                 let letter = |b: &u8| b.is_ascii_alphabetic();
                 in_word |= out.len() > 2 && out.as_bytes()[..out.len() - c.len_utf8()].iter().rev().take(2).filter(|b| letter(b)).count() == 2;
                 in_word |= after.as_bytes().iter().take(2).filter(|b| letter(b)).count() == 2;
+                ranged |= after.starts_with('-');
+                east += matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}') as usize;
                 rest = after;
                 match c.cmp(&last) {
                     std::cmp::Ordering::Less => down += 1,
@@ -7536,7 +7825,11 @@ fn plain_characters(token: &str) -> Option<String> {
     }
     out.push_str(rest);
     let count = up + down;
-    (count > 0 && together * 2 >= count - 1 && (in_word || count > 2 && down * 3 >= up - 1)).then_some(out)
+    // `S\u0171r\xe9s`, `m\xe9s`: Latin text, whose accents are of several blocks, has more letters without one.
+    let latin = || !ranged && out.bytes().filter(u8::is_ascii_alphabetic).count() >= count;
+    // `\u691c\u7d22`: a word of East Asian writing, or a short one of another script (`\u062a\u0635\u0641\u064a\u0627\u062a`), which goes down somewhere.
+    let word = !ranged && together * 2 >= count - 1 && (east > 1 && east == count || count > 3 && count <= 12 && down > 0);
+    (count > 0 && (word || together * 2 >= count - 1 && (in_word || count > 2 && down * 3 >= up - 1) || latin())).then_some(out)
 }
 
 /// How a string token is written: as a template where that may stand and is shorter, or with `requote`. `None` when it is that already.

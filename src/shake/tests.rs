@@ -139,14 +139,15 @@ fn namespace_member_access_keeps_only_that_export() {
 }
 
 #[test]
-fn dynamic_imports_and_require_keep_the_target_whole() {
+fn dynamic_imports_and_require_keep_all_the_target_exports() {
     let r = run(&[
         ("main.js", "import('./d.js'); require('./r.js');"),
         ("d.js", "export function a() {} export function b() {}"),
-        ("r.js", "export function c() {} function hidden() {}"),
+        ("r.js", "export function c() { helper(); } export function e() {} function helper() { run(); } function hidden() {} run(function named() {});"),
     ]);
     assert_eq!(r.live("d.js"), ["a", "b"]);
-    assert_eq!(r.live("r.js"), ["c", "hidden"]);
+    // Any export could be used; a function of the module's own that nothing in it calls could not.
+    assert_eq!(r.live("r.js"), ["c", "e", "helper", "<stmt>"]);
 }
 
 #[test]

@@ -50,7 +50,8 @@ pub struct Part {
 #[derive(Clone, Debug)]
 pub struct Conditional {
     pub stmt: NodeId,
-    pub on: SymbolId,
+    /// `None` for a call that does nothing (`onMount(() => { .. })` where that is an empty function): it never stays.
+    pub on: Option<SymbolId>,
     /// The part it is in, by its place in `ModuleShake::parts`. (The conditionals of a module are in the order of these.)
     pub part: usize,
     pub uses: Vec<Use>,
@@ -65,6 +66,8 @@ pub enum Use {
     /// `ns.a.b` (or deeper), where `ns` may be a namespace import and `a` a namespace that `ns` re-exports (`export * as a`): only that
     /// export of the innermost namespace is needed. The names are in order and there are at least two.
     Path(SymbolId, Vec<String>),
+    /// `"name" in ns`, where `ns` may be a namespace import: no export is needed where the answer is known (see `link::has_export`).
+    Has(SymbolId, String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -351,7 +354,9 @@ fn parts_by_symbol(module: &ModuleShake) -> BySymbol {
 fn conditionals_by_symbol(module: &ModuleShake) -> BySymbol {
     let mut map = BySymbol::default();
     for (index, c) in module.conditionals.iter().enumerate() {
-        map.entry(c.on).or_default().push(index);
+        if let Some(on) = c.on {
+            map.entry(on).or_default().push(index);
+        }
     }
     map
 }
@@ -467,13 +472,8 @@ impl Shaker<'_> {
         if std::mem::replace(&mut self.full[id.index()], true) {
             return;
         }
+        // As for an entry: what does something, and all it exports with what that uses.
         self.work.push(Work::Module(id));
-        for index in 0..self.modules[id.index()].parts.len() {
-            self.work.push(Work::Part(id, index));
-        }
-        for index in 0..self.modules[id.index()].conditionals.len() {
-            self.work.push(Work::Conditional(id, index));
-        }
         self.work.push(Work::AllExports(id));
     }
 
@@ -489,7 +489,7 @@ impl Shaker<'_> {
         let module = &self.modules[id.index()];
         let first = module.conditionals.partition_point(|c| c.part < index);
         for (at, c) in module.conditionals.iter().enumerate().skip(first).take_while(|(_, c)| c.part == index) {
-            if module.demanded.contains(&c.on) {
+            if c.on.is_some_and(|on| module.demanded.contains(&on)) {
                 self.work.push(Work::Conditional(id, at));
             }
         }
@@ -502,6 +502,8 @@ impl Shaker<'_> {
         self.include(id);
         let conditionals = self.modules[id.index()].conditionals.clone();
         self.queue_uses(id, &conditionals[index].uses);
+        // What stays has the variable it writes.
+        self.work.extend(conditionals[index].on.map(|on| Work::Symbol(id, on)));
     }
 
     fn queue_uses(&mut self, id: ModuleId, uses: &[Use]) {
@@ -515,6 +517,10 @@ impl Shaker<'_> {
                             self.work.push(Work::Binding(binding));
                         }
                     }
+                    _ => self.work.push(Work::Symbol(id, *symbol)),
+                },
+                Use::Has(symbol, name) => match self.linked.binding(id, *symbol) {
+                    Some(Binding::Namespace(target)) if crate::link::has_export(self.graph, *target, name).is_some() => self.work.push(Work::Module(*target)),
                     _ => self.work.push(Work::Symbol(id, *symbol)),
                 },
                 Use::Path(symbol, names) => match self.linked.binding(id, *symbol) {
@@ -578,6 +584,14 @@ impl Shaker<'_> {
         // (And all of the CommonJS modules it has an `export *` of.)
         self.work.extend(crate::link::open_stars(self.graph, id).into_iter().filter_map(|star| if let crate::link::OpenStar::CommonJs(m) = star { Some(Work::Full(m)) } else { None }));
     }
+}
+
+/// `"name" in a`: the identifier and the name.
+pub(crate) fn name_in(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, node: NodeId) -> Option<(SymbolId, String)> {
+    use crate::ast::NodeKind;
+    let NodeKind::Binary { op: crate::ast::BinOp::In, left, right } = ast[node].kind else { return None };
+    let (NodeKind::Str(name), NodeKind::Ident(_)) = (ast[left].kind, ast[right].kind) else { return None };
+    semantic.symbol_of(right).map(|symbol| (symbol, ast.atom(name).to_string()))
 }
 
 /// `a.b.c` with plain property names: the base identifier and the names, outermost last (at least two).
@@ -856,7 +870,7 @@ fn value_is_free(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, fr
 fn name_bytes(u: &Use) -> impl Iterator<Item = u8> + '_ {
     let names: &[String] = match u {
         Use::Symbol(_) => &[],
-        Use::Member(_, name) => std::slice::from_ref(name),
+        Use::Member(_, name) | Use::Has(_, name) => std::slice::from_ref(name),
         Use::Path(_, names) => names,
     };
     names.iter().enumerate().flat_map(|(i, name)| (i > 0).then_some(b'.').into_iter().chain(name.bytes()))
@@ -886,7 +900,12 @@ let mut uses = Vec::new();
             if let Some((on, value)) = conditional_write(ast, semantic, root, c.fresh, c.purity, node).or_else(|| c.class_of_checked(ast, semantic, root, node)) {
                 let mut inner = Vec::new();
                 let uses = collect_uses(ast, semantic, root, defines, enums, id, value, &mut inner, cond);
-                c.found.borrow_mut().push(Conditional { stmt: node, on, part: c.part.get(), uses });
+                c.found.borrow_mut().push(Conditional { stmt: node, on: Some(on), part: c.part.get(), uses });
+                continue;
+            }
+            // A call whose value nothing takes, of a function that only makes one: what its arguments use is not used by it.
+            if matches!(ast[node].kind, NodeKind::ExprStmt(e) if matches!(ast[e].kind, NodeKind::Call { .. } | NodeKind::New { .. }) && c.purity.expr_is_pure(e)) {
+                c.found.borrow_mut().push(Conditional { stmt: node, on: None, part: c.part.get(), uses: Vec::new() });
                 continue;
             }
         }
@@ -902,6 +921,14 @@ let mut uses = Vec::new();
                     }
                 }
                 continue;
+            }
+            NodeKind::Binary { op: crate::ast::BinOp::In, .. } => {
+                if let Some((symbol, name)) = name_in(ast, semantic, node) {
+                    if semantic.symbol(symbol).scope == root {
+                        uses.push(Use::Has(symbol, name));
+                        continue;
+                    }
+                }
             }
             NodeKind::Member { object: outer, .. } if matches!(ast[outer].kind, NodeKind::Member { .. }) && !written.contains(&node) => {
                 if let Some((symbol, names)) = member_path(ast, semantic, node) {
@@ -945,8 +972,9 @@ let mut uses = Vec::new();
         }
         // Names only a branch that never runs mentions are not used.
         let dead = defines.and_then(|d| d.dead_branch(ast, semantic, node)).map(|d| d.node);
+        let rest = defines.and_then(|d| d.dead_rest(ast, semantic, node)).map_or(u32::MAX, |rest| ast[rest[0]].span.start);
         ast.for_each_child(node, |child| {
-            if Some(child) != dead {
+            if Some(child) != dead && ast[child].span.start < rest {
                 stack.push(child)
             }
         });
@@ -954,7 +982,7 @@ let mut uses = Vec::new();
     // By symbol, then by the name or the path as it is written.
     uses.sort_by(|a, b| {
         let symbol = |u: &Use| match u {
-            Use::Symbol(s) | Use::Member(s, _) | Use::Path(s, _) => s.index(),
+            Use::Symbol(s) | Use::Member(s, _) | Use::Path(s, _) | Use::Has(s, _) => s.index(),
         };
         symbol(a).cmp(&symbol(b)).then_with(|| name_bytes(a).cmp(name_bytes(b)))
     });
@@ -962,7 +990,8 @@ let mut uses = Vec::new();
     uses
 }
 
-/// The `const` declarations of an ES module's top level that name one plain name, by symbol: the initializer.
+/// The `const` declarations of an ES module's top level that name one plain name, by symbol: the initializer. Also a `let` or `var` that nothing
+/// assigns after it (a library that was bundled already has only `var`).
 fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
     let mut consts = HashMap::default();
@@ -975,10 +1004,15 @@ fn top_level_consts(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
             NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
             _ => stmt,
         };
-        if let NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } = ast[declaration].kind {
+        if let NodeKind::VarDecl { kind, decls } = ast[declaration].kind {
+            use crate::semantic::{scope_flags, symbol_flags};
+            let stands = |sym: &SymbolId| {
+                let symbol = semantic.symbol(*sym);
+                kind == crate::ast::VarKind::Const || symbol.writes == 1 && symbol.flags & symbol_flags::DYNAMIC == 0 && semantic.scope(symbol.scope).flags & scope_flags::HAS_EVAL == 0
+            };
             for &d in ast.list(decls) {
                 if let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind {
-                    if let Some(sym) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| semantic.symbol_of(target)).flatten() {
+                    if let Some(sym) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| semantic.symbol_of(target)).flatten().filter(stands) {
                         consts.insert(sym, init);
                     }
                 }
@@ -993,7 +1027,7 @@ pub(crate) fn has_direct_eval(semantic: &crate::semantic::Semantic) -> bool {
     semantic.scope(semantic.root_scope()).flags & crate::semantic::scope_flags::HAS_EVAL != 0
 }
 
-/// The function declarations of an ES module's top level, by the symbol they declare.
+/// The functions of an ES module's top level, by the symbol they declare: declarations, and `const name = () => ...`.
 fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId> {
     let module = graph.module(id);
     let mut functions = HashMap::default();
@@ -1010,6 +1044,14 @@ fn top_level_functions(graph: &Graph, id: ModuleId) -> HashMap<SymbolId, NodeId>
             if ast[declaration].has(crate::ast::flags::DECL) {
                 if let Some(sym) = semantic.symbol_of(n) {
                     functions.insert(sym, declaration);
+                }
+            }
+        }
+        if let NodeKind::VarDecl { kind: crate::ast::VarKind::Const, decls } = ast[declaration].kind {
+            for &d in ast.list(decls) {
+                let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+                if matches!((ast[target].kind, ast[init].kind), (NodeKind::BindingIdent(_), NodeKind::Function { .. })) {
+                    functions.extend(semantic.symbol_of(target).map(|sym| (sym, init)));
                 }
             }
         }

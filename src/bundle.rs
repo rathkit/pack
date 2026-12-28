@@ -3239,12 +3239,13 @@ impl<'a> Bundler<'a> {
                             modules.extend(resolve_export(self.graph, *target, name).and_then(|b| self.binding_module(&b)));
                         }
                     }
+                    Use::Has(symbol, name) if matches!(self.linked.binding(id, *symbol), Some(Binding::Namespace(t)) if crate::link::has_export(self.graph, *t, name).is_some()) => {}
                     Use::Path(symbol, names) => {
                         if let Some(Binding::Namespace(target)) = self.linked.binding(id, *symbol) {
                             modules.extend(crate::shake::follow_namespaces(self.graph, *target, names).and_then(|(b, _)| self.binding_module(&b)));
                         }
                     }
-                    Use::Symbol(symbol) => {
+                    Use::Symbol(symbol) | Use::Has(symbol, _) => {
                         if let Some(Binding::Namespace(target)) = self.linked.binding(id, *symbol) {
                             modules.extend(self.linked.exports(self.graph, *target).iter().filter_map(|(_, binding)| self.binding_module(binding)));
                             modules.extend(self.starred_commonjs(*target));
@@ -4797,6 +4798,19 @@ impl<'a> Scanner<'_, 'a> {
                     return;
                 }
             }
+            // What comes after a statement that always leaves goes, with the space between them.
+            if let Some(rest) = self.defines.dead_rest(ast, self.semantic, node) {
+                let mut children = Vec::new();
+                ast.for_each_child(node, |c| children.push(c));
+                let from = ast[rest[0]].span.start;
+                let (stays, _) = children.split_at(children.partition_point(|&c| ast[c].span.start < from));
+                let end = ast[rest[rest.len() - 1]].span.end;
+                self.edits.push(Edit { start: stays.last().map_or(from, |&s| ast[s].span.end), end, pieces: Vec::new(), shorthand: None, transparent: false });
+                for &child in stays {
+                    self.walk_in(child, wrapped, this_bound);
+                }
+                return;
+            }
             if self.bundler.only_living {
                 if let Some(living) = self.living.fold(&self.module.source, ast, self.semantic, &self.defines, node) {
                     for (start, end, text) in living.cuts.into_iter().filter(|c| c.0 < c.1) {
@@ -4931,6 +4945,17 @@ impl<'a> Scanner<'_, 'a> {
                 let text = self.inlined_enum_member(node, object, prop).unwrap();
                 self.push(node, vec![Piece::Text(text)]);
                 return;
+            }
+            // `"name" in ns`: known when the bundle is made.
+            NodeKind::Binary { op: crate::ast::BinOp::In, .. } if !wrapped && !self.bundler.registry => {
+                if let Some((sym, name)) = crate::shake::name_in(ast, self.semantic, node) {
+                    if let Some(Binding::Namespace(target)) = self.bundler.linked.binding(self.module.id, sym) {
+                        if let Some(has) = crate::link::has_export(self.bundler.graph, *target, &name) {
+                            self.push(node, vec![Piece::Text(if has { "true" } else { "false" }.into())]);
+                            return;
+                        }
+                    }
+                }
             }
             NodeKind::Member { object, prop } if !wrapped && !self.bundler.registry && !ast[node].has(flags::COMPUTED) => {
                 if let (NodeKind::Ident(_), NodeKind::PropName(name)) = (ast[object].kind, ast[prop].kind) {

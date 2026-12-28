@@ -550,7 +550,7 @@ fn module_constants(module: &crate::graph::Module, shake: &crate::shake::ModuleS
 
 /// The strongly connected components of the static imports: the component of each module, and the number of modules in each. A module
 /// in a component of more than one (or one that imports itself) is in a cycle.
-fn components(graph: &Graph) -> (Vec<usize>, Vec<usize>) {
+pub(crate) fn components(graph: &Graph) -> (Vec<usize>, Vec<usize>) {
     let n = graph.modules.len();
     let edges: Vec<Vec<usize>> = graph
         .modules

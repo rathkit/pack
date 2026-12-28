@@ -11,10 +11,18 @@
 //! as a value: not assigned, updated or deleted, and the name is not exported out of the bundle, read by `eval`, or reached by `with`. A
 //! property may be called as `name.prop()` when it is a function written in the object that uses neither `this` nor `super`.
 //!
+//! The same goes for a constant that a module imports: `import { DEV } from "./env.js"` where `env.js` says `export const DEV = false`, or
+//! passes on another module's `export default false`. It is `false`, `true`, `null` or `undefined` once its module has run, which is before the
+//! importer does unless both are in a cycle of imports. `if (DEV) { ... }` then uses nothing.
+//!
+//! A `let` or `const` of any scope that nothing assigns after its declaration is its value in the same way, where it is declared
+//! (`let invalid = false` in a component that never sets it). It cannot be read before the declaration has run.
+//!
 //! The result is a table by module and symbol (the declaration's, and each import that leads to it) to the properties with a value that can be
 //! written in place of the read.
 
-use crate::ast::{Ast, NodeId, NodeKind, PropKind, flags};
+use std::borrow::Cow;
+use crate::ast::{Ast, NodeId, NodeKind, PropKind, VarKind, flags};
 use crate::define::{Const, Defines};
 use crate::graph::{Edge, Graph, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked, exported_bindings};
@@ -23,8 +31,10 @@ use crate::semantic::{Semantic, SymbolId, SymbolKind, scope_flags, symbol_flags}
 use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
 use std::sync::Arc;
 
-/// The properties of one object with a value that is known, by property name.
+/// The properties of one object with a value that is known, by property name. For an imported constant: its value, by the name `ITSELF`.
 pub type Props = HashMap<String, Const>;
+/// See `Props`: not something a property is called.
+pub const ITSELF: &str = "\0itself";
 /// By symbol of a module.
 pub type ModuleTable = HashMap<SymbolId, Props>;
 
@@ -161,9 +171,232 @@ fn objects(parsed: &crate::parser::Parsed) -> Objects {
     found
 }
 
+/// What another module can import and that is always the same: a variable, or the value of `export default`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Named {
+    Symbol(SymbolId),
+    Default(NodeId),
+}
+type Constants = Vec<(Named, Const)>;
+type Own = Vec<(SymbolId, Const)>;
+/// What was found in a module, and the definitions it was found with.
+type InModule = (String, Constants, Vec<Switch>, Own);
+
+/// Files with fewer nodes than this are looked through by one thread.
+const MANY_NODES: usize = 32 * 1024;
+
+/// The `let`s and `const`s of a module, in any scope, that have one constant value.
+fn own_constants(tree: &crate::parser::Parsed, defines: &Defines) -> Own {
+    let (ast, sem) = (&tree.ast, &tree.semantic);
+    enum Found {
+        Constant(NodeId, SymbolId, Const),
+        /// What `for (let x of all)` declares has no value of its own there.
+        Loop(NodeId),
+    }
+    let found = crate::par::gather(ast.node_count(), MANY_NODES, |range| {
+        let mut found = Vec::new();
+        for n in range.map(|i| ast.node_id(i + 1)) {
+            match ast[n].kind {
+                NodeKind::ForIn { left, .. } | NodeKind::ForOf { left, .. } => found.push(Found::Loop(left)),
+                NodeKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
+                    for &d in ast.list(decls) {
+                        let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+                        // Nearly every initializer is something else: only what can be one of these values is worked out.
+                        if init.is_some_and(|i| !matches!(ast[i].kind, NodeKind::Bool(_) | NodeKind::Null | NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::Unary { .. } | NodeKind::Binary { .. })) {
+                            continue;
+                        }
+                        let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
+                        let s = sem.symbol(symbol);
+                        if s.reads == 0 || s.writes != init.is_some() as u32 || s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
+                            continue;
+                        }
+                        let value = match init {
+                            Some(init) => defines.eval(ast, sem, init).filter(replaceable),
+                            None => Some(Const::Undefined),
+                        };
+                        found.extend(value.map(|value| Found::Constant(n, symbol, value)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    });
+    let loops: HashSet<NodeId> = found.iter().filter_map(|f| if let Found::Loop(left) = f { Some(*left) } else { None }).collect();
+    found.into_iter().filter_map(|f| if let Found::Constant(of, symbol, value) = f { (!loops.contains(&of)).then_some((symbol, value)) } else { None }).collect()
+}
+
+/// The constants a module exports, or may (which names leave it is the linker's to say).
+fn constants(module: &crate::graph::Module, tree: &crate::parser::Parsed, defines: &Defines) -> Constants {
+    let mut found = Vec::new();
+    let (ast, sem) = (&tree.ast, &tree.semantic);
+    let NodeKind::Program(body) = ast[ast.root].kind else { return found };
+    if module.record.exports.is_empty() || sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 {
+        return found;
+    }
+    let value = |node: NodeId| defines.eval(ast, sem, node).filter(replaceable);
+    for export in &module.record.exports {
+        if let ExportSource::DefaultValue(node) = export.source {
+            found.extend(value(node).map(|v| (Named::Default(node), v)));
+        }
+    }
+    for &stmt in ast.list(body) {
+        let declaration = match ast[stmt].kind {
+            NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+            _ => stmt,
+        };
+        let NodeKind::VarDecl { decls, .. } = ast[declaration].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+            let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
+            let s = sem.symbol(symbol);
+            if s.writes == 1 && s.flags & symbol_flags::DYNAMIC == 0 {
+                found.extend(value(init).map(|v| (Named::Symbol(symbol), v)));
+            }
+        }
+    }
+    found
+}
+
+/// The switches whose functions no module imports, and that do not leave the bundle.
+fn never_switched(graph: &Graph, linked: &Linked, maybe: Vec<(ModuleId, Switch)>) -> Vec<(ModuleId, Switch)> {
+    if maybe.is_empty() {
+        return maybe;
+    }
+    let mut called: HashMap<(ModuleId, SymbolId), bool> = maybe.iter().flat_map(|(m, s)| s.by.iter().map(|&f| ((*m, f), false))).collect();
+    for binding in linked.links.imports.iter().flat_map(|imports| imports.values()) {
+        if let Binding::Symbol { module, symbol } = binding {
+            if let Some(called) = called.get_mut(&(*module, *symbol)) {
+                *called = true;
+            }
+        }
+    }
+    for name in leaving(graph, &called, &exposed(graph)) {
+        called.insert(name, true);
+    }
+    maybe.into_iter().filter(|(m, s)| s.by.iter().all(|&f| !called[&(*m, f)])).collect()
+}
+
+/// Puts the constants that each module imports into its table.
+fn add_constants(graph: &Graph, linked: &Linked, found: Vec<Option<Arc<InModule>>>, tables: &mut [ModuleTable]) {
+    let mut known: HashMap<(ModuleId, Named), Const> = HashMap::default();
+    let mut maybe: Vec<(ModuleId, Switch)> = Vec::new();
+    let itself = |value: Const| -> Props { std::iter::once((ITSELF.to_string(), value)).collect() };
+    for (module, found) in graph.modules.iter().zip(&found) {
+        let Some((_, found, switches, own)) = found.as_deref() else { continue };
+        tables[module.id.index()].extend(own.iter().map(|(symbol, value)| (*symbol, itself(value.clone()))));
+        known.extend(found.iter().map(|(name, value)| ((module.id, *name), value.clone())));
+        maybe.extend(switches.iter().map(|s| (module.id, s.clone())));
+    }
+    for (module, switch) in never_switched(graph, linked, maybe) {
+        // (A `let` is not there to be read before its declaration has run, so what the module itself reads is the value too.)
+        tables[module.index()].insert(switch.symbol, itself(switch.value.clone()));
+        known.insert((module, Named::Symbol(switch.symbol)), switch.value);
+    }
+    if known.is_empty() {
+        return;
+    }
+    let (component, _) = crate::topconst::components(graph);
+    for (m, imports) in linked.links.imports.iter().enumerate() {
+        for (&symbol, binding) in imports {
+            let (at, name) = match *binding {
+                Binding::Symbol { module, symbol } => (module, Named::Symbol(symbol)),
+                Binding::DefaultValue { module, node } => (module, Named::Default(node)),
+                _ => continue,
+            };
+            // A module of the cycle may run before the constant is there.
+            if let Some(value) = known.get(&(at, name)).filter(|_| component[m] != component[at.index()]) {
+                tables[m].insert(symbol, itself(value.clone()));
+            }
+        }
+    }
+}
+
+/// A variable with a constant value that is assigned again only in functions at the top level that their module does not use: when no other
+/// module does either, nothing ever assigns it. (Svelte's `async_mode_flag`, which only `enable_async_mode_flag()` changes.)
+#[derive(Clone)]
+struct Switch {
+    symbol: SymbolId,
+    value: Const,
+    /// The functions that assign it.
+    by: Vec<SymbolId>,
+}
+
+/// The switches of a module.
+fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
+    let (ast, sem) = (&tree.ast, &tree.semantic);
+    let NodeKind::Program(body) = ast[ast.root].kind else { return Vec::new() };
+    if sem.scope(sem.root_scope()).flags & scope_flags::HAS_EVAL != 0 {
+        return Vec::new();
+    }
+    let inner = |stmt: NodeId| match ast[stmt].kind {
+        NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
+        _ => stmt,
+    };
+    // Only what nothing in the module calls is looked through, which is little. (A function nothing exports is dead code of the module's own.)
+    let mut idle: Vec<(SymbolId, NodeId)> = Vec::new();
+    for &stmt in ast.list(body) {
+        let function = inner(stmt);
+        if let NodeKind::Function { name: Some(name), .. } = ast[function].kind {
+            if let Some(symbol) = sem.symbol_of(name).filter(|&s| ast[function].has(flags::DECL) && sem.symbol(s).reads == 0 && sem.symbol(s).writes <= 1) {
+                idle.push((symbol, function));
+            }
+        }
+        let NodeKind::VarDecl { decls, .. } = ast[function].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init: Some(init) } = ast[d].kind else { continue };
+            if let (NodeKind::Function { .. }, Some(symbol)) = (ast[init].kind, sem.symbol_of(target)) {
+                if matches!(ast[target].kind, NodeKind::BindingIdent(_)) && sem.symbol(symbol).reads == 0 && sem.symbol(symbol).writes == 1 {
+                    idle.push((symbol, init));
+                }
+            }
+        }
+    }
+    if idle.is_empty() {
+        return Vec::new();
+    }
+    let mut writes: HashMap<SymbolId, Vec<SymbolId>> = HashMap::default();
+    for (name, function) in idle {
+        let mut stack = vec![function];
+        while let Some(n) = stack.pop() {
+            if matches!(ast[n].kind, NodeKind::Ident(_)) && ast[n].has(flags::ASSIGNED) {
+                if let Some(symbol) = sem.symbol_of(n).filter(|&s| sem.symbol(s).scope == sem.root_scope()) {
+                    writes.entry(symbol).or_default().push(name);
+                }
+            }
+            ast.for_each_child(n, |child| stack.push(child));
+        }
+    }
+    if writes.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for &stmt in ast.list(body) {
+        let NodeKind::VarDecl { decls, .. } = ast[inner(stmt)].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+            let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
+            let Some(by) = writes.get(&symbol) else { continue };
+            let s = sem.symbol(symbol);
+            // (Its declaration is a write when it has a value.)
+            if s.kind != SymbolKind::Let || s.writes as usize != by.len() + init.is_some() as usize || s.flags & symbol_flags::DYNAMIC != 0 {
+                continue;
+            }
+            let value = match init {
+                Some(init) => defines.eval(ast, sem, init).filter(replaceable),
+                None => Some(Const::Undefined),
+            };
+            found.extend(value.map(|value| Switch { symbol, value, by: by.clone() }));
+        }
+    }
+    found
+}
+
 /// What was found in a module, for the next build that has the same module.
 #[derive(Default)]
 pub struct Kept {
+    /// The constants others can import, and the definitions of the build that made them.
+    constants: std::sync::Mutex<Option<Arc<InModule>>>,
     objects: std::sync::OnceLock<Objects>,
     /// Which of the names that lead to an object are used for more than to read it, and what the names were and what they may call.
     misused: std::sync::Mutex<Option<(Asked, Vec<SymbolId>)>>,
@@ -172,21 +405,55 @@ pub struct Kept {
 type Objects = Vec<(SymbolId, Props, HashSet<String>)>;
 type Asked = Vec<(SymbolId, Vec<String>)>;
 
-/// The frozen objects of the bundle. Empty when there are none.
+/// The frozen objects of the bundle and the constants its modules import. Empty when there are none.
 pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
+    let (objects, constants) = look_through(graph);
+    let mut tables = frozen_objects(graph, linked, objects);
+    add_constants(graph, linked, constants, &mut tables);
+    if tables.iter().all(|t| t.is_empty()) {
+        return Frozen::default();
+    }
+    Frozen { modules: tables.into_iter().map(Arc::new).collect() }
+}
+
+/// What each module has of its own: its objects, and its constants. Nothing found in one module depends on another, so when there is much to
+/// look through (a first build) it is done side by side, both in one go.
+fn look_through(graph: &Graph) -> (Vec<Option<Cow<'_, Objects>>>, Vec<Option<Arc<InModule>>>) {
+    let settings = if graph.keeps_modules { format!("{:?}", graph.defines) } else { String::new() };
+    let find = |i: usize| {
+        let module = &graph.modules[i];
+        let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { return (None, None) };
+        let look = || Arc::new((settings.clone(), constants(module, tree, &graph.defines), switches(tree, &graph.defines), own_constants(tree, &graph.defines)));
+        if !graph.keeps_modules {
+            return (Some(Cow::Owned(objects(tree))), Some(look()));
+        }
+        let mut kept = module.memo.frozen.constants.lock().unwrap();
+        if kept.as_ref().is_none_or(|k| k.0 != settings) {
+            *kept = Some(look());
+        }
+        (Some(Cow::Borrowed(module.memo.frozen.objects.get_or_init(|| objects(tree)))), kept.clone())
+    };
+    // In a rebuild nearly every module has them already, and reading those costs less than starting threads.
+    let rebuild = graph.keeps_modules && graph.modules.iter().any(|m| m.memo.frozen.constants.lock().unwrap().is_some());
+    let n = graph.modules.len();
+    let size = |i: usize| graph.modules[i].source.len();
+    let found = if !rebuild && crate::par::worth_it(n, (0..n).map(size).sum()) { crate::par::map_big_first(n, size, find) } else { (0..n).map(find).collect() };
+    found.into_iter().unzip()
+}
+
+fn frozen_objects(graph: &Graph, linked: &Linked, found: Vec<Option<Cow<'_, Objects>>>) -> Vec<ModuleTable> {
+    let mut tables: Vec<ModuleTable> = vec![ModuleTable::default(); graph.modules.len()];
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_symbol: HashMap<(ModuleId, SymbolId), usize> = HashMap::default();
-    for module in &graph.modules {
-        let (ModuleKind::Esm, Some(tree)) = (module.kind, module.parsed.as_ref()) else { continue };
-        let own;
-        let found = if graph.keeps_modules { module.memo.frozen.objects.get_or_init(|| objects(tree)) } else { own = objects(tree); &own };
-        for (symbol, props, callable) in found {
+    for (module, found) in graph.modules.iter().zip(&found) {
+        let Some(found) = found else { continue };
+        for (symbol, props, callable) in found.iter() {
             by_symbol.insert((module.id, *symbol), candidates.len());
             candidates.push(Candidate { props: props.clone(), callable: callable.clone(), bad: false });
         }
     }
     if candidates.is_empty() {
-        return Frozen::default();
+        return tables;
     }
     // The names that lead to a candidate: its own, and the imports in other modules that resolve to it.
     let mut local: Vec<HashMap<SymbolId, usize>> = vec![HashMap::default(); graph.modules.len()];
@@ -202,57 +469,9 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             }
         }
     }
-    // What leaves the bundle: everything an entry, a module loaded another way, or a module taken whole as a namespace exports.
-    let mut exposed = vec![false; graph.modules.len()];
-    for &entry in &graph.entries {
-        exposed[entry.index()] = true;
-    }
-    for module in &graph.modules {
-        for (request, edge) in module.record.requests.iter().zip(&module.edges) {
-            if let Edge::Module(target) = edge {
-                if request.kind != RequestKind::Static {
-                    exposed[target.index()] = true;
-                }
-            }
-        }
-        for import in &module.record.imports {
-            if import.name == ImportName::Namespace {
-                if let Some(Edge::Module(target)) = module.edges.get(import.request) {
-                    exposed[target.index()] = true;
-                }
-            }
-        }
-        for export in &module.record.exports {
-            if let ExportSource::Indirect { request, name: ImportName::Namespace } = &export.source {
-                if let Some(Edge::Module(target)) = module.edges.get(*request) {
-                    exposed[target.index()] = true;
-                }
-            }
-        }
-    }
-    // Listing every name of an exposed module and following each takes long for a library that is taken whole as a namespace, so only
-    // the names a candidate can have on its way out are followed.
-    let names_out = exported_as(graph, &by_symbol);
-    for module in &graph.modules {
-        if !exposed[module.id.index()] {
-            continue;
-        }
-        if !names_out.is_empty() {
-            for binding in exported_bindings(graph, module.id, |name| names_out.contains(name)) {
-                if let Binding::Symbol { module: at, symbol } = binding {
-                    if let Some(&c) = by_symbol.get(&(at, symbol)) {
-                        candidates[c].bad = true;
-                    }
-                }
-            }
-        }
-        for export in &module.record.exports {
-            if let ExportSource::Local(symbol) = export.source {
-                if let Some(&c) = by_symbol.get(&(module.id, symbol)) {
-                    candidates[c].bad = true;
-                }
-            }
-        }
+    let exposed = exposed(graph);
+    for symbol in leaving(graph, &by_symbol, &exposed) {
+        candidates[by_symbol[&symbol]].bad = true;
     }
     // Every reference must be a read of a property, or a call of one that cannot reach the object. The statements are looked at one by one, so
     // those of all modules are shared out.
@@ -319,7 +538,6 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             candidates[local[m][&symbol]].bad = true;
         }
     }
-    let mut tables: Vec<ModuleTable> = vec![ModuleTable::default(); graph.modules.len()];
     for (m, names) in local.iter().enumerate() {
         for (&symbol, &c) in names {
             if !candidates[c].bad {
@@ -327,12 +545,68 @@ pub fn analyze(graph: &Graph, linked: &Linked) -> Frozen {
             }
         }
     }
-    Frozen { modules: tables.into_iter().map(Arc::new).collect() }
+    tables
+}
+
+/// The modules whose exports leave the bundle: an entry, a module loaded another way, or a module taken whole as a namespace.
+fn exposed(graph: &Graph) -> Vec<bool> {
+    let mut exposed = vec![false; graph.modules.len()];
+    for &entry in &graph.entries {
+        exposed[entry.index()] = true;
+    }
+    for module in &graph.modules {
+        for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+            if let Edge::Module(target) = edge {
+                if request.kind != RequestKind::Static {
+                    exposed[target.index()] = true;
+                }
+            }
+        }
+        for import in &module.record.imports {
+            if import.name == ImportName::Namespace {
+                if let Some(Edge::Module(target)) = module.edges.get(import.request) {
+                    exposed[target.index()] = true;
+                }
+            }
+        }
+        for export in &module.record.exports {
+            if let ExportSource::Indirect { request, name: ImportName::Namespace } = &export.source {
+                if let Some(Edge::Module(target)) = module.edges.get(*request) {
+                    exposed[target.index()] = true;
+                }
+            }
+        }
+    }
+    exposed
+}
+
+/// Which of these names are exported out of the bundle.
+fn leaving<T>(graph: &Graph, names: &HashMap<(ModuleId, SymbolId), T>, exposed: &[bool]) -> Vec<(ModuleId, SymbolId)> {
+    // Listing every name of an exposed module and following each takes long for a library that is taken whole as a namespace, so only
+    // the names one of these can have on its way out are followed.
+    let names_out = exported_as(graph, names);
+    let mut found = Vec::new();
+    for module in graph.modules.iter().filter(|m| exposed[m.id.index()]) {
+        if !names_out.is_empty() {
+            for binding in exported_bindings(graph, module.id, |name| names_out.contains(name)) {
+                if let Binding::Symbol { module: at, symbol } = binding {
+                    found.push((at, symbol));
+                }
+            }
+        }
+        for export in &module.record.exports {
+            if let ExportSource::Local(symbol) = export.source {
+                found.push((module.id, symbol));
+            }
+        }
+    }
+    found.retain(|name| names.contains_key(name));
+    found
 }
 
 /// Every name a candidate can be exported under: what its own module exports it as, and whatever that is renamed to by the modules that
 /// pass it on. A name some other value also has is in the set too, which only means it is looked up.
-fn exported_as<'a>(graph: &'a Graph, candidates: &HashMap<(ModuleId, SymbolId), usize>) -> HashSet<&'a str> {
+fn exported_as<'a, T>(graph: &'a Graph, candidates: &HashMap<(ModuleId, SymbolId), T>) -> HashSet<&'a str> {
     let mut names: HashSet<&str> = HashSet::default();
     for module in &graph.modules {
         for export in &module.record.exports {

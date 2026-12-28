@@ -2193,6 +2193,36 @@ pub(crate) fn ends_with_brace(ast: &crate::ast::Ast, mut s: NodeId) -> bool {
     }
 }
 
+/// The texts of a template and the expressions between them, with the constants that can stand in the text as part of it.
+fn joined_template(parsed: &parser::Parsed, defines: &crate::define::Defines, quasis: crate::ast::List, exprs: crate::ast::List) -> (Vec<String>, Vec<NodeId>) {
+    let ast = &parsed.ast;
+    // As written, which decides what can stand after it, and what it says, which is compared.
+    let part = |q: NodeId| match ast[q].kind {
+        NodeKind::TemplateElement { raw, cooked } => (ast.atom(raw), cooked.map_or(ast.atom(raw), |c| ast.atom(c))),
+        _ => ("", ""),
+    };
+    let quasis = ast.list(quasis);
+    let (raw, text) = part(quasis[0]);
+    let (mut raw, mut texts, mut left) = (raw.to_string(), vec![text.to_string()], Vec::new());
+    for (&e, &q) in ast.list(exprs).iter().zip(&quasis[1..]) {
+        let next = part(q);
+        match defines.fold(ast, &parsed.semantic, e).and_then(|v| v.to_text()).filter(|c| crate::compress::stands_in_template(&raw, c)) {
+            Some(constant) => {
+                raw = format!("{raw}{constant}{}", next.0);
+                let last = texts.last_mut().expect("a text");
+                last.push_str(&constant);
+                last.push_str(next.1);
+            }
+            None => {
+                left.push(e);
+                raw = next.0.to_string();
+                texts.push(next.1.to_string());
+            }
+        }
+    }
+    (texts, left)
+}
+
 fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, legacy: bool, inlined: &HashMap<NodeId, NodeId>, unused: &crate::compress::Unused, defines: &crate::define::Defines) -> Vec<Side> {
     let ast = &parsed.ast;
     if let Some(list) = &side.declarators {
@@ -2213,6 +2243,12 @@ fn children(parsed: &parser::Parsed, side: &Side, syntax: bool, original: bool, 
         // `case 1: default:` is `default:`.
         let gone = crate::compress::redundant_cases(ast, cases);
         kids.retain(|k| !gone.contains(k));
+    }
+    // A field that is given `undefined` is one without a value.
+    if let (true, NodeKind::ClassField { value: Some(value), .. }) = (syntax, ast[side.id].kind) {
+        if crate::compress::is_undefined(ast, &parsed.semantic, value) {
+            kids.retain(|k| *k != value);
+        }
     }
     let is_list = matches!(ast[side.id].kind, NodeKind::Program(_) | NodeKind::Block(_) | NodeKind::StaticBlock(_) | NodeKind::Case { .. });
     if !(syntax && is_list) {
@@ -2387,6 +2423,13 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
     // What decides a condition in the original: the values that names inside a function have; in the result, only what is written.
     let da = if syntax { crate::define::Defines::default().with_idents(std::sync::Arc::new(crate::compress::local_values(&a.ast, &a.semantic, &crate::compress::walk(&a.ast)))).with_builtins(!options.legacy) } else { crate::define::Defines::default() };
     let db = crate::define::Defines::default().with_builtins(syntax && !options.legacy);
+    // (Before what is moved or left out is taken from the lists: the parts of it are compared where they are written.)
+    let double_nots: HashMap<NodeId, NodeId> = if syntax {
+        let tree = crate::compress::walk(&a.ast);
+        tree.order.iter().filter_map(|&n| Some((n, crate::compress::double_not(&a.ast, &tree.parent, n)?))).collect()
+    } else {
+        HashMap::default()
+    };
     if syntax {
         drop_silent_else(source, &mut a);
         drop_unreachable(&mut a, &da);
@@ -2414,6 +2457,13 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
             NodeKind::Function { params, body, .. } if args.is_empty() && params.is_empty() && matches!(ast[body].kind, NodeKind::Block(_)) => Some(body),
             _ => None,
         }
+    };
+    let is_double_not = |ast: &Ast, n: NodeId| {
+        let not = |n: NodeId| match ast[n].kind {
+            NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } => Some(arg),
+            _ => None,
+        };
+        not(n).and_then(not).is_some()
     };
     let mut stack = vec![(Side::node(a.ast.root), Side::node(b.ast.root))];
     'pairs: while let Some((mut sx, sy)) = stack.pop() {
@@ -2461,6 +2511,8 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                         sx = Side::node(if takes_right { right } else { left });
                     }
                     NodeKind::Block(list) if !matches!(ny.kind, NodeKind::Block(_)) && a.ast.list(list).len() == 1 => sx = Side::node(a.ast.list(list)[0]),
+                    // `!!a` where only its being true or not is asked.
+                    NodeKind::Unary { .. } if double_nots.contains_key(&sx.id) && !is_double_not(&b.ast, sy.id) => sx = Side::node(double_nots[&sx.id]),
                     NodeKind::Ident(_) if moved.contains_key(&sx.id) => sx = Side::node(moved[&sx.id]),
                     // A parameter that the call gives nothing.
                     NodeKind::Ident(_) if missing.contains(&sx.id) => match ny.kind {
@@ -2525,9 +2577,44 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     continue;
                 }
             }
+            // Constants of a template that are part of its text.
+            if let (NodeKind::Template { quasis: qa, exprs: ea }, NodeKind::Template { quasis: qb, exprs: eb }) = (&nx.kind, &ny.kind) {
+                if qa.len() != qb.len() {
+                    // A constant that is still read by its name is in the text of neither.
+                    let named = db.clone().with_idents(std::sync::Arc::new(crate::compress::local_values(&b.ast, &b.semantic, &crate::compress::walk(&b.ast))));
+                    let ((ta, ea), (tb, eb)) = (joined_template(&a, &da, *qa, *ea), joined_template(&b, &named, *qb, *eb));
+                    if ta != tb || ea.len() != eb.len() {
+                        return Err(format!("the template at {} has another text: {ta:?} became {tb:?}", nx.span.start));
+                    }
+                    stack.extend(ea.into_iter().zip(eb).map(|(x, y)| (Side::node(x), Side::node(y))));
+                    continue;
+                }
+            }
+            // `!(a === b)` is `a !== b`.
+            if let (Some((arg, inverse, _)), NodeKind::Binary { op, left, right }) = (crate::compress::negated_equality(&a.ast, x), &ny.kind) {
+                if let (true, NodeKind::Binary { left: from, right: to, .. }) = (*op == inverse, a.ast[arg].kind) {
+                    stack.push((Side::node(from), Side::node(*left)));
+                    stack.push((Side::node(to), Side::node(*right)));
+                    continue;
+                }
+            }
+            // `a ? a : b` is `a || b`, and `a ? b : a` is `a && b`.
+            if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Binary { op, left, right }) = (&nx.kind, &ny.kind) {
+                let same = |e: NodeId| matches!((a.ast[*test].kind, a.ast[e].kind), (NodeKind::Ident(_), NodeKind::Ident(_))) && crate::compress::same_declared(&a.semantic, *test, e);
+                let other = match op {
+                    crate::ast::BinOp::LogOr if same(*cons) => Some(*alt),
+                    crate::ast::BinOp::LogAnd if same(*alt) => Some(*cons),
+                    _ => None,
+                };
+                if let Some(other) = other {
+                    stack.push((Side::node(*test), Side::node(*left)));
+                    stack.push((Side::node(other), Side::node(*right)));
+                    continue;
+                }
+            }
             // `!a ? b : c` is `a ? c : b`.
             if let (NodeKind::Conditional { test, cons, alt }, NodeKind::Conditional { test: t2, cons: c2, alt: a2 }) = (&nx.kind, &ny.kind) {
-                if let Some(arg) = crate::compress::opposite(&a.ast, *test) {
+                if let (Some(arg), false) = (crate::compress::opposite(&a.ast, *test), double_nots.contains_key(test)) {
                     if crate::compress::opposite(&b.ast, *t2).is_none() {
                         stack.push((Side::node(arg), Side::node(*t2)));
                         stack.push((Side::node(*cons), Side::node(*a2)));
@@ -3190,7 +3277,11 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                                     // `x === null || x === void 0` is `x == null`.
                                     pairs.push((Side::node(owner), Side::node(y)));
                                     i += 2;
-                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind) || matches!(a.ast[x].kind, NodeKind::Ident(_) | NodeKind::Call { .. }) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
+                                } else if std::mem::discriminant(&a.ast[x].kind) == std::mem::discriminant(&b.ast[y].kind)
+                                    // `!!a` is `a` there, and `!(a === b)` is `a !== b`.
+                                    || matches!(a.ast[x].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, arg } if matches!(a.ast[arg].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }))
+                                    || crate::compress::negated_equality(&a.ast, x).is_some_and(|(_, inverse, _)| matches!(b.ast[y].kind, NodeKind::Binary { op, .. } if op == inverse))
+                                    || matches!(a.ast[x].kind, NodeKind::Ident(_) | NodeKind::Call { .. }) || (matches!(b.ast[y].kind, NodeKind::Unary { op: crate::ast::UnaryOp::Not, .. }) && crate::compress::bit_zero_test(&a.ast, x).is_some_and(|t| t.2)) {
                                     pairs.push((Side::node(x), Side::node(y)));
                                     i += 1;
                                 } else {
@@ -3391,7 +3482,7 @@ mod tests {
         assert_eq!(syntax("function f(a) { if (a) return 1; else return 2; g(); }"), "function f(a){return a?1:2}");
         assert_eq!(syntax("function f(a) { for (;;) { if (a) { continue; g(); } break; h(); } }"), "function f(a){for(;;){if(a)continue;break}}");
         // A switch keeps its other cases, and a label what is inside it.
-        assert_eq!(syntax("function f(a) { switch (a) { case 1: return 2; g(); case 3: h(); break; g(); } }"), "function f(a){switch(a){case 1:return 2;case 3:h();break}}");
+        assert_eq!(syntax("function f(a) { switch (a) { case 1: return 2; g(); case 3: h(); break; g(); } }"), "function f(a){switch(a){case 1:return 2;case 3:h()}}");
         // What declares a name is found by the rest of the function, run or not.
         assert_eq!(syntax("function f() { return g(); function g() { return 1; } }"), "function f(){return g();function g(){return 1}}");
         assert_eq!(syntax("function f() { h = () => x; return h; let x = 1; }"), "function f(){h=()=>x;return h;let x=1}");
@@ -3498,6 +3589,40 @@ mod tests {
         }
     }
 
+    /// `{ return 1 }` at the end of an arrow function's body: its `}` stands for a `;`, which nothing after the function wants.
+    #[test]
+    fn an_arrow_whose_last_statement_is_a_block_ends_without_a_semicolon() {
+        let f = "k => { if (k) { return 1 } else { return 2 } }";
+        for (source, expected) in [
+            (format!("const f = {f}; const g = h(); f(g, g, f)"), "let r=e=>e?1:2,i=h();r(i,i,r)"),
+            (format!("const f = {f}\nconst g = h(); f(g, g, f)"), "let r=e=>e?1:2,i=h();r(i,i,r)"),
+            (format!("a.f = {f}; h()"), "a.f=e=>e?1:2;h()"),
+            (format!("h({f}, [{f}], {{ f: {f}, g: {f} }})"), "h(e=>e?1:2,[e=>e?1:2],{f:e=>e?1:2,g:e=>e?1:2})"),
+            (format!("if (h) {{ a.f = {f} }} b()"), "h&&(a.f=e=>e?1:2);b()"),
+            (format!("if (h) {{ a.f = {f} }} else {{ a.g = {f} }} b()"), "h?a.f=e=>e?1:2:a.g=e=>e?1:2;b()"),
+            (format!("h ? {f} : {f}; `${{{f}}}`"), "h?e=>e?1:2:e=>e?1:2;`${e=>e?1:2}`"),
+            (format!("for (a = {f}; ; ) b()"), "for(a=e=>{return e?1:2};;)b()"),
+            (format!("h(...[{f}])"), "h(...[e=>e?1:2])"),
+        ] {
+            verify(&source, &SYNTAX).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            assert_eq!(minify(&source, &SYNTAX).unwrap(), expected, "{source}");
+        }
+    }
+
+    /// `if (a) { .. } if (b) { .. }` with one body: nothing is written of the first body, whatever its own statements would become.
+    #[test]
+    fn guards_with_one_body_of_several_statements_are_one() {
+        for (source, expected) in [
+            ("function f(a, b, p, c) { if (a) { if (p) return c(1); return c(); } if (b) { if (p) return c(1); return c(); } p(); a(b) }", "function r(e,t,n,i){if(e||t)return n?i(1):i();n();e(t)}"),
+            ("function f(a, b, p, c) { if (a) { if (p) c(1); else c(); return } if (b) { if (p) c(1); else c(); return } p(); a(b) }", "function r(e,t,n,i){if(e||t){n?i(1):i();return}n();e(t)}"),
+            ("function f(a, b, p, c) { for (;;) { if (a) { c(1); if (p) { c(2); c(3) } continue } if (b) { c(1); if (p) { c(2); c(3) } continue } a(b) } }", "function r(e,t,n,i){for(;;){if(e||t){i(1);if(n)i(2),i(3);continue}e(t)}}"),
+            ("function f(a, b, p, c) { if (a) { let k = c(1); throw k } if (b) { let k = c(1); throw k } if (p) { let k = c(1); throw k } a(b) }", "function r(e,t,n,i){if(e||t||n)throw i(1);e(t)}"),
+        ] {
+            verify(source, &SYNTAX).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            assert_eq!(minify(source, &SYNTAX).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn declarations_that_never_run_go_when_nothing_else_mentions_them() {
         assert_eq!(syntax("function f(e) { return e.a; let k = e.b; const [q] = e; class Z { x = k } var v = 5; e.c(k, q, Z, v) }"), "function f(e){return e.a}");
@@ -3574,6 +3699,11 @@ mod tests {
         assert_eq!(syntax(r#"x = f(`inv\xe1lida ${y} \u064A\u0645\u0643 ${z} caf\xe9`, `caf\xe9`, String.raw`caf\xe9`);"#), r#"x=f(`inválida ${y} يمك ${z} café`,"café",String.raw`caf\xe9`)"#);
         // ASCII, what cannot be seen, half of a pair, and an escaped backslash stay as they are.
         assert_eq!(syntax(r#"x = f("\u064A\u0645\u0643\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9");"#), r#"x=f("يمك\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9")"#);
+        // Latin text with accents of several blocks, short words, and words of East Asian writing.
+        assert_eq!(syntax(r#"x = f("Sz\u0171r\xE9s", "m\xE9s", "B\u1ED9 l\u1ECDc", "\u691C\u7D22", "\uAC80\uC0C9", "\u062A\u0635\u0641\u064A\u0627\u062A");"#), r#"x=f("Szűrés","més","Bộ lọc","検索","검색","تصفيات")"#);
+        // A vowel sign or an accent of its own goes with the letter before it, whatever the compiler that built this thinks of it.
+        assert_eq!(syntax(r#"x = f("\u0928\u092E\u0938\u094D\u0924\u0947", "cafe\u0301s");"#), "x=f(\"\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\",\"cafe\u{301}s\")");
+        assert_eq!(syntax(r#"x = f("\u3400-\u4DBF", "a\xDF-\xF6");"#), r#"x=f("\u3400-\u4DBF","a\xDF-\xF6")"#);
         // Characters that go up nearly every time are a table; patterns and directives are not strings.
         assert_eq!(syntax(r#"x = f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374", "\xe9", "\u2242\u0338");"#), r#"x=f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374","\xe9","\u2242\u0338")"#);
         assert_eq!(syntax(r#"function f() { "use caf\u00e9"; return /caf\u00e9/ }"#), r#"function f(){"use caf\u00e9";return/caf\u00e9/}"#);
@@ -3948,6 +4078,79 @@ mod tests {
         assert!(kept.contains("#count"), "{kept}");
         let with_eval = minify("class A { #x = 1; get() { return eval('this.#x'); } }", &options).unwrap();
         assert!(with_eval.contains("#x"), "{with_eval}");
+    }
+
+    #[test]
+    fn two_nots_in_a_condition() {
+        assert_eq!(syntax("if (!!a) throw b; while (!!a.b) c(); for (; !!a;) c(); do c(); while (!!a)"), "if(a)throw b;while(a.b)c();for(;a;)c();do c();while(a)");
+        assert_eq!(syntax("x = !!a ? b : c; y = !!!a; z = !!!!a; w = !(!!a && !!b)"), "x=a?b:c;y=!a;z=!!a;w=!(a&&b)");
+        assert_eq!(syntax("if (!!a && (b || !!c)) throw d"), "if(a&&(b||c))throw d");
+        // What it is is asked.
+        assert_eq!(syntax("x = !!a; y = !!a && b; f(!!a); z = !!a === b; w = a ? !!b : c"), "x=!!a;y=!!a&&b;f(!!a);z=!!a===b;w=a?!!b:c");
+        // In a function that is written where it is used.
+        let moved = "function f(a, b) { var x = !!a.c ? b : 1; return [x, x] } export function g(a) { for (const k of a) if (!!k) h(f(k, a), function () { return !!a ? 1 : 2 }) }";
+        let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+        verify(moved, &options).unwrap_or_else(|e| panic!("{e}"));
+        // A body that becomes an expression keeps its meaning, and a statement does not start with `function`.
+        for source in ["if (!!a) b()", "if (!!a) b(); else c()", "if (!!(a, b)) c()", "if (!!function () {}.a) b()", "if (!!{}.a && b) c()", "function f() { if (!!a) return 1; return 2 }", "function f() { if (!!a) return; b(); c() }", "x = () => { if (!!a) return b; return c }", "x = !!a ? true : b", "x = !!a ? false : b"] {
+            syntax(source);
+        }
+    }
+
+    #[test]
+    fn a_jump_to_what_follows_anyway_is_left_out() {
+        assert_eq!(syntax("switch(a){case 1:b();break;case 2:c();break}d()"), "switch(a){case 1:b();break;case 2:c()}d()");
+        assert_eq!(syntax("switch(a){case 1:b();break;default:{let e=f();c(e,e);break}}d()"), "switch(a){case 1:b();break;default:{let e=f();c(e,e)}}d()");
+        assert_eq!(syntax("switch(a){case 1:b();break;default:break}d()"), "switch(a){case 1:b();break;default:}d()");
+        assert_eq!(syntax("for(;a;){b();while(c){let e=f();c(e,e);continue}d();continue}"), "for(;a;){b();while(c){let e=f();c(e,e)}d()}");
+        // One that goes somewhere else stays, and so does the only statement of a block.
+        assert_eq!(syntax("for(;;){b();break}"), "for(;;){b();break}");
+        assert_eq!(syntax("for(;;)switch(a){case 1:b();continue}"), "for(;;)switch(a){case 1:b();continue}");
+        assert_eq!(syntax("x:switch(a){case 1:b();break x}"), "x:switch(a){case 1:b();break x}");
+        assert_eq!(syntax("switch(a){case 1:for(;;){b();break}case 2:c();break;case 3:d()}"), "switch(a){case 1:for(;;){b();break}case 2:c();break;case 3:d()}");
+        for source in ["for(;a;){continue}", "for(;a;){const b=1;continue}", "switch(a){case 1:{break}}", "switch(a){case 1:if(b)break;c();break}", "do{a();continue}while(b)"] {
+            syntax(source);
+        }
+    }
+
+    #[test]
+    fn a_conditional_that_gives_its_own_test() {
+        assert_eq!(syntax("function f(a,b){x=a?a:b;y=a?b:a;z=(a?a:b).c}"), "function f(a,b){x=a||b;y=a&&b;z=(a||b).c}");
+        // Not a value that may be worked out twice, not a global that is not declared, and not beside an operator that needs parentheses.
+        assert_eq!(syntax("function f(a,b){x=a.b?a.b:b;y=c?c:b;z=a?a:b?1:2;w=a?a:b??1}"), "function f(a,b){x=a.b?a.b:b;y=c?c:b;z=a?a:b?1:2;w=a?a:b??1}");
+    }
+
+    #[test]
+    fn a_comparison_that_is_negated_says_the_opposite() {
+        assert_eq!(syntax("if(!(a===b))throw c;x=!(a==b)&&d;y=!(a!==b)?1:2;while(!(a!=b))c()"), "if(a!==b)throw c;x=a!=b&&d;y=a!==b?2:1;while(a==b)c()");
+        assert_eq!(syntax("function f(a,b){return !(a===b)}"), "function f(a,b){return a!==b}");
+        assert_eq!(syntax("x=1+!(a===b);y=!!(a===b);z=!(a<b);w=!(a===b)===c;v=c===!(a===b)"), "x=1+!(a===b);y=!!(a===b);z=!(a<b);w=a!==b===c;v=c===!(a===b)");
+        for source in ["function f(a,b){let c=!(a===b);return 1+c}", "export function g(a){return 1+f(a,2)}function f(a,b){return !(a===b)}", "if(!({}===a))b(),c();else throw 1", "x=!(typeof a===\"string\")&&b", "x=!(typeof a===\"undefined\")&&b", "x=!((a&4)===0)&&b", "x=!(a===null)&&b", "if(!(a===b))c()", "function f(a){if(!(a===1))return 2;return 3}", "function f(a,b){if(!(a===1))return;if(!!b.c)return;if(a&&!(b===2))return;for(;;)g()}"] {
+            syntax(source);
+        }
+    }
+
+    #[test]
+    fn a_new_object_is_read_without_parentheses() {
+        assert_eq!(syntax("x = (new A(1)).b; y = (new A(1)).b(2); (new a.b(1))[c]"), "x=new A(1).b;y=new A(1).b(2);new a.b(1)[c]");
+        assert_eq!(syntax("x = (new A).b; new (new A(1)).b(2)"), "x=(new A).b;new(new A(1)).b(2)");
+    }
+
+    #[test]
+    fn a_field_of_undefined_has_no_value() {
+        assert_eq!(syntax("class A { a = void 0; #b = undefined; static c = void 0; ['d'] = void 0; e = null }"), "class A{a;#b;static c;[\"d\"];e=null}");
+        assert_eq!(syntax("class A { get = void 0; static = void 0; async = void 0; b() {} }"), "class A{get=void 0;static=void 0;async=void 0;b(){}}");
+        assert_eq!(syntax("class A { a = void 0\n b() {} }"), "class A{a;b(){}}");
+        assert_eq!(syntax("function f(undefined) { return class { a = undefined } }"), "function f(undefined){return class{a=undefined}}");
+    }
+
+    #[test]
+    fn constants_in_a_template_are_its_text() {
+        assert_eq!(syntax("x = `<${'[?'}${n}-->`; y = `${a}${1}${'b'}c${d}`; z = `${a}${'b'}`"), "x=`<[?${n}-->`;y=`${a}1bc${d}`;z=`${a}b`");
+        // A constant that keeps its name, beside one that does not.
+        assert_eq!(syntax("function f(){let U='[^/]',V=`[^./]`;return[`(${U}${V}${U}*)`,U,V]}"), "function f(){let U=\"[^/]\",V=\"[^./]\";return[`([^/]${V}[^/]*)`,U,V]}");
+        // Not where it would be read as something else, and not what a tag is called with.
+        assert_eq!(syntax("x = `${a}$${'{b}'}`; y = `${a}\\0${1}`; z = tag`${a}${'b'}`; w = `${a}${'`'}`"), "x=`${a}$${\"{b}\"}`;y=`${a}\\0${1}`;z=tag`${a}${\"b\"}`;w=`${a}${\"`\"}`");
     }
 
     #[test]
