@@ -2920,6 +2920,25 @@ pub fn verify(source: &str, options: &Options) -> Result<(), String> {
                     return Err(format!("private name `{ta}` at {} no longer denotes the same name (now `{tb}`)", nx.span.start));
                 }
             }
+            // A tag can read how its template is written, not only what it says.
+            NodeKind::TaggedTemplate { quasi: qa, .. } => {
+                let NodeKind::TaggedTemplate { quasi: qb, .. } = ny.kind else { unreachable!() };
+                if let (NodeKind::Template { quasis: la, .. }, NodeKind::Template { quasis: lb, .. }) = (a.ast[qa].kind, b.ast[qb].kind) {
+                    for (&pa, &pb) in a.ast.list(la).iter().zip(b.ast.list(lb)) {
+                        if let (NodeKind::TemplateElement { raw: ra, .. }, NodeKind::TemplateElement { raw: rb, .. }) = (a.ast[pa].kind, b.ast[pb].kind) {
+                            if a.ast.atom(ra) != b.ast.atom(rb) {
+                                return Err(format!("the text `{}` that a tag reads became `{}`", a.ast.atom(ra), b.ast.atom(rb)));
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::TemplateElement { cooked: Some(ca), .. } if options.syntax && matches!(ny.kind, NodeKind::TemplateElement { cooked: Some(_), .. }) => {
+                let NodeKind::TemplateElement { cooked: Some(cb), .. } = ny.kind else { unreachable!() };
+                if a.ast.atom(ca) != b.ast.atom(cb) {
+                    return Err(format!("text `{}` became `{}`", a.ast.atom(ca), b.ast.atom(cb)));
+                }
+            }
             NodeKind::PropName(_) | NodeKind::PrivateName(_) | NodeKind::Str(_) | NodeKind::Num(_) | NodeKind::BigInt(_) | NodeKind::Regex | NodeKind::TemplateElement { .. } | NodeKind::Bool(_) => {
                 let (ta, tb) = (&source[nx.span.start as usize..nx.span.end as usize], &minified[ny.span.start as usize..ny.span.end as usize]);
                 if ta != tb {
@@ -3549,6 +3568,19 @@ mod tests {
         assert_eq!(syntax(r#"x = f("\\\"\n" + y + "a");"#), r#"x=f('\\"\n'+y+"a")"#);
         // A directive keeps its quotes.
         assert_eq!(syntax(r#"function f() { "use \"x\""; }"#), r#"function f(){"use \"x\""}"#);
+    }
+
+    #[test]
+    fn a_text_holds_the_characters_its_escapes_stand_for() {
+        assert_eq!(syntax(r#"x = '\u064A\u0645\xe9' + y + "\u{1F600}\uD83D\uDE00\u0915\u093F'";"#), r#"x="يمé"+y+"😀😀कि'""#);
+        assert_eq!(syntax(r#"x = { "\u064A\u0645\u0643": 1, "inv\xe1lida": 2 };"#), r#"x={"يمك":1,"inválida":2}"#);
+        // Templates too, but not one that a tag reads.
+        assert_eq!(syntax(r#"x = f(`inv\xe1lida ${y} \u064A\u0645\u0643 ${z} caf\xe9`, `caf\xe9`, String.raw`caf\xe9`);"#), r#"x=f(`inválida ${y} يمك ${z} café`,"café",String.raw`caf\xe9`)"#);
+        // ASCII, what cannot be seen, half of a pair, and an escaped backslash stay as they are.
+        assert_eq!(syntax(r#"x = f("\u064A\u0645\u0643\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9");"#), r#"x=f("يمك\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9")"#);
+        // Characters that go up nearly every time are a table; patterns and directives are not strings.
+        assert_eq!(syntax(r#"x = f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374", "\xe9", "\u2242\u0338");"#), r#"x=f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374","\xe9","\u2242\u0338")"#);
+        assert_eq!(syntax(r#"function f() { "use caf\u00e9"; return /caf\u00e9/ }"#), r#"function f(){"use caf\u00e9";return/caf\u00e9/}"#);
     }
 
     #[test]

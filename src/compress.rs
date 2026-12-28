@@ -2707,7 +2707,7 @@ impl Ctx<'_> {
                     Kind::Number => shorten_number(&text),
                     // A template stays one (its line breaks cost one byte, not two).
                     _ if text.starts_with('`') => None,
-                    _ => (if self.string_may_be_template(usage) { as_template(&text) } else { None }).or_else(|| requote(&text)),
+                    _ => best_string(&text, self.string_may_be_template(usage)),
                 }
                 .unwrap_or_else(|| text.clone());
                 if self.is_shorthand_value(usage) {
@@ -3659,8 +3659,21 @@ impl Ctx<'_> {
             NodeKind::Template { exprs, .. } if ast.list(exprs).is_empty() && self.template_stands_as_value(n) => {
                 let i = self.first_tok(node.span.start);
                 if self.tokens.get(i).is_some_and(|t| t.kind == Kind::NoSubTemplate) && self.actions.get(i) == Some(&Action::Keep) {
-                    if let Some(string) = template_as_string(self.text(i)) {
+                    let text = self.text(i);
+                    let string = template_as_string(text).map(|s| plain_characters(&s).unwrap_or(s)).or_else(|| plain_characters(text));
+                    if let Some(string) = string {
                         self.set_text(i, &string);
+                    }
+                }
+            }
+            // The parts of any other template (but a tag can read how its template is written).
+            NodeKind::Template { quasis, .. } if !self.parent[n.index()].is_some_and(|p| matches!(ast[p].kind, NodeKind::TaggedTemplate { .. })) => {
+                for &part in ast.list(quasis) {
+                    let i = self.first_tok(ast[part].span.start);
+                    if self.tokens.get(i).is_some_and(|t| matches!(t.kind, Kind::NoSubTemplate | Kind::TemplateHead | Kind::TemplateMiddle | Kind::TemplateTail)) && self.actions.get(i) == Some(&Action::Keep) {
+                        if let Some(plain) = plain_characters(self.text(i)) {
+                            self.set_text(i, &plain);
+                        }
                     }
                 }
             }
@@ -3678,8 +3691,7 @@ impl Ctx<'_> {
                 // A token something else has already written (a property name, `"u"` for `"undefined"`) is left as it is.
                 if self.tokens.get(i).is_some_and(|t| t.kind == Kind::String) && self.actions.get(i) == Some(&Action::Keep) {
                     let text = self.text(i);
-                    let template = if self.string_may_be_template(n) { as_template(text) } else { None };
-                    if let Some(better) = template.or_else(|| requote(text)) {
+                    if let Some(better) = best_string(text, self.string_may_be_template(n)) {
                         self.set_text(i, &better);
                     }
                 }
@@ -7391,15 +7403,102 @@ pub(crate) fn template_as_string(token: &str) -> Option<String> {
     }
     out.push('"');
     // A string that would need the other quote stays a template: a program with one kind of quote compresses better.
-    if requote(&out).is_some() {
+    if best_quote(&out).is_some() {
         return None;
     }
     (out.len() <= token.len()).then_some(out)
 }
 
+/// A string token with the characters its escapes stand for: `"\u00e9\u{1f600}"` is `"é😀"`, as the output keeps text that is not ASCII
+/// anyway. What cannot be seen in an editor (a space other than ` `, a mark that joins or turns text, half of a pair) stays an escape, and
+/// so does ASCII. Only text is written so: mostly one script, with letters inside a word or several that go up and down. A table of characters (what may stand in a
+/// name, by range) goes up nearly every time, and its escapes compress better than the characters. `None` when there is nothing to change.
+fn plain_characters(token: &str) -> Option<String> {
+    if !(token.contains("\\u") || token.contains("\\x")) {
+        return None;
+    }
+    // Four hexadecimal digits, two, or as many as stand in braces: the number, and what is behind them.
+    fn number(rest: &str) -> Option<(u32, &str)> {
+        let (digits, after) = if let Some(rest) = rest.strip_prefix("u{") {
+            rest.split_once('}')?
+        } else {
+            let len = if rest.starts_with('u') { 4 } else { 2 };
+            (rest.get(1..1 + len)?, &rest[1 + len..])
+        };
+        digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u32::from_str_radix(digits, 16).ok()).flatten().map(|n| (n, after))
+    }
+    let shown = |c: char| {
+        // (As a string's second character: a mark that goes on the letter before it is no reason to escape.)
+        let text = String::from_iter(['a', c]);
+        !c.is_ascii() && !text.escape_debug().skip(1).any(|e| e == '\\')
+    };
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    // How often the next character is a higher one, and a lower one.
+    let (mut last, mut up, mut down) = ('\0', 0usize, 0usize);
+    // Characters beside others of their script (from U+3000 on scripts are longer than 256 characters).
+    let mut together = 0usize;
+    let script = |c: char| (c as u32 >> 8).min(0x30);
+    let mut in_word = false;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let escape = &rest[at + 1..];
+        if escape.starts_with(['u', 'x']) {
+            let found = number(escape).and_then(|(n, after)| match n {
+                0xD800..=0xDBFF => {
+                    let (low, after) = number(after.strip_prefix('\\').filter(|low| low.starts_with('u'))?)?;
+                    (0xDC00..=0xDFFF).contains(&low).then(|| (0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00), after))
+                }
+                n => Some((n, after)),
+            });
+            if let Some((c, after)) = found.and_then(|(n, after)| Some((char::from_u32(n).filter(|c| shown(*c))?, after))) {
+                out.push(c);
+                // `inv\\xe1lida`: two letters in front or behind.
+                let letter = |b: &u8| b.is_ascii_alphabetic();
+                in_word |= out.len() > 2 && out.as_bytes()[..out.len() - c.len_utf8()].iter().rev().take(2).filter(|b| letter(b)).count() == 2;
+                in_word |= after.as_bytes().iter().take(2).filter(|b| letter(b)).count() == 2;
+                rest = after;
+                match c.cmp(&last) {
+                    std::cmp::Ordering::Less => down += 1,
+                    _ => up += 1,
+                }
+                together += (script(last) == script(c)) as usize;
+                last = c;
+                continue;
+            }
+        }
+        // Another escape stays, with the character it is about.
+        let len = escape.chars().next().map_or(0, char::len_utf8);
+        out.push_str(&rest[at..at + 1 + len]);
+        rest = &escape[len..];
+    }
+    out.push_str(rest);
+    let count = up + down;
+    (count > 0 && together * 2 >= count - 1 && (in_word || count > 2 && down * 3 >= up - 1)).then_some(out)
+}
+
+/// How a string token is written: as a template where that may stand and is shorter, or with `requote`. `None` when it is that already.
+fn best_string(token: &str, may_be_template: bool) -> Option<String> {
+    let plain = plain_characters(token);
+    let text = plain.as_deref().unwrap_or(token);
+    let better = if may_be_template { as_template(text) } else { None }.or_else(|| best_quote(text));
+    better.or(plain)
+}
+
+/// A string token as it is written: with the characters its escapes stand for, and with the best quote. `None` when it is that already.
+pub(crate) fn requote(token: &str) -> Option<String> {
+    if !token.starts_with(['"', '\'']) {
+        return None;
+    }
+    match plain_characters(token) {
+        Some(plain) => best_quote(&plain).or(Some(plain)),
+        None => best_quote(token),
+    }
+}
+
 /// A string token with the quote that needs the fewest escapes: `"say \"hi\""` is `'say "hi"'`. A tie goes to `"`, so that a program has one
 /// kind of quote where it can, which compresses better. `None` when the token is already written that way.
-pub(crate) fn requote(token: &str) -> Option<String> {
+fn best_quote(token: &str) -> Option<String> {
     let quote = token.chars().next()?;
     if quote != '"' && quote != '\'' {
         return None;
