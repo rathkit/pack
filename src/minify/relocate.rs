@@ -455,7 +455,9 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
         }
         // A constant has its value when its statement has run: what reads it must come after, where it goes to as where it was.
         let fits = match what {
-            Declares::Function => true,
+            // (In a function or a class it is written where it is called and nowhere else. One that is handed on there, in a list, stays: next to
+            // what it was declared with it compresses better. Of any other use the pass may find that it is never reached, and leave out both.)
+            Declares::Function => in_order[user] || placed[f].piece == placed[user].piece || !listed_in(&source[placed[user].span.clone()], text),
             Declares::Constant => small && in_order[user] && user > f,
             Declares::Code => in_order[user] && user > f,
         };
@@ -594,12 +596,23 @@ pub(super) fn relocate(source: &str, ranges: &[Range<usize>], layout: &Layout, k
 }
 
 fn word_in(text: &str, word: &str) -> bool {
+    word_between(text, word, |_, _| true)
+}
+
+/// Whether `word` seems to stand in `text` as one of a list: of an array, of the arguments of a call, of an object (`{word}`).
+/// It may be in a string: this only says which functions are worth moving.
+fn listed_in(text: &str, word: &str) -> bool {
+    word_between(text, word, |before, after| before.trim_end().ends_with(['[', '(', '{', ',']) && after.trim_start().starts_with([']', ')', '}', ',']))
+}
+
+/// Whether `word` is in `text` as a word of its own, between two parts that `fits` agrees to.
+fn word_between(text: &str, word: &str, fits: impl Fn(&str, &str) -> bool) -> bool {
     let bytes = text.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
     let mut from = 0;
     while let Some(i) = text[from..].find(word) {
         let (s, e) = (from + i, from + i + word.len());
-        if (s == 0 || !ident(bytes[s - 1])) && (e >= bytes.len() || !ident(bytes[e])) {
+        if (s == 0 || !ident(bytes[s - 1])) && (e >= bytes.len() || !ident(bytes[e])) && fits(&text[..s], &text[e..]) {
             return true;
         }
         from = s + 1;
@@ -639,6 +652,26 @@ mod tests {
             let (tree, fresh) = (known.tree.as_ref().expect("a tree"), parser::parse(&text[range.clone()], piece(false)).expect("parses"));
             let spans = |p: &parser::Parsed| p.tokens.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
             assert_eq!(spans(tree), spans(&fresh));
+        }
+    }
+
+    /// Inside another function only a call is replaced by the function; what is run at once can hold it anywhere.
+    #[test]
+    fn a_function_that_is_handed_on_in_another_stays() {
+        for (user, moves) in [
+            ("function user() { return [make].map(String); }\n", false),
+            ("function user(a) { return { a, make }; }\n", false),
+            ("function user(a) { a.map(make); }\n", false),
+            ("function user(a) { return a || make; }\n", true),
+            ("function user() { return make(1); }\n", true),
+            ("console.log([make]);\n", true),
+        ] {
+            let source = format!("function make(a) {{ return a + 1; }}\nconsole.log('one');\n{user}console.log('two');\n");
+            let cut = source.find(user).expect("it is there");
+            let ranges = [0..cut, cut..source.len()];
+            let layout = Layout { tail: source.len(), cuts: vec![cut, source.len()], ..Layout::default() };
+            let mut known: Vec<Known> = ranges.iter().map(|_| Known::default()).collect();
+            assert_eq!(relocate(&source, &ranges, &layout, &[], false, 0, false, false, &mut known).is_some(), moves, "{user}");
         }
     }
 
