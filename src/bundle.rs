@@ -5697,6 +5697,39 @@ fn relative_specifier(from: &str, to: &str) -> String {
     out
 }
 
+/// Imports what is taken of an outside module, in as few statements as there can be; the module alone if nothing is (it runs all the same).
+fn import_statements(spec: &str, taken: &[(&ExtName, &str)], out: &mut String) {
+    let from = json_string(spec);
+    let mut default = taken.iter().filter(|(ext, _)| **ext == ExtName::Default).map(|(_, name)| *name);
+    let mut namespaces = taken.iter().filter(|(ext, _)| **ext == ExtName::Namespace).map(|(_, name)| *name);
+    let named: Vec<String> = taken
+        .iter()
+        .filter_map(|(ext, name)| match ext {
+            ExtName::Named(n) if n == name => Some(n.clone()),
+            ExtName::Named(n) => Some(format!("{} as {name}", if is_identifier_name(n) { n.clone() } else { json_string(n) })),
+            _ => None,
+        })
+        .collect();
+    let first = default.next();
+    let mut clauses: Vec<String> = first.map(str::to_string).into_iter().collect();
+    if !named.is_empty() {
+        clauses.push(format!("{{ {} }}", named.join(", ")));
+    } else if let Some(name) = namespaces.next() {
+        // A default can stand with names or with a namespace, not with both.
+        clauses.push(format!("* as {name}"));
+    }
+    let _ = match clauses.is_empty() {
+        true => writeln!(out, "import {from};"),
+        false => writeln!(out, "import {} from {from};", clauses.join(", ")),
+    };
+    for name in default {
+        let _ = writeln!(out, "import {name} from {from};");
+    }
+    for name in namespaces {
+        let _ = writeln!(out, "import * as {name} from {from};");
+    }
+}
+
 pub(crate) fn is_identifier_name(text: &str) -> bool {
     let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
     text.as_bytes().first().is_some_and(|b| part(b) && !b.is_ascii_digit()) && text.as_bytes().iter().all(part)
@@ -6477,6 +6510,31 @@ impl Bundler<'_> {
                 }
             }
         }
+        if bare.len() > 1 {
+            // In the order they run in: each where the first module that imports it comes to it, after the modules that one imports before.
+            let mut order: Vec<&str> = Vec::with_capacity(bare.len());
+            let mut seen: HashSet<ModuleId> = HashSet::default();
+            let mut open: Vec<(ModuleId, usize)> = Vec::new();
+            for &root in self.plan.chunks[chunk].roots.iter().chain(&self.plan.chunks[chunk].modules) {
+                if self.in_chunk(root, chunk) && seen.insert(root) {
+                    open.push((root, 0));
+                }
+                while let Some((id, at)) = open.last_mut() {
+                    let module = &graph.modules[id.index()];
+                    let Some((request, edge)) = module.record.requests.get(*at).zip(module.edges.get(*at)) else {
+                        open.pop();
+                        continue;
+                    };
+                    *at += 1;
+                    match edge {
+                        Edge::External(spec) if request.kind == RequestKind::Static && bare.contains(&spec.as_str()) && !order.contains(&spec.as_str()) => order.push(spec),
+                        Edge::Module(next) if request.kind == RequestKind::Static && self.in_chunk(*next, chunk) && seen.insert(*next) => open.push((*next, 0)),
+                        _ => {}
+                    }
+                }
+            }
+            bare.sort_by_key(|spec| order.iter().position(|o| o == spec).unwrap_or(usize::MAX));
+        }
         if self.helpers.require_shim && format == Format::Esm && !self.browser {
             out.push_str("import { createRequire as __createRequire } from \"node:module\";\nvar require = __createRequire(import.meta.url);\n");
         }
@@ -6485,7 +6543,8 @@ impl Bundler<'_> {
         }
         if format == Format::Esm {
             for spec in &bare {
-                let _ = writeln!(out, "import {};", json_string(spec));
+                let taken: Vec<(&ExtName, &str)> = links.externals[chunk].iter().filter_map(|key| if let Key::External(from, ext) = key { (from == spec).then(|| (ext, names[key].as_str())) } else { None }).collect();
+                import_statements(spec, &taken, &mut out);
             }
         }
         // Other chunks of this build, in the order they have to run, then outside modules.
@@ -6507,14 +6566,11 @@ impl Bundler<'_> {
             if format != Format::Esm {
                 break;
             }
+            // (Those of the modules that are imported above are there already.)
             if let Key::External(spec, ext) = key {
-                let name = &names[key];
-                let _ = match ext {
-                    ExtName::Namespace => writeln!(out, "import * as {name} from {};", json_string(spec)),
-                    ExtName::Default => writeln!(out, "import {name} from {};", json_string(spec)),
-                    ExtName::Named(n) if n == name => writeln!(out, "import {{ {n} }} from {};", json_string(spec)),
-                    ExtName::Named(n) => writeln!(out, "import {{ {} as {name} }} from {};", if is_identifier_name(n) { n.clone() } else { json_string(n) }, json_string(spec)),
-                };
+                if !bare.contains(&spec.as_str()) {
+                    import_statements(spec, &[(ext, names[key].as_str())], &mut out);
+                }
             }
         }
         let helper_start = out.len();
@@ -6613,11 +6669,16 @@ impl Bundler<'_> {
         let mut default_value: Option<String> = None;
         if format != Format::Esm {
             if format == Format::Cjs {
-                for spec in &bare {
+                // One that something is taken from is required for that below.
+                let read: HashSet<&str> = links.externals[chunk].iter().filter_map(|key| if let Key::External(spec, _) = key { Some(spec.as_str()) } else { None }).collect();
+                let last_alone = bare.iter().rposition(|spec| !read.contains(spec)).map_or(0, |at| at + 1);
+                for spec in &bare[..last_alone] {
                     let _ = writeln!(out, "require({});", json_string(spec));
                 }
             }
-            for key in &links.externals[chunk] {
+            let mut taken: Vec<&Key> = links.externals[chunk].iter().collect();
+            taken.sort_by_key(|key| if let Key::External(spec, _) = key { bare.iter().position(|b| b == spec).unwrap_or(usize::MAX) } else { usize::MAX });
+            for key in taken {
                 let Key::External(spec, ext) = key else { continue };
                 let name = &names[key];
                 let source = match format {

@@ -106,6 +106,9 @@ about stability.
 - `--minify` writes fonts in style sheets shorter: names without single quotes as it did without double ones, `U+0460-052F` as `U+460-52F`, `U+1F00-1FFF` as
   `U+1F??`, and `src` with no space before `format()` and with one kind of quotes.
 - A line height in a minified style sheet has no more digits than browsers keep of it: `1.4285714286` is `1.42857143`.
+- What a build takes from a module that stays outside it (`--external`, `--packages=external`) is one `import` statement where it can be. There was one for the module
+  and one more for every name.
+- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 
 ### Fixed
 
@@ -137,6 +140,7 @@ about stability.
 - `rkp migrate` reads scripts in `build.rollupOptions.input` of a Vite config, and prints no command for an `index.html` that is not there.
 - An import in an installed package is the installed package, not a file of the project that `baseUrl` of `tsconfig.json` finds under the same name (`mobx` and a `mobx.jsx`). With a `vite.config` this holds for the project's own files too, because Vite does not read `baseUrl`.
 - The JSX settings of a Vite config (`esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc.jsx`) are read, and win over `tsconfig.json`. A page whose two files disagreed was built with the wrong one and stopped with `h is not defined`.
+- Modules that stay outside a build are loaded in the order the program loads them. One that a deeper module imports could come after one that the entry imports later.
 
 ## 0.6.0-beta.0 - 2026-12-26
 

@@ -378,6 +378,43 @@ fn packages_external_resolve_extensions_and_symlinks() {
 }
 
 #[test]
+fn modules_left_outside_are_imported_once_and_run_in_the_order_of_the_program() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = scratch("outside");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    for name in ["one", "two", "three", "alone"] {
+        std::fs::create_dir_all(dir.join("node_modules").join(name)).unwrap();
+        write(&format!("node_modules/{name}/package.json"), "{\"exports\":{\"import\":\"./index.mjs\",\"require\":\"./index.cjs\"}}");
+        write(&format!("node_modules/{name}/index.mjs"), &format!("console.log('run {name}');\nexport default '{name}';\nexport const k = '{name}-k', m = '{name}-m';\nexport {{ k as 'odd name' }};\n"));
+        write(&format!("node_modules/{name}/index.cjs"), &format!("console.log('run {name}');\nexports.k = '{name}-k';\nexports.m = '{name}-m';\nexports['odd name'] = '{name}-k';\n"));
+    }
+    // `three` is imported by the module that the second import brings in, so it runs before `alone`.
+    write("part.js", "import { k as own, m } from 'one';\nimport { k } from 'three';\nimport * as all from 'one';\nexport const part = [own, m, k, all.k].join();\n");
+    write("main.js", "import { k as first } from 'one';\nimport { part } from './part.js';\nimport 'alone';\nimport { 'odd name' as odd } from 'two';\nconsole.log(first, part, odd);\n");
+    let expected = "run one\nrun three\nrun alone\nrun two\none-k one-k,one-m,three-k,one-k two-k";
+    for minify in [&[][..], &["--minify"][..]] {
+        assert_eq!(build_and_run(&dir, &[&["--packages=external"], minify].concat(), &[]), expected);
+        let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+        // (Names and a namespace cannot stand in one statement.)
+        for (name, times) in [("one", 2), ("two", 1), ("three", 1), ("alone", 1)] {
+            assert_eq!(text.matches(&format!("\"{name}\"")).count(), times, "{name}: {text}");
+        }
+        let cjs = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "main.js", "--outfile", "out.cjs", "--format=cjs", "--packages=external"]).args(minify).output().unwrap();
+        assert!(cjs.status.success(), "{}", String::from_utf8_lossy(&cjs.stderr));
+        let run = Command::new("node").current_dir(&dir).arg("out.cjs").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    }
+    // A default can stand with names, or with a namespace.
+    write("main.js", "import one, { k } from 'one';\nimport two, * as all from 'two';\nconsole.log(one, k, two, all.m, Object.keys(all).length);\n");
+    assert_eq!(build_and_run(&dir, &["--packages=external"], &[]), "run one\nrun two\none one-k two two-m 4");
+    let text = std::fs::read_to_string(dir.join("out.mjs")).unwrap();
+    assert_eq!(text.lines().filter(|line| line.starts_with("import ")).count(), 2, "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_metafile_lists_inputs_outputs_and_what_connects_them() {
     use rathkit_pack::json::Json;
     let dir = scratch("metafile");
