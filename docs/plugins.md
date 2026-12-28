@@ -13,6 +13,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
     `getModuleInfo` / `getModuleIds` (import lists, importers, exports), `addWatchFile`, `meta.watchMode`,
     `parse` (the ESTree comes from this bundler's own parser, nothing needs installing), `warn`/`error`.
     `renderChunk` and `generateBundle` get real chunk information (modules, imports, dynamic imports, exports).
+    A `[hash]` in a file name is made after `renderChunk`, so the hooks see a stand-in of the same length (`!~0002~!`) in its place.
   - **esbuild** plugins (`setup(build)` with `onResolve`/`onLoad`/`onStart`/`onEnd`, namespaces, `pluginData`,
     `resolveDir`, loaders).
   - **webpack** loaders (`module.rules`: pitching, inline `!!loader!file` requests, `raw`, async, `this.getOptions`,

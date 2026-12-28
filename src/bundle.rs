@@ -281,6 +281,8 @@ pub struct Options {
     /// Where the map of the one output file goes, when nothing but that file needs it: it is written there while the code is minified, and the output
     /// has no map (`MapFile::keep` puts it in place). When it cannot be, the output has the map as ever.
     pub map_file: Option<std::sync::Arc<crate::mapfile::MapFile>>,
+    /// Plugins change the files yet: names keep the marks of their hashes until `Output::fill_in_hashes` is called.
+    pub hash_later: bool,
     /// The name of the one output file without splitting, which a linked map is named after.
     pub file_name: Option<String>,
     /// Serve mode: `import.meta.hot` is the page's hot API (`globalThis.__rathkit_hot`) instead of nothing.
@@ -386,7 +388,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default(), hash_later: false }
     }
 }
 
@@ -443,6 +445,93 @@ pub struct Output {
 }
 
 impl Output {
+    /// Puts the hashes in the names of the files, and in every text that has such a name. The hash of a file is one of its text and of the texts of
+    /// all the files it loads, directly or through others, so a name changes when anything that runs with the file does. (The style sheet of
+    /// a script is named with it, and is part of what is hashed.)
+    pub fn fill_in_hashes(&mut self) {
+        let (files, infos) = (&mut self.files, &mut self.chunks);
+        let count = infos.len();
+        if !infos.iter().any(|info| marks_in(&info.file).next().is_some()) {
+            return;
+        }
+        let mut texts: Vec<Vec<&str>> = vec![Vec::new(); count];
+        for file in files.iter().filter(|f| f.data.is_none()) {
+            if let Some(c) = marks_in(&file.name).next().map(|(_, c)| c).filter(|&c| c < count) {
+                texts[c].push(&file.code);
+            }
+        }
+        // The text of each with the marks left out, and the files whose marks are in it, in the order they are met.
+        let (mut own, mut loads): (Vec<u64>, Vec<Vec<usize>>) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for (c, texts) in texts.iter().enumerate() {
+            let (mut hash, mut list) = (0xcbf29ce484222325, Vec::new());
+            for text in texts {
+                let mut from = 0;
+                for (at, other) in marks_in(text) {
+                    hash = hash_text(hash, &text[from..at]);
+                    from = at + MARK_LENGTH;
+                    if other != c && other < count && !list.contains(&other) {
+                        list.push(other);
+                    }
+                }
+                hash = hash_text(hash, &text[from..]);
+            }
+            own.push(hash);
+            loads.push(list);
+        }
+        let mut names: Vec<String> = Vec::with_capacity(count);
+        let mut used: HashSet<String> = HashSet::default();
+        for c in 0..count {
+            let (mut seen, mut list) = (vec![false; count], vec![c]);
+            seen[c] = true;
+            let mut next = 0;
+            let mut hash = 0u64;
+            while let Some(&at) = list.get(next) {
+                next += 1;
+                hash = hash_text(hash ^ own[at], "");
+                for &other in &loads[at] {
+                    if !std::mem::replace(&mut seen[other], true) {
+                        list.push(other);
+                    }
+                }
+            }
+            // Two files of the same text are two files.
+            let file = &infos[c].file;
+            let mut text = digits(hash);
+            while !used.insert(file.replace(&mark_of(c), &text)) {
+                hash = hash_text(hash, "again");
+                text = digits(hash);
+            }
+            names.push(text);
+        }
+        let fill = |text: &mut String| {
+            let mut places = marks_in(text).filter(|(_, c)| *c < count).peekable();
+            if places.peek().is_none() {
+                return;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut from = 0;
+            for (at, c) in places {
+                out.push_str(&text[from..at]);
+                out.push_str(&names[c]);
+                from = at + MARK_LENGTH;
+            }
+            out.push_str(&text[from..]);
+            *text = out;
+        };
+        for file in files {
+            fill(&mut file.name);
+            if file.data.is_none() {
+                fill(&mut file.code);
+            }
+            file.map.as_mut().map(fill);
+        }
+        for info in infos {
+            fill(&mut info.file);
+            fill(&mut info.name);
+            info.imports.iter_mut().chain(&mut info.dynamic_imports).for_each(fill);
+        }
+    }
+
     /// The text of the main file: the only one without splitting, otherwise the first entry's.
     pub fn code(&self) -> &str {
         self.files.first().map_or("", |f| &f.code)
@@ -479,6 +568,14 @@ fn mark_of(c: usize) -> String {
     let digit = |n: usize| b"0123456789abcdefghijklmnopqrstuvwxyz"[n % 36] as char;
     format!("{MARK}{}{}{}{}~!", digit(c / 46656), digit(c / 1296), digit(c / 36), digit(c))
 }
+/// A file name for people to read while its hash is not known.
+pub fn without_marks(name: &str) -> String {
+    match marks_in(name).next() {
+        Some((at, _)) => format!("{}[hash]{}", &name[..at], &name[at + MARK_LENGTH..]),
+        None => name.to_string(),
+    }
+}
+
 const MARK: &str = "!~";
 const MARK_LENGTH: usize = 8;
 
@@ -1527,7 +1624,7 @@ impl<'a> Bundler<'a> {
 
     /// Minifies the chunks and writes the files. No syntax tree of a module is read any more (see `bundle_once`).
     fn finish(&mut self, emitted: Emitted, options: &Options) -> Result<Output, Vec<Diagnostic>> {
-        let (raws, mut chunk_infos, settings) = match emitted {
+        let (raws, chunk_infos, settings) = match emitted {
             Emitted::Text { raws, chunk_infos, settings } => (raws, chunk_infos, settings),
             Emitted::Done(output) => return Ok(output),
         };
@@ -1552,10 +1649,11 @@ impl<'a> Bundler<'a> {
         let legal = self.legal_files(&files, options, &settings);
         files.extend(legal);
         files.extend(self.style_and_asset_files(&settings, options)?);
-        if self.hashed {
-            self.fill_in_hashes(&mut files, &mut chunk_infos);
+        let mut output = Output { files, chunks: chunk_infos, hmr: None };
+        if self.hashed && !options.hash_later {
+            output.fill_in_hashes();
         }
-        Ok(Output { files, chunks: chunk_infos, hmr: None })
+        Ok(output)
     }
 
     /// With module federation, what a chunk of the application reads from a shared package or a remote is there only once the
@@ -1671,89 +1769,6 @@ impl<'a> Bundler<'a> {
             self.plan.chunks[c].file = name;
         }
         Ok(())
-    }
-
-    /// Puts the hashes in the names of the files, and in every text that has such a name. The hash of a file is one of its text and of the texts of
-    /// all the files it loads, directly or through others, so a name changes when anything that runs with the file does. (The style sheet of
-    /// a script is named with it, and is part of what is hashed.)
-    fn fill_in_hashes(&self, files: &mut [OutputFile], infos: &mut [ChunkInfo]) {
-        let count = self.plan.chunks.len();
-        let mut texts: Vec<Vec<&str>> = vec![Vec::new(); count];
-        for file in files.iter().filter(|f| f.data.is_none()) {
-            if let Some(c) = marks_in(&file.name).next().map(|(_, c)| c).filter(|&c| c < count) {
-                texts[c].push(&file.code);
-            }
-        }
-        // The text of each with the marks left out, and the files whose marks are in it, in the order they are met.
-        let (mut own, mut loads): (Vec<u64>, Vec<Vec<usize>>) = (Vec::with_capacity(count), Vec::with_capacity(count));
-        for (c, texts) in texts.iter().enumerate() {
-            let (mut hash, mut list) = (0xcbf29ce484222325, Vec::new());
-            for text in texts {
-                let mut from = 0;
-                for (at, other) in marks_in(text) {
-                    hash = hash_text(hash, &text[from..at]);
-                    from = at + MARK_LENGTH;
-                    if other != c && other < count && !list.contains(&other) {
-                        list.push(other);
-                    }
-                }
-                hash = hash_text(hash, &text[from..]);
-            }
-            own.push(hash);
-            loads.push(list);
-        }
-        let mut names: Vec<String> = Vec::with_capacity(count);
-        let mut used: HashSet<String> = HashSet::default();
-        for c in 0..count {
-            let (mut seen, mut list) = (vec![false; count], vec![c]);
-            seen[c] = true;
-            let mut next = 0;
-            let mut hash = 0u64;
-            while let Some(&at) = list.get(next) {
-                next += 1;
-                hash = hash_text(hash ^ own[at], "");
-                for &other in &loads[at] {
-                    if !std::mem::replace(&mut seen[other], true) {
-                        list.push(other);
-                    }
-                }
-            }
-            // Two files of the same text are two files.
-            let file = &self.plan.chunks[c].file;
-            let mut text = digits(hash);
-            while !used.insert(file.replace(&mark_of(c), &text)) {
-                hash = hash_text(hash, "again");
-                text = digits(hash);
-            }
-            names.push(text);
-        }
-        let fill = |text: &mut String| {
-            let mut places = marks_in(text).filter(|(_, c)| *c < count).peekable();
-            if places.peek().is_none() {
-                return;
-            }
-            let mut out = String::with_capacity(text.len());
-            let mut from = 0;
-            for (at, c) in places {
-                out.push_str(&text[from..at]);
-                out.push_str(&names[c]);
-                from = at + MARK_LENGTH;
-            }
-            out.push_str(&text[from..]);
-            *text = out;
-        };
-        for file in files {
-            fill(&mut file.name);
-            if file.data.is_none() {
-                fill(&mut file.code);
-            }
-            file.map.as_mut().map(fill);
-        }
-        for info in infos {
-            fill(&mut info.file);
-            fill(&mut info.name);
-            info.imports.iter_mut().chain(&mut info.dynamic_imports).for_each(fill);
-        }
     }
 
     /// The name a map has for its file. (A map inside the file is not text that a hash can be put in later.)

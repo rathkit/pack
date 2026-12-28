@@ -111,3 +111,42 @@ fn files_in_a_circle_and_twins() {
         project.write(&format!("{file}.js"), &text);
     }
 }
+
+/// The hash is one of what `renderChunk` hooks leave, not of what they are given.
+#[test]
+fn what_a_plugin_changes_is_in_the_hash() {
+    let project = Project::new("hooks", &[
+        ("main.js", "import { one } from './one.js'; const m = await import('./later.js'); console.log(m.later, one);\n"),
+        ("one.js", "export const one = globalThis.one ?? 'one';\n"),
+        ("later.js", "import { one } from './one.js'; export const later = 'later ' + one;\n"),
+    ]);
+    let hook = |body: &str| format!("export default {{ plugins: [{{ name: 'p', renderChunk(code, chunk) {{ {body} }} }}] }};\n");
+    let names = |files: &BTreeMap<String, String>, start: &str| files.keys().filter(|n| n.starts_with(start) && n.ends_with(".js")).cloned().collect::<Vec<_>>();
+    for flags in [&["main.js", "--config", "c.config.mjs"][..], &["main.js", "--config", "c.config.mjs", "--minify"], &["main.js", "--config", "c.config.mjs", "--sourcemap"]] {
+        let build = |body: &str| {
+            project.write("c.config.mjs", &hook(body));
+            project.build(flags)
+        };
+        // Only the lazy file has other text; the one that loads it has the new name in it.
+        let before = build("return chunk.fileName.startsWith('later') ? { code: code + '\\n/* 1 */', map: null } : null;");
+        let after = build("return chunk.fileName.startsWith('later') ? { code: code + '\\n/* 2 */', map: null } : null;");
+        assert_cacheable(&before, &after);
+        assert_ne!(names(&before, "later"), names(&after, "later"));
+        assert_ne!(names(&before, "main"), names(&after, "main"));
+        assert_eq!(project.run("main", &after), "later one one\n");
+
+        // A hook that takes the name of a file out of one that imports it: that one stays the same when only the other changes.
+        let stable = r##"return chunk.fileName.startsWith('page') ? { code: code.replace(/(["'])\.\/chunk-[^"']*\1/g, '"#shared"'), map: null } : null;"##;
+        let main = |more: &str| format!("export const one = 'one'; import('./page.js').then((m) => console.log(m.page{more}));\n");
+        project.write("main.js", &main(""));
+        project.write("page.js", "import { one } from './main.js'; export const page = 'page ' + one;\n");
+        let before = build(stable);
+        assert!(before.iter().any(|(name, text)| name.starts_with("page") && text.contains("\"#shared\"")), "{before:?}");
+        project.write("main.js", &main(", 'more'"));
+        let after = build(stable);
+        assert_cacheable(&before, &after);
+        assert_eq!(names(&before, "page"), names(&after, "page"));
+        assert_ne!(names(&before, "chunk"), names(&after, "chunk"));
+        project.write("main.js", "import { one } from './one.js'; const m = await import('./later.js'); console.log(m.later, one);\n");
+    }
+}

@@ -844,7 +844,7 @@ fn answer(shared: &Shared, method: &str, params: Option<&Json>) -> Result<String
 
 // ---- the output side ------------------------------------------------------------------------------
 
-use crate::bundle::OutputFile;
+use crate::bundle::{Output, OutputFile};
 
 fn is_chunk(name: &str) -> bool {
     name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs")
@@ -874,36 +874,13 @@ fn shift_map(map: &str, lines: usize) -> String {
 
 /// Runs `renderChunk` and `generateBundle` over the finished files, as Rollup does before writing.
 /// Plugins may change chunks, change or add assets, and remove files.
-pub fn post_process(host: &PluginHost, files: &mut Vec<OutputFile>, chunks: &[ChunkInfo], format: &str, dir: Option<&str>) -> Result<(), String> {
+///
+/// A name with a `[hash]` has a mark in the place of the hash while `renderChunk` runs, as in Rollup: the hash is one of what the hooks leave.
+pub fn post_process(host: &PluginHost, output: &mut Output, format: &str, dir: Option<&str>) -> Result<(), String> {
+    render_chunks(host, &mut output.files, &output.chunks, format)?;
+    output.fill_in_hashes();
+    let (files, chunks) = (&mut output.files, &output.chunks);
     let info_of = |name: &str| chunks.iter().find(|c| c.file == name);
-    for file in files.iter_mut().filter(|f| is_chunk(&f.name) && f.data.is_none()) {
-        let (body, comment) = split_map_comment(&file.code);
-        let (body, comment) = (body.to_string(), comment.to_string());
-        let info = info_of(&file.name);
-        let Some((code, map, dropped)) = host.render_chunk(&body, &file.name, info.is_some_and(|i| i.is_entry), format, file.map.as_deref(), info)? else { continue };
-        if code == body {
-            continue;
-        }
-        let new_map = match (map, &file.map) {
-            (Some(m), _) => Some(m),
-            // No map came back: if the plugin only wrapped the code in lines of its own, the old map still
-            // describes it once the first line moves down.
-            (None, Some(old)) => match code.find(&body) {
-                Some(at) if code[..at].ends_with('\n') || at == 0 => Some(shift_map(old, code[..at].matches('\n').count())),
-                _ => {
-                    if dropped {
-                        eprintln!("warning: a renderChunk plugin changed {} without a source map; its map is dropped", file.name);
-                    }
-                    None
-                }
-            },
-            (None, None) => None,
-        };
-        file.code = format!("{code}{comment}");
-        if new_map.is_some() || file.map.is_some() {
-            file.map = new_map;
-        }
-    }
     let view: Vec<BundleFile> = files
         .iter()
         .map(|f| BundleFile {
@@ -934,6 +911,40 @@ pub fn post_process(host: &PluginHost, files: &mut Vec<OutputFile>, chunks: &[Ch
                 }
             }
             None => files.push(OutputFile { name: item.file_name, code: item.code, map: item.map, data: item.bytes, original: item.original }),
+        }
+    }
+    Ok(())
+}
+
+/// Gives each chunk to the `renderChunk` hooks.
+fn render_chunks(host: &PluginHost, files: &mut [OutputFile], chunks: &[ChunkInfo], format: &str) -> Result<(), String> {
+    let info_of = |name: &str| chunks.iter().find(|c| c.file == name);
+    for file in files.iter_mut().filter(|f| is_chunk(&f.name) && f.data.is_none()) {
+        let (body, comment) = split_map_comment(&file.code);
+        let (body, comment) = (body.to_string(), comment.to_string());
+        let info = info_of(&file.name);
+        let Some((code, map, dropped)) = host.render_chunk(&body, &file.name, info.is_some_and(|i| i.is_entry), format, file.map.as_deref(), info)? else { continue };
+        if code == body {
+            continue;
+        }
+        let new_map = match (map, &file.map) {
+            (Some(m), _) => Some(m),
+            // No map came back: if the plugin only wrapped the code in lines of its own, the old map still
+            // describes it once the first line moves down.
+            (None, Some(old)) => match code.find(&body) {
+                Some(at) if code[..at].ends_with('\n') || at == 0 => Some(shift_map(old, code[..at].matches('\n').count())),
+                _ => {
+                    if dropped {
+                        eprintln!("warning: a renderChunk plugin changed {} without a source map; its map is dropped", crate::bundle::without_marks(&file.name));
+                    }
+                    None
+                }
+            },
+            (None, None) => None,
+        };
+        file.code = format!("{code}{comment}");
+        if new_map.is_some() || file.map.is_some() {
+            file.map = new_map;
         }
     }
     Ok(())
