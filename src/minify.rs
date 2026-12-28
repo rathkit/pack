@@ -3701,6 +3701,8 @@ mod tests {
         assert_eq!(syntax(r#"x = f("\u064A\u0645\u0643\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9");"#), r#"x=f("يمك\x3c\xa0\u200b\u2028\ufeff\u202e\u0000\ud83d \ude00\\u00e9")"#);
         // Latin text with accents of several blocks, short words, and words of East Asian writing.
         assert_eq!(syntax(r#"x = f("Sz\u0171r\xE9s", "m\xE9s", "B\u1ED9 l\u1ECDc", "\u691C\u7D22", "\uAC80\uC0C9", "\u062A\u0635\u0641\u064A\u0627\u062A");"#), r#"x=f("Szűrés","més","Bộ lọc","検索","검색","تصفيات")"#);
+        // A vowel sign or an accent of its own goes with the letter before it, whatever the compiler that built this thinks of it.
+        assert_eq!(syntax(r#"x = f("\u0928\u092E\u0938\u094D\u0924\u0947", "cafe\u0301s");"#), "x=f(\"\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\",\"cafe\u{301}s\")");
         assert_eq!(syntax(r#"x = f("\u3400-\u4DBF", "a\xDF-\xF6");"#), r#"x=f("\u3400-\u4DBF","a\xDF-\xF6")"#);
         // Characters that go up nearly every time are a table; patterns and directives are not strings.
         assert_eq!(syntax(r#"x = f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374", "\xe9", "\u2242\u0338");"#), r#"x=f("a-z\xaa\xb5\xc0-\xd6\u0370-\u0374","\xe9","\u2242\u0338")"#);

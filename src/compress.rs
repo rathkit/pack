@@ -7776,11 +7776,7 @@ fn plain_characters(token: &str) -> Option<String> {
         };
         digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u32::from_str_radix(digits, 16).ok()).flatten().map(|n| (n, after))
     }
-    let shown = |c: char| {
-        // (As a string's second character: a mark that goes on the letter before it is no reason to escape.)
-        let text = String::from_iter(['a', c]);
-        !c.is_ascii() && !text.escape_debug().skip(1).any(|e| e == '\\')
-    };
+    let shown = |c: char| !c.is_ascii() && crate::unicode::is_seen(c);
     let mut out = String::with_capacity(token.len());
     let mut rest = token;
     // How often the next character is a higher one, and a lower one.
