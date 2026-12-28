@@ -13,6 +13,10 @@ Part of the [Rathkit Pack](../README.md) documentation.
   declares it uses (`import { a as b }`, a default or namespace import), and two such modules that declare one name cannot both keep it.
 - A CommonJS module's namespace lists its enumerable keys at run time; Node derives names
   statically.
+- The names a CommonJS module gives through `export * from "./file.cjs"` are found when the program runs, for `import * as ns`. For the
+  exports of an ES module file (an entry, a chunk loaded with `import()`) they are read from the source, as Node does, so a name computed
+  at run time is not among them. When one module has an `export *` of both a CommonJS module and a module outside the bundle, a name imported
+  from it that is not known is looked up in the CommonJS module.
 - A file is an ES module if it needs module syntax to parse, is `.mjs`, or lives in a
   `"type": "module"` package. CommonJS code ends up strict, because the output is an ES
   module.

@@ -183,6 +183,66 @@ fn require_call<'a>(ast: &'a Ast, sem: &Semantic, n: NodeId) -> Option<&'a str> 
     }
 }
 
+/// The names a CommonJS module seems to export, read from its source as Node does for `import { name } from "./file.cjs"`: what is assigned to
+/// `exports.name`, listed in an object that becomes `module.exports` or defined with `Object.defineProperty`, and those of the modules whose
+/// exports it passes on. `default` and `__esModule` are left out. A name computed when the program runs is not found.
+pub fn names_in_source(graph: &Graph, module: ModuleId) -> BTreeSet<String> {
+    let (mut names, mut seen, mut stack) = (BTreeSet::new(), HashSet::default(), vec![module]);
+    while let Some(id) = stack.pop() {
+        let module = graph.module(id);
+        let Some(parsed) = module.parsed.as_ref().filter(|_| module.kind == ModuleKind::CommonJs && seen.insert(id)) else { continue };
+        let (ast, sem) = (&parsed.ast, &parsed.semantic);
+        // (By its name alone, as Node: the `exports` of a UMD wrapper is a parameter.)
+        let is_exports = |n: NodeId| match ast[n].kind {
+            NodeKind::Ident(a) => ast.atom(a) == "exports",
+            _ => static_member(ast, n).is_some_and(|(object, name)| name == "exports" && is_global(ast, sem, object, "module")),
+        };
+        let mut pass_on = |n: NodeId| {
+            if let Some(spec) = require_call(ast, sem, n) {
+                stack.extend(module.record.requests.iter().zip(&module.edges).filter_map(|(r, e)| if let Edge::Module(m) = e { (r.specifier == spec).then_some(*m) } else { None }));
+            }
+        };
+        for i in 1..=ast.node_count() {
+            match ast[ast.node_id(i)].kind {
+                NodeKind::Assign { op: AssignOp::Assign, target, value } => {
+                    if is_exports(target) {
+                        pass_on(value);
+                        let NodeKind::Object(props) = ast[value].kind else { continue };
+                        for &p in ast.list(props) {
+                            match ast[p].kind {
+                                NodeKind::Property { key, .. } if !ast[p].has(flags::COMPUTED) => {
+                                    if let NodeKind::PropName(a) | NodeKind::Str(a) = ast[key].kind {
+                                        names.insert(ast.atom(a).to_string());
+                                    }
+                                }
+                                NodeKind::Spread(from) => pass_on(from),
+                                _ => {}
+                            }
+                        }
+                    } else if let Some((_, name)) = static_member(ast, target).filter(|(object, _)| is_exports(*object)) {
+                        names.insert(name.to_string());
+                    }
+                }
+                NodeKind::Call { callee, args } => match ast.list(args) {
+                    // `Object.defineProperty(exports, "name", ..)`
+                    [first, second, _] if is_exports(*first) && static_member(ast, callee).is_some_and(|(o, name)| name == "defineProperty" && is_global(ast, sem, o, "Object")) => {
+                        if let NodeKind::Str(a) = ast[*second].kind {
+                            names.insert(ast.atom(a).to_string());
+                        }
+                    }
+                    // `__exportStar(require("./other"), exports)`, as TypeScript writes `export *`.
+                    [first, second] if is_exports(*second) => pass_on(*first),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    names.remove("default");
+    names.remove("__esModule");
+    names
+}
+
 /// A value whose evaluation does nothing but make the value.
 fn plain_value(ast: &Ast, n: NodeId) -> bool {
     match ast[n].kind {
