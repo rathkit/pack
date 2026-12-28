@@ -208,7 +208,7 @@ export default { build: { manifest: true }, environments: {
     const said = node(built.dir, `
       const links = [], log = [];
       const link = (rel, href) => ({ rel, href, remove() { links.splice(links.indexOf(this), 1); } });
-      const from = new URL('./dist/client/app/', 'file://' + process.cwd().replace(/^([A-Z]:)/, '/$1').replaceAll('\\\\', '/') + '/').href;
+      const from = (await import('node:url')).pathToFileURL('dist/client/app').href + '/';
       globalThis.document = {
         querySelector: () => null,
         querySelectorAll: (which) => links.filter((l) => which.includes(l.rel)),
