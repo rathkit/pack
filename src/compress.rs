@@ -4048,6 +4048,8 @@ impl Ctx<'_> {
             self.force_text(close_a, "||");
             self.force(if_b, Action::Skip);
             self.force(if_b + 1, Action::Skip);
+            // (Its statements are still looked at, and what they become is not written.)
+            self.leave_out(body.start, body.end);
             for k in body {
                 self.force(k, Action::Skip);
             }

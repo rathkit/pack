@@ -3609,6 +3609,20 @@ mod tests {
         }
     }
 
+    /// `if (a) { .. } if (b) { .. }` with one body: nothing is written of the first body, whatever its own statements would become.
+    #[test]
+    fn guards_with_one_body_of_several_statements_are_one() {
+        for (source, expected) in [
+            ("function f(a, b, p, c) { if (a) { if (p) return c(1); return c(); } if (b) { if (p) return c(1); return c(); } p(); a(b) }", "function r(e,t,n,i){if(e||t)return n?i(1):i();n();e(t)}"),
+            ("function f(a, b, p, c) { if (a) { if (p) c(1); else c(); return } if (b) { if (p) c(1); else c(); return } p(); a(b) }", "function r(e,t,n,i){if(e||t){n?i(1):i();return}n();e(t)}"),
+            ("function f(a, b, p, c) { for (;;) { if (a) { c(1); if (p) { c(2); c(3) } continue } if (b) { c(1); if (p) { c(2); c(3) } continue } a(b) } }", "function r(e,t,n,i){for(;;){if(e||t){i(1);if(n)i(2),i(3);continue}e(t)}}"),
+            ("function f(a, b, p, c) { if (a) { let k = c(1); throw k } if (b) { let k = c(1); throw k } if (p) { let k = c(1); throw k } a(b) }", "function r(e,t,n,i){if(e||t||n)throw i(1);e(t)}"),
+        ] {
+            verify(source, &SYNTAX).unwrap_or_else(|e| panic!("{e}\n{source}"));
+            assert_eq!(minify(source, &SYNTAX).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn declarations_that_never_run_go_when_nothing_else_mentions_them() {
         assert_eq!(syntax("function f(e) { return e.a; let k = e.b; const [q] = e; class Z { x = k } var v = 5; e.c(k, q, Z, v) }"), "function f(e){return e.a}");

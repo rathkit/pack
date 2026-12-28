@@ -80,6 +80,8 @@ about stability.
 - That hash is made after the `renderChunk` hooks of plugins. A file that only a hook had changed kept its name (#405).
 - `--minify` could write a `;` too many, a syntax error, after an arrow function that ends with an `if` whose `else` returns:
   `const f = k => { if (k) { return 1 } else { return 2 } }; const g = 1;` became `let f=k=>k?1:2;,g=1`.
+- `--minify` could write a syntax error for two `if`s in a row with the same body, when that body ends with an `if` and a `return`
+  (`if (a) { if (p) return f(1); return f(); } if (b) { if (p) return f(1); return f(); }`).
 - `--minify` left out the parentheses around `void 0` and `1/0` where a function that returns `undefined` or `Infinity` was called in a sum or for
   a property: `f() ** 2` became `void 0**2`, a syntax error, and `2 / f()` became `2/1/0`.
 - A string with half of a surrogate pair (`"\ud83d"`) was read as U+FFFD, and what was worked out from it was wrong: `"\ud83d" === "\ude00"` came to `true`, and `"\ud83d" + "\ude00"` to two U+FFFD with `--minify`. Such a string now stays as
