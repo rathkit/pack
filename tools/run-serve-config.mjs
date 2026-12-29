@@ -44,9 +44,11 @@ const serve = async (server, { args = [], env = {} } = {}) => {
   const url = said.out.match(/serving at (https?:\/\/[^\s]+)/)?.[1];
   return { url: url && new URL(url), said, stop: () => new Promise((r) => (said.code === null ? (child.on('exit', r), child.kill()) : r())) };
 };
+/** For a request over HTTPS: only the certificate this server made is trusted. */
+const trusted = () => ({ ca: readFileSync(join(dir, 'certs', 'dev-cert.pem')), servername: 'localhost' });
 const get = (url, path, headers = {}) =>
   new Promise((resolve, reject) => {
-    const req = (url.protocol === 'https:' ? https : http).get({ hostname: '127.0.0.1', port: url.port, path, headers: { host: url.host, ...headers }, rejectUnauthorized: false, agent: false }, (res) => {
+    const req = (url.protocol === 'https:' ? https : http).get({ hostname: '127.0.0.1', port: url.port, path, headers: { host: url.host, ...headers }, ...(url.protocol === 'https:' ? trusted() : {}), agent: false }, (res) => {
       let text = '';
       res.on('data', (d) => (text += d));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text, certificate: res.socket.getPeerCertificate?.() }));
@@ -68,6 +70,7 @@ const holdPort = async () => {
 };
 
 let failed;
+let passed = false;
 try {
   const { port, release } = await holdPort();
   {
@@ -147,6 +150,7 @@ try {
     check(opened().split('\n').length === 2, 'and nothing is opened again', opened());
     await stop();
   }
+  passed = true;
 } catch (error) {
   failed = error;
 }
@@ -156,8 +160,9 @@ try {
 } catch (error) {
   if (process.platform !== 'win32') throw error;
 }
-if (failed) {
-  console.log(`FAIL serve config: ${failed.message}`);
+if (!passed) {
+  // One line, whatever a request had in it.
+  console.log(`FAIL serve config: ${failed.message.replace(/[\r\n]+/g, ' | ')}`);
   process.exit(1);
 }
 console.log(`serve config: all ${checks} checks pass`);

@@ -7,7 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -112,10 +112,12 @@ const serve = async (...args) => {
   }), 'the server did not start', 30000);
   return { base, said, child };
 };
+/** For a request over HTTPS: only the certificate this server made is trusted. */
+const trusted = () => ({ ca: readFileSync(join(dir, 'certs', 'dev-cert.pem')), servername: 'localhost' });
 /** One request, and its whole answer. */
 const ask = (base, path, { method = 'GET', headers = {}, body, onFirst } = {}) =>
   within(new Promise((resolve, reject) => {
-    const req = (base.protocol === 'https:' ? https : http).request({ hostname: '127.0.0.1', port: base.port, path, method, headers: { host: base.host, ...headers }, rejectUnauthorized: false, agent: false }, (res) => {
+    const req = (base.protocol === 'https:' ? https : http).request({ hostname: '127.0.0.1', port: base.port, path, method, headers: { host: base.host, ...headers }, ...(base.protocol === 'https:' ? trusted() : {}), agent: false }, (res) => {
       let text = '';
       res.on('data', (d) => {
         text += d;
@@ -130,8 +132,8 @@ const ask = (base, path, { method = 'GET', headers = {}, body, onFirst } = {}) =
 /** A handshake, then a message: what came back. */
 const socketTo = (base, path, origin) =>
   within(new Promise((resolve, reject) => {
-    const at = { host: '127.0.0.1', port: base.port, rejectUnauthorized: false };
-    const socket = base.protocol === 'https:' ? tls.connect({ ...at, ALPNProtocols: ['http/1.1'] }) : net.connect(at);
+    const at = { host: '127.0.0.1', port: base.port };
+    const socket = base.protocol === 'https:' ? tls.connect({ ...at, ...trusted(), ALPNProtocols: ['http/1.1'] }) : net.connect(at);
     let text = '';
     socket.write(`GET ${path} HTTP/1.1\r\nhost: ${base.host}\r\norigin: ${origin}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: ${crypto.randomBytes(16).toString('base64')}\r\n\r\n`);
     socket.on('data', (d) => {
@@ -145,6 +147,7 @@ const socketTo = (base, path, origin) =>
   }), `WebSocket ${path}`);
 
 let failed;
+let passed = false;
 try {
   {
     const { base, child } = await serve('--config', 'plain.config.mjs');
@@ -217,6 +220,7 @@ try {
     check(reached.length === seen + 1, `${name}nothing of that reached the target`, reached.slice(seen));
     child.kill();
   }
+  passed = true;
 } catch (error) {
   failed = error;
 }
@@ -228,8 +232,9 @@ try {
 } catch (error) {
   if (process.platform !== 'win32') throw error;
 }
-if (failed) {
-  console.log(`FAIL proxy: ${failed.message}`);
+if (!passed) {
+  // One line, whatever a request had in it.
+  console.log(`FAIL proxy: ${failed.message.replace(/[\r\n]+/g, ' | ')}`);
   process.exit(1);
 }
 console.log(`proxy: all ${checks} checks pass`);
