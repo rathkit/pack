@@ -24,7 +24,9 @@ one step that publishes there.
    with the last published run. No case that Pack won on time may have become a loss or a tie, and no median may be slower by
    more than the run-to-run noise of that case (the bench repository's `report.mjs` prints both runs). A slower case is fixed first
    or named in the `CHANGELOG.md` section with the reason.
-3. Push the commit, then run the corpus on it: **Actions, corpus, Run workflow**, on `main`. All of the projects must build and
+3. Push the commit, then run every leg of the checks on it: **Actions, ci, Run workflow**, on `main`. A push runs only seven of the 27 legs. A
+   leg that fails for a reason in [ci-failures.md](ci-failures.md) is re-run; any other failure is fixed first.
+   Also run the corpus on it: **Actions, corpus, Run workflow**, on `main`. All of the projects must build and
    check out (the summary of the run starts with the count, for example "60 of 60 built and checked out"). A project that
    fails is either fixed first or named in the `CHANGELOG.md` section with the reason. The corpus fetches other projects from
    the network, so it never blocks a release by itself; it is a step here instead.

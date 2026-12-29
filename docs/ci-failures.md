@@ -63,6 +63,17 @@ comes back, the log of the run goes into this file with its cause.
 3. For anything else, treat it as a bug in the code or in the test, find the cause, and add a line here when it turns out to be a
    timing or environment problem.
 
+## Which legs run when
+
+Until 2026-12-29 all 27 legs ran on every push. GitHub gives the organization 20 jobs at a time, 5 of them macOS, so changes waited hours for a
+runner. The failures of December 2026 were read to see what the extra legs found (about 40 runs could not be read): 166 attempts of the `ci` workflow had a failed job, and in 80 of
+them none of the legs kept below had failed. Those 80 had 101 failed jobs: 78 ran into a time limit, nearly all on Intel Macs, 7 were downloads or
+setup, 6 were time limits inside a test, and 10 were other test failures, at least one of them likely a bug on Windows.
+
+So a pull request and a push to `main` run seven legs, at least one for each system, and all 27 run every night on `main`. A bug that only one of the other 20
+shows can reach `main` and is seen the next morning: look at the nightly run. For a change that may behave differently on one system, run every
+leg on its branch: `gh workflow run ci -r <branch>`. A release needs such a run first ([RELEASING.md](RELEASING.md)).
+
 ## Which legs block a merge, and what counts as a clean run
 
 A check that must be green before a change merges is a check that can be red for a reason that is not the change. Runner capacity
@@ -70,11 +81,13 @@ failed macOS legs on 2026-11-03, 11-04 and 11-05, on all four macOS images. So t
 
 | Legs | In the main ruleset |
 | --- | --- |
-| `ubuntu-24.04`, `ubuntu-24.04-arm` and the four `alpine (musl…)` legs, Node 24 and 26 | Required (already) |
-| `windows-2025`, `windows-2022` and `windows-11-arm`, Node 24 and 26 (six legs) | Required |
-| `macos-15`, Node 24 and 26 (Apple silicon) | Required |
-| `macos-15-intel`, `macos-26` and `macos-26-intel`, Node 24 and 26 (six legs) | Advisory: they run on every push and show red, but do not block |
-| `ubuntu-26.04` and `ubuntu-26.04-arm`, Node 24 and 26 (four legs) | Advisory, as before |
+| `ubuntu-24.04`, Node 24 and 26 | Required |
+| `ubuntu-24.04-arm`, Node 24 | Required |
+| `alpine (musl)`, Node 24 | Required |
+| `windows-2025`, Node 26 | Required |
+| `macos-15`, Node 24 (Apple silicon) | Required |
+| `ubuntu-24.04`, Node 22.15 | Runs on every change, not required |
+| The other 20 legs | Advisory: they run every night on `main` and in a run started by hand |
 
 A run is **clean** when every required job that got a runner passed on its first attempt. A job that never got a runner has no result:
 it is re-run, and the run goes on this page with the date. It does not count against the run. A required job that started and failed does,

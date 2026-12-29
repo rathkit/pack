@@ -86,6 +86,7 @@ cargo test --release
 ```
 
 CI runs more checks, listed in `.github/workflows/ci.yml`. Run what applies to your change.
+A pull request runs them on at least one version of each system; every night they run on all of them ([why](docs/ci-failures.md#which-legs-run-when)).
 
 **Size and memory gate.** A change to the parser, the minifier, the linker or the emit can change the output or the memory the
 bundler needs. `node tools/check-baseline.mjs` (after `pnpm install` in `test-deps`) builds five workloads three ways and compares the output
