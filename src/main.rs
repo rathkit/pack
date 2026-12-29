@@ -100,12 +100,20 @@ fn real_main() -> ExitCode {
         Some((cmd, rest)) if cmd == "analyze" => analyze_command(rest),
         // Which tool a project builds with, and the equivalent commands: `rkp migrate [DIR] [--write]` (src/migrate.rs).
         Some((cmd, rest)) if cmd == "migrate" => migrate_command(rest),
+        // A framework's own command, with the builds it asks Vite for done here: `rkp exec astro build` (src/plugins/exec.mjs).
+        Some((cmd, rest)) if cmd == "exec" && !rest.is_empty() => match rathkit_pack::plugins::exec(&rest[0], &rest[1..]) {
+            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Err(message) => {
+                eprintln!("error: rkp exec: {message}");
+                ExitCode::FAILURE
+            }
+        },
         Some((cmd, files)) if cmd == "--graph" && !files.is_empty() => graph(files),
         Some((cmd, files)) if cmd == "--resolve-dump" && !files.is_empty() => resolve_dump(files),
         Some((cmd, files)) if cmd == "--ts-verdicts" && !files.is_empty() => ts_verdicts(files),
         Some((cmd, files)) if cmd == "--link-dump" && !files.is_empty() => link_dump(files),
         _ => {
-            eprintln!("usage: rkp bundle <entry>... | serve <entry>... | analyze <meta.json> | migrate [dir] [--write] [--no-run] | check <file.ts>... | --version\n       rkp --lex-check|--parse-check|--parse-verdicts|--script-verdicts|--bench <file.js>... (development aids)\n       rkp --scopes <file.js>\n       rkp bundle <entry.js>... [--outfile FILE | --outdir DIR --splitting] [--format esm|cjs|iife] [--no-treeshake] [--define KEY=VALUE]... [--loader .ext=NAME]... [--jsx automatic|classic] [--external NAME]... [--condition NAME]...\n       rkp --graph <entry.js>... [--quiet] [--threads N] [--external NAME]... [--condition NAME]...");
+            eprintln!("usage: rkp bundle <entry>... | serve <entry>... | analyze <meta.json> | migrate [dir] [--write] [--no-run] | exec <command>... | check <file.ts>... | --version\n       rkp --lex-check|--parse-check|--parse-verdicts|--script-verdicts|--bench <file.js>... (development aids)\n       rkp --scopes <file.js>\n       rkp bundle <entry.js>... [--outfile FILE | --outdir DIR --splitting] [--format esm|cjs|iife] [--no-treeshake] [--define KEY=VALUE]... [--loader .ext=NAME]... [--jsx automatic|classic] [--external NAME]... [--condition NAME]...\n       rkp --graph <entry.js>... [--quiet] [--threads N] [--external NAME]... [--condition NAME]...");
             ExitCode::from(2)
         }
     }
@@ -726,6 +734,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut host_name = String::from("localhost");
     let mut mode = String::new();
     let mut ssr = false;
+    let mut app = false;
     let mut environment: Option<String> = None;
     let mut cli_defines: Vec<rathkit_pack::define::Define> = Vec::new();
     let mut federation_file: Option<String> = None;
@@ -740,6 +749,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut list_files: Option<String> = None;
     let mut dts = false;
     let mut formats = vec![rathkit_pack::bundle::Format::Esm];
+    let mut format_given = false;
     let mut exports_given = false;
     let mut preserve_root: Option<String> = None;
     let mut write_exports: Option<String> = None;
@@ -791,6 +801,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             // --ssr: the program is for a server. --environment NAME: the environment of a Vite config to build.
             "--ssr" => ssr = true,
             "--environment" => environment = it.next().cloned(),
+            // --app: every environment of a Vite config, as its plugins have them built.
+            "--app" => app = true,
             "--mode" => mode = it.next().cloned().unwrap_or_default(),
             "--tsconfig" => tsconfig_path = it.next().cloned(),
             "--no-tsconfig" => use_tsconfig = false,
@@ -817,6 +829,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             arg if arg == "--format" || arg.starts_with("--format=") => {
                 let value = if arg == "--format" { it.next().cloned().unwrap_or_default() } else { arg["--format=".len()..].to_string() };
                 formats.clear();
+                format_given = true;
                 for name in value.split(',') {
                     let format = match name {
                         "cjs" => rathkit_pack::bundle::Format::Cjs,
@@ -966,8 +979,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     Some((_, v)) => v.to_string(),
                     None => it.next().cloned().unwrap_or_default(),
                 };
-                if value.is_empty() || value.contains("[dir]") || value.contains('/') {
-                    eprintln!("error: {} needs a template such as [name]-[hash] (a [dir] or a / in it is not supported: files go in one folder)", if entry { "--entry-names" } else { "--chunk-names" });
+                if value.is_empty() || value.contains("[dir]") {
+                    eprintln!("error: {} needs a template such as [name]-[hash] or js/[name] ([dir] is not supported: name the entry with its folder, as pages/home=src/home.js),", if entry { "--entry-names" } else { "--chunk-names" });
                     return Done::Exit(ExitCode::from(2));
                 }
                 if entry {
@@ -1104,7 +1117,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: unknown option {arg} (the options are listed in docs/options.md)");
                 return Done::Exit(ExitCode::from(2));
             }
-            _ => entries.push(arg.clone()),
+            // `pages/home=src/home.js`: the entry and the name its files get (a file whose own name has a `=` in it is that file).
+            _ => match arg.split_once('=').filter(|(name, file)| !name.is_empty() && !file.is_empty() && !std::path::Path::new(arg).exists()) {
+                Some((name, file)) => {
+                    bundle_options.entry_bases.resize(entries.len(), None);
+                    bundle_options.entry_bases.push(Some(name.to_string()));
+                    entries.push(file.to_string());
+                }
+                None => entries.push(arg.clone()),
+            },
         }
     }
     let cwd = working_dir();
@@ -1131,6 +1152,19 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 return Done::Exit(ExitCode::from(2));
             }
         }
+    }
+    // Entries with names are files of their own, named so.
+    if !bundle_options.entry_bases.is_empty() && outfile.is_none() && !serve {
+        if bundle_options.entry_template.is_none() {
+            bundle_options.entry_template = Some("[name]".to_string());
+        }
+        if entries.len() > 1 && bundle_options.format == rathkit_pack::bundle::Format::Esm {
+            bundle_options.splitting = true;
+        }
+    }
+    if app && (serve || watch || ssr || environment.is_some() || outfile.is_some() || !entries.is_empty()) {
+        eprintln!("error: --app builds every environment of the config from the entries it names: no entry, --outfile, --ssr, --environment, watch or serve with it");
+        return Done::Exit(ExitCode::from(2));
     }
     if serve && (ssr || environment.is_some()) {
         eprintln!("error: --ssr and --environment are for a build; the development server runs the program for the browser");
@@ -1214,6 +1248,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 mode: mode.clone(),
                 ssr,
                 environment: environment.clone(),
+                app: app.then(|| args.to_vec()),
                 real_federation_plugin,
                 serve,
                 public_path: options.public_path.clone(),
@@ -1286,10 +1321,70 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 options.public_path = path.clone();
             }
         }
+        options.public_path_given = public_path_given;
+        // (Only a page's build: a server has no document to put a link in.)
+        bundle_options.load_sheets = host.info.builds_urls && !host.info.server;
         if entries.is_empty() {
             entries = host.info.input.clone();
+            if !host.info.input_names.is_empty() {
+                bundle_options.entry_bases = host.info.input_names.iter().cloned().map(Some).collect();
+            }
+        }
+        // The format of an environment, and whether all of it is one file.
+        if let Some(format) = host.info.format.as_deref().filter(|_| !format_given) {
+            formats = vec![match format {
+                "cjs" => rathkit_pack::bundle::Format::Cjs,
+                "iife" => rathkit_pack::bundle::Format::Iife,
+                _ => rathkit_pack::bundle::Format::Esm,
+            }];
+            bundle_options.format = formats[0];
+            if formats[0] != rathkit_pack::bundle::Format::Esm {
+                bundle_options.splitting = false;
+            }
+        }
+        if bundle_options.global_name.is_none() && bundle_options.format == rathkit_pack::bundle::Format::Iife {
+            bundle_options.global_name = host.info.global_name.clone();
+        }
+        if host.info.one_file {
+            bundle_options.splitting = false;
+        }
+        bundle_options.css_minify = host.info.css_minify;
+        // (A page has the sheets of its scripts put in it.)
+        bundle_options.one_sheet = host.info.one_sheet && !entries.iter().any(|e| e.to_ascii_lowercase().ends_with(".html"));
+        bundle_options.load_sheets &= !bundle_options.one_sheet;
+        // The patterns of the config, where the command line has none.
+        let given = bundle_options.entry_template.is_some() || bundle_options.chunk_template.is_some();
+        if !given && (host.info.asks_names || host.info.names.iter().any(Option::is_some)) {
+            let [entry, chunk, asset] = host.info.names.clone();
+            bundle_options.whole_names = true;
+            bundle_options.entry_template = entry;
+            bundle_options.chunk_template = chunk;
+            if let Some(asset) = asset {
+                options.asset_names = asset.clone();
+                bundle_options.css_template = Some(asset);
+            }
+            if host.info.asks_names {
+                let (chunks, sheets) = (host.clone(), host.clone());
+                bundle_options.namer = Some(std::sync::Arc::new(move |info| chunks.chunk_file_name(info)));
+                bundle_options.css_namer = Some(std::sync::Arc::new(move |name| sheets.asset_file_name(name, None)));
+            }
         }
         options.plugins = Some(host.clone());
+    }
+    if app {
+        let Some(host) = plugin_host.as_ref().filter(|_| config_file.is_some()) else {
+            eprintln!("error: --app builds the environments of a Vite config: give the config with --config");
+            return Done::Exit(ExitCode::from(2));
+        };
+        let built = host.build_app();
+        host.shutdown();
+        return Done::Exit(match built {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        });
     }
     if environment.is_some() && config_file.is_none() {
         eprintln!("error: --environment names an environment of a Vite config: give the config with --config");
@@ -1307,17 +1402,27 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             bundle_options.splitting = true;
         }
         bundle_options.emit_assets = plugin_host.as_ref().is_some_and(|h| h.info.emit_assets);
+        bundle_options.opens_files = bundle_options.emit_assets;
         // (A list of the config's own takes the place of this one, as in Vite.)
         if plugin_host.as_ref().is_none_or(|h| h.info.conditions.is_empty()) && !options.resolve.conditions.iter().any(|c| c == "node") {
             options.resolve.conditions.push("node".to_string());
         }
     }
+    // A worker is a program of a page, also when it is a server's code that starts it.
+    let mut worker_options = options.server.then(|| (options.defines.clone(), options.resolve.conditions.iter().filter(|c| *c != "node").cloned().chain(["browser".to_string()]).collect::<Vec<_>>()));
     {
         // `import.meta.env`: the mode, the base, and the `.env` files' names that start with a prefix; a --define of the same expression wins.
         let prefixes = if env_prefixes.is_empty() { vec!["VITE_".to_string()] } else { env_prefixes.clone() };
         let dir = env_dir.as_ref().map(|d| rathkit_pack::graph::absolute(&cwd, d)).unwrap_or_else(|| cwd.clone());
         let base = if public_path_given { options.public_path.as_str() } else { "/" };
         let env = rathkit_pack::env::EnvOptions { dir: &dir, mode: &mode, serve, ssr: options.server, prefixes: &prefixes, base, files: env_files };
+        if let Some((defines, _)) = &mut worker_options {
+            let env = rathkit_pack::env::EnvOptions { ssr: false, ..env.clone() };
+            // (What is wrong with the files is said for the build itself.)
+            if let Ok((definitions, _)) = rathkit_pack::env::definitions(&env, &|name| std::env::var(name).ok(), &defines.env_overrides()) {
+                definitions.into_iter().for_each(|define| defines.add_default(define));
+            }
+        }
         match rathkit_pack::env::definitions(&env, &|name| std::env::var(name).ok(), &options.defines.env_overrides()) {
             Ok((definitions, read)) => {
                 for define in definitions {
@@ -1516,7 +1621,36 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     }
     // Workers are scripts built on their own; the files they read and the files they copy are noted for the build that asked.
     let workers = std::sync::Arc::new(WorkerLog::default());
-    options.worker_builder = Some(worker_builder(cwd.clone(), options.clone(), bundle_options.clone(), treeshake, workers.clone(), 0));
+    let (mut for_workers, mut worker_bundle) = (options.clone(), bundle_options.clone());
+    if let Some((defines, mut conditions)) = worker_options {
+        conditions.extend(options.resolve.conditions.iter().filter(|c| *c == "production" || *c == "development").cloned());
+        conditions.dedup();
+        for_workers.defines = defines;
+        for_workers.server = false;
+        for_workers.node_builtins = false;
+        for_workers.resolve.conditions = conditions;
+        for_workers.resolve.browser_map = true;
+        if for_workers.resolve.main_fields == ["module", "main"] {
+            for_workers.resolve.main_fields.insert(0, "browser".to_string());
+        }
+        let value = std::env::var("NODE_ENV").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "production".to_string());
+        if let Ok(define) = rathkit_pack::define::Define::parse("process.env.NODE_ENV", &format!("{value:?}")) {
+            for_workers.defines.add_default(define);
+        }
+        worker_bundle.browser = true;
+        worker_bundle.emit_assets = true;
+        worker_bundle.opens_files = options.server;
+    }
+    if let Some(on) = plugin_host.as_ref().and_then(|h| h.info.worker_minify) {
+        (worker_bundle.minify.whitespace, worker_bundle.minify.identifiers, worker_bundle.minify.syntax) = (on, on, on);
+    }
+    worker_bundle.one_sheet = false;
+    // (The names of copied files get their extension by themselves.)
+    options.minify_inline_css = bundle_options.css_minify.unwrap_or(bundle_options.minify.whitespace);
+    options.worker_names = plugin_host.as_ref().and_then(|h| h.info.worker_names.as_deref()).map(|names| names.strip_suffix(".js").unwrap_or(names).to_string());
+    for_workers.worker_names = options.worker_names.clone();
+    let worker_chunks = plugin_host.as_ref().and_then(|h| h.info.worker_chunks.clone()).map(|names| names.strip_suffix(".js").unwrap_or(&names).to_string());
+    options.worker_builder = Some(worker_builder(cwd.clone(), for_workers, worker_bundle, worker_chunks, treeshake, workers.clone(), 0));
     if bundle_options.preserve_modules {
         if outdir.is_none() || outfile.is_some() || serve || !pages.is_empty() || options.federation.is_some() || bundle_options.format == rathkit_pack::bundle::Format::Iife {
             eprintln!("error: --preserve-modules writes a file for each module: give --outdir (not --outfile), and it is not for a page, serve, module federation or iife");
@@ -1978,7 +2112,7 @@ fn write_pages(job: &Job, dir: &std::path::Path, output: &rathkit_pack::bundle::
             let Some(chunk) = built else { return Err(format!("{}: no built file for {}", page.file.display(), reference.src)) };
             let file = if is_sheet {
                 // A sheet is built as an entry: its rules are in the `.css` beside the (empty) script.
-                let sheet_of = |file: &str| format!("{}{css_extension}", file.rsplit_once('.').map_or(file, |(stem, _)| stem));
+                let sheet_of = |file: &str| output.chunks.iter().find(|c| c.file == file).and_then(|c| c.css.clone()).unwrap_or_default();
                 let mut sheet = sheet_of(&chunk.file);
                 if !output.files.iter().any(|f| f.name == sheet) {
                     // A script of the page imports the same sheet, so its rules are in a chunk that both load: the sheet of the first
@@ -2109,13 +2243,13 @@ struct WorkerLog {
 
 /// Builds a script on its own as an ES module with the options of the main build: what a worker is made of.
 /// A worker that starts workers is built the same way, a few levels deep.
-fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOptions, bundle_options: rathkit_pack::bundle::Options, treeshake: bool, log: std::sync::Arc<WorkerLog>, depth: usize) -> std::sync::Arc<rathkit_pack::graph::WorkerBuilder> {
-    std::sync::Arc::new(move |entry: &std::path::Path| {
+fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOptions, bundle_options: rathkit_pack::bundle::Options, chunks: Option<String>, treeshake: bool, log: std::sync::Arc<WorkerLog>, depth: usize) -> std::sync::Arc<rathkit_pack::graph::WorkerBuilder> {
+    std::sync::Arc::new(move |entry: &std::path::Path, alone: bool| {
         let mut inner = options.clone();
         inner.cache = None;
         inner.skip_unasked = false;
         inner.federation = None;
-        inner.worker_builder = (depth < 3).then(|| worker_builder(cwd.clone(), options.clone(), bundle_options.clone(), treeshake, log.clone(), depth + 1));
+        inner.worker_builder = (depth < 3).then(|| worker_builder(cwd.clone(), options.clone(), bundle_options.clone(), chunks.clone(), treeshake, log.clone(), depth + 1));
         let graph = rathkit_pack::graph::build(&cwd, &[entry.to_string_lossy().into_owned()], &inner);
         log.watched.lock().unwrap().extend(graph.modules.iter().map(|m| m.path.clone()).filter(|p| p.is_file()));
         if graph.has_errors() {
@@ -2129,13 +2263,34 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
         o.splitting = false;
         o.sourcemap = rathkit_pack::bundle::SourceMapMode::None;
         o.entry_names = Vec::new();
-        o.file_name = None;
+        // The script is a file of the folder its name says, and names the files it copies from there.
+        let names = options.worker_names.as_deref().unwrap_or(&options.asset_names);
+        o.file_name = names.rsplit_once('/').map(|(folder, _)| format!("{folder}/worker.js"));
+        (o.entry_template, o.chunk_template, o.namer) = (None, None, None);
         o.globals = Vec::new();
         o.federation = None;
         o.hot = false;
         o.hmr = false;
         o.react_refresh = false;
         o.map_base = None;
+        // What the worker loads with `import()` can be files of its own. No file imports from the worker's script, whose name is not known yet:
+        // what both need is a file as well.
+        let loads = graph.modules.iter().any(|m| m.record.requests.iter().any(|r| r.kind == rathkit_pack::module::RequestKind::Dynamic));
+        if let Some(names) = chunks.as_ref().filter(|_| !alone && loads) {
+            let mut o = o.clone();
+            o.splitting = true;
+            o.entry_names = vec![Some(o.file_name.take().unwrap_or_else(|| "worker.js".to_string()))];
+            o.chunk_template = Some(names.clone());
+            o.whole_names = false;
+            let output = rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &o).map_err(|d| d.iter().map(|d| d.message.clone()).collect::<Vec<_>>().join("\n"))?;
+            // (A style sheet is loaded into a page, which a worker has not: such a worker stays one file.)
+            if !output.files.iter().any(|f| f.name.ends_with(".css")) {
+                let mut files = output.files.into_iter();
+                let script = files.next().map(|f| f.code).unwrap_or_default();
+                log.files.lock().unwrap().extend(files.map(|f| (f.name, f.data.unwrap_or_else(|| f.code.into_bytes()))));
+                return Ok(script.into_bytes());
+            }
+        }
         match rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &o) {
             Ok(output) => {
                 log.files.lock().unwrap().extend(output.files.iter().skip(1).filter_map(|f| f.data.as_ref().map(|d| (f.name.clone(), d.clone()))));
@@ -2299,11 +2454,11 @@ fn run_build(job: &Job) -> Outcome {
         // webpack's `optimization.splitChunks.cacheGroups` the config lists: every group's `test` runs here, once for all the modules,
         // and the bundler is told which groups each module matches. Without such groups nothing happens.
         if !host.info.split_groups.is_empty() && bundle_options.splitting {
-            let modules: Vec<&rathkit_pack::graph::Module> = graph.modules.iter().filter(|m| m.css.is_none() && m.asset.is_none()).collect();
+            let modules: Vec<&rathkit_pack::graph::Module> = graph.modules.iter().filter(|m| host.info.groups_take_all || m.css.is_none() && m.asset.is_none()).collect();
             let paths: Vec<String> = modules.iter().map(|m| m.path.to_string_lossy().into_owned()).collect();
             match host.split_matches(&paths) {
-                Ok(found) => {
-                    let mut groups = rathkit_pack::bundle::ModuleGroups { groups: host.info.split_groups.clone(), matches: Default::default() };
+                Ok((groups, found, with_imports, takes_entry)) => {
+                    let mut groups = rathkit_pack::bundle::ModuleGroups { groups, matches: Default::default(), take_all: host.info.groups_take_all, with_imports, takes_entry };
                     for (module, hits) in modules.iter().zip(found) {
                         if !hits.is_empty() {
                             groups.matches.insert(module.path.clone(), hits);
@@ -2468,7 +2623,7 @@ fn run_build(job: &Job) -> Outcome {
         // What the workers copy goes beside the rest.
         for (name, data) in job.workers.files.lock().unwrap().drain(..) {
             if !output.files.iter().any(|f| f.name == name) {
-                output.files.push(rathkit_pack::bundle::OutputFile { name, code: String::new(), map: None, data: Some(data), original: None });
+                output.files.push(rathkit_pack::bundle::OutputFile { name, code: String::new(), map: None, data: Some(data), original: None, title: None });
             }
         }
     }

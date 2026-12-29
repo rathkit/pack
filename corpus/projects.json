@@ -1,5 +1,5 @@
 {
-  "note": "Pinned open-source projects built with rkp (tools/run-corpus.mjs). Each entry is a repository at one commit; `build` is the rkp command line run in `dir`; `expect` says what a good build looks like. `installArgs` adds options to `pnpm install` (`--trust-lockfile` skips pnpm's supply-chain check of a lockfile it distrusts); `dropLockfile` resolves versions afresh when the project's lockfile is in a format this pnpm cannot read, so that project is not pinned past its commit. `dir` is a folder of a larger repository (only it is fetched). The `vite-template-*` projects have no lockfile, so their dependencies are resolved when the run happens: a failure in one may come from a newer release of a dependency, not only from rkp. `migrateArgs` is added to the commands `rkp migrate` prints when the runner is given `--migrate` (what the printed note says to add). `kind: cli` is a program built for Node: `expect.run` runs the output with the given arguments and matches what it prints. `expectFail` records a known gap with its reason: the run shows it as expected, and flags it when it starts to pass.",
+  "note": "Pinned open-source projects built with rkp (tools/run-corpus.mjs). Each entry is a repository at one commit; `build` is the rkp command line run in `dir`; `expect` says what a good build looks like. `installArgs` adds options to `pnpm install` (`--trust-lockfile` skips pnpm's supply-chain check of a lockfile it distrusts); `dropLockfile` resolves versions afresh when the project's lockfile is in a format this pnpm cannot read, so that project is not pinned past its commit. `dir` is a folder of a larger repository (only it is fetched). `site` is the folder of the finished site where the project's config decides it (a SvelteKit app). The `vite-template-*` projects have no lockfile, so their dependencies are resolved when the run happens: a failure in one may come from a newer release of a dependency, not only from rkp. `migrateArgs` is added to the commands `rkp migrate` prints when the runner is given `--migrate` (what the printed note says to add). `kind: cli` is a program built for Node: `expect.run` runs the output with the given arguments and matches what it prints. `expectFail` records a known gap with its reason: the run shows it as expected, and flags it when it starts to pass.",
   "projects": [
     {
       "name": "vue3-realworld",
@@ -1745,6 +1745,118 @@
             "@use",
             "$"
           ]
+        }
+      }
+    },
+    {
+      "name": "sveltekit-landing-page",
+      "kind": "app",
+      "repo": "https://github.com/Zxce3/shadcn-sveltekit-landing-page",
+      "sha": "e802865262511b0614e4ea97fe984a930be849e4",
+      "build": [
+        "bundle",
+        "--app",
+        "--config",
+        "vite.config.ts",
+        "--minify"
+      ],
+      "site": "build",
+      "expect": {
+        "files": [
+          "build/index.html",
+          "build/_app/version.json"
+        ],
+        "page": {
+          "text": "Shadcn"
+        }
+      }
+    },
+    {
+      "name": "astro-landing-page",
+      "kind": "app",
+      "repo": "https://github.com/surjithctly/astroship",
+      "sha": "da1272bb141abf42a3435d81774df92f0427ad57",
+      "build": [
+        "exec",
+        "astro",
+        "build"
+      ],
+      "site": "dist",
+      "expect": {
+        "files": [
+          "dist/index.html"
+        ],
+        "page": {
+          "text": "Astroship"
+        }
+      }
+    },
+    {
+      "name": "nuxt-ui-starter",
+      "kind": "app",
+      "repo": "https://github.com/nuxt-ui-templates/starter",
+      "sha": "c749fd1e6a211a6c0411b892d6d7d1d7782920e0",
+      "build": [
+        "exec",
+        "nuxt",
+        "build"
+      ],
+      "site": ".output/public",
+      "expect": {
+        "files": [
+          ".output/server/index.mjs",
+          ".output/public/index.html"
+        ]
+      }
+    },
+    {
+      "name": "nuxt-ui-dashboard",
+      "kind": "app",
+      "repo": "https://github.com/nuxt-ui-templates/dashboard",
+      "sha": "94021e427dacfcc0e7650e0f56a93962c996dd59",
+      "build": [
+        "exec",
+        "nuxt",
+        "build"
+      ],
+      "site": ".output/public",
+      "expect": {
+        "files": [
+          ".output/server/index.mjs"
+        ],
+        "server": {
+          "file": ".output/server/index.mjs",
+          "pages": {
+            "/": "Customers",
+            "/inbox": "Inbox",
+            "/customers": "New customer",
+            "/settings": "Notifications"
+          },
+          "page": {
+            "allowErrors": [
+              "Hydration completed but contains mismatches"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "react-router-recalc",
+      "kind": "app",
+      "repo": "https://github.com/tervay/recalc",
+      "sha": "5c5f1d36a2d27f5cff5d6d1480da669ef5fa7bb9",
+      "build": [
+        "exec",
+        "react-router",
+        "build"
+      ],
+      "site": "build/client",
+      "expect": {
+        "files": [
+          "build/client/index.html"
+        ],
+        "page": {
+          "text": "Ratio Finder"
         }
       }
     }

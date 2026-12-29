@@ -1,0 +1,27 @@
+// `rkp exec COMMAND`: loaded before a command of Node's (`astro build`). Whoever imports `vite` gets the real one with two functions that
+// Pack answers: `createBuilder` and `build`. Everything else (the dev server, `mergeConfig`, the parsers) is Vite's own.
+import { registerHooks } from 'node:module';
+
+const host = new URL('./host.mjs', import.meta.url).href;
+registerHooks({
+  load(url, context, next) {
+    const [file, query] = url.split('?');
+    if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return next(url, context);
+    const real = JSON.stringify(`${file}?rathkit-real`);
+    return {
+      format: 'module',
+      shortCircuit: true,
+      source: `export * from ${real};
+import * as vite from ${real};
+let count = 0;
+const open = async (config) => (await import(${JSON.stringify(host)} + '?app=' + process.pid + '-' + ++count + '-' + Date.now())).openBuilder(vite, config ?? {});
+export const createBuilder = (config) => open(config);
+export const build = async (config) => {
+  if (config?.build?.watch) return vite.build(config);
+  const builder = await open(config);
+  return builder.build(builder.environments[builder.config.build.ssr ? 'ssr' : 'client']);
+};
+`,
+    };
+  },
+});

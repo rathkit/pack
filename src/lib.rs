@@ -49,6 +49,7 @@ pub mod serve;
 pub mod sourcemap;
 pub mod shake;
 pub mod target;
+pub mod transpile;
 pub mod tsconfig;
 pub mod watch;
 pub mod written;

@@ -10,6 +10,7 @@ use crate::define::Define;
 use crate::json::Json;
 
 /// What a build asks of `import.meta.env`.
+#[derive(Clone)]
 pub struct EnvOptions<'a> {
     pub dir: &'a Path,
     pub mode: &'a str,
@@ -241,6 +242,10 @@ pub fn definitions(options: &EnvOptions, real: &dyn Fn(&str) -> Option<String>, 
     }
     let whole: Vec<String> = object.iter().map(|(name, _, text)| format!("{}:{text}", Json::String(name.clone()))).collect();
     definitions.push(Define::parse("import.meta.env", &format!("{{{}}}", whole.join(","))).map_err(|m| format!("import.meta.env: {m}"))?);
+    // Only the page of a dev server swaps modules.
+    if !options.serve {
+        definitions.push(Define::parse("import.meta.hot", "undefined").map_err(|m| format!("import.meta.hot: {m}"))?);
+    }
     Ok((definitions, read))
 }
 

@@ -73,9 +73,14 @@ pub struct Asset {
     pub name: String,
     /// What the program and style sheets refer to it by.
     pub url: String,
+    /// What style sheets refer to it by, where that is not `url`.
+    pub sheet_url: Option<String>,
     pub data: std::sync::Arc<Vec<u8>>,
     /// The file it was copied from.
     pub original: String,
+    /// The file as a data URL, which its imports and style sheets have in the place of the address. It is written only for `new URL` on a server,
+    /// where a program may open it.
+    pub inlined: Option<String>,
 }
 
 /// The module text for a loader that makes a plain value.
@@ -175,7 +180,7 @@ pub fn base64_decode(text: &str) -> Vec<u8> {
     out
 }
 
-fn mime(file_name: &str) -> &'static str {
+pub fn mime(file_name: &str) -> &'static str {
     let ext = file_name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "png" => "image/png",
@@ -208,6 +213,49 @@ fn mime(file_name: &str) -> &'static str {
     }
 }
 
+/// The address of a small file that is written into what refers to it. An SVG is text with a few characters escaped, which compresses better than
+/// base64 (Vite writes the same), unless its spaces or quotes may matter.
+pub fn inline_url(file_name: &str, bytes: &[u8]) -> String {
+    let svg = std::str::from_utf8(bytes).ok().filter(|_| file_name.ends_with(".svg"));
+    let Some(text) = svg.filter(|text| !text.contains("<text") && !text.contains("<foreignObject") && !quotes_in_quotes(text)) else {
+        return format!("data:{};base64,{}", mime(file_name), base64(bytes));
+    };
+    let mut out = String::from("data:image/svg+xml,");
+    let text = text.trim();
+    let mut rest = text.char_indices().peekable();
+    while let Some((at, ch)) = rest.next() {
+        match ch {
+            '"' => out.push('\''),
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '<' => out.push_str("%3c"),
+            '>' => out.push_str("%3e"),
+            ch if ch.is_whitespace() || ch == '\u{feff}' => {
+                while rest.next_if(|(_, next)| next.is_whitespace() || *next == '\u{feff}').is_some() {}
+                let between_tags = text[..at].ends_with('>') && rest.peek().is_some_and(|(_, next)| *next == '<');
+                if !between_tags {
+                    out.push_str("%20");
+                }
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A quote of one kind between two of the other: `"it's"`.
+fn quotes_in_quotes(text: &str) -> bool {
+    [('"', '\''), ('\'', '"')].into_iter().any(|(outer, inner)| {
+        let places: Vec<usize> = text.match_indices(outer).map(|(at, _)| at).collect();
+        places.windows(2).any(|pair| text[pair[0]..pair[1]].contains(inner))
+    })
+}
+
+/// Whether a file is the note that Git LFS leaves in the place of one that was not downloaded.
+pub fn is_lfs_note(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"version https://git-lfs.github.com")
+}
+
 /// A short stable hash for names: 64-bit FNV-1a written in lowercase base 32.
 pub fn hash(data: &[u8], length: usize) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -229,13 +277,33 @@ pub fn hash(data: &[u8], length: usize) -> String {
 
 /// Fills in `[name]`, `[hash]` and `[ext]` in an output name template; the extension is added when the
 /// template does not say where it goes.
+/// `template` with its `[hash]` (8 characters) or `[hash:N]` filled in.
+pub fn with_hash(template: &str, digits: impl Fn(usize) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find("[hash") {
+        let after = &rest[at + 5..];
+        let Some(end) = after.find(']') else { break };
+        let length = if end == 0 { Some(8) } else { after[..end].strip_prefix(':').and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=32).contains(n)) };
+        out.push_str(&rest[..at]);
+        match length {
+            Some(n) => out.push_str(&digits(n)),
+            None => out.push_str(&rest[at..at + 5 + end + 1]),
+        }
+        rest = &after[end + 1..];
+    }
+    out + rest
+}
+
 pub fn asset_name(template: &str, file_name: &str, data: &[u8]) -> String {
     let (stem, ext) = match file_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, e),
         _ => (file_name, ""),
     };
-    let mut name = template.replace("[name]", stem).replace("[hash]", &hash(data, 8)).replace("[ext]", ext);
-    if !template.contains("[ext]") && !ext.is_empty() {
+    // (Rollup's `[extname]` has the dot in it; `[hash:12]` is a longer hash.)
+    let extname = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+    let mut name = with_hash(&template.replace("[name]", stem), |n| hash(data, n)).replace("[extname]", &extname).replace("[ext]", ext);
+    if !template.contains("[ext]") && !template.contains("[extname]") && !ext.is_empty() {
         name.push('.');
         name.push_str(ext);
     }

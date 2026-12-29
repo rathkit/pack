@@ -471,7 +471,7 @@ impl Bundler<'_> {
         let settings = crate::minify::Options { keep_top_level: false, keep_names: Some(true), sloppy: true, ..options.minify };
         let file = self.finish_chunk(0, raw, crate::minify::Layout::default(), options, &settings, marks)?;
         let mut files = vec![file];
-        files.extend(self.style_and_asset_files(&settings, options)?);
+        files.extend(self.style_and_asset_files(&settings, options, &mut [])?);
         // Every entry is in the one script.
         let chunks = self
             .graph

@@ -23,6 +23,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import readline from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker, MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
@@ -30,11 +31,29 @@ import { Readable } from 'node:stream';
 
 // ---- transport ---------------------------------------------------------------------------------
 
-const realWrite = process.stdout.write.bind(process.stdout);
-process.stdout.write = (...args) => process.stderr.write(...args);
-for (const name of ['log', 'info', 'debug']) console[name] = (...args) => console.error(...args);
+// `rkp bundle --app` builds several environments with one set of plugins: each build is a program of its own that talks to a copy of this
+// module (`?build=N`) over a local socket, and the copies share this process, and so the plugins and what they keep.
+const HOSTED = Symbol.for('rathkit.hosted-builds');
+/** Where the number of environments built so far is kept. */
+const BUILDS = Symbol.for('rathkit.builds');
+const hosted = globalThis[HOSTED]?.get(new URL(import.meta.url).searchParams.get('build')) ?? null;
+// `rkp exec` loads a copy (`?app=N`) into the process of a framework, for a builder of Vite's that the framework asked for.
+const guest = new URL(import.meta.url).searchParams.has('app');
+const ownSource = process.env.RATHKIT_APP && !hosted && !guest ? fs.readFileSync(fileURLToPath(import.meta.url)) : null;
 
-const send = (message) => realWrite(JSON.stringify(message) + '\n');
+const realWrite = hosted ? hosted.socket.write.bind(hosted.socket) : process.stdout.write.bind(process.stdout);
+if (!hosted && !guest) {
+  process.stdout.write = (...args) => process.stderr.write(...args);
+  for (const name of ['log', 'info', 'debug']) console[name] = (...args) => console.error(...args);
+}
+
+const send = (message) => {
+  if (!guest) return realWrite(JSON.stringify(message) + '\n');
+  // Nobody is at the other end: what would be printed there is printed here.
+  if (message.log && message.log !== 'debug') console[message.log === 'error' ? 'error' : message.log === 'warn' ? 'warn' : 'log'](message.message);
+  else if (message.method) waiting.get(message.id)?.reject(new Error(`${message.method} is not there outside a build`));
+  return true;
+};
 const waiting = new Map();
 let nextId = 1;
 const ask = (method, params) =>
@@ -52,10 +71,17 @@ let cli = {};
 let plugins = [];
 let configOptions = {};
 let resolveExtras = { conditions: [], mainFields: [] };
+let configPath;
 /** Vite's environment of this build: `client` for a page, `ssr` or another one of the config for a server. `options` is what the config says about it. */
 let environment = { name: 'client', server: false, options: {} };
-/** `ssr`, `environments` and `build` of the config, with what the plugins' `config` hooks add to them. */
+/** What is read of a Vite config with what the plugins' `config` hooks add to it. */
+const MERGED = ['ssr', 'environments', 'build', 'builder', 'experimental', 'base', 'publicDir', 'logLevel', 'worker'];
 let settings = {};
+/** Plugins in the order a hook of theirs asks for (`order: 'pre'` or `'post'`). */
+const inHookOrder = (list, name) => {
+  const place = (plugin) => ({ pre: 0, post: 2 })[plugin[name]?.order] ?? 1;
+  return [...list].sort((a, b) => place(a) - place(b));
+};
 const emitted = new Map(); // reference -> { fileName, source, owner }
 const emittedChunks = []; // { reference, id, importer, fileName, owner, resolved }
 const usedChunkNames = new Set();
@@ -66,6 +92,13 @@ let watchMode = false;
 const moduleInfo = new Map(); // id -> info
 const watchFiles = new Set();
 let outputOptionsSeen = {};
+let outputGiven = {};
+/** The output options hooks read: those of the config, with what this build does about each file's name. */
+const outputFor = (options) => {
+  const { paths: _, ...given } = outputGiven;
+  const names = cli.splitting ? '[name]-[hash].js' : '[name].js';
+  return { ...given, entryFileNames: patterns.entry ?? names, chunkFileNames: patterns.chunk ?? names, assetFileNames: cli.assetFileNames ?? 'assets/[name]-[hash][extname]', ...options };
+};
 
 
 // The input the `options` hooks left (what `buildStart` is given).
@@ -115,12 +148,14 @@ const fileNameOf = (name, source, pattern = 'assets/[name]-[hash][extname]') => 
   const ext = path.extname(name);
   const base = path.basename(name, ext);
   const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0, 8);
-  return pattern.replace('[name]', base).replace('[hash]', hash).replace('[extname]', ext).replace('[ext]', ext.slice(1));
+  if (typeof pattern === 'function') pattern = pattern({ type: 'asset', name, names: [name], originalFileName: null, originalFileNames: [], source });
+  return pattern.replace('[name]', base).replace(/\[hash(?::\d+)?\]/, hash).replace('[extname]', ext).replace('[ext]', ext.slice(1));
 };
 
 // ---- the plugin context ------------------------------------------------------------------------
 
-const createContext = (plugin, owner = 'build') => {
+/** `skips`: the `this.resolve` calls that led here, each with the plugin that made it (see `resolveId`). */
+const createContext = (plugin, owner = 'build', skips = []) => {
   const context = {
     get meta() {
       return { rollupVersion: '4.40.0', watchMode, rathkit: true };
@@ -134,7 +169,10 @@ const createContext = (plugin, owner = 'build') => {
       throw e;
     },
     resolve: async (source, importer, options = {}) => {
-      const skip = options.skipSelf === false ? null : plugin;
+      const skipSelf = options.skipSelf !== false;
+      // As in Rollup, a plugin that comes back to a question of its own gets no answer, and goes on without.
+      if (skipSelf && skips.some((s) => s.plugin === plugin && s.source === source && s.importer === importer)) return null;
+      const skip = skipSelf ? [...skips, { plugin, source, importer }] : skips;
       const result = await resolveId(source, importer, { isEntry: !!options.isEntry, kind: options.kind ?? 'import-statement', custom: options.custom, attributes: options.attributes ?? {} }, skip);
       if (!result) return null;
       return { id: result.id, external: result.external ?? false, moduleSideEffects: result.moduleSideEffects ?? true, meta: result.meta ?? {}, syntheticNamedExports: false, attributes: {}, resolvedBy: result.resolvedBy ?? 'rathkit' };
@@ -153,8 +191,8 @@ const createContext = (plugin, owner = 'build') => {
         // Chunk names are decided now, so `getFileName` and `import.meta.ROLLUP_FILE_URL_` can use them at once.
         // A name made from a virtual module's id (`\0virtual:x`) may hold characters a file name cannot, as in Rollup's default sanitizeFileName.
         const sanitize = (name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_');
-        const wanted = sanitize(path.basename(file.fileName ?? `${file.name ?? path.basename(file.id, path.extname(file.id))}.js`));
-        if (file.fileName && wanted !== file.fileName) log('warn', `[${plugin.name}] the chunk file name ${file.fileName} is written as ${wanted}: chunks are written flat`);
+        const wanted = sanitize(file.fileName && !/(^|\/)\.{0,2}(\/|$)|\\/.test(file.fileName) ? file.fileName : path.basename(file.fileName ?? `${file.name ?? path.basename(file.id, path.extname(file.id))}.js`));
+        if (file.fileName && wanted !== file.fileName) log('warn', `[${plugin.name}] the chunk file name ${file.fileName} is written as ${wanted}`);
         let fileName = wanted;
         for (let n = 2; usedChunkNames.has(fileName); n++) fileName = wanted.replace(/(\.js)?$/, `-${n}$1`);
         usedChunkNames.add(fileName);
@@ -284,6 +322,7 @@ const parseModule = (code, options = {}) => {
 };
 
 const environmentOf = () => {
+  if (hosted) return hosted.target;
   const config = viteConfig();
   return { name: environment.name, mode: cli.serve ? 'dev' : 'build', config, logger: config.logger, plugins, getTopLevelConfig: () => config };
 };
@@ -318,8 +357,8 @@ const resolvedSettings = () => ({
   mode: cli.mode ?? 'production',
   command: cli.serve ? 'serve' : 'build',
   isProduction: (cli.mode ?? 'production') === 'production',
-  base: wp.config?.base ?? '/',
-  build: { sourcemap: !!cli.sourcemap, minify: !!cli.minify, target: 'esnext', outDir: cli.outdir ?? 'dist', assetsDir: 'assets', lib: false, rollupOptions: {}, ssr: environment.server, emitAssets: !environment.server || environment.options.build?.emitAssets === true },
+  base: settings.base ?? wp.config?.base ?? '/',
+  build: { sourcemap: !!cli.sourcemap, minify: !!cli.minify, target: 'esnext', outDir: cli.outdir ?? 'dist', assetsDir: 'assets', assetsInlineLimit: 4096, cssCodeSplit: true, modulePreload: true, manifest: false, ssrManifest: false, write: true, emptyOutDir: null, copyPublicDir: true, lib: false, rollupOptions: {}, rolldownOptions: {}, ssr: environment.server, emitAssets: !environment.server || environment.options.build?.emitAssets === true },
   define: configOptions.define ?? {},
   resolve: { alias: configOptions.alias ?? [], conditions: [...resolveExtras.conditions], mainFields: [...resolveExtras.mainFields], external: environment.options.resolve?.external ?? [], noExternal: environment.options.resolve?.noExternal ?? [], extensions: ['.mjs', '.js', '.mts', '.ts', '.jsx', '.tsx', '.json'] },
   plugins: [],
@@ -329,7 +368,11 @@ const resolvedSettings = () => ({
   assetsInclude: (file) => /\.(?:png|jpe?g|gif|svg|webp|avif|ico|bmp|woff2?|ttf|otf|eot|mp4|webm|ogg|mp3|wav|flac|aac|pdf)(?:[?#].*)?$/i.test(String(file)),
   consumer: environment.server ? 'server' : 'client',
   preview: {},
-  experimental: {},
+  experimental: settings.experimental ?? {},
+  builder: settings.builder,
+  logLevel: settings.logLevel,
+  configFile: configPath,
+  inlineConfig: { root, mode: cli.mode ?? 'production', configFile: configPath },
   ssr: settings.ssr ?? {},
   server: { hmr: true, middlewareMode: false },
   logger: { info: (m) => log('info', m), warn: (m) => log('warn', m), warnOnce: (m) => log('warn', m), error: (m) => log('error', m), clearScreen() {}, hasWarned: false },
@@ -341,7 +384,7 @@ const resolvedSettings = () => ({
     return result && !result.external ? result.id : undefined;
   },
   cacheDir: path.join(root, 'node_modules/.rathkit'),
-  publicDir: path.join(root, 'public'),
+  publicDir: settings.publicDir === false ? '' : path.resolve(root, settings.publicDir ?? 'public'),
 });
 
 const moduleInfoFor = (id, extra = {}) => {
@@ -389,7 +432,17 @@ const replaceFileUrls = async (code, id) => {
 
 // ---- calling hooks -----------------------------------------------------------------------------
 
-const hooksOf = (name) => plugins.filter((p) => handlerOf(p[name]));
+const hookLists = new Map();
+/** The plugins with this hook, in the order they are asked. */
+const hooksOf = (name) => {
+  const known = hookLists.get(name);
+  if (known?.of === plugins && known.count === plugins.length) return known.list;
+  const list = inHookOrder(plugins.filter((p) => handlerOf(p[name])), name);
+  hookLists.set(name, { of: plugins, count: plugins.length, list });
+  return list;
+};
+/** Whether this hook runs before (-1) or after (1) Vite's own steps, which are those of a plugin with no `enforce` and no `order`; 0 is the project's place among them. */
+const placeOf = (plugin, name) => ({ pre: -1, post: 1 })[plugin[name]?.order] ?? ({ pre: -1, post: 1 })[plugin.enforce] ?? 0;
 
 const debug = !!process.env.RATHKIT_PLUGIN_DEBUG;
 const callHook = async (plugin, name, args, context = createContext(plugin)) => {
@@ -409,24 +462,40 @@ const callHook = async (plugin, name, args, context = createContext(plugin)) => 
 
 const resolveCache = new Map();
 
+/** The bundler's own resolution. In a server build, a package that is left to the server is external under its name, as Vite's resolver says. */
+async function ownResolution(source, importer, options) {
+  const found = await ask('defaultResolve', { source, importer: importer ?? null, kind: options.kind, isEntry: !!options.isEntry });
+  if (!found?.package || options.isEntry) return found;
+  const rule = await handlers.serverPackage({ name: source });
+  const left = rule === 'external' || (rule !== 'bundle' && (found.package === 'installed' || (found.package === 'linked' && rule === 'linked')));
+  return left ? { id: found.name, external: true } : found;
+}
+
+/** `skip`: plugins that are not asked, each about one import: those that are waiting for this answer. */
 async function resolveId(source, importer, options, skip) {
+  const skips = skip ?? [];
+  const isSkipped = (plugin) => skips.some((s) => s.plugin === plugin && s.source === source && s.importer === importer);
   if (options.kind === 'dynamic-import') {
-    for (const plugin of plugins) {
-      if (plugin === skip || !handlerOf(plugin.resolveDynamicImport)) continue;
-      const result = await callHook(plugin, 'resolveDynamicImport', [source, importer]);
+    for (const plugin of hooksOf('resolveDynamicImport')) {
+      if (isSkipped(plugin)) continue;
+      const result = await callHook(plugin, 'resolveDynamicImport', [source, importer], createContext(plugin, 'build', skips));
       if (result === null || result === undefined) continue;
       if (result === false) return { id: source, external: true, resolvedBy: plugin.name };
       const object = typeof result === 'string' ? { id: result } : result;
       return { ...object, resolvedBy: plugin.name };
     }
   }
-  for (const plugin of plugins) {
-    if (plugin === skip) continue;
+  // Vite's own resolution comes before the plugins that ask to be last, which are asked about what it did not find.
+  let found;
+  for (const plugin of hooksOf('resolveId')) {
+    if (isSkipped(plugin)) continue;
     const hook = plugin.resolveId;
-    const fn = handlerOf(hook);
-    if (!fn) continue;
     if (hook.filter && !matchesFilter(hook.filter.id, source)) continue;
-    const result = await callHook(plugin, 'resolveId', [source, importer, { ...options, ssr: environment.server }]);
+    if (isVite && placeOf(plugin, 'resolveId') > 0 && found === undefined) {
+      found = await ownResolution(source, importer, options);
+      if (found) break;
+    }
+    const result = await callHook(plugin, 'resolveId', [source, importer, { ...options, ssr: environment.server }], createContext(plugin, 'build', skips));
     if (result === null || result === undefined) continue;
     if (result === false) return { id: source, external: true, resolvedBy: plugin.name };
     const object = typeof result === 'string' ? { id: result } : result;
@@ -439,15 +508,14 @@ async function resolveId(source, importer, options, skip) {
   }
   if (options.onlyPlugins) return null;
   // Nobody claimed it: the bundler's own resolution, as Rollup's default.
-  const found = await ask('defaultResolve', { source, importer: importer ?? null, kind: options.kind, isEntry: !!options.isEntry });
+  found ??= await ownResolution(source, importer, options);
   if (!found) return null;
   return { ...found, resolvedBy: 'rathkit' };
 }
 
 async function loadModule(id) {
-  for (const plugin of plugins) {
+  for (const plugin of hooksOf('load')) {
     const hook = plugin.load;
-    if (!handlerOf(hook)) continue;
     if (hook.filter && !matchesFilter(hook.filter.id, id)) continue;
     const result = await callHook(plugin, 'load', [id, { ssr: environment.server }], createContext(plugin, id));
     if (debug && result) console.error(`[host]   ${JSON.stringify(id.slice(-45))} -> ${JSON.stringify(typeof result === 'string' ? result : result.code ?? '').slice(0, 300)}`);
@@ -1477,6 +1545,23 @@ const aliasPlugin = (alias) => {
   };
 };
 
+/**
+ * `vite/modulepreload-polyfill`, which Vite makes itself: a framework imports it first in its client entry. A browser that does not know
+ * `<link rel="modulepreload">` fetches those files as soon as the links are there. A server has no links, and gets an empty module.
+ */
+const preloadPolyfillPlugin = () => {
+  const id = 'vite/modulepreload-polyfill';
+  return {
+    name: 'rathkit:modulepreload-polyfill',
+    resolveId: (source) => (source === id ? `\0${id}.js` : null),
+    load(loaded) {
+      if (loaded !== `\0${id}.js`) return null;
+      if (environment.server || (environment.options.build?.modulePreload ?? settings.build?.modulePreload)?.polyfill === false) return { code: '', moduleSideEffects: false };
+      return PRELOAD_POLYFILL;
+    },
+  };
+};
+
 const bannerPlugin = (output) => {
   const text = async (value, chunk) => (typeof value === 'function' ? await value(chunk) : value ?? '');
   return {
@@ -1561,12 +1646,18 @@ async function init(params) {
   if (process.env.RATHKIT_PLUGIN_DEBUG) console.error('[host] init', params.config);
   root = params.root;
   cli = params.cli ?? {};
-  installWebpackShims();
+  configPath = params.config ? path.resolve(root, params.config) : undefined;
+  isVite = !!configPath && /^vite\.config\./.test(path.basename(configPath));
+  compilesFirst = isVite;
+  // As Vite does before it reads the config: what a config loads may set it otherwise, and the builds of an app inherit it.
+  if (compilesFirst) process.env.NODE_ENV ||= cli.serve ? 'development' : 'production';
+  if (!hosted && !guest) installWebpackShims();
   for (const entry of cli.entries ?? []) usedChunkNames.add(`${path.basename(entry, path.extname(entry))}.js`);
-  let config = {};
+  let config = hosted?.shared?.config ?? params.object ?? {};
   const parcelrcOnly = params.config && /\.parcelrc$/.test(params.config);
-  if (params.config && !parcelrcOnly) {
-    const url = pathToFileURL(path.resolve(root, params.config)).href;
+  if (params.config && !params.object && !parcelrcOnly && !hosted?.shared) {
+    // (A build of an app that shares nothing has a config, and plugins, of its own.)
+    const url = pathToFileURL(path.resolve(root, params.config)).href + (hosted ? `?build=${hosted.key}` : '');
     let mod;
     try {
       mod = await import(url);
@@ -1592,8 +1683,11 @@ async function init(params) {
     if (typeof nodeEnv === 'string' && !('process.env.NODE_ENV' in configOptions.define)) configOptions.define['process.env.NODE_ENV'] = JSON.stringify(nodeEnv);
   }
   wp.config = config;
-  let list = [];
-  for (const raw of flatten(await Promise.all(flatten(config.plugins ?? [])))) list.push(...(await normalizePlugin(raw)));
+  if (config.oxc === false || config.esbuild === false) compilesFirst = false;
+  let list = hosted?.shared ? [...hosted.shared.list] : [];
+  if (!hosted?.shared) for (const raw of flatten(await Promise.all(flatten(config.plugins ?? [])))) list.push(...(await normalizePlugin(raw)));
+  // A plugin with `sharedDuringBuild` is the same one in every build of an app.
+  if (hosted && !hosted.shared) list = list.map((plugin) => (plugin.sharedDuringBuild && hosted.list.find((other) => other.name === plugin.name)) || plugin);
   // @vitejs/plugin-legacy builds a second, SystemJS bundle in a second Rollup pass and then looks up that bundle's polyfill chunks when it writes the
   // page; Pack builds one pass, so its plugins would fail the page with "No corresponding legacy polyfill chunk". They are left out, `import.meta.env.LEGACY`
   // is false (the modern bundle), and old browsers are served by `--target es5` or a browserslist query, which lower the syntax in the one bundle.
@@ -1602,27 +1696,30 @@ async function init(params) {
     configOptions.define = { 'import.meta.env.LEGACY': 'false', ...configOptions.define };
     process.stderr.write('warning: @vitejs/plugin-legacy builds no separate nomodule bundle or polyfill chunks with Pack; the plugin is skipped. Use --target es5 (or a browserslist query) to lower the syntax of the one bundle.\n');
   }
-  list = orderPlugins(list);
+  if (!hosted?.shared) list = orderPlugins(list);
   // Vite config hooks may add definitions, aliases, and the conditions and package.json fields modules are resolved by. A hook is a function, or
   // an object with a `handler` (and an `order`).
   const command = cli.serve ? 'serve' : 'build';
   const mode = cli.mode || (cli.serve ? 'development' : 'production');
   resolveExtras = { conditions: [], mainFields: [] };
-  settings = { ssr: config.ssr, environments: config.environments, build: config.build };
+  settings = Object.fromEntries(MERGED.map((key) => [key, config[key]]));
   const takeResolve = (resolve) => {
     if (!resolve) return;
     for (const c of toArray(resolve.conditions ?? [])) if (!resolveExtras.conditions.includes(c)) resolveExtras.conditions.push(c);
     for (const f of toArray(resolve.mainFields ?? [])) if (!resolveExtras.mainFields.includes(f)) resolveExtras.mainFields.push(f);
   };
   // What `config` hooks ask to leave out of the bundle (`build.rollupOptions.external`; vite-plugin-externalize-deps does).
-  const hookExternals = [];
-  for (const plugin of list) {
+  const hookExternals = [...(hosted?.shared?.hookExternals ?? [])];
+  if (hosted?.shared) ({ settings, configOptions } = { settings: hosted.shared.settings, configOptions: { ...hosted.shared.configOptions } });
+  for (const plugin of hosted?.shared ? [] : inHookOrder(list, 'config')) {
     const hook = handlerOf(plugin.config);
     if (hook) {
       // (Vite hands its hooks a config that has the sections the command line fills in; plugins write to them without checking.)
-      const given = { ...config, root, build: { ...(config.build ?? {}) }, server: { ...(config.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
+      // What the hooks before it returned is in it: a plugin may wrap the `builder.buildApp` of another (React Router does).
+      const so = { ...config, ...Object.fromEntries(MERGED.filter((key) => settings[key] !== undefined).map((key) => [key, settings[key]])) };
+      const given = { ...so, root, build: { ...(so.build ?? {}) }, server: { ...(config.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
       const returned = await hook.call(createContext(plugin), given, { command, mode, isSsrBuild: !!cli.ssr });
-      if (returned) for (const key of ['ssr', 'environments', 'build']) settings[key] = mergeSettings(settings[key], returned[key]);
+      if (returned) for (const key of MERGED) settings[key] = mergeSettings(settings[key], returned[key]);
       if (returned?.define) configOptions.define = { ...configOptions.define, ...returned.define };
       if (returned?.resolve?.alias) configOptions.alias = [...toArray(configOptions.alias ?? []), ...(Array.isArray(returned.resolve.alias) ? returned.resolve.alias : Object.entries(returned.resolve.alias).map(([find, replacement]) => ({ find, replacement })))];
       takeResolve(returned?.resolve);
@@ -1631,24 +1728,31 @@ async function init(params) {
     }
   }
   // Vite's environments: `client` is that of a page, `ssr` that of a server, and a config may name others (a server unless `consumer` says `client`).
-  {
-    const name = cli.environment ?? (cli.ssr ? 'ssr' : 'client');
+  const environmentNamed = async (name) => {
     const known = settings.environments?.[name];
-    if (cli.environment && !known && name !== 'client' && name !== 'ssr') throw new Error(`The config has no environment "${name}" (it has ${['client', 'ssr', ...Object.keys(settings.environments ?? {}).filter((n) => n !== 'client' && n !== 'ssr')].join(', ')})`);
     // `ssr.external`, `ssr.noExternal` and `ssr.resolve` are the older way to say it for the environment `ssr`.
     const older = name === 'ssr' ? { resolve: { ...(settings.ssr?.resolve ?? {}), external: settings.ssr?.external, noExternal: settings.ssr?.noExternal }, build: { emitAssets: settings.build?.ssrEmitAssets } } : {};
-    let options = mergeSettings(older, known ?? {});
+    // (As in Vite, `build` of the config is that of every environment, which may have more to say.)
+    const { ssr: _entry, ssrEmitAssets: _emit, outDir, ...shared } = settings.build ?? {};
+    let options = mergeSettings({ build: shared }, mergeSettings(older, known ?? {}));
     if ((options.consumer ?? name) === 'client') options.resolve = { ...(config.resolve ?? {}), ...(options.resolve ?? {}) };
     options.define ??= {};
     const webworker = name === 'ssr' && settings.ssr?.target === 'webworker';
-    for (const plugin of list) {
+    for (const plugin of inHookOrder(list, 'configEnvironment')) {
       const hook = handlerOf(plugin.configEnvironment);
       if (!hook) continue;
       const returned = await hook.call(createContext(plugin), name, options, { command, mode, isSsrBuild: !!cli.ssr, isSsrTargetWebworker: webworker });
       if (returned) options = mergeSettings(options, returned);
     }
-    environment = { name, server: (options.consumer ?? (name === 'client' ? 'client' : 'server')) === 'server', options };
-    if (webworker) process.stderr.write("warning: ssr.target 'webworker' is not supported: the output is for Node\n");
+    return { name, server: (options.consumer ?? (name === 'client' ? 'client' : 'server')) === 'server', options };
+  };
+  if (cli.app) return resolveApp({ config, list, hookExternals, environmentNamed });
+  {
+    const name = cli.environment ?? (cli.ssr ? 'ssr' : 'client');
+    if (cli.environment && !settings.environments?.[name] && name !== 'client' && name !== 'ssr') throw new Error(`The config has no environment "${name}" (it has ${['client', 'ssr', ...Object.keys(settings.environments ?? {}).filter((n) => n !== 'client' && n !== 'ssr')].join(', ')})`);
+    environment = hosted?.shared ? { ...hosted.environment, options: { ...hosted.environment.options, define: hosted.target.config.define } } : await environmentNamed(name);
+    const { options } = environment;
+    if (name === 'ssr' && settings.ssr?.target === 'webworker') process.stderr.write("warning: ssr.target 'webworker' is not supported: the output is for Node\n");
     configOptions.define = { ...configOptions.define, ...options.define };
     const swap = (list2) => [...new Set(toArray(list2 ?? []).map((c) => (c === 'development|production' ? mode : c)))];
     // (The conditions and fields of the config itself are for the browser; a server has its own.)
@@ -1659,13 +1763,13 @@ async function init(params) {
   }
   // One resolved config for all of them, with the plugin list (plugins look each other up in it, and some add a plugin to it:
   // vite-plugin-compression2 adds the one that compresses the bundle); what is added runs like the others.
-  const resolvedConfig = viteConfig();
-  resolvedConfig.plugins = [...list];
-  for (const plugin of list) {
+  const resolvedConfig = hosted?.shared ? hosted.shared.resolved : viteConfig();
+  if (!hosted?.shared) resolvedConfig.plugins = [...list];
+  for (const plugin of hosted?.shared ? [] : inHookOrder(list, 'configResolved')) {
     const hook = handlerOf(plugin.configResolved);
     if (hook) await hook.call(createContext(plugin), resolvedConfig);
   }
-  for (const added of resolvedConfig.plugins.slice(list.length)) list.push(...(await normalizePlugin(added)));
+  if (!hosted?.shared) for (const added of resolvedConfig.plugins.slice(list.length)) list.push(...(await normalizePlugin(added)));
   // `applyToEnvironment` leaves a plugin out of an environment, or puts others in its place. Its hooks for the server and the page are for all of them.
   {
     const applied = [];
@@ -1713,13 +1817,18 @@ async function init(params) {
   if (configOptions.alias && (Array.isArray(configOptions.alias) ? configOptions.alias.length : Object.keys(configOptions.alias).length)) pre.push(aliasPlugin(configOptions.alias));
   const rules = config.module?.rules;
   const post = [];
+  if (isVite) pre.push(preloadPolyfillPlugin());
   // Webpack plugins may ask for modules with inline loaders (`loader.js!./template.html`) even without rules.
   if (rules || wp.plugins.length) post.push(adaptWebpackRules(rules ?? []));
   const output = config.output ? toArray(config.output)[0] : config.build?.rollupOptions?.output ? toArray(config.build.rollupOptions.output)[0] : null;
   if (output && (output.banner || output.footer || output.intro || output.outro)) post.push(bannerPlugin(output));
   // `options` hooks may change the input options: `external`, and the plugin list itself (the CommonJS
   // plugin adds a resolver that way).
-  let inputOptions = { input: config.input ?? cli.entries ?? [], external: config.external ?? [], plugins: list };
+  // (A server build has an entry of its own: `build.ssr`, or the input of its environment. Astro's plugins add to it.)
+  const own = environment.options;
+  const ownInput = own.build?.rolldownOptions?.input ?? own.build?.rollupOptions?.input ?? own.input ?? (environment.name === 'ssr' && typeof settings.build?.ssr === 'string' ? settings.build.ssr : undefined);
+  const firstInput = ownInput ?? config.input ?? cli.entries ?? [];
+  let inputOptions = { input: firstInput, external: config.external ?? [], plugins: list };
   const firstExternal = inputOptions.external;
   for (const plugin of [...list]) {
     const fn = handlerOf(plugin.options);
@@ -1746,16 +1855,31 @@ async function init(params) {
   const ownPreprocessor = [...pre, ...list, ...post].some((plugin) => /less|sass|scss|stylus/i.test(plugin?.name ?? '')) || ruleLoaders.some((l) => /(?:^|[\\/])(?:sass|less|stylus)-loader(?:[\\/]|$)/.test(l));
   const preprocessors = await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
+  if (hosted) plugins.push(hosted.collector);
+  const { manifest } = environment.options.build ?? {};
+  // An environment of a Vite config is built (`--environment NAME`, or `--ssr`, which is `ssr`): its files are named and referred to as the config says.
+  const named = !!(cli.environment || cli.ssr);
+  if (named && (manifest ?? settings.build?.manifest)) plugins.push(manifestPlugin(manifest ?? settings.build.manifest));
   const hooks = {};
   for (const name of HOOKS) hooks[name] = hooksOf(name).length > 0;
   hooks.transform = hooksOf('transform').length > 0;
   // (what asks for the graph of the build: the development server's hooks read it as `server.moduleGraph`)
   hooks.moduleGraph = !!cli.serve && ['handleHotUpdate', 'hotUpdate', 'configureServer'].some((name) => hooksOf(name).length > 0);
   // (an `options` hook may have replaced the input, as @rollup/plugin-multi-entry does)
-  // (and a server build has an entry of its own: `build.ssr`, or the input of its environment)
-  const own = environment.options;
-  const ownInput = own.build?.rolldownOptions?.input ?? own.build?.rollupOptions?.input ?? own.input ?? (environment.name === 'ssr' && typeof settings.build?.ssr === 'string' ? settings.build.ssr : undefined);
-  const input = inputOptions.input !== (config.input ?? cli.entries ?? []) ? inputOptions.input : ownInput ?? config.input ?? config.build?.rollupOptions?.input ?? config.build?.lib?.entry ?? webpackEntries(config.entry, config.context);
+  const input = inputOptions.input !== firstInput ? inputOptions.input : ownInput ?? config.input ?? config.build?.rollupOptions?.input ?? config.build?.lib?.entry ?? webpackEntries(config.entry, config.context);
+  // How an environment's output is cut into files. (Settings of the config as a whole are among the environment's.)
+  let ownOutput = [own.build?.rolldownOptions?.output ?? own.build?.rollupOptions?.output].flat()[0] ?? {};
+  // (A plugin may say more about it: Nuxt puts what every page needs in one file this way.)
+  if (named) for (const plugin of hooksOf('outputOptions')) ownOutput = (await callHook(plugin, 'outputOptions', [ownOutput])) ?? ownOutput;
+  inlineLimit = () => own.build?.assetsInlineLimit ?? settings.build?.assetsInlineLimit ?? 4096;
+  const workerOutput = [(settings.worker ?? config.worker)?.rolldownOptions?.output ?? (settings.worker ?? config.worker)?.rollupOptions?.output].flat()[0];
+  const workerNames = () => (typeof workerOutput?.entryFileNames === 'string' ? workerOutput.entryFileNames : inAssets('.js') ?? null);
+  // (Vite cuts a worker into files only when the config says that workers are ES modules.)
+  const workerChunks = () => ((settings.worker ?? config.worker)?.format !== 'es' || workerOutput?.codeSplitting === false || workerOutput?.inlineDynamicImports === true ? null
+    : typeof workerOutput?.chunkFileNames === 'string' ? workerOutput.chunkFileNames : inAssets('.js') ?? 'assets/[name]-[hash].js');
+  const oneFile = named && (ownOutput.codeSplitting === false || ownOutput.inlineDynamicImports === true);
+  if (named && !oneFile) readCodeGroups(ownOutput);
+  hooks.moduleGraph ||= codeGroups.some((g) => g.tags?.length > 0);
   federationOptions ??= config.federation ?? config.moduleFederation ?? null;
   return {
     // Functions and promises cannot be carried out of the host (a regular expression goes as its source and flags); what is left is plain data.
@@ -1775,10 +1899,119 @@ async function init(params) {
     jsx: jsxSettings(config),
     extensions: Array.isArray(config.resolve?.extensions) ? config.resolve.extensions.filter((e) => typeof e === 'string') : [],
     sourcemap: devtoolMode(config.devtool),
-    splitGroups: readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
+    groupsTakeAll: codeGroups.length > 0,
+    splitGroups: codeGroups.length > 0 ? codeGroups.map((g) => g.spec) : readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
+    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, oneSheet: own.build?.cssCodeSplit === false, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
+    // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.
+    inputNames: named && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input).map((name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_')) : [],
+    names: named ? namePatterns(ownOutput) : null,
+    buildsUrls: named,
+    // (All of them in a library, which has no pages to serve files to.)
+    inlineLimit: !named ? 0 : own.build?.lib ? 1e9 : typeof inlineLimit() === 'function' ? 4096 : Number(inlineLimit()) || 0,
+    asksInline: named && !own.build?.lib && typeof inlineLimit() === 'function',
   };
+}
+
+/** Vite's `build.manifest`: which file each source became, and what it loads, as JSON in `.vite/manifest.json` (or the name given). */
+function manifestPlugin(given) {
+  const fileName = given === true ? '.vite/manifest.json' : given;
+  const isStyle = (file) => /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)$/i.test(file);
+  return {
+    name: 'rathkit:manifest',
+    generateBundle(_options, bundle) {
+      const sourceOf = (file) => path.relative(root, file).split(path.sep).join('/').replaceAll('\0', '');
+      const keyOf = (chunk) => (chunk.facadeModuleId ? sourceOf(chunk.facadeModuleId) : `_${path.posix.basename(chunk.fileName)}`);
+      const keys = (files) => files.filter((file) => bundle[file]?.type === 'chunk').map((file) => keyOf(bundle[file]));
+      const manifest = {};
+      for (const item of Object.values(bundle)) {
+        if (item.type !== 'chunk') {
+          if (item.originalFileName) manifest[sourceOf(item.originalFileName)] = { file: item.fileName, src: sourceOf(item.originalFileName) };
+          continue;
+        }
+        const css = [...item.viteMetadata.importedCss];
+        const assets = [...item.viteMetadata.importedAssets];
+        const src = item.facadeModuleId ? sourceOf(item.facadeModuleId) : undefined;
+        if (src && item.isEntry && css.length === 1 && isStyle(src)) {
+          manifest[src] = { file: css[0], name: item.name, names: [`${path.posix.basename(item.name)}.css`], src, isEntry: true };
+          continue;
+        }
+        const entry = { file: item.fileName, name: item.name, src };
+        if (item.isEntry) entry.isEntry = true;
+        if (item.isDynamicEntry) entry.isDynamicEntry = true;
+        for (const [key, list] of Object.entries({ imports: keys(item.imports), dynamicImports: keys(item.dynamicImports), css, assets })) if (list.length > 0) entry[key] = list;
+        manifest[keyOf(item)] = entry;
+        // The sheet of a chunk that no source stands for has a line of its own.
+        if (!src) for (const file of css) if (bundle[file]) manifest[`_${path.posix.basename(file)}`] = { file, src: `_${path.posix.basename(file)}` };
+      }
+      const sorted = Object.fromEntries(Object.entries(manifest).sort(([a], [b]) => (a < b ? -1 : 1)));
+      this.emitFile({ type: 'asset', fileName, source: JSON.stringify(sorted, undefined, 2) });
+    },
+  };
+}
+
+/** `entryFileNames`, `chunkFileNames` and `assetFileNames` of the environment that is built; a function is asked for each file (`fileName`). */
+let patterns = {};
+const inAssets = (extension) => (cli.environment ? path.posix.join(environment.options.build?.assetsDir ?? 'assets', `[name]-[hash]${extension}`) : undefined);
+function namePatterns(output) {
+  // (The files of an app are where Vite has them: servers let browsers keep what is in `assets` for good.)
+  const chunk = output.chunkFileNames ?? inAssets('.js');
+  patterns = { entry: output.entryFileNames, chunk, asset: output.assetFileNames ?? inAssets('[extname]'), paths: output.paths };
+  if (patterns.asset) cli.assetFileNames = patterns.asset;
+  outputGiven = output;
+  const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', 'es') : null);
+  return { entry: text(patterns.entry), chunk: text(patterns.chunk), asset: text(patterns.asset), asks: [patterns.entry, patterns.chunk, patterns.asset].some((value) => typeof value === 'function') };
+}
+
+/**
+ * Rolldown's `output.codeSplitting.groups` (and `advancedChunks`, its older name), or Rollup's `output.manualChunks` as a function, as the bundler's
+ * chunk groups. A group whose `name` is a function is one group for each name it gives.
+ */
+let codeGroups = [];
+function readCodeGroups(output) {
+  codeGroups = [];
+  const settings = typeof output.codeSplitting === 'object' ? output.codeSplitting : output.advancedChunks;
+  const add = (group) => {
+    const at = codeGroups.length;
+    const number = (key, otherwise) => (typeof (group[key] ?? settings?.[key]) === 'number' ? group[key] ?? settings[key] : otherwise);
+    // (The tag `$initial`: what an entry loads at once.)
+    codeGroups.push({ ...group, spec: { key: typeof group.name === 'string' ? group.name : `group ${at + 1}`, name: typeof group.name === 'string' ? group.name : null, chunks: group.tags?.includes('$initial') ? 'initial' : 'all', priority: group.priority ?? 0, minChunks: number('minShareCount', 1), minSize: number('minSize', 0), enforce: false } });
+    const left = ['maxSize', 'maxModuleSize', 'minModuleSize', 'entriesAware'].filter((key) => (group[key] ?? settings?.[key]) !== undefined);
+    if (left.length > 0) console.error(`warning: output.codeSplitting: ${left.join(', ')} of the group '${codeGroups[at].spec.key}' ${left.length > 1 ? 'are' : 'is'} not supported and left out`);
+  };
+  if (settings) for (const group of settings.groups ?? []) add(group);
+  else if (typeof output.manualChunks === 'function') {
+    const context = { getModuleInfo: (id) => moduleInfo.get(id) ?? null, getModuleIds: () => moduleInfo.keys() };
+    add({ name: (id) => output.manualChunks(id, context) });
+  } else if (output.manualChunks) console.error('warning: output.manualChunks is only supported as a function; it is left out');
+}
+
+/** Whether the file of an entry may export more than the entry does (`preserveEntrySignatures`), with Vite's defaults. */
+function mayExportMore() {
+  const build = environment.options?.build ?? {};
+  const given = (build.rolldownOptions ?? build.rollupOptions)?.preserveEntrySignatures;
+  return given === undefined ? !build.lib : given === false || given === 'allow-extension';
+}
+
+/** The groups that the modules of `paths` are in, and all the groups there are now (a function may have named more). */
+function matchCodeGroups(paths) {
+  const groups = codeGroups.map((g) => ({ ...g.spec, name: typeof g.name === 'string' ? g.name : null }));
+  const matches = paths.map(() => []);
+  codeGroups.forEach(({ test, name }, g) => {
+    const named = new Map();
+    paths.forEach((path, index) => {
+      const id = path.replaceAll('\\', '/');
+      if (test instanceof RegExp) test.lastIndex = 0;
+      if (test !== undefined && test !== null && !(typeof test === 'function' ? test(id) : test instanceof RegExp ? test.test(id) : id.includes(test))) return;
+      if (typeof name === 'string') return void matches[index].push(g);
+      const given = name(id, { getModuleInfo: (of) => moduleInfo.get(of) ?? null });
+      if (typeof given !== 'string') return;
+      if (!named.has(given)) named.set(given, groups.push({ ...groups[g], key: given, name: given }) - 1);
+      matches[index].push(named.get(given));
+    });
+  });
+  return { groups, matches: matches.flatMap((list, index) => (list.length > 0 ? [[index, list]] : [])), withImports: codeGroups.every((g) => g.includeDependenciesRecursively !== false), takesEntry: mayExportMore() };
 }
 
 /** How a Vite config has JSX compiled: `esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc: { jsx: { runtime, importSource, pragma, pragmaFrag } }`. */
@@ -1795,6 +2028,12 @@ function jsxSettings(config) {
 }
 
 // ---- requests from rkp ----------------------------------------------------------------
+
+/** Vite's `build.assetsInlineLimit` for the environment that is built. */
+let inlineLimit = () => 0;
+
+/** The chunks of the output, by file name: what `renderChunk` hooks get as `meta.chunks`. */
+let renderedChunks = {};
 
 const encodeCode = (code) => (typeof code === 'string' ? code : code === undefined || code === null ? '' : Buffer.from(code).toString('utf8'));
 
@@ -1815,16 +2054,36 @@ const cachedTransform = (code, id, moduleType) => {
   return promise;
 };
 
+/** Vite keeps every style sheet that is imported for itself, whatever a plugin said of its side effects (Nuxt says there are none). */
+const staysAsSheet = (id) => isVite && /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss)(?:$|\?)/.test(id) && !/\.module\.\w+(?:$|\?)|[?&](?:inline|raw|url)\b/.test(id);
+
+/** Whether plugins without `enforce: 'pre'` get TypeScript and JSX compiled, as in Vite (its config may say `oxc: false`). */
+let compilesFirst = false;
+/** The config is one of Vite's, whose own steps run between the plugins. */
+let isVite = false;
+
 async function transformModule(code, id, moduleType) {
   // Rollup knows the module (`getModuleInfo`) while its transform hooks run; @rollup/plugin-commonjs reads its `meta`.
   if (!moduleInfo.has(id)) moduleInfoFor(id, { id });
   let current = code;
   let changed = false;
-  const maps = [];
+  const loaded = await loadCache.get(id);
+  const maps = loaded?.map && loaded.code === code ? [parseMap(loaded.map)] : [];
   let type = moduleType;
-  for (const plugin of plugins) {
+  // The compiled module is for the plugins: when none of them changes it, the bundler goes on with the source.
+  let toCompile = compilesFirst && [id, id.split('?')[0]].some((name) => /\.(?:m?ts|[jt]sx)$/.test(name)) && (moduleType === null || /^[jt]sx?$/.test(moduleType));
+  let source = null;
+  for (const plugin of hooksOf('transform')) {
     const hook = plugin.transform;
-    if (!handlerOf(hook)) continue;
+    if (toCompile && placeOf(plugin, 'transform') >= 0 && (!hook.filter || matchesFilter(hook.filter.id, id))) {
+      toCompile = false;
+      const compiled = await ask('compile', { code: current, id });
+      if (compiled) {
+        source = { current, compiled: compiled.code, steps: maps.length };
+        current = compiled.code;
+        maps.push(parseMap(compiled.map));
+      }
+    }
     if (hook.filter && (!matchesFilter(hook.filter.id, id) || !matchesFilter(hook.filter.code, current))) continue;
     const context = createContext(plugin, id);
     context.getCombinedSourcemap = () => composeAll(maps) ?? { version: 3, sources: [id], names: [], mappings: '' };
@@ -1840,6 +2099,15 @@ async function transformModule(code, id, moduleType) {
     if (object.map) maps.push(parseMap(object.map));
     else maps.push(null);
     if (object.moduleType) type = object.moduleType;
+  }
+  if (source) {
+    if (current === source.compiled) {
+      current = source.current;
+      maps.length = source.steps;
+    } else {
+      changed = true;
+      type = type === moduleType ? 'js' : type;
+    }
   }
   const withUrls = await replaceFileUrls(current, id);
   if (withUrls !== current) {
@@ -1935,9 +2203,9 @@ const handlers = {
     return null;
   },
 
-  /** The cache groups of `optimization.splitChunks` each module matches, all the tests run in this one call. */
+  /** The chunk groups (`output.codeSplitting`, or the cache groups of `optimization.splitChunks`) each module matches, all the tests run in this one call. */
   async splitGroups({ paths }) {
-    return { matches: matchSplitGroups(paths) };
+    return codeGroups.length > 0 ? matchCodeGroups(paths) : { matches: matchSplitGroups(paths) };
   },
 
   async watchFiles() {
@@ -1975,7 +2243,10 @@ const handlers = {
     if (!result) return null;
     if (isEntry) moduleInfoFor(result.id, { isEntry: true });
     // A result from the bundler's own resolution has no plugin behind it.
-    return { id: result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: result.moduleSideEffects };
+    // `output.paths`: what the output imports in place of a module that stays outside.
+    const { paths } = patterns;
+    const written = result.external && !isEntry ? (typeof paths === 'function' ? paths(result.id) : paths?.[result.id]) : undefined;
+    return { id: written ?? result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: result.moduleSideEffects };
   },
 
   /** A package of a server build: `external` or `bundle` when the config names it, `linked` when linked packages stay outside too. */
@@ -2002,7 +2273,7 @@ const handlers = {
       moduleType: result.moduleType,
       resolveDir: result.resolveDir,
       jsFace: result.jsFace,
-      sideEffects: info?.moduleSideEffects === false ? false : undefined,
+      sideEffects: info?.moduleSideEffects === false && !staysAsSheet(id) ? false : undefined,
     };
   },
 
@@ -2010,12 +2281,51 @@ const handlers = {
     return cachedTransform(code, id, moduleType);
   },
 
+  /** What the config's `build.assetsInlineLimit` function says of a file: a data URL (`true`), a file of its own (`false`), or as its size has it. */
+  async inlineAsset({ file }) {
+    const answer = await inlineLimit()(file, fs.readFileSync(file));
+    return answer === undefined || answer === null ? null : !!answer;
+  },
+
+  /**
+   * How a script and a style sheet write the address of a copied file (Vite's `base` and `experimental.renderBuiltUrl`): `{ url }` as it is, `{ runtime }`
+   * an expression, or nothing for an address from the folder of the file it is written in.
+   */
+  async assetUrl({ name }) {
+    const { base = '/', experimental } = settings;
+    const answer = async (hostType) => {
+      let relative = base === '' || base === './';
+      const given = await experimental?.renderBuiltUrl?.(name, { type: 'asset', hostId: '', hostType, ssr: environment.server });
+      if (given && typeof given === 'object') {
+        if (given.runtime && hostType === 'js') return { runtime: given.runtime };
+        if (typeof given.relative === 'boolean') relative = given.relative;
+      } else if (given) return { url: given };
+      if (relative && !(environment.server && hostType === 'js')) return {};
+      return { url: `${base.replace(/\/$/, '')}/${name}`.replace(/^(?!\.|\/|[a-z][a-z0-9+.-]*:)/i, '/') };
+    };
+    return { js: await answer('js'), css: await answer('css') };
+  },
+
+  /** The pattern a function of the config gives a file: `kind` is `entry`, `chunk` or `asset`. */
+  async fileName({ kind, file }) {
+    const given = patterns[kind];
+    if (typeof given !== 'function') return null;
+    const name = await given(kind === 'asset' ? { type: 'asset', name: file.name, names: [file.name], originalFileName: file.original ?? null, originalFileNames: file.original ? [file.original] : [], source: '' } : file);
+    if (typeof name !== 'string') throw new Error(`${kind}FileNames gave no name for "${file.name}"`);
+    return name.replaceAll('[format]', 'es');
+  },
+
+  async renderedChunks({ chunks }) {
+    renderedChunks = Object.fromEntries(chunks.map((chunk) => [chunk.fileName, chunk]));
+    return null;
+  },
+
   async renderChunk({ code, chunk, options, map }) {
     let current = code;
     let combined = parseMap(map);
     let changed = false;
     for (const plugin of hooksOf('renderChunk')) {
-      const result = await callHook(plugin, 'renderChunk', [current, chunk, options, { chunks: {} }]);
+      const result = await callHook(plugin, 'renderChunk', [current, renderedChunks[chunk.fileName] ?? chunk, outputFor(options), { chunks: renderedChunks }]);
       if (result === null || result === undefined) continue;
       const object = typeof result === 'string' ? { code: result } : result;
       current = encodeCode(object.code);
@@ -2036,6 +2346,8 @@ const handlers = {
           ? { importedBindings: {}, referencedFiles: [], implicitlyLoadedBefore: [], modules: {}, moduleIds: [], isDynamicEntry: false, isImplicitEntry: false, facadeModuleId: null, exports: [], imports: [], dynamicImports: [], ...(f.chunk ?? {}), type: 'chunk', fileName: f.fileName, name: f.chunk?.name ?? f.name, code: f.code, map: f.map ? parseMap(f.map) : null, isEntry: !!f.isEntry, preliminaryFileName: f.fileName, sourcemapFileName: f.map ? `${f.fileName}.map` : null }
           : { type: 'asset', fileName: f.fileName, name: f.name, names: f.name ? [f.name] : [], originalFileName: f.originalFileName ?? null, originalFileNames: f.originalFileName ? [f.originalFileName] : [], source: f.encoding === 'base64' ? Buffer.from(f.source, 'base64') : f.source, needsCodeReference: false };
     }
+    // (Vite's plugins read these as sets.)
+    for (const item of Object.values(bundle)) if (item.type === 'chunk') item.viteMetadata = { importedCss: new Set(item.viteMetadata?.importedCss), importedAssets: new Set(item.viteMetadata?.importedAssets) };
     const before = new Map(Object.entries(bundle).map(([k, v]) => [k, v.type === 'chunk' ? v.code : v.source]));
     for (const plugin of hooksOf('generateBundle')) {
       const context = createContext(plugin);
@@ -2049,7 +2361,7 @@ const handlers = {
         emitted.set(reference, { fileName, source, name: file.name, owner: 'generate', explicit: true });
         return reference;
       };
-      await callHook(plugin, 'generateBundle', [options, bundle, true], context);
+      await callHook(plugin, 'generateBundle', [outputFor(options), bundle, true], context);
     }
     lastBundle = bundle;
     // Files plugins emitted earlier (this.emitFile) join the output.
@@ -2075,7 +2387,7 @@ const handlers = {
   async writeBundle({ options, names }) {
     // The files as the last generateBundle left them; names from before that (a plugin renamed them) are skipped.
     const bundle = Object.fromEntries(names.map((n) => [n, lastBundle[n] ?? { type: 'chunk', fileName: n, code: '' }]));
-    for (const plugin of hooksOf('writeBundle')) await callHook(plugin, 'writeBundle', [options, bundle]);
+    for (const plugin of hooksOf('writeBundle')) await callHook(plugin, 'writeBundle', [outputFor(options), bundle]);
     return null;
   },
 
@@ -2084,8 +2396,10 @@ const handlers = {
     return null;
   },
 
+  buildApp,
+
   async shutdown() {
-    setImmediate(() => process.exit(0));
+    setImmediate(() => (hosted ? hosted.socket.end() : process.exit(0)));
     return null;
   },
 };
@@ -2103,8 +2417,18 @@ const composeAll = (maps) => {
   return combined;
 };
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const rl = readline.createInterface({ input: hosted ? hosted.socket : guest ? Readable.from([]) : process.stdin, crlfDelay: Infinity });
+// (On Windows the end of the program that built is a reset connection, which `readline` gives as an error of its own.)
+if (hosted) rl.on('error', () => {});
+// Whoever connects says the word that the build was given.
+let trusted = !hosted;
 rl.on('line', (line) => {
+  if (!trusted) {
+    trusted = line === hosted.token;
+    if (trusted) send({ ready: true });
+    else hosted.socket.destroy();
+    return;
+  }
   if (!line) return;
   let message;
   try {
@@ -2129,6 +2453,8 @@ rl.on('line', (line) => {
     else slot.resolve(message.result);
   }
 });
-rl.on('close', () => process.exit(0));
-process.on('unhandledRejection', (error) => log('error', `unhandled rejection in a plugin: ${error?.message ?? error}`));
-send({ ready: true });
+if (!hosted && !guest) {
+  rl.on('close', () => process.exit(0));
+  process.on('unhandledRejection', (error) => log('error', `unhandled rejection in a plugin: ${error?.message ?? error}`));
+  send({ ready: true });
+}

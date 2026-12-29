@@ -491,8 +491,14 @@ pub struct GraphOptions {
     pub loaders: Vec<(String, Loader)>,
     /// Names of copied files: `[name]`, `[hash]` and `[ext]` are filled in.
     pub asset_names: String,
+    /// The names of worker scripts, when those are not the names of copied files.
+    pub worker_names: Option<String>,
+    /// Whether the text of a style sheet that a script imports (`./a.css?inline`) is minified.
+    pub minify_inline_css: bool,
     /// What copied files' addresses start with.
     pub public_path: String,
+    /// The command line gave it.
+    pub public_path_given: bool,
     /// `--define`: expressions replaced by constants.
     pub defines: crate::define::Defines,
     /// `--pure`: names whose calls are free of effects (`styled.div`), as if each carried `/* @__PURE__ */`.
@@ -524,11 +530,11 @@ pub struct GraphOptions {
 }
 
 /// A script built alone: its output, or what went wrong.
-pub type WorkerBuilder = dyn Fn(&Path) -> Result<Vec<u8>, String> + Send + Sync;
+pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send + Sync;
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, worker_builder: None }
+        GraphOptions { minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, worker_builder: None }
     }
 }
 
@@ -587,15 +593,30 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     // The plugin host asks for the bundler's own resolution (`this.resolve`, and when no plugin claims a request).
     if let Some(host) = &options.plugins {
         let shared_resolver = resolver.clone();
+        let jsx = options.jsx.clone();
+        host.set_compiler(Some(Arc::new(move |code: &str, id: &str| crate::transpile::for_plugins(code, id, &jsx))));
         let (external, builtins) = (options.external.clone(), options.node_builtins);
+        let (server, alias) = (options.server, options.resolve.alias.clone());
         let root = cwd.to_path_buf();
         host.set_resolver(Some(Arc::new(move |source: &str, importer: Option<&str>, kind: &str| {
             if (builtins && is_node_builtin(source)) || external.iter().any(|e| external_matches(e, source)) {
-                return Some((source.to_string(), true));
+                return Some(crate::plugins::Found { id: source.to_string(), external: true, package: None });
             }
             let dir = importer.map(Path::new).and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(|| root.clone());
             let kind = if matches!(kind, "require-call" | "require-resolve") { ResolveKind::Require } else { ResolveKind::Import };
-            shared_resolver.resolve(&dir, source, kind).ok().map(|found| (found.path.to_string_lossy().into_owned(), false))
+            let found = match shared_resolver.resolve(&dir, source, kind) {
+                Ok(found) => found,
+                Err(_) => {
+                    // As for an import: the file is looked for without the query, which stays on the module's name.
+                    let (bare, query) = source.split_once('?').filter(|(bare, query)| !bare.is_empty() && !query.contains(['/', '\\']))?;
+                    let found = shared_resolver.resolve(&dir, bare, kind).ok()?;
+                    return Some(crate::plugins::Found { id: format!("{}?{query}", found.path.to_string_lossy()), external: false, package: None });
+                }
+            };
+            // (Whether the config leaves the package out is for the host to say, which has the config.)
+            let package = (server && is_package_name(source) && !alias.iter().any(|a| a.matches(source))).then(|| loadable(&shared_resolver, &root, source, &found.path, kind));
+            let package = package.map(|loads| (loads, shared_resolver.name_for_server(source, &found.path)));
+            Some(crate::plugins::Found { id: found.path.to_string_lossy().into_owned(), external: false, package })
         })));
     }
     if let Some(graph) = patch_kept(&resolver, cwd, entries, options) {
@@ -624,8 +645,16 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
         }
         // `.hidden/x.js` is a path, not a relative specifier: only `./` and `../` are.
         let specifier = entry_specifier(entry);
-        match resolver.resolve(cwd, &specifier, ResolveKind::Import) {
-            Ok(found) => entry_slots.push(shared.register(HashedPath::new(found.path))),
+        // `app/root.tsx?client`: as for an import, the file is looked for without the query, which stays on the module's name.
+        let with_query = || {
+            let (bare, query) = specifier.rsplit_once('?').filter(|(bare, query)| !bare.is_empty() && !query.contains(['/', '\\']))?;
+            let found = resolver.resolve(cwd, bare, ResolveKind::Import).ok()?;
+            Some(PathBuf::from(format!("{}?{query}", found.path.to_string_lossy())))
+        };
+        // `astro/entrypoints/prerender`: no file of the project, but one of a package, as an import would find it.
+        let of_package = || resolver.resolve(cwd, entry, ResolveKind::Import).ok().map(|found| found.path).filter(|_| is_package_name(entry));
+        match resolver.resolve(cwd, &specifier, ResolveKind::Import).map(|found| found.path).or_else(|e| with_query().or_else(of_package).ok_or(e)) {
+            Ok(path) => entry_slots.push(shared.register(HashedPath::new(path))),
             Err(e) => diagnostics.push(Diagnostic { severity: Severity::Error, message: format!("Entry point: {e}"), file: None, pos: None }),
         }
     }
@@ -1122,12 +1151,13 @@ impl<'a> Context<'a> {
         let worker = worker_query(&query);
         let file_name_override = matches!(worker, Some(WorkerQuery::Bundled)).then(|| format!("{}.js", path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         if let Some(kind) = &worker {
-            let build = |what: &str| -> Result<Vec<u8>, Diagnostic> {
+            // (`alone`: the script is text in another file, so no file can be beside it.)
+            let build = |what: &str, alone: bool| -> Result<Vec<u8>, Diagnostic> {
                 let builder = self.options.worker_builder.as_ref().ok_or_else(|| error(format!("{what}: workers cannot be built here"), None))?;
-                builder(path).map_err(|m| error(m, None))
+                builder(path, alone).map_err(|m| error(m, None))
             };
             match kind {
-                WorkerQuery::Bundled => plugin_bytes = Some(build("worker")?),
+                WorkerQuery::Bundled => plugin_bytes = Some(build("worker", false)?),
                 WorkerQuery::Wrapper { shared, inline, url } => {
                     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let code = if *url {
@@ -1135,7 +1165,7 @@ impl<'a> Context<'a> {
                     } else {
                         let class = if *shared { "SharedWorker" } else { "Worker" };
                         if *inline {
-                            let script = String::from_utf8_lossy(&build("worker")?).into_owned();
+                            let script = String::from_utf8_lossy(&build("worker", true)?).into_owned();
                             format!("var code = {};\nexport default function WorkerWrapper(options) {{\n  var url = URL.createObjectURL(new Blob([code], {{ type: \"text/javascript\" }}));\n  try {{ return new {class}(url, {{ type: \"module\", name: options && options.name }}); }} finally {{ URL.revokeObjectURL(url); }}\n}}\n", quote(&script))
                         } else {
                             format!("export default function WorkerWrapper(options) {{\n  return new {class}(new URL({}, import.meta.url), {{ type: \"module\", name: options && options.name }});\n}}\n", quote(&format!("./{file}")))
@@ -1194,9 +1224,8 @@ impl<'a> Context<'a> {
                 if let Some(done) = host.transform(&base, &id, module_type.as_deref()).map_err(plugin_error)? {
                     plugin_text = Some(done.code);
                     plugin_bytes = None;
-                    if done.map.is_some() {
-                        map = done.map;
-                    }
+                    // (It goes back through the map of the text that was loaded.)
+                    map = done.map;
                     if done.module_type.is_some() {
                         module_type = done.module_type;
                     }
@@ -1261,6 +1290,9 @@ impl<'a> Context<'a> {
             Kind::Json => (None, false, None, true),
             Kind::Js(hint) => (None, true, hint, false),
         };
+        // `./a.css?inline` is the text of the finished sheet, not a data URL of the file.
+        let is_sheet = |loader: Loader| loader.is_css() || loader == Loader::DataUrl && matches!(extension.as_deref(), Some("css" | "pcss" | "postcss" | "scss" | "sass" | "less" | "styl" | "stylus"));
+        let inline_sheet = loader.filter(|l| is_sheet(*l)).is_some() && worker.is_none() && query.split('&').any(|q| q == "inline" || q == "inline=");
         let mut asset = None;
         // A module that lists files is not kept between builds: a file added later changes it.
         let mut used_glob = false;
@@ -1274,7 +1306,15 @@ impl<'a> Context<'a> {
                     (None, None) => self.resolver.read(path).map_err(|e| error(format!("Cannot read file: {e}"), None))?,
                 };
                 let file_name = file_name_override.clone().unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                if loader.is_css() {
+                if inline_sheet {
+                    let mut read = Vec::new();
+                    let local = loader == Loader::LocalCss || path.file_stem().is_some_and(|stem| stem.to_string_lossy().ends_with(".module"));
+                    let css = self.inline_sheet(path, &String::from_utf8_lossy(&bytes), local, &mut read, &mut vec![path.to_path_buf()], &mut diagnostics).map_err(|m| error(m, None))?;
+                    // (Its text is made of other files too, and of how the build minifies.)
+                    self.state.0.lock().unwrap().watch_dirs.extend(read);
+                    used_glob = true;
+                    crate::loader::synthesize(Loader::Text, css.as_bytes(), &file_name, None)
+                } else if loader.is_css() {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     let local = loader == Loader::LocalCss;
                     let parsed = crate::css::parse(&text, local).map_err(|e| error(format!("{e}"), None))?;
@@ -1305,11 +1345,36 @@ impl<'a> Context<'a> {
                     }
                     css = Some(CssSheet { text, parsed, local, seed });
                     js
-                } else if loader == Loader::File {
-                    let name = crate::loader::asset_name(&self.options.asset_names, &file_name, &bytes);
+                } else if let (loader, inlined @ Some(_)) | (loader @ Loader::File, inlined) = (loader, self.data_url(path, &query, &file_name, &bytes, loader, worker.is_some()).map_err(|m| error(m, None))?) {
+                    let worker_names = self.options.worker_names.as_ref().filter(|_| matches!(worker, Some(WorkerQuery::Bundled)));
+                    let asked = match self.options.plugins.as_ref().filter(|host| host.info.asks_names && worker_names.is_none()) {
+                        Some(host) => host.asset_file_name(&file_name, Some(&path.to_string_lossy())).map_err(|m| error(m, None))?,
+                        None => None,
+                    };
+                    let name = crate::loader::asset_name(asked.as_deref().unwrap_or(worker_names.unwrap_or(&self.options.asset_names)), &file_name, &bytes);
                     let url = format!("{}{}", self.options.public_path, name);
-                    let js = crate::loader::synthesize(loader, &bytes, &file_name, Some(&url));
-                    asset = Some(Asset { name, url, data: Arc::new(bytes), original: path.to_string_lossy().into_owned() });
+                    let mut js = crate::loader::synthesize(loader, &bytes, &file_name, Some(&url));
+                    let (mut url, mut sheet_url) = (url, None);
+                    if let Some(host) = self.options.plugins.as_ref().filter(|host| host.info.builds_urls && !self.options.public_path_given) {
+                        use crate::plugins::AssetUrl;
+                        let relative = format!("./{name}");
+                        let [script, sheet] = host.asset_url(&name).map_err(|m| error(m, None))?;
+                        match script {
+                            AssetUrl::Text(text) => js = crate::loader::synthesize(loader, &bytes, &file_name, Some(&text)),
+                            AssetUrl::Code(code) => js = format!("export default {code};\n"),
+                            // The file refers to itself: `new URL` of a copied file is written with its place from the chunk.
+                            AssetUrl::Relative => js = format!("export default /* @__PURE__ */ new URL({}, import.meta.url).href;\n", quote(&format!("./{file_name}"))),
+                        }
+                        sheet_url = Some(match sheet {
+                            AssetUrl::Text(text) => text,
+                            _ => relative.clone(),
+                        });
+                        url = relative;
+                    }
+                    if let Some(data) = &inlined {
+                        js = crate::loader::synthesize(Loader::File, &[], &file_name, Some(data));
+                    }
+                    asset = Some(Asset { name, url, sheet_url, data: Arc::new(bytes), original: path.to_string_lossy().into_owned(), inlined });
                     js
                 } else {
                     crate::loader::synthesize(loader, &bytes, &file_name, None)
@@ -1322,6 +1387,14 @@ impl<'a> Context<'a> {
                     (None, None) => self.resolver.read_to_string(path).map_err(|e| error(format!("Cannot read file: {e}"), None))?,
                 };
                 crate::watch::big_file(text.len());
+                // `new URL(`./img/${name}.png`, import.meta.url)` is one of the files it can name.
+                if !self.options.server && text.contains("import.meta.url") {
+                    let mut dirs = Vec::new();
+                    if let Some(rewritten) = crate::glob::url_templates(&text, path, self.cwd, self.resolver.file_system(), &mut dirs) {
+                        self.state.0.lock().unwrap().watch_dirs.extend(dirs);
+                        text = rewritten;
+                    }
+                }
                 // `import.meta.glob(...)` becomes the imports of the files it names.
                 if text.contains("import.meta.glob") {
                     let mut dirs = Vec::new();
@@ -1372,6 +1445,8 @@ impl<'a> Context<'a> {
                 // `Page.vue?vue&type=script&lang.ts`: the language in the query is read like a file extension.
                 let mut options = match lang_extension(&query) {
                     Some(ext) => syntax_for(Path::new(&format!("part.{}", ext.to_ascii_lowercase()))),
+                    // (`types.d.ts?url` is a module that exports an address, whatever the file is.)
+                    None if loader.is_some() => ParseOptions::new(true),
                     None => syntax_for(path),
                 };
                 match syntax_hint {
@@ -1454,6 +1529,11 @@ impl<'a> Context<'a> {
         let mut targets = Vec::with_capacity(record.requests.len());
         let mut given = 0;
         for request in &record.requests {
+            // A server starts no `Worker`: the build for the browser has the script (as in Vite). `./w.js?worker` is asked for by name, and is there.
+            if self.options.server && worker.is_none() && request.kind == RequestKind::WorkerUrl {
+                targets.push(Target::Unresolved);
+                continue;
+            }
             targets.push(self.resolve_request(dir, path, request, css.is_some() || false, &mut diagnostics));
             if targets.len() == FIRST_AHEAD || targets.len() % AHEAD == 0 {
                 if let Some(ahead) = ahead.filter(|_| record.requests.len() >= 2 * AHEAD) {
@@ -1486,18 +1566,88 @@ impl<'a> Context<'a> {
     }
 
     /// `relative_first`: a bare name in a style sheet is a path next to it before it is a package.
+    /// The text of a style sheet with everything in it: the sheets it imports stand where the `@import` was, and the files it points to are data
+    /// URLs. `read` gets those files; `within` holds the sheets this one is part of.
+    fn inline_sheet(&self, path: &Path, text: &str, local: bool, read: &mut Vec<PathBuf>, within: &mut Vec<PathBuf>, diagnostics: &mut Vec<Diagnostic>) -> Result<String, String> {
+        use crate::css::{RefKind, Replacement};
+        let mut parsed = crate::css::parse(text, local).map_err(|e| e.to_string())?;
+        // (A data URL takes a `#fragment`, but `?#iefix` would be part of the data.)
+        for r in parsed.refs.iter_mut().filter(|r| r.kind == RefKind::Url) {
+            r.suffix = r.suffix.find('#').map_or(String::new(), |at| r.suffix[at..].to_string());
+        }
+        let mut before = String::new();
+        let mut replacements = Vec::with_capacity(parsed.refs.len());
+        for r in &parsed.refs {
+            let request = Request { specifier: r.specifier.clone(), kind: RequestKind::Static, attrs: Vec::new(), span: crate::ast::Span { start: 0, end: 0 } };
+            let target = self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, true, diagnostics);
+            replacements.push(match (&r.kind, target) {
+                (RefKind::Import, Target::Path(file)) => {
+                    if !within.contains(&file) {
+                        let sheet = self.resolver.read_to_string(&file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+                        read.push(file.clone());
+                        within.push(file.clone());
+                        let mut inner = self.inline_sheet(&file, &sheet, local, read, within, diagnostics)?;
+                        within.pop();
+                        for wrapper in crate::css::import_wrappers(&r.conditions).iter().rev() {
+                            inner = format!("{wrapper} {{\n{inner}\n}}");
+                        }
+                        before.push_str(&inner);
+                        before.push('\n');
+                    }
+                    Replacement::Leave
+                }
+                (RefKind::Import, Target::External(_)) => Replacement::Keep,
+                (RefKind::Compose, Target::Path(file)) => {
+                    let values = self.resolver.read_to_string(&file).ok().and_then(|t| crate::css::parse(&t, true).ok()).map(|p| p.values).unwrap_or_default();
+                    Replacement::Sheet(self.css_seed(&file), values)
+                }
+                (RefKind::Url, Target::Path(file) | Target::Asset(file)) => {
+                    let shown = file.to_string_lossy().into_owned();
+                    let plain = PathBuf::from(shown.split('?').next().unwrap_or(&shown));
+                    let bytes = self.resolver.read(&plain).map_err(|e| format!("Cannot read {}: {e}", plain.display()))?;
+                    read.push(plain.clone());
+                    Replacement::Text(format!("data:{};base64,{}", crate::loader::mime(&plain.to_string_lossy()), crate::loader::base64(&bytes)))
+                }
+                _ => Replacement::Leave,
+            });
+        }
+        let seed = local.then(|| self.css_seed(path));
+        let rendered = crate::css::render(text, &parsed, &replacements, seed.as_deref(), false);
+        let css = format!("{}{before}{}", rendered.hoisted.iter().map(|rule| format!("{rule}\n")).collect::<String>(), rendered.css);
+        // (Once, for all of it.)
+        Ok(if self.options.minify_inline_css && within.len() == 1 { crate::css::minify_text(&css) } else { css })
+    }
+
+    /// `new URL("x.wasm", import.meta.url)`: a plugin says what the name is, or it is a file beside the module. Anything else stays as written.
+    fn resolve_beside(&self, dir: &Path, file: &Path, request: &Request) -> Target {
+        if let Some(host) = &self.options.plugins {
+            if let Ok(Some(found)) = host.resolve_id(&request.specifier, Some(&file.to_string_lossy()), false, "import-statement") {
+                return if found.external { Target::Unresolved } else { Target::Path(PathBuf::from(found.id)) };
+            }
+        }
+        let mut beside = request.clone();
+        beside.specifier = format!("./{}", request.specifier).into();
+        match self.resolve_request_inner(dir, file, &beside, false, &mut Vec::new()) {
+            Target::Path(p) if self.resolver.file_system().is_file(&split_query(&p).0) => Target::Path(p),
+            _ => Target::Unresolved,
+        }
+    }
+
     fn resolve_request(&self, dir: &Path, file: &Path, request: &Request, relative_first: bool, diagnostics: &mut Vec<Diagnostic>) -> Target {
         if request.kind == RequestKind::WorkerUrl {
             // The script is built on its own: the module is the file with a mark that says so.
             let mut plain = request.clone();
             plain.specifier = request.specifier.trim_end_matches("?rk-worker").to_string();
-            return match self.resolve_request_inner(dir, file, &plain, relative_first, diagnostics) {
+            let found = if plain.specifier.starts_with(['.', '/']) { self.resolve_request_inner(dir, file, &plain, relative_first, diagnostics) } else { self.resolve_beside(dir, file, &plain) };
+            return match found {
                 Target::Path(p) => Target::Asset(PathBuf::from(format!("{}?rk-worker", p.display()))),
                 Target::External(_) => Target::Unresolved,
                 other => other,
             };
         }
-        let target = self.resolve_request_inner(dir, file, request, relative_first, diagnostics);
+        // (What a style sheet names has its own rules.)
+        let beside = request.kind == RequestKind::AssetUrl && !relative_first && !request.specifier.starts_with(['.', '/']);
+        let target = if beside { self.resolve_beside(dir, file, request) } else { self.resolve_request_inner(dir, file, request, relative_first, diagnostics) };
         if request.kind != RequestKind::AssetUrl {
             return target;
         }
@@ -1585,7 +1735,7 @@ impl<'a> Context<'a> {
             Ok(found) if request.kind == RequestKind::Resolve => Target::External(found.path.to_string_lossy().into_owned()),
             // A native addon cannot be bundled; it stays where it is and is loaded from there.
             Ok(found) if found.path.extension().is_some_and(|e| e == "node") => Target::External(found.path.to_string_lossy().into_owned()),
-            Ok(found) if self.options.server && self.left_to_the_server(specifier, &found.path, kind) => Target::External(specifier.to_string()),
+            Ok(found) if self.options.server && self.left_to_the_server(specifier, &found.path, kind) => Target::External(self.resolver.name_for_server(specifier, &found.path)),
             Ok(found) => Target::Path(found.path),
             Err(e) => {
                 let severity = if request.kind == RequestKind::Static { Severity::Error } else { Severity::Warning };
@@ -1593,6 +1743,27 @@ impl<'a> Context<'a> {
                 Target::Unresolved
             }
         }
+    }
+
+    /// The data URL a copied file is written as when the config of an application wants small files in what refers to them (as Vite does).
+    fn data_url(&self, path: &Path, query: &str, file_name: &str, bytes: &[u8], loader: Loader, is_worker: bool) -> Result<Option<String>, String> {
+        let Some(host) = self.options.plugins.as_ref().filter(|host| host.info.inline_limit > 0 || host.info.asks_inline) else { return Ok(None) };
+        let has = |name: &str| query.split('&').any(|part| part.split_once('=').map_or(part, |(key, _)| key) == name);
+        if is_worker || !(loader == Loader::File || loader == Loader::DataUrl) || has("no-inline") {
+            return Ok(None);
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if !has("inline") {
+            // (A page, a script or a sheet is asked for by its address.)
+            if matches!(ext.as_str(), "html" | "js" | "mjs" | "cjs" | "ts" | "css" | "scss" | "sass" | "less" | "styl" | "stylus" | "pcss" | "postcss") {
+                return Ok(None);
+            }
+            let asked = if host.info.asks_inline { host.inline_asset(&path.to_string_lossy())? } else { None };
+            if !asked.unwrap_or(bytes.len() < host.info.inline_limit && !crate::loader::is_lfs_note(bytes)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(crate::loader::inline_url(file_name, bytes)))
     }
 
     /// What goes in front of a style sheet's local class names so two sheets never share one:
@@ -1621,9 +1792,11 @@ impl<'a> Context<'a> {
             crate::plugins::ServerPackage::Linked => true,
             crate::plugins::ServerPackage::Default => false,
         };
-        let runs = found.extension().is_none_or(|e| e == "js" || e == "mjs" || e == "cjs");
-        let installed = linked_too || found.components().any(|c| c.as_os_str() == "node_modules");
-        runs && installed && self.resolver.resolve(self.cwd, specifier, kind).is_ok_and(|own| own.path == found)
+        match loadable(&self.resolver, self.cwd, specifier, found, kind) {
+            crate::plugins::Loadable::Installed => true,
+            crate::plugins::Loadable::Linked => linked_too,
+            crate::plugins::Loadable::No => false,
+        }
     }
 
     fn is_external(&self, specifier: &str) -> bool {
@@ -1634,6 +1807,19 @@ impl<'a> Context<'a> {
             return true;
         }
         self.options.external.iter().any(|e| external_matches(e, specifier))
+    }
+}
+
+/// Whether a server that runs in `root` finds the file `found` under the name of its package, and can read it.
+fn loadable(resolver: &Resolver, root: &Path, specifier: &str, found: &Path, kind: ResolveKind) -> crate::plugins::Loadable {
+    use crate::plugins::Loadable;
+    let runs = found.extension().is_none_or(|e| e == "js" || e == "mjs" || e == "cjs");
+    if !runs || !resolver.resolve(root, specifier, kind).is_ok_and(|own| own.path == found) {
+        Loadable::No
+    } else if found.components().any(|c| c.as_os_str() == "node_modules") {
+        Loadable::Installed
+    } else {
+        Loadable::Linked
     }
 }
 

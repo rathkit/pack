@@ -830,6 +830,18 @@ impl Resolver {
         Ok(None)
     }
 
+    /// How a server names the file `found` that `specifier` asked for inside a package: Node adds no ending to `dayjs/plugin/utc`, so for a
+    /// package without `exports` the name gets what the file has after it (`dayjs/plugin/utc.js`, `date-fns/locale/index.js`).
+    pub fn name_for_server(&self, specifier: &str, found: &Path) -> String {
+        let whole = || specifier.to_string();
+        let Some((name, _)) = split_package_name(specifier).filter(|(_, subpath)| subpath != ".") else { return whole() };
+        let path = found.to_string_lossy().replace('\\', "/");
+        let Some(at) = path.rfind(&format!("/node_modules/{specifier}")).map(|at| at + "/node_modules/".len()) else { return whole() };
+        // The package's own package.json says what may be asked for: a folder inside it can have one more (`vue/server-renderer`).
+        let has_exports = matches!(self.read_package(Path::new(&path[..at + name.len()])), Ok(Some(package)) if package.field("exports").is_some());
+        if has_exports { whole() } else { path[at..].to_string() }
+    }
+
     fn resolve_package(&self, from_dir: &Path, specifier: &str, kind: ResolveKind) -> Result<Option<PathBuf>, ResolveError> {
         let (name, subpath) = split_package_name(specifier).ok_or_else(|| ResolveError::InvalidSpecifier { specifier: specifier.to_string() })?;
         // A package may import itself by name when it has `exports`.

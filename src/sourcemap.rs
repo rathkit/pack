@@ -660,14 +660,20 @@ impl Input {
         let root = map.get("sourceRoot").and_then(|r| r.as_str()).unwrap_or("");
         let contents = map.get("sourcesContent").and_then(|c| c.as_array());
         let mut sources = Vec::new();
-        for (i, s) in map.get("sources")?.as_array()?.iter().enumerate() {
+        // (`{ mappings: "" }` is how a plugin says its text is generated, and stands for no source.)
+        let mappings = map.get("mappings")?.as_str()?;
+        let listed = match map.get("sources").and_then(|s| s.as_array()) {
+            Some(listed) => listed,
+            None if mappings.is_empty() => &[],
+            None => return None,
+        };
+        for (i, s) in listed.iter().enumerate() {
             let name = s.as_str().unwrap_or("");
             let file = map_dir.join(root).join(name);
             let content = contents.and_then(|c| c.get(i)).and_then(|c| c.as_str()).map(str::to_string).or_else(|| std::fs::read_to_string(&file).ok());
             sources.push((normalize(&file), content));
         }
         let names = map.get("names").and_then(|n| n.as_array()).map(|n| n.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
-        let mappings = map.get("mappings")?.as_str()?;
         let (mut source, mut line, mut column, mut name) = (0i64, 0i64, 0i64, 0i64);
         // Most segments are about six characters with their comma.
         let mut segments = Vec::with_capacity(mappings.len() / 5);

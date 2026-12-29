@@ -467,9 +467,10 @@ fn files_are_named_by_templates_and_the_hash_follows_what_they_run() {
     write("shared.js", "export const shared = 'changed';\n");
     let changed = build("out3");
     assert!(first.iter().all(|n| !changed.contains(n)), "{first:?} -> {changed:?}");
-    // Not supported: a directory in a name.
-    let bad = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "a.js", "--outdir", "x", "--splitting", "--chunk-names=sub/[name]"]).output().unwrap();
-    assert_eq!(bad.status.code(), Some(2));
+    // A name that leaves the output folder is refused.
+    let bad = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "a.js", "--outdir", "x", "--splitting", "--chunk-names=../[name]"]).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(!dir.join("chunk.js").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

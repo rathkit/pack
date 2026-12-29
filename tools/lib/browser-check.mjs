@@ -43,8 +43,10 @@ function serve(dir) {
 export async function checkPage(dir, expect = {}, browser = findBrowser()) {
   if (!browser) return { ok: true, skipped: true, problems: [], text: '' };
   const allowed = (expect.allowErrors ?? []).map((r) => new RegExp(r));
-  const { server, port } = await serve(path.resolve(dir));
-  const origin = `http://127.0.0.1:${port}`;
+  // (A site that has a server of its own is given by its address.)
+  const running = /^https?:/.test(dir);
+  const { server, port } = running ? {} : await serve(path.resolve(dir));
+  const origin = running ? dir : `http://127.0.0.1:${port}`;
   const problems = [];
   const log = [];
   const note = (text) => {
@@ -107,6 +109,6 @@ export async function checkPage(dir, expect = {}, browser = findBrowser()) {
     return { ok: problems.length === 0, problems, text, html, log };
   } finally {
     await page?.close();
-    server.close();
+    server?.close();
   }
 }

@@ -78,6 +78,8 @@ const supported = {
   'legal-comments': [{ 'src/lc.js': '/*! LEGAL-TEXT */\nconsole.log(1);\n' }, ['src/lc.js', '--outfile=o.js', '--minify', '--legal-comments=none'], (r) => !/LEGAL-TEXT/.test(r.read('o.js'))],
   'entry-names': [{}, [M, '--outdir=out', '--entry-names=[name]-[hash]', '--splitting'], (r) => r.list('out').some((f) => /^main-[A-Za-z0-9]+\.js$/.test(f))],
   'chunk-names': [{ 'src/two.js': "import('./b.js');\n", 'src/three.js': "import('./b.js');\n" }, ['src/two.js', 'src/three.js', '--splitting', '--format=esm', '--outdir=out', '--chunk-names=[name]-[hash]'], (r) => r.ok && r.list('out').length >= 3],
+  'chunk-names-folder': [{ 'src/two.js': "import('./b.js');\n", 'src/three.js': "import('./b.js');\n" }, ['src/two.js', 'src/three.js', '--splitting', '--format=esm', '--outdir=out', '--chunk-names=c/[name]-[hash]'], (r) => r.ok && r.list('out/c').length >= 1],
+  'entry-point-names': [{ 'src/two.js': 'console.log(2);\n' }, ['pages/home=src/two.js', '--outdir=out'], (r) => r.ok && r.list('out/pages').includes('home.js')],
   'asset-names': [{ 'src/as.js': "import u from './x.png'; console.log(u);\n", 'src/x.png': 'PNG' }, ['src/as.js', '--outdir=out', '--loader:.png=file', '--asset-names=assets/[name]-[hash]'], (r) => r.list('out/assets').length === 1],
   'out-extension': [{}, [M, '--outdir=out', '--out-extension:.js=.mjs', '--splitting'], (r) => r.list('out').includes('main.mjs')],
   'public-path': [{ 'src/as.js': "import u from './x.png'; console.log(u);\n", 'src/x.png': 'PNG' }, ['src/as.js', '--outdir=out', '--loader:.png=file', '--public-path=https://cdn.example/'], (r) => /https:\/\/cdn\.example\//.test(r.read('out/bundle.js') ?? '')],
@@ -141,7 +143,6 @@ const gaps = {
   'gap-keyfile': [{}, [M, '--outfile=o.js', '--keyfile=k.pem']],
   'gap-certfile': [{}, [M, '--outfile=o.js', '--certfile=c.pem']],
   'gap-loader-ts': [{ 'src/l.js': "import a from './a.x'; console.log(a);\n", 'src/a.x': 'const v: number = 1; export default v;\n' }, ['src/l.js', '--outfile=o.js', '--loader:.x=ts']],
-  'gap-chunk-names-folder': [{ 'src/two.js': "import('./b.js');\n", 'src/three.js': "import('./b.js');\n" }, ['src/two.js', 'src/three.js', '--splitting', '--format=esm', '--outdir=out', '--chunk-names=c/[name]-[hash]']],
   'gap-global-css-loader': [{ 'src/g.js': "import './a.css';\n", 'src/a.css': 'a{}\n' }, ['src/g.js', '--outfile=o.js', '--loader:.css=global-css']],
   'gap-copy-loader': [{ 'src/g.js': "import u from './a.dat'; console.log(u);\n", 'src/a.dat': 'D' }, ['src/g.js', '--outdir=out', '--loader:.dat=copy']],
 };
@@ -160,7 +161,7 @@ async function apiProbe(id, options, expectError) {
   try {
     const given = Object.fromEntries(Object.entries(options).map(([k, v]) => [k, v === '@dir' ? dir : v]));
     const r = await api.build({ ...('absWorkingDir' in given ? {} : { cwd: dir }), external: ['dep'], ...given });
-    verdict = expectError ? 'worked, but it is a gap in the table' : r.ok && existsSync(join(dir, options.outfile ?? 'x')) ? true : 'no output';
+    verdict = expectError ? 'worked, but it is a gap in the table' : r.ok && existsSync(join(dir, options.outfile ?? 'o/pages/out.js')) ? true : 'no output';
   } catch (e) {
     verdict = expectError ? (e instanceof TypeError ? true : `${e.name}: ${e.message}`) : `${e.name}: ${e.message}`;
   }
@@ -170,6 +171,7 @@ async function apiProbe(id, options, expectError) {
 let failed = 0, ran = 0;
 for (const [id, options, expectError] of [
   ['api-entryPoints', { entryPoints: [M], outfile: 'o.js' }],
+  ['api-entryPoints-object', { entryPoints: { 'pages/out': M }, outdir: 'o' }],
   ['api-absWorkingDir', { entries: M, outfile: 'o.js', absWorkingDir: '@dir' }],
   ['api-bundle-true', { entries: M, outfile: 'o.js', bundle: true }],
   ['api-logLevel', { entries: M, outfile: 'o.js', logLevel: 'silent', color: false, logLimit: 0 }],
@@ -177,7 +179,6 @@ for (const [id, options, expectError] of [
   ['api-allowOverwrite', { entries: M, outfile: 'o.js', allowOverwrite: true }],
   ['api-banner-footer', { entries: M, outfile: 'o.js', banner: { js: '/*B*/' }, footer: { js: '/*F*/' } }],
   ['gap-api-write-false', { entries: M, write: false }, true],
-  ['gap-api-entryPoints-object', { entryPoints: { out: M }, outfile: 'o.js' }, true],
   ['gap-api-bundle-false', { entries: M, outfile: 'o.js', bundle: false }, true],
   ['gap-api-metafile-boolean', { entries: M, outfile: 'o.js', metafile: true }, true],
   ['gap-api-stdin', { entries: M, outfile: 'o.js', stdin: { contents: '1' } }, true],
