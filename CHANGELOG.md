@@ -16,7 +16,29 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
-## Unreleased
+## 0.7.0-beta.0 - 2026-12-29
+
+Pack builds whole apps of Vite's frameworks: SvelteKit and React Router with `rkp bundle --app`, Astro and Nuxt with `rkp exec`. `rkp serve` serves html pages and follows the
+server settings of a Vite config, and the minifier leaves out more of what a program never uses.
+
+**Update if you use `--minify` or `--sourcemap`.** Three bugs of 0.6.0-beta.0 are fixed:
+
+- `--minify` could write a syntax error, `let f=k=>k?1:2;,g=1`, after an arrow function that ends with an `if` whose `else` returns.
+- `--minify` could write a syntax error for two `if`s in a row with the same body, when that body ends with an `if` and a `return`.
+- `--sourcemap` stopped the build of a program with characters from U+E000 to U+E003 (`express` has them through `iconv-lite`, icon fonts do too), or lost U+E002 from what was written.
+
+In the container benchmark of this release (pack-bench `published/2026-12-29-8b8090c-28a43bb.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on every
+workload in every measure: build time and memory (plain, minified and with a source map), size in bytes, with gzip and with brotli, rebuild time and memory in watch mode, and
+start, update and memory of the development server.
+
+Against the published run of 0.6.0-beta.0, beside which the other tools' builds were about 2% slower this time:
+
+- The Preact app (minified 6.6 ms instead of 6.2, plain 5.3 instead of 5.0) and the plain build of the Svelte app (6.0 instead of 5.6) were slower by more than that. The two versions run in turn on the same
+  machine show no such difference for Preact: the new one takes 2% less time minified and the same without. TypeScript builds in 77 ms instead of 102.
+- Of the 30 rebuilds 15 are faster and 15 slower, 8 of them by more than 5%: seven by 0.1 to 0.5 ms, and TypeScript with `--minify` by 1.9 (21.2 ms).
+- A build takes 1 to 1.5 MB more memory in most cases, because the program itself is larger (9.0 MB instead of 7.1): a build of one line takes more too. The development server takes a fifth less.
+
+The corpus run of this version (run 52579627905) builds and checks all 68 projects.
 
 ### Added
 

@@ -99,10 +99,7 @@ file of 1 MB or more in the program, `--watch` gives it back instead (`big_file`
 
 ## Where Pack trails its goals
 
-In the published run of 0.6.0-beta.0 Pack is first on every workload of the site's charts of time, memory, minified size, gzip size, rebuilds and the
-development server. What is left:
-
-- Size: brotli on four minified workloads, and React and Preact without minifying: [#363](https://github.com/rathkit/pack/issues/363),
-  [#364](https://github.com/rathkit/pack/issues/364) and [#365](https://github.com/rathkit/pack/issues/365). A few style sheets: [#366](https://github.com/rathkit/pack/issues/366).
+In the published run of 0.7.0-beta.0 Pack is first on every workload in every measure: time, memory and size of builds, rebuilds and the development server. What is left
+are four style sheets of 156 that another tool writes smaller, because it changes what the sheet says.
 
 Every loss, with its figures, is listed in [benchmarks.md](benchmarks.md#where-another-tool-wins).
