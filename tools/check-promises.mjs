@@ -52,6 +52,8 @@ for (const name of readdirSync(out)) {
 // 2. The network: only these files may reach it, each for a reason.
 const allowed = {
   'src/serve/https.mjs': 'the development server, behind --https, forwards to the server on this machine',
+  'src/serve.rs': 'the development server passes requests to the proxy of the plugin host, on 127.0.0.1, when a config has `server.proxy`',
+  'src/plugins/proxy.mjs': 'the development server, for the requests that `server.proxy` of a config names, to the targets it names',
   'src/plugins.rs': 'a build that is part of an app (--app) reaches the plugins in the process that started it, on 127.0.0.1',
   'src/serve/client.js': 'the page the development server serves talks to that server',
   'src/federation/runtime.js': 'a federation container loads its remotes, when configured',
@@ -59,7 +61,7 @@ const allowed = {
   'src/plugins/page.mjs': 'text of vite/modulepreload-polyfill, which runs in the page and fetches files that page links to',
   'src/graph.rs': 'text of a helper that a program using ./a.wasm?init gets; it runs in that program',
 };
-const pattern = /TcpStream::connect|UdpSocket|net\.connect|https?\.(request|get)\(|\bfetch\(|XMLHttpRequest|new WebSocket/;
+const pattern = /TcpStream::connect|UdpSocket|net\.connect|https?\.(request|get)\(|\bfetch\(|XMLHttpRequest|new WebSocket|['"]node:https?['"]/;
 const walk = (dir) => readdirSync(dir).flatMap((f) => (statSync(join(dir, f)).isDirectory() ? walk(join(dir, f)) : [join(dir, f)]));
 for (const file of walk(join(root, 'src'))) {
   if (!/\.(rs|js|mjs)$/.test(file)) continue;

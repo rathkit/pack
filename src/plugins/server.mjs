@@ -249,10 +249,32 @@ const ensureServer = () => {
   return dev.server;
 };
 
+/** What `server` of the config says about the server itself, as plain data. */
+function serverSettings(given = {}) {
+  const list = (value) => [value].flat().filter((v) => typeof v === 'string');
+  const origins = given.cors === true ? '*' : given.cors?.origin === true ? '*' : given.cors?.origin;
+  if ([origins].flat().some((o) => o instanceof RegExp || typeof o === 'function')) log('warn', 'server.cors: an origin that is a pattern or a function is not supported by rkp serve; name the origins');
+  const { cert, key } = given.https || {};
+  if (given.https && (cert || key) && ![cert, key].every((v) => typeof v === 'string' && !v.includes('-----BEGIN'))) log('warn', 'server.https: rkp serve takes `cert` and `key` as the names of files; its own certificate is used');
+  const files = [cert, key].every((v) => typeof v === 'string' && !v.includes('-----BEGIN')) ? [path.resolve(root, cert), path.resolve(root, key)] : [];
+  return {
+    port: Number.isInteger(given.port) ? given.port : null,
+    strictPort: given.strictPort === true,
+    host: given.host === true ? '0.0.0.0' : typeof given.host === 'string' ? given.host : null,
+    https: !!given.https,
+    httpsFiles: files,
+    headers: Object.entries(given.headers ?? {}).flatMap(([name, value]) => (value === undefined ? [] : [value].flat().map((v) => [name, String(v)]))),
+    allowedHosts: given.allowedHosts === true ? ['*'] : list(given.allowedHosts ?? []),
+    cors: list(origins ?? []),
+    overlay: given.hmr?.overlay !== false,
+    open: given.open === true ? '' : typeof given.open === 'string' ? given.open : null,
+  };
+}
+
 /** `configureServer`: plugins add middlewares; a function they return runs after the built-in ones. */
 async function configureServer({ port, host }) {
   const server = ensureServer();
-  server.config.server = { port, host, middlewareMode: false };
+  server.config.server = { hmr: true, ...settings.server, port, host, middlewareMode: false };
   for (const plugin of plugins) {
     const fn = handlerOf(plugin.configureServer);
     if (!fn) continue;
@@ -261,7 +283,7 @@ async function configureServer({ port, host }) {
   }
   server.resolvedUrls = { local: [`http://${host === '0.0.0.0' ? 'localhost' : host}:${port}/`], network: [] };
   for (const post of dev.post) await post();
-  return { middlewares: server.middlewares.stack.length > 0 };
+  return { middlewares: server.middlewares.stack.length > 0, proxy: await startProxy(settings.server?.proxy) };
 }
 
 /** One request through the plugins' middlewares: `{ handled, status, headers, body }`. */

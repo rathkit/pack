@@ -45,7 +45,7 @@ fn project(name: &str, replace: &[(&str, &str)]) -> Project {
     }
     // As the build names files (Windows: no `\\?\` prefix).
     let dir = rathkit_pack::resolve::without_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
-    let state = ServeState::new(dir.clone(), None);
+    let state = ServeState::new(dir.clone(), None, Vec::new());
     state.publish_modules(&full(&dir));
     Project { dir, state }
 }
@@ -146,7 +146,7 @@ fn with_react_refresh_what_is_sent_ahead_is_what_the_build_makes() {
         let shaken = rathkit_pack::shake::keep_everything(&graph);
         rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options).ok().expect("builds").hmr.expect("modules")
     };
-    let state = ServeState::new(dir.clone(), None);
+    let state = ServeState::new(dir.clone(), None, Vec::new());
     state.publish_modules(&built());
     // A change of the markup, then of the hooks a component calls (which changes its refresh signature).
     for text in [component.replace("{n}</b>", "{n}!</b>"), component.replace("useState(0);", "useState(0); useState(1);")] {

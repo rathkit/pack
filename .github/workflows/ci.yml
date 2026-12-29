@@ -31,6 +31,8 @@ jobs:
         include:
           - { name: "ubuntu-24.04 node 24", os: ubuntu-24.04, rk: u24-x64, node: 24, browser: true, other-browsers: true, baseline: true }
           - { name: "ubuntu-24.04 node 26", os: ubuntu-24.04, rk: u24-x64, node: 26, browser: true, other-browsers: true }
+          # The oldest Node that runs plugins, to the patch: what the README states.
+          - { name: "ubuntu-24.04 node 22.15", os: ubuntu-24.04, node: "22.15.0", browser: true }
           - { name: "ubuntu-26.04 node 24", os: ubuntu-26.04, rk: u26-x64, node: 24, browser: true }
           - { name: "ubuntu-26.04 node 26", os: ubuntu-26.04, rk: u26-x64, node: 26, browser: true }
           - { name: "ubuntu-24.04-arm node 24", os: ubuntu-24.04-arm, node: 24 }
@@ -107,6 +109,8 @@ jobs:
       - run: node tools/run-css.mjs
       - run: node tools/run-target.mjs
       - run: node tools/test-npm-wrapper.mjs
+      - run: node tools/check-options.mjs
+      - run: node tools/run-examples.mjs
       - run: node tools/check-promises.mjs
       - run: node tools/run-split.mjs
       # Random programs built from what the minifier's rewrites touch, run as written and minified, must print the same. The seed is the run's
@@ -132,6 +136,9 @@ jobs:
       - run: node tools/run-migrate.mjs
       - run: node tools/run-sourcemaps.mjs
       - run: node tools/run-watch.mjs
+      - run: node tools/run-proxy.mjs
+      - run: node tools/run-serve-config.mjs
+      - run: node tools/run-serve-pages.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
       - run: node tools/run-unasked.mjs
@@ -265,6 +272,8 @@ jobs:
       - run: node tools/run-css.mjs
       - run: node tools/run-target.mjs
       - run: node tools/test-npm-wrapper.mjs
+      - run: node tools/check-options.mjs
+      - run: node tools/run-examples.mjs
       - run: node tools/check-promises.mjs
       - run: node tools/run-split.mjs
       - run: node tools/run-library.mjs
@@ -272,6 +281,9 @@ jobs:
       - run: node tools/run-migrate.mjs
       - run: node tools/run-sourcemaps.mjs
       - run: node tools/run-watch.mjs
+      - run: node tools/run-proxy.mjs
+      - run: node tools/run-serve-config.mjs
+      - run: node tools/run-serve-pages.mjs
       - run: node tools/run-rebuild.mjs
       - run: node tools/run-serve.mjs
       - run: node tools/run-unasked.mjs

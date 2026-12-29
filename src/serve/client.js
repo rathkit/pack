@@ -3,9 +3,12 @@
 const listeners = new Map();
 const disposers = [];
 let overlay = null;
+// (`server.hmr.overlay` of a Vite config: the server writes `false` here.)
+const overlays = true;
 
 const showError = (message) => {
   hideError();
+  if (!overlays) return console.error('Build error\n\n' + message);
   overlay = document.createElement('div');
   overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(10,10,10,.92);color:#ff8f8f;font:14px/1.5 ui-monospace,monospace;padding:32px;overflow:auto;white-space:pre-wrap';
   overlay.textContent = 'Build error\n\n' + message;

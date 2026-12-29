@@ -133,8 +133,8 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 - [x] [7.2](https://github.com/rathkit/pack/issues/38) Astro builds and runs `P1`
 - [x] [7.3](https://github.com/rathkit/pack/issues/39) Nuxt builds and runs `P1`
 - [x] [7.4](https://github.com/rathkit/pack/issues/40) React Router (Remix) builds and runs `P1`
-- [ ] [2.5](https://github.com/rathkit/pack/issues/41) Plugin host on Node versions older than 24 where possible `P1`
-- [ ] [1.7](https://github.com/rathkit/pack/issues/42) Dev server and HMR parity checklist: proxy, https, middleware, overlay, framework refresh `P1`
+- [x] [2.5](https://github.com/rathkit/pack/issues/41) Plugin host on Node versions older than 24 where possible `P1`
+- [x] [1.7](https://github.com/rathkit/pack/issues/42) Dev server and HMR parity checklist: proxy, https, middleware, overlay, framework refresh `P1`
 - [ ] [4.10](https://github.com/rathkit/pack/issues/202) Make Pack easy for coding agents to pick up and use `P1`
 - [x] [3.26](https://github.com/rathkit/pack/issues/361) Memory: the development server of the 1,500-module app takes less than every other tool's `P1`
 - [x] [3.27](https://github.com/rathkit/pack/issues/362) Memory: the development server on three.js takes less than every other tool's `P1`

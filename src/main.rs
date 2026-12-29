@@ -67,6 +67,11 @@ fn real_main() -> ExitCode {
             println!("rkp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some((cmd, _)) if matches!(cmd.as_str(), "--help" | "-h" | "help") => help(rathkit_pack::help::commands()),
+        Some((cmd, rest)) if rest.first().is_some_and(|a| a == "--help" || a == "-h") => match cmd.as_str() {
+            "bundle" | "serve" => help(&rathkit_pack::help::options(cmd == "serve")),
+            _ => help(rathkit_pack::help::commands()),
+        },
         Some((cmd, files)) if cmd == "--lex-check" && !files.is_empty() => lex_check(files),
         Some((cmd, files)) if cmd == "--parse-check" && !files.is_empty() => parse_check(files),
         Some((cmd, files)) if cmd == "--minify-verify" && !files.is_empty() => minify_verify(files),
@@ -113,10 +118,16 @@ fn real_main() -> ExitCode {
         Some((cmd, files)) if cmd == "--ts-verdicts" && !files.is_empty() => ts_verdicts(files),
         Some((cmd, files)) if cmd == "--link-dump" && !files.is_empty() => link_dump(files),
         _ => {
-            eprintln!("usage: rkp bundle <entry>... | serve <entry>... | analyze <meta.json> | migrate [dir] [--write] [--no-run] | exec <command>... | check <file.ts>... | --version\n       rkp --lex-check|--parse-check|--parse-verdicts|--script-verdicts|--bench <file.js>... (development aids)\n       rkp --scopes <file.js>\n       rkp bundle <entry.js>... [--outfile FILE | --outdir DIR --splitting] [--format esm|cjs|iife] [--no-treeshake] [--define KEY=VALUE]... [--loader .ext=NAME]... [--jsx automatic|classic] [--external NAME]... [--condition NAME]...\n       rkp --graph <entry.js>... [--quiet] [--threads N] [--external NAME]... [--condition NAME]...");
+            eprintln!("{}\nDevelopment aids:\n  rkp --lex-check|--parse-check|--parse-verdicts|--script-verdicts|--bench <file.js>...\n  rkp --scopes <file.js>\n  rkp --graph <entry.js>... [--quiet] [--threads N] [--external NAME]... [--condition NAME]...", rathkit_pack::help::commands());
             ExitCode::from(2)
         }
     }
+}
+
+/// Help that was asked for is what the program prints, and no failure. (`rkp bundle --help | head` closes the output early.)
+fn help(text: &str) -> ExitCode {
+    let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes());
+    ExitCode::SUCCESS
 }
 
 /// `rkp migrate [DIR] [--write] [--no-run]`: the tools of a project (esbuild, Vite, webpack, Rollup) and the `rkp` commands that replace them; `--write`
@@ -730,8 +741,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut config_path: Option<String> = None;
     let mut use_config = true;
     let mut watch = serve;
-    let mut port: u16 = 5173;
-    let mut host_name = String::from("localhost");
+    // (`None`: not said on the command line, so a config may say it.)
+    let mut port: Option<u16> = None;
+    let mut host_name: Option<String> = None;
+    let mut open_page: Option<String> = None;
     let mut mode = String::new();
     let mut ssr = false;
     let mut app = false;
@@ -790,14 +803,17 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--config" => config_path = it.next().cloned(),
             "--no-config" => use_config = false,
             "--watch" => watch = true,
-            "--port" => port = it.next().and_then(|p| p.parse().ok()).unwrap_or(5173),
+            "--port" => port = Some(it.next().and_then(|p| p.parse().ok()).unwrap_or(5173)),
             // --port=N, like the other flags with a value; 0 asks the system for a free port, and the line that says where the server listens names it.
-            arg if arg.starts_with("--port=") => port = arg["--port=".len()..].parse().unwrap_or(5173),
+            arg if arg.starts_with("--port=") => port = Some(arg["--port=".len()..].parse().unwrap_or(5173)),
             // --ready-file=FILE: written once the first build is done and the server is listening or the files are watched (see `write_ready`).
             arg if arg == "--ready-file" || arg.starts_with("--ready-file=") => {
                 ready_file = if arg == "--ready-file" { it.next().cloned() } else { Some(arg["--ready-file=".len()..].to_string()) };
             }
-            "--host" => host_name = it.next().cloned().unwrap_or_else(|| "localhost".into()),
+            "--host" => host_name = Some(it.next().cloned().unwrap_or_else(|| "localhost".into())),
+            // --open, --open=/page (serve): the page is opened in a browser when the server is up.
+            "--open" => open_page = Some(String::new()),
+            arg if arg.starts_with("--open=") => open_page = Some(arg["--open=".len()..].to_string()),
             // --ssr: the program is for a server. --environment NAME: the environment of a Vite config to build.
             "--ssr" => ssr = true,
             "--environment" => environment = it.next().cloned(),
@@ -1114,7 +1130,11 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
             // A word that starts with a dash and is not an option is a mistake (a typo, or an option this program does not have): it is not a file.
             arg if arg.starts_with('-') && arg.len() > 1 => {
-                eprintln!("error: unknown option {arg} (the options are listed in docs/options.md)");
+                if matches!(arg, "--help" | "-h") {
+                    return Done::Exit(help(&rathkit_pack::help::options(serve)));
+                }
+                let meant = rathkit_pack::help::nearest(arg).map_or(String::new(), |name| format!("; did you mean {name}?"));
+                eprintln!("error: unknown option {arg}{meant} (`rkp {} --help` lists the options)", if serve { "serve" } else { "bundle" });
                 return Done::Exit(ExitCode::from(2));
             }
             // `pages/home=src/home.js`: the entry and the name its files get (a file whose own name has a `=` in it is that file).
@@ -1185,6 +1205,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         mode = if serve { "development" } else { "production" }.to_string();
     }
     let mut tsconfig_has_jsx = false;
+    if watch {
+        rathkit_pack::reads::remember_from(rathkit_pack::watch::file_clock());
+    }
     if let Some(text) = &tsconfig_raw {
         match rathkit_pack::tsconfig::TsConfig::raw(&rathkit_pack::resolve::RealFs::new(), text, &cwd) {
             Ok(config) => {
@@ -1213,11 +1236,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
     }
     // Plugins: a config file that lists them, named or found next to the project.
-    let config_file = match (&config_path, use_config) {
+    let config_file: Option<String> = match (&config_path, use_config) {
         (Some(path), _) => Some(path.clone()),
         (None, true) => ["rathkit.config.mjs", "rathkit.config.js", "rathkit.config.cjs", ".parcelrc"].iter().find(|f| rathkit_pack::reads::is_file(&cwd.join(f))).map(|f| f.to_string()),
         (None, false) => None,
     };
+    // (Node reads the file itself. What is in it now is for telling whether it changes after that.)
+    if let Some(file) = config_file.as_ref().filter(|_| watch) {
+        let _ = rathkit_pack::reads::read(&cwd.join(file));
+    }
     // Vite reads `paths` and `baseUrl` of a tsconfig.json only when told to (`resolve.tsconfigPaths`, or the plugin vite-tsconfig-paths). They
     // work here either way, but a file that `baseUrl` finds does not take the place of an installed package.
     if let Some(file) = config_file.as_ref().filter(|_| options.resolve.base_url.is_some()) {
@@ -1467,7 +1494,47 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     }
     // An html page names its entries: the module scripts it points at. They are built, and the page is written again pointing at the built files.
     let mut pages: Vec<Page> = Vec::new();
-    if !serve {
+    // The development server reads its pages from the disk, each time one is asked for.
+    let mut served_pages: Vec<ServedPage> = Vec::new();
+    if serve {
+        let mut expanded: Vec<String> = Vec::new();
+        for entry in &entries {
+            if !entry.to_ascii_lowercase().ends_with(".html") {
+                expanded.push(entry.clone());
+                continue;
+            }
+            let file = rathkit_pack::graph::absolute(&cwd, entry);
+            let files = match page_files(&file, &cwd) {
+                Ok(files) => files,
+                Err(e) => {
+                    eprintln!("error: {entry}: {e}");
+                    return Done::Exit(ExitCode::FAILURE);
+                }
+            };
+            if files.is_empty() {
+                eprintln!("error: {entry} has no <script type=\"module\" src=\"...\"> to build");
+                return Done::Exit(ExitCode::FAILURE);
+            }
+            for path in files.iter().map(|path| path.to_string_lossy().into_owned()) {
+                if !expanded.contains(&path) {
+                    expanded.push(path);
+                }
+            }
+            served_pages.push(ServedPage { file, files: Some(files) });
+        }
+        // Several files on one page share their modules, as they do in a build of the page.
+        if !served_pages.is_empty() && expanded.len() > 1 && !hmr && bundle_options.format == rathkit_pack::bundle::Format::Esm {
+            bundle_options.splitting = true;
+        }
+        entries = expanded;
+        // With scripts as entries, `/` is the project's own page if it has one.
+        let own = cwd.join("index.html");
+        if served_pages.is_empty() && own.is_file() {
+            // (Read for telling later whether it has changed.)
+            let _ = rathkit_pack::reads::read(&own);
+            served_pages.push(ServedPage { file: own, files: None });
+        }
+    } else {
         let mut expanded = Vec::new();
         for entry in &entries {
             if !entry.to_ascii_lowercase().ends_with(".html") {
@@ -1570,10 +1637,30 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         bundle_options.map_base = Some(cwd.clone());
         bundle_options.hot = true;
-        Some(rathkit_pack::serve::ServeState::new(cwd.clone(), plugin_host.clone()))
+        // Copied files are at the top of the server and pages may be anywhere, so an address relative to the page would miss them. (The files of a remote
+        // are for pages of other servers too.)
+        if !public_path_given && matches!(options.public_path.as_str(), "" | "./") && options.federation.is_none() {
+            options.public_path = "/".to_string();
+        }
+        Some(rathkit_pack::serve::ServeState::new(cwd.clone(), plugin_host.clone(), served_pages.iter().filter(|page| page.files.is_some()).map(|page| page.file.clone()).collect()))
     } else {
         None
     };
+    // What `server` of a Vite config says, where the command line does not.
+    let settings = plugin_host.as_ref().filter(|_| serve).map(|h| h.info.serve.clone()).unwrap_or_default();
+    let next_ports = port.is_none() && settings.port.is_some() && !settings.strict_port;
+    let port = port.or(settings.port).unwrap_or(5173);
+    let host_name = host_name.or(settings.host).unwrap_or_else(|| "localhost".into());
+    let open_page = open_page.or(settings.open).filter(|_| serve);
+    if settings.https && !https {
+        https = true;
+        if let Some((cert, key)) = settings.https_files {
+            (https_cert, https_key) = (Some(cert), Some(key));
+        }
+    }
+    if let Some(state) = serve_state.as_ref().filter(|_| !settings.cors.is_empty() || !cors_origins.is_empty()) {
+        state.allow_origins(settings.cors.iter().chain(&cors_origins).cloned().collect());
+    }
     if https && serve_state.is_none() {
         eprintln!("error: --https is for rkp serve");
         return Done::Exit(ExitCode::from(2));
@@ -1606,6 +1693,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 }
             }
             bundle_options.react_refresh = true;
+        } else if has_react && runtime.is_none() && react_refresh.is_none() && plugin_host.is_none() {
+            eprintln!("note: an edit of a React component loads the page again; with the react-refresh package installed (pnpm add -D react-refresh) it is replaced and keeps its state");
         }
     }
     // (A page in development loads as fast with the whole file, and an edit is less work.)
@@ -1618,7 +1707,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     if let (Some(state), Some(_)) = (&serve_state, &options.federation) {
         // Pages of other dev servers load this one's files, and listen for its reloads.
         let mut origins = vec!["local".to_string()];
-        origins.extend(cors_origins.iter().cloned());
+        origins.extend(settings.cors.iter().chain(&cors_origins).cloned());
         state.allow_origins(origins);
     }
     // Workers are scripts built on their own; the files they read and the files they copy are noted for the build that asked.
@@ -1686,7 +1775,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         return Done::Exit(ExitCode::from(2));
     }
     let exports_target = write_exports.clone();
-    let job = std::sync::Arc::new(Job { allow_overwrite, cwd, entries, options, bundle_options, treeshake, outfile, outdir, host: plugin_host, config_file, watch, serve: serve_state, bind: (host_name, port), restart_files, workers, pages, metafile, list_files, depfile, ready_file, dts: dts.then(|| (dts_dir, tsconfig_path.clone(), dts_bundle)), https: https.then(|| (https_cert, https_key)), more_builds: exports_target.is_some() });
+    let job = std::sync::Arc::new(Job { allow_overwrite, cwd, entries, options, bundle_options, treeshake, outfile, outdir, host: plugin_host, config_file, watch, serve: serve_state, bind: (host_name, port), next_ports, open_page, restart_files, workers, pages, served_pages, metafile, list_files, depfile, ready_file, dts: dts.then(|| (dts_dir, tsconfig_path.clone(), dts_bundle)), https: https.then(|| (https_cert, https_key)), more_builds: exports_target.is_some() });
     if let Some(host) = &job.host {
         // Child compilers of webpack plugins build one entry as a script that sets a global.
         let for_children = job.clone();
@@ -1734,10 +1823,15 @@ struct Job {
     watch: bool,
     serve: Option<std::sync::Arc<rathkit_pack::serve::ServeState>>,
     bind: (String, u16),
+    /// The port is the config's, and the next free one will do.
+    next_ports: bool,
+    /// `--open`: the address on the server to open in a browser.
+    open_page: Option<String>,
     /// Files read at startup whose change means starting again (`tsconfig.json`).
     restart_files: Vec<std::path::PathBuf>,
     workers: std::sync::Arc<WorkerLog>,
     pages: Vec<Page>,
+    served_pages: Vec<ServedPage>,
     /// Where to write what went into the build and what came out, as JSON.
     metafile: Option<String>,
     /// Where to write the list of the files the build wrote, one path to a line.
@@ -2030,6 +2124,8 @@ fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
             }
         }
         let run = Job {
+            next_ports: false,
+            open_page: None,
             allow_overwrite: job.allow_overwrite,
             cwd: job.cwd.clone(),
             entries,
@@ -2046,6 +2142,7 @@ fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
             restart_files: job.restart_files.clone(),
             workers: job.workers.clone(),
             pages: Vec::new(),
+            served_pages: Vec::new(),
             metafile: if position == 0 { job.metafile.clone() } else { None },
             list_files: None,
             ready_file: None,
@@ -2070,6 +2167,24 @@ fn run_formats(job: &Job, formats: &[rathkit_pack::bundle::Format]) -> Outcome {
 }
 
 /// An html page given as an entry: its text, and the scripts in it with the files they come from.
+/// A page of the development server, and the scripts and style sheets it named when the build began (if they are what is built).
+struct ServedPage {
+    file: std::path::PathBuf,
+    files: Option<Vec<std::path::PathBuf>>,
+}
+
+/// The module scripts and style sheets of a page that are files of the project.
+fn page_files(page: &std::path::Path, cwd: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let html = rathkit_pack::reads::read_to_string(page)?;
+    let dir = page.parent().unwrap_or(cwd);
+    let scripts = rathkit_pack::html::module_scripts(&html);
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sheets = rathkit_pack::html::style_sheets(&html).into_iter().map(|s| rathkit_pack::html::target(&s.src, dir, cwd)).filter(|path| path.is_file());
+    Ok(scripts.iter().map(|s| rathkit_pack::html::target(&s.src, dir, cwd)).chain(sheets).collect())
+}
+
 struct Page {
     file: std::path::PathBuf,
     html: String,
@@ -2901,6 +3016,32 @@ fn write_ready(file: &std::path::Path, listening: Option<&(String, u16)>, watchi
     std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, file)).map_err(|e| format!("{name}: {e}"))
 }
 
+/// Opens a page of the server in a browser: the program that `BROWSER` names (`none` for none), or the system's own way. Once: a server that starts
+/// again after its config changed has its page open.
+fn open_in_browser(server: &str, page: &str) {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    OPENED.call_once(|| {
+        use std::process::{Command, Stdio};
+        let url = if page.contains("://") { page.to_string() } else { format!("{}{}", server, page.trim_start_matches('/')).replace("//0.0.0.0:", "//localhost:") };
+        let mut command = match std::env::var("BROWSER").ok().filter(|b| !b.is_empty()) {
+            Some(browser) if browser == "none" => return,
+            Some(browser) => Command::new(browser),
+            None if cfg!(target_os = "macos") => Command::new("open"),
+            None if cfg!(windows) => {
+                let mut explorer = Command::new("rundll32");
+                explorer.arg("url.dll,FileProtocolHandler");
+                explorer
+            }
+            None => Command::new("xdg-open"),
+        };
+        match command.arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            // Waited for on a thread of its own, so that nothing is left of it when it is over.
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(e) => eprintln!("note: could not open {url} in a browser: {e}"),
+        }
+    });
+}
+
 /// The port of the server that is starting again, and with `--https` the one behind the proxy. Zero when there was none.
 static LAST_PORTS: std::sync::Mutex<(u16, u16)> = std::sync::Mutex::new((0, 0));
 
@@ -2949,7 +3090,10 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
                     }
                 }));
             }
-            None => match rathkit_pack::serve::start(state.clone(), &job.bind.0, port) {
+            None => match (0..100).map(|n| port.saturating_add(n)).find_map(|port| match rathkit_pack::serve::start(state.clone(), &job.bind.0, port) {
+                Err(e) if job.next_ports && e.kind() == std::io::ErrorKind::AddrInUse => None,
+                result => Some(result),
+            }).unwrap_or_else(|| Err(std::io::ErrorKind::AddrInUse.into())) {
                 Ok(port) => {
                     println!("rkp serving at http://{}:{port}/", job.bind.0);
                     listening = Some((format!("http://{}:{port}/", job.bind.0), port));
@@ -2983,7 +3127,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             }
         }
     }
-    let mut began = std::time::SystemTime::now();
+    let mut began = rathkit_pack::watch::file_clock();
     let mut outcome = run_tracked(&job);
     if let Some(state) = &job.serve {
         if let Some(message) = &outcome.error {
@@ -3001,7 +3145,8 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         // A file the build read stays one that was there, whoever else names it.
         let read: std::collections::HashSet<_> = if outcome.optional.is_empty() { Default::default() } else { outcome.watched.iter().collect() };
         let optional = outcome.optional.iter().chain(job.restart_files.iter()).filter(|p| !read.contains(p)).collect();
-        let paths = outcome.watched.iter().chain(outcome.optional.iter()).chain(config_path.iter()).chain(job.restart_files.iter());
+        let pages = job.served_pages.iter().map(|page| &page.file);
+        let paths = outcome.watched.iter().chain(outcome.optional.iter()).chain(config_path.iter()).chain(job.restart_files.iter()).chain(pages);
         let mut fresh = std::collections::HashSet::new();
         *stamps = carry_stamps(paths, stamps, &optional, began, &mut fresh);
         eprintln!("watching {} files (Ctrl-C to stop)", stamps.len());
@@ -3011,6 +3156,9 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     // system's clock for files is up to some milliseconds behind. An event that comes in after the build can tell.
     let mut fresh: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     remember(&outcome, &mut stamps, began);
+    if let (Some(page), Some((url, _))) = (&job.open_page, &listening) {
+        open_in_browser(url, page);
+    }
     if let Some(file) = &job.ready_file {
         if let Err(message) = write_ready(&job.cwd.join(file), listening.as_ref(), stamps.len(), outcome.ok) {
             eprintln!("error: --ready-file: {message}");
@@ -3151,6 +3299,13 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             restart = true;
             break;
         }
+        // A page that names other scripts than those that are built. (One that cannot be read, or has no script, is being written.)
+        let named = |page: &ServedPage| page.files.is_some() && page_files(&page.file, &job.cwd).is_ok_and(|files| !files.is_empty() && Some(&files) != page.files.as_ref());
+        if let Some(page) = job.served_pages.iter().filter(|page| changed.iter().any(|(p, _)| *p == page.file)).find(|page| named(page)) {
+            eprintln!("the scripts of {} changed; starting again", page.file.strip_prefix(&job.cwd).unwrap_or(&page.file).display());
+            restart = true;
+            break;
+        }
         for (path, _) in &changed {
             eprintln!("changed: {}", path.strip_prefix(&job.cwd).unwrap_or(path).display());
         }
@@ -3190,7 +3345,8 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             stamps.insert(path.clone(), stamp(path));
         }
         let started = Instant::now();
-        began = std::time::SystemTime::now();
+        began = rathkit_pack::watch::file_clock();
+        rathkit_pack::reads::remember_from(began);
         if let Some(state) = &job.serve {
             state.rebuild_for(changed.iter().map(|(p, _)| p.clone()).collect(), chosen);
             if job.bundle_options.hmr && job.host.is_none() && !looked_again && !suppressed {
@@ -3271,7 +3427,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
 const NO_FILES: (std::time::SystemTime, u64) = (std::time::UNIX_EPOCH, u64::MAX);
 
 /// The stamps to keep after a build: those already known stay; a file seen for the first time gets the stamp it has now, unless
-/// it was written after the build began (the build may have read it before), in which case it gets one no real file has,
+/// it was written after the build began or at the same tick of the files' clock, and is not as the build read it: then it gets one no real file has,
 /// so the next look finds it changed. So does a file that is gone by now: the build read it. Only the `optional` ones may be missing from the
 /// start (a file a plugin waits for, a folder a glob names). `fresh` gets the files seen for the first time.
 fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, optional: &std::collections::HashSet<&std::path::PathBuf>, began: std::time::SystemTime, fresh: &mut std::collections::HashSet<std::path::PathBuf>) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
@@ -3280,7 +3436,7 @@ fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: 
         let kept = known.get(path).cloned().unwrap_or_else(|| {
             fresh.insert(path.clone());
             match stamp(path) {
-                Some((modified, _)) if modified > began => Some(NO_FILES),
+                Some(now) if now.0 >= began && !rathkit_pack::reads::is_as_read(path, now) => Some(NO_FILES),
                 None if !optional.contains(path) => Some(NO_FILES),
                 now => now,
             }
@@ -3314,13 +3470,28 @@ mod tests {
         let (known, none) = (std::collections::HashMap::new(), std::collections::HashSet::new());
         let paths = [before.clone(), during.clone()];
         // The build began after `before` was written and before `during` was.
-        let began = std::fs::metadata(&before).unwrap().modified().unwrap();
+        let began = std::fs::metadata(&before).unwrap().modified().unwrap() + Duration::from_millis(20);
         std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(5)).unwrap();
         let next = carry_stamps(paths.iter(), &known, &none, began, &mut Default::default());
         assert_eq!(next[&before], stamp(&before));
         assert_ne!(next[&during], stamp(&during), "a file changed during the build must look changed");
+        // The files' clock moves in steps: a file with the very time the build began at may have been written after the build read it.
+        std::fs::File::options().write(true).open(&during).unwrap().set_modified(began).unwrap();
+        assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        // Unless the build read it, and it is as it was read.
+        rathkit_pack::reads::remember_from(began);
+        rathkit_pack::reads::read(&during).unwrap();
+        assert_eq!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        // Written again with a later time, or while the clock stood still: with the same time and the same size.
+        std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(60)).unwrap();
+        assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        rathkit_pack::reads::read(&during).unwrap();
+        assert_eq!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        std::fs::write(&during, "2").unwrap();
+        std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(60)).unwrap();
+        assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
         // A build that began later sees both as they are.
-        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(60), &mut Default::default());
+        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(120), &mut Default::default());
         assert_eq!(later[&during], stamp(&during));
         std::fs::remove_dir_all(&dir).ok();
     }

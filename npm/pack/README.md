@@ -11,6 +11,9 @@ pnpm add -D @rathkit/pack@next
 
 Versions with a suffix such as `0.2.0-beta.0` are published under the `next` tag, never `latest`.
 
+`pnpm exec rkp bundle --help` lists every option. [AGENTS.md](AGENTS.md) says how to set up each kind of project and what differs from other bundlers, for coding
+agents and for people in a hurry; whole projects are in [examples](https://github.com/rathkit/pack/tree/main/examples).
+
 ## Command line
 
 ```
@@ -60,7 +63,7 @@ await server.close();
   declarations into one file.
 - `target` is a year (`es2020`, `esnext`) or engines (`chrome80,safari14,node18`); syntax an engine lacks is lowered.
 
-Node 24 or later is needed only when a config lists plugins.
+Node 22.15 or later is needed only when a config lists plugins.
 
 What works and what is tested: https://github.com/rathkit/pack#readme. How to check a release:
 https://github.com/rathkit/pack/blob/main/docs/verifying.md.

@@ -23,6 +23,7 @@ pub mod checker;
 pub(crate) mod compress;
 pub mod glob;
 pub mod graph;
+pub mod help;
 pub mod html;
 pub mod json;
 mod json_names;

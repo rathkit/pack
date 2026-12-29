@@ -3,15 +3,10 @@
 //! `--tree-shaking=false`, `--sources-content=false`, and the options that name a setting this program has no switch for (`--bundle`,
 //! `--log-level=`, `--color=`, `--log-limit=`, `--charset=utf8`), which are accepted. See docs/esbuild-conformance.md for what each does.
 
-/// Options that take their value as the next word, and that esbuild writes as `--name=value`.
-const VALUE: &[&str] = &[
-    "outfile", "outdir", "tsconfig", "config", "mode", "port", "host", "env-dir", "env-prefix", "asset-names", "public-path", "global-name", "jsx-import-source", "jsx-factory", "jsx-fragment", "federation", "cors-origin", "global",
-];
-/// Options that take the next word as their value whatever it looks like, so it is left alone.
-const TAKES_NEXT: &[&str] = &[
-    "outfile", "outdir", "tsconfig", "config", "mode", "port", "host", "env-dir", "env-prefix", "asset-names", "public-path", "global-name", "jsx-import-source", "jsx-factory", "jsx-fragment", "federation", "cors-origin", "global", "external", "condition", "main-field", "alias",
-    "jsx", "banner", "footer", "define", "loader", "inject", "pure", "drop", "out-extension", "target", "format", "tsconfig-raw", "metafile", "packages", "resolve-extensions", "legal-comments", "entry-names", "chunk-names", "browserslist", "exports",
-];
+/// Whether an option takes the next word as its value, whatever that looks like: what the list of options says, and the texts of `--banner` and `--footer`.
+fn takes_next(name: &str) -> bool {
+    matches!(name, "banner" | "footer") || crate::help::takes_value(name).is_some()
+}
 
 /// The arguments with esbuild's spellings turned into this program's, or what is wrong with one of them.
 pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
@@ -31,7 +26,7 @@ pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
             Some(i) => (&flag[..i], Some((flag.as_bytes()[i] as char, &flag[i + 1..]))),
             None => (flag, None),
         };
-        if value.is_none() && TAKES_NEXT.contains(&name) {
+        if value.is_none() && takes_next(name) {
             skip_next = true;
         }
         let Some((sep, value)) = value else {
@@ -47,7 +42,6 @@ pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
                     return Err("--bundle=false: this program always bundles".to_string());
                 }
             }
-            (n, '=') if VALUE.contains(&n) => out.extend([format!("--{n}"), value.to_string()]),
             ("external", _) => out.extend(["--external".to_string(), value.to_string()]),
             ("alias", ':') => out.extend(["--alias".to_string(), value.to_string()]),
             ("conditions", '=') => value.split(',').filter(|v| !v.is_empty()).for_each(|v| out.extend(["--condition".to_string(), v.to_string()])),
@@ -80,6 +74,8 @@ pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
             },
             // Settings of how messages are shown: nothing in the output depends on them.
             ("log-level" | "color" | "log-limit", '=') => {}
+            // The rest as the list of options has them: `--name=VALUE`, and `--name:VALUE` for what can be given more than once.
+            (n, sep) if crate::help::takes_value(n).is_some_and(|many| many || sep == '=') => out.extend([format!("--{n}"), value.to_string()]),
             _ => out.push(arg.clone()),
         }
     }
@@ -101,9 +97,10 @@ mod tests {
     }
 
     #[test]
-    fn our_spellings_and_values_are_left_alone() {
-        assert_eq!(run(&["--outfile", "--outdir=x", "--banner", "--outfile=y", "--define:A=1"]).unwrap(), ["--outfile", "--outdir=x", "--banner", "--outfile=y", "--define:A=1"]);
-        assert_eq!(run(&["--banner:js=--bundle", "--format=cjs"]).unwrap(), ["--banner:js=--bundle", "--format=cjs"]);
+    fn values_are_left_alone_and_joined_ones_split() {
+        assert_eq!(run(&["--outfile", "--outdir=x", "--banner", "--outfile=y", "--define:A=1"]).unwrap(), ["--outfile", "--outdir=x", "--banner", "--outfile=y", "--define", "A=1"]);
+        assert_eq!(run(&["--banner:js=--bundle", "--format=cjs"]).unwrap(), ["--banner:js=--bundle", "--format", "cjs"]);
+        assert_eq!(run(&["--alias=a=b", "--condition:x", "--environment=ssr", "--environment:x"]).unwrap(), ["--alias", "a=b", "--condition", "x", "--environment", "ssr", "--environment:x"]);
     }
 
     #[test]

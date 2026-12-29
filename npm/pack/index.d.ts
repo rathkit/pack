@@ -96,9 +96,9 @@ export interface Options {
   legalComments?: 'eof' | 'none' | 'linked' | 'external';
   /** Files whose named exports stand in for the globals of the same names (`Buffer`, `process`) in every module that uses one; a file no module needs is not bundled. */
   inject?: string[];
-  /** The names of entry files, with `[name]` and `[hash]` filled in (a hash of what is in the file and in the files it loads, so a name changes when anything the file runs does). Default `[name]`. No directories. */
+  /** The names of entry files, with `[name]` and `[hash]` filled in (a hash of what is in the file and in the files it loads, so a name changes when anything the file runs does), and folders: `js/[name].[hash]`. Default `[name]`. */
   entryNames?: string;
-  /** The names of the other files (shared code, `import()`ed code), with `[name]` and `[hash]`. Default `[name]-[hash]`. No directories. */
+  /** The names of the other files (shared code, `import()`ed code), with `[name]` and `[hash]`, and folders. Default `[name]-[hash]`. */
   chunkNames?: string;
   /** The extension of each kind of output file: `{ '.js': '.mjs' }`. */
   outExtension?: { '.js'?: string; '.css'?: string };
@@ -246,7 +246,7 @@ export interface BuildResult {
   stderr: string;
 }
 
-/** Thrown by {@link build} and {@link serve} when the program fails: the errors it reported are in `errors`. */
+/** Thrown by {@link build} and {@link serve} when the program fails: the errors it reported are in `errors`, with their place (`src/main.js:3:1: Cannot find './x.js' ...`), and in `message`. */
 export class BuildError extends Error {
   status: number | null;
   errors: string[];

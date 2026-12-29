@@ -26,7 +26,9 @@
     "index.js",
     "bridge.js",
     "index.d.ts",
+    "client.d.ts",
     "README.md",
+    "AGENTS.md",
     "LICENSE",
     "NOTICE"
   ],
@@ -44,6 +46,9 @@
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
+    },
+    "./client": {
+      "types": "./client.d.ts"
     },
     "./package.json": "./package.json"
   }

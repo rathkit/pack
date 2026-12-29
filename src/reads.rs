@@ -6,10 +6,11 @@
 //! [`note`], which cost one atomic load when nothing is recording. What a Node process does for plugins (the files a config or a plugin
 //! imports, a PostCSS or Sass run) is not seen; the config file itself is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::SystemTime;
 
 static ON: AtomicBool = AtomicBool::new(false);
 /// Each path with whether it was looked at as a folder (a path compares equal with and without a trailing slash, so the slash is not
@@ -37,9 +38,45 @@ pub fn note(path: &Path, found: bool) {
 }
 
 pub fn read_to_string(path: &Path) -> std::io::Result<String> {
-    let result = std::fs::read_to_string(path);
-    note(path, result.is_ok());
-    result
+    String::from_utf8(read(path)?).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+}
+
+/// A watching run asks after a build whether a file is as the build read it. The clock that files are stamped with stands still for up to 16 ms
+/// (see `watch::file_clock`), so for a file that was written shortly before the build its time does not say: it may have been written again.
+/// The time in nanoseconds from which on files are kept in mind, or `u64::MAX` when nothing is watched.
+static FROM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The files read since then that were written since then.
+static RECENT: Mutex<Option<HashMap<PathBuf, Seen>>> = Mutex::new(None);
+
+/// A file as it was when it was read.
+struct Seen {
+    stamp: (SystemTime, u64),
+    /// What was in it, if the clock had not moved on since it was written: only then can it have been written again and have the same time.
+    hash: Option<u64>,
+}
+
+/// From here on, what is read of files written at `from` (by the files' clock) or later is kept in mind.
+pub fn remember_from(from: SystemTime) {
+    *RECENT.lock().unwrap() = None;
+    FROM.store(nanos(from), Ordering::Relaxed);
+}
+
+fn nanos(time: SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// Whether what was read of `path` is what is in it now that it has this time and size. `false` when that cannot be told.
+pub fn is_as_read(path: &Path, stamp: (SystemTime, u64)) -> bool {
+    let recent = RECENT.lock().unwrap();
+    let Some(seen) = recent.as_ref().and_then(|files| files.get(path)) else { return false };
+    seen.stamp == stamp && seen.hash.is_none_or(|hash| std::fs::read(path).is_ok_and(|bytes| hash_of(&bytes) == hash))
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -54,8 +91,11 @@ pub(crate) const BIG: usize = 64 << 10;
 /// `std::fs::read`, with the pages of a big file asked for at once.
 fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    let from = FROM.load(Ordering::Relaxed);
+    let clock = (from != u64::MAX).then(crate::watch::file_clock);
     let mut file = std::fs::File::open(path)?;
-    let size = file.metadata().map_or(0, |m| m.len() as usize);
+    let meta = file.metadata();
+    let size = meta.as_ref().map_or(0, |m| m.len() as usize);
     let mut bytes = Vec::new();
     // One more, so that the end is found without growing.
     bytes.try_reserve_exact(size + 1)?;
@@ -68,6 +108,12 @@ fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
         touch_pages(&mut bytes);
     }
     file.read_to_end(&mut bytes)?;
+    if let (Some(clock), Some(written)) = (clock, meta.ok().and_then(|m| m.modified().ok())) {
+        if nanos(written) >= from {
+            let seen = Seen { stamp: (written, bytes.len() as u64), hash: (written >= clock).then(|| hash_of(&bytes)) };
+            RECENT.lock().unwrap().get_or_insert_default().insert(path.to_path_buf(), seen);
+        }
+    }
     Ok(bytes)
 }
 

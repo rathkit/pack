@@ -157,6 +157,8 @@ for (let p = 0; p < programs; p++) {
         console.log(`FAIL ${label}: bundler failed: ${b.error?.message ?? ""} ${b.stderr.trim()}`);
         continue;
       }
+      // As in tools/run-fixtures.mjs.
+      if (split) writeFileSync(join(dir, "dist", "package.json"), '{ "type": "module" }');
       const r = spawnSync("node", ["--no-warnings", "--enable-source-maps", join(dir, outName)], { cwd: dir, encoding: "utf8", timeout: 30000 });
       if (r.status !== 0) {
         failures++;

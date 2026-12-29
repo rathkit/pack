@@ -26,11 +26,17 @@ pub struct ServeState {
     files: Mutex<HashMap<String, Vec<u8>>>,
     /// Entry file (as written on the command line, relative to the project) and the output file that holds it.
     entries: Mutex<Vec<(PathBuf, String)>>,
+    /// The html pages that are entries: `/` leads to the first.
+    pages: Vec<PathBuf>,
     clients: Mutex<Vec<TcpStream>>,
     stopped: AtomicBool,
     /// The connections that are open, by number.
     open: Mutex<HashMap<u64, TcpStream>>,
     middlewares: Mutex<bool>,
+    /// `server` of a Vite config.
+    settings: crate::plugins::ServerSettings,
+    /// What `server.proxy` of a Vite config passes on.
+    proxy: Mutex<Option<Arc<crate::plugins::ProxyRules>>>,
     last_error: Mutex<Option<String>>,
     /// Listening beyond this machine: only `public/` is served from disk, and host names must be addresses.
     exposed: Mutex<bool>,
@@ -142,8 +148,9 @@ struct Early {
 }
 
 impl ServeState {
-    pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>) -> Arc<ServeState> {
-        Arc::new(ServeState { cwd, host, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
+    pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>, pages: Vec<PathBuf>) -> Arc<ServeState> {
+        let settings = host.as_ref().map(|h| h.info.serve.clone()).unwrap_or_default();
+        Arc::new(ServeState { cwd, host, pages, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -422,8 +429,12 @@ pub fn configure(state: &Arc<ServeState>, port: u16, host: &str) {
     if let Some(plugins) = &state.host {
         let sink_state = state.clone();
         plugins.set_page_sink(Some(Arc::new(move |payload: &str| sink_state.broadcast(payload))));
-        if let Ok(has) = plugins.configure_server(port, host) {
-            *state.middlewares.lock().unwrap() = has;
+        match plugins.configure_server(port, host) {
+            Ok((has, proxy)) => {
+                *state.middlewares.lock().unwrap() = has;
+                *state.proxy.lock().unwrap() = proxy.map(Arc::new);
+            }
+            Err(message) => eprintln!("error: {message}"),
         }
     }
 }
@@ -440,16 +451,26 @@ fn bind_listeners(host: &str, port: u16) -> std::io::Result<Vec<TcpListener>> {
     if host != "localhost" {
         return Ok(vec![TcpListener::bind((host, port))?]);
     }
-    let first = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(listener) => listener,
-        // No IPv4 loopback: the other one alone, or the original error.
-        Err(e) => return TcpListener::bind(("::1", port)).map(|l| vec![l]).map_err(|_| e),
-    };
-    let mut listeners = vec![first];
-    if let Ok(second) = TcpListener::bind(("::1", listeners[0].local_addr()?.port())) {
-        listeners.push(second);
+    let taken = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AddrInUse;
+    // With any port (0), the one the system gives for the first address may be taken at the second: another is asked for.
+    let mut tries = if port == 0 { 20 } else { 1 };
+    loop {
+        tries -= 1;
+        let first = match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => listener,
+            // Another program answers there: with the other address alone, which of the two a browser gets would be a matter of luck.
+            Err(e) if taken(&e) => return Err(e),
+            // No IPv4 loopback: the other one alone, or the original error.
+            Err(e) => return TcpListener::bind(("::1", port)).map(|l| vec![l]).map_err(|_| e),
+        };
+        return match TcpListener::bind(("::1", first.local_addr()?.port())) {
+            Ok(second) => Ok(vec![first, second]),
+            Err(e) if taken(&e) && tries > 0 => continue,
+            Err(e) if taken(&e) => Err(e),
+            // No IPv6 loopback.
+            Err(_) => Ok(vec![first]),
+        };
     }
-    Ok(listeners)
 }
 
 /// An address this process listens at. It stays open when the server there is stopped, for the one that starts at the same address next: who
@@ -614,6 +635,8 @@ struct Connection {
     stream: TcpStream,
     /// The next request can be read after this one: false when the client closes, or when it is not certain where this request ends.
     keep: bool,
+    /// `server.headers` of the config, for the answers of the server's own.
+    headers: Vec<(String, String)>,
     /// The request is a `HEAD`: the answer has the headers of one with a body, and no body.
     head: bool,
 }
@@ -680,6 +703,7 @@ fn respond(connection: &mut Connection, status: u16, headers: &[(String, String)
         403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         _ => "OK",
     };
     // These have no body, whatever a plugin gives, and a client does not look for one.
@@ -688,6 +712,11 @@ fn respond(connection: &mut Connection, status: u16, headers: &[(String, String)
     let mut answer = format!("HTTP/1.1 {status} {reason}\r\n");
     for (k, v) in headers {
         if !["content-length", "transfer-encoding", "connection", "keep-alive"].iter().any(|own| k.eq_ignore_ascii_case(own)) {
+            answer.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    for (k, v) in &connection.headers {
+        if !headers.iter().any(|(own, _)| own.eq_ignore_ascii_case(k)) {
             answer.push_str(&format!("{k}: {v}\r\n"));
         }
     }
@@ -777,7 +806,11 @@ fn check_origin(request: &Request, state: &ServeState) -> Result<(), &'static st
         let bound = state.bound_host.lock().unwrap().to_ascii_lowercase();
         let is_address = name.parse::<std::net::IpAddr>().is_ok() || (name.starts_with('[') && name.ends_with(']'));
         let local = name == "localhost" || name.ends_with(".localhost");
-        if !(is_address || local || name == bound) {
+        let named = state.settings.allowed_hosts.iter().any(|allowed| {
+            let allowed = allowed.to_ascii_lowercase();
+            allowed == "*" || allowed == name || allowed.strip_prefix('.').is_some_and(|under| name == under || name.ends_with(&allowed))
+        });
+        if !(is_address || local || name == bound || named) {
             return Err("Blocked: unexpected Host header");
         }
         if let Some(origin) = header("origin") {
@@ -802,7 +835,7 @@ fn answer_all(stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
     // An answer is written whole: there is nothing to wait for before sending it.
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(std::time::Duration::from_secs(IDLE)))?;
-    let mut connection = Connection { reader: BufReader::new(stream.try_clone()?), stream, keep: false, head: false };
+    let mut connection = Connection { reader: BufReader::new(stream.try_clone()?), stream, keep: false, headers: Vec::new(), head: false };
     while let Some(request) = read_request(&mut connection)? {
         answer(&request, &mut connection, state)?;
         if !connection.keep || state.stopped.load(Ordering::SeqCst) {
@@ -812,12 +845,54 @@ fn answer_all(stream: TcpStream, state: &Arc<ServeState>) -> std::io::Result<()>
     Ok(())
 }
 
+/// Passes a connection to the proxy of the plugin host (`src/plugins/proxy.mjs`): what the client sent so far, then everything either side sends until
+/// the target is done. Nothing is held back, so event streams and WebSockets work, and a body of any length goes through.
+fn pass_on(request: &Request, connection: &mut Connection, rules: &crate::plugins::ProxyRules) -> std::io::Result<()> {
+    connection.keep = false;
+    let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", rules.port)) else {
+        return respond(connection, 502, &[], b"The proxy is not running");
+    };
+    let _ = upstream.set_nodelay(true);
+    let upgrade = request.headers.iter().any(|(k, _)| k == "upgrade");
+    let mut head = format!("{} {} HTTP/1.1\r\n", request.method, request.target);
+    for (name, value) in &request.headers {
+        // One request a connection, unless it becomes a WebSocket's. The token is the server's to give.
+        if name != "x-rathkit-pack-proxy" && (upgrade || name != "connection") {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    if !upgrade {
+        head.push_str("connection: close\r\n");
+    }
+    head.push_str(&format!("x-rathkit-pack-proxy: {}\r\n\r\n", rules.token));
+    upstream.write_all(head.as_bytes())?;
+    upstream.write_all(&request.body)?;
+    // A stream may be silent for longer than a client is waited for.
+    connection.stream.set_read_timeout(None)?;
+    let mut to = upstream.try_clone()?;
+    let (reader, client) = (&mut connection.reader, &mut connection.stream);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = std::io::copy(reader, &mut to);
+            // The client has gone.
+            let _ = to.shutdown(std::net::Shutdown::Both);
+        });
+        let _ = std::io::copy(&mut upstream, client);
+        // Ends the other direction too: its thread waits for the client.
+        let _ = client.shutdown(std::net::Shutdown::Both);
+    });
+    Ok(())
+}
+
 fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState>) -> std::io::Result<()> {
+    let here;
+    let mut request = request;
     if let Err(reason) = check_origin(request, state) {
         connection.keep = false;
         return respond(connection, 403, &[], reason.as_bytes());
     }
-    let (path, _query) = request.target.split_once('?').map_or((request.target.as_str(), ""), |(p, q)| (p, q));
+    let mut path = request.target.split('?').next().unwrap_or("");
+    connection.headers.clear();
     let cors = state.cors_origin(request);
     let with_cors = |mut headers: Vec<(String, String)>| {
         if let Some(origin) = &cors {
@@ -834,7 +909,10 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
             let script = state.refresh_runtime.lock().unwrap().clone().unwrap_or_default();
             return respond(connection, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], script.as_bytes());
         }
-        "/__rathkit/client.js" => return respond(connection, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], CLIENT.as_bytes()),
+        "/__rathkit/client.js" => {
+            let client = if state.settings.no_overlay { CLIENT.replacen("const overlays = true;", "const overlays = false;", 1) } else { CLIENT.to_string() };
+            return respond(connection, 200, &[("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], client.as_bytes());
+        }
         "/__rathkit/events" => {
             // The connection is the page's from here on, for what is sent to all of them.
             connection.keep = false;
@@ -863,13 +941,40 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
         }
         _ => {}
     }
-    // Plugins' middlewares come first, as in Vite.
-    if *state.middlewares.lock().unwrap() {
+    // Plugins' middlewares come first, as in Vite. A request for a WebSocket is not one of theirs.
+    let upgrade = request.headers.iter().any(|(k, _)| k == "upgrade");
+    if !upgrade && *state.middlewares.lock().unwrap() {
         if let Some(host) = &state.host {
             if let Ok(Some((status, headers, body))) = host.serve_request(&request.method, &request.target, &request.headers, &request.body) {
                 return respond(connection, status, &headers, &body);
             }
         }
+    }
+    // (In a statement of its own: the lock would be held for as long as the request is passed on.)
+    let rules = state.proxy.lock().unwrap().clone();
+    if let (Some(rules), Some(host)) = (rules, &state.host) {
+        use crate::plugins::ProxyDecision;
+        let decision = match rules.ask {
+            true => host.proxy_decision(&request.method, &request.target, &request.headers, &request.body).unwrap_or(ProxyDecision::None),
+            false if rules.prefixes.iter().any(|p| request.target.starts_with(p.as_str())) => ProxyDecision::Pass,
+            false => ProxyDecision::None,
+        };
+        match decision {
+            ProxyDecision::Pass => return pass_on(request, connection, &rules),
+            ProxyDecision::Answer(status, headers, body) => return respond(connection, status, &headers, &body),
+            // (`bypass` gave the address of something that is here, such as `/index.html` for a page.)
+            ProxyDecision::Here(url) if url != request.target => {
+                here = Request { method: request.method.clone(), target: url, headers: request.headers.clone(), body: Vec::new() };
+                request = &here;
+                path = here.target.split('?').next().unwrap_or("");
+            }
+            ProxyDecision::Here(_) | ProxyDecision::None => {}
+        }
+    }
+    connection.headers.clone_from(&state.settings.headers);
+    // An origin that is named may read all the server has, as in Vite. (Pages of other local servers, for module federation: what was built.)
+    if let Some(origin) = cors.as_ref().filter(|origin| state.cors.lock().unwrap().iter().any(|o| o == "*" || o == *origin)) {
+        connection.headers.extend([("access-control-allow-origin".to_string(), origin.clone()), ("vary".to_string(), "origin".to_string())]);
     }
     if request.method != "GET" && request.method != "HEAD" {
         return respond(connection, 404, &[], b"Not found");
@@ -887,19 +992,25 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
     }
     // A page: the project's own, or one made for the entries.
     let is_page = name.is_empty() || name.ends_with('/') || name.ends_with(".html");
+    let index = state.cwd.join("index.html");
+    if name.is_empty() && !state.pages.is_empty() && !state.pages.contains(&index) {
+        // The page is somewhere else, and what it names is relative to where it is.
+        let place = state.pages[0].strip_prefix(&state.cwd).map(|p| p.to_string_lossy().replace('\\', "/"));
+        if let Ok(place) = place {
+            let place = place.strip_suffix("index.html").unwrap_or(&place);
+            return respond(connection, 302, &[("location".into(), format!("/{}", percent_encoded(place))), ("cache-control".into(), "no-store".into())], b"");
+        }
+    }
     if is_page {
         let file = if name.is_empty() || name.ends_with('/') { format!("{name}index.html") } else { name.to_string() };
-        let html = match safe_join(&state.cwd, &file).and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(text) => text,
-            None if name.is_empty() => default_page(state),
-            None => return respond(connection, 404, &[], b"Not found"),
+        let html = match safe_join(&state.cwd, &file).and_then(|p| std::fs::read_to_string(&p).ok().map(|text| (text, p))) {
+            Some(found) => Some(found),
+            None if name.is_empty() => Some((default_page(state), index.clone())),
+            None => None,
         };
-        let html = match &state.host {
-            Some(host) => host.transform_index_html(&html, path).unwrap_or(html),
-            None => html,
-        };
-        let page = prepare_page(&html, state);
-        return respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes());
+        if let Some((html, file)) = html {
+            return respond_page(connection, state, &html, &file, path);
+        }
     }
     // Files from `public/`, then from the project.
     let exposed = *state.exposed.lock().unwrap();
@@ -910,6 +1021,9 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
             // Parts of the path, whatever the separator (a backslash on Windows).
             let relative = file.strip_prefix(&state.cwd).unwrap_or(&file).to_string_lossy().replace('\\', "/");
             let private = relative.split('/').any(|part| part == "node_modules") || relative.starts_with("rathkit.config.") || relative == "package.json" || relative == "Cargo.toml";
+            // Nor are certificates and keys (what starts with a dot, such as `.env`, is not found at all).
+            let extension = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            let private = private || (base == state.cwd && ["crt", "pem", "key", "p12", "pfx", "cer", "der"].contains(&extension.as_str()));
             if file.is_file() && !private {
                 if let Ok(bytes) = std::fs::read(&file) {
                     return respond(connection, 200, &[("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())], &bytes);
@@ -917,7 +1031,27 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
             }
         }
     }
+    // An address that is no file, opened in a browser: the page's own script decides what is shown there (a router), as with Vite.
+    let opened = request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
+    if opened && !name.rsplit('/').next().unwrap_or("").contains('.') {
+        let page = state.pages.first().unwrap_or(&index);
+        if let Ok(html) = std::fs::read_to_string(page) {
+            return respond_page(connection, state, &html, page, path);
+        }
+    }
     respond(connection, 404, &[], b"Not found")
+}
+
+/// Answers with a page of the project, `file`, for the address `path`.
+fn respond_page(connection: &mut Connection, state: &ServeState, html: &str, file: &Path, path: &str) -> std::io::Result<()> {
+    let transformed = state.host.as_ref().and_then(|host| host.transform_index_html(html, path).ok());
+    let page = prepare_page(transformed.as_deref().unwrap_or(html), file.parent().unwrap_or(&state.cwd), state);
+    respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes())
+}
+
+/// A path as it is written in an address.
+fn percent_encoded(path: &str) -> String {
+    path.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// A page for entries that come with none: their script, their style sheets and the reload client.
@@ -937,9 +1071,23 @@ fn default_page(state: &ServeState) -> String {
 }
 
 /// Points an html file's scripts at the built files, and adds the style sheets and the reload client.
-fn prepare_page(html: &str, state: &ServeState) -> String {
+fn prepare_page(html: &str, page_dir: &Path, state: &ServeState) -> String {
     let entries = state.entries.lock().unwrap().clone();
     let mut out = html.to_string();
+    // What the page names, from where the page is. A style sheet that is built is among those added below, so its own tag goes.
+    let real_path = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let built: Vec<(PathBuf, &String)> = entries.iter().map(|(entry, file)| (real_path(entry), file)).collect();
+    let find = |src: &str| {
+        let wanted = real_path(&crate::html::target(src, page_dir, &state.cwd));
+        built.iter().find(|(entry, _)| *entry == wanted).map(|(_, file)| *file)
+    };
+    let scripts = crate::html::module_scripts(&out).into_iter().filter_map(|s| find(&s.src).map(|file| (s.start, s.end, format!("/{file}"))));
+    let sheets = crate::html::style_sheets(&out).into_iter().filter(|s| find(&s.src).is_some()).map(|s| (s.tag_start, s.tag_end, String::new()));
+    let mut edits: Vec<(usize, usize, String)> = scripts.chain(sheets).collect();
+    edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+    for (start, end, text) in edits {
+        out.replace_range(start..end, &text);
+    }
     // `<script type="module" src="/src/main.ts">` names an entry; the built file replaces it.
     for (entry, file) in &entries {
         // The project's folder and the entry may be written differently (Windows short names, a symlinked folder): compare the real ones.

@@ -180,8 +180,13 @@ function toArgs(options, cleanups) {
   return { entries, args };
 }
 
-function lines(text, prefix) {
-  return text.split('\n').filter((l) => l.startsWith(prefix)).map((l) => l.slice(prefix.length).trim());
+/** The messages of one kind (`error` or `warning`) in what the program reported: `error: TEXT` gives the text, `FILE:LINE:COLUMN: error: TEXT` the place too. */
+function messages(text, kind) {
+  return text.split(/\r?\n/).flatMap((line) => {
+    // The first label is the line's own; the text after it may hold another.
+    const label = /(^|: )(error|warning): /.exec(line);
+    return label && label[2] === kind ? [line.slice(0, label.index) + (label[1] && ': ') + line.slice(label.index + label[0].length).trim()] : [];
+  });
 }
 
 /** Starts the program with these arguments. Never throws for a failed run: look at `status`. */
@@ -238,8 +243,8 @@ async function build(options = {}) {
       status: r.status,
       stdout: r.stdout,
       stderr: r.stderr,
-      errors: lines(r.stderr, 'error: '),
-      warnings: lines(r.stderr, 'warning: '),
+      errors: messages(r.stderr, 'error'),
+      warnings: messages(r.stderr, 'warning'),
       // Every file the build wrote, as absolute paths (see `--list-files` in the README).
       files: existsSync(listFile) ? readFileSync(listFile, 'utf8').split('\n').filter(Boolean) : [],
     };
@@ -268,7 +273,7 @@ async function serve(options = {}) {
       if (m) done(m[1]);
     });
     child.on('error', fail);
-    child.on('close', (status) => fail(new BuildError({ status, errors: lines(stderr, 'error: '), warnings: [], stdout: out, stderr })));
+    child.on('close', (status) => fail(new BuildError({ status, errors: messages(stderr, 'error'), warnings: [], stdout: out, stderr })));
   }).catch((error) => {
     cleanups.forEach((c) => c());
     throw error;

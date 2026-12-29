@@ -20,6 +20,14 @@ about stability.
 
 ### Added
 
+- `rkp serve` takes html pages, as `rkp bundle` does: `rkp serve index.html --hmr`. The page was taken for a text file, and its scripts were served as they were written.
+  An address that is no file shows the page, for a router in it, and an edited page loads again.
+- `@rathkit/pack/client`: types for imported pictures, text, CSS modules and workers, `import.meta.env` and `import.meta.hot`.
+- `rkp --help`, `rkp bundle --help` and `rkp serve --help` print the commands and every option with what it does. An option that does not exist names the one that was probably meant.
+- `AGENTS.md` in the npm package: how to set up each kind of project and what differs from other bundlers, for coding agents. `examples/` has whole projects.
+- Every option with a value can be written `--name=VALUE`, and `--name:VALUE` if it can be given more than once. `--alias`, `--define`, `--loader`, `--environment` and 11 others took only some of the forms.
+- `rkp serve` reads `port`, `strictPort`, `host`, `https`, `headers`, `allowedHosts`, `cors`, `hmr.overlay` and `open` of `server` in a Vite config, and has `--open`.
+- `rkp serve` reads `server.proxy` of a Vite config: requests are passed on to another server, with event streams, WebSockets, `rewrite`, `bypass` and `configure`. It was left out without a word.
 - `--ssr` builds a program for a server, as `vite build --ssr` does: `import.meta.env.SSR` is true, installed packages stay outside the bundle (`ssr.noExternal` and `ssr.external` change that), and class names and file names are those of the build for the page. `--environment NAME` builds an environment of a Vite config, and plugins get `this.environment`, `options.ssr`, `isSsrBuild` and `applyToEnvironment`.
 - `--app` builds every environment of a Vite config in one command, as `vite build --app` does: plugins' `buildApp` hooks decide the order and see the files of each build, and the plugins can be shared by all of them.
 - Output names may have folders (`--entry-names=js/[name].[hash]`), an entry can be given a name (`pages/home=src/home.js`, and `entryPoints: { name: file }` in the JavaScript API), and an environment of a Vite config names its files by its `input` keys, `entryFileNames`, `chunkFileNames` and `assetFileNames`.
@@ -46,6 +54,7 @@ about stability.
 
 ### Changed
 
+- Plugins, `rkp serve` with plugins and `rkp exec` run on Node 22.15 and later; they needed 24.
 - With `--splitting`, a CommonJS or JSON file that only `import()` loads gets a file of its own, as an ES module does. It was part of the file with the `import()`, so a library or data that a program loads when it needs it was loaded at the start.
 - With `worker.format: 'es'` in a Vite config, what a worker loads with `import()` is in files of its own, named by `worker.rolldownOptions.output.chunkFileNames`. A worker was always one file. Inline workers still are.
 - The files of an environment of a Vite config that names none are named as Vite names them: `assets/[name]-[hash]` for chunks, workers, style sheets and copied files.
@@ -115,12 +124,21 @@ about stability.
 
 ### Fixed
 
+- A config in TypeScript that Node does not read itself (one with an `enum`, or any before Node 22.18) is bundled first, as one with imports without an extension was. It was an error.
+- The `rkp` command of the npm package passes on the signals it gets: when it was stopped, `rkp serve` went on and kept its port.
+- The `errors` and `warnings` of `build()` hold the messages that name a file and a line, which were left out: a build that failed on a missing import had no errors in its `BuildError`.
+- `rkp serve --https` on Node 22: a request for a WebSocket no longer ends the process that speaks TLS.
+- `rkp serve --hmr`: `import.meta.hot.invalidate()` hands an update on to what imports the module. It ran the module itself again, without end when it was called from `accept`, as Vite's guide shows it.
+  `prune()` calls its callback when nothing imports the module any more, and `decline()` has no effect, as in Vite; it made the page reload.
+- `rkp serve`: a port that another program has at `127.0.0.1` or at `[::1]` alone is an error. The server went up at the other of the two addresses, so a browser could reach either program.
+- `rkp serve` no longer gives certificates and keys of the project's folder (`server.key`, `cert.pem`) to pages of its own.
 - `import("./data.json", { with: { type: "json" } })` was left as written, with a path that is not in the output. It loads the file from the bundle, as without the second argument.
 - `codeSplitting.groups` of a Vite config takes every module that a group's test fits, also one that only one entry reaches.
 - `this.resolve` finds a file whose path has a query (`./page.vue?macro=true`).
 - A server build names the file of an installed package that has no `exports` (`import "pkg/dir"` becomes `pkg/dir/index.js`), which Node needs.
 - The files that a worker copies have one address, from the worker's own folder. The same worker could be written twice, and one of the two looked for its files in a folder that was not there.
 - In a script that is no ES module (`--format iife`) `import.meta.url` is the address of the script. It was `undefined`, so `new URL("./logo.png", import.meta.url)` stopped the script with an error.
+- With `--watch` and in `rkp serve`, a file that was written or added within about a millisecond (15 on Windows) of the first build reading it could be missed until its next change.
 - When two plugins changed one file, the source map of the two together led to wrong lines, and a plugin that asked for it (`getCombinedSourcemap()`) could get places below zero, which some readers refuse. Maps now go back through every plugin to the lines as written.
 - A `[hash]` in `--entry-names` or `--chunk-names` is one of the finished file and of the files it loads. It was one of the sources, so a file
   that exported more, or a script whose style sheet had changed, could keep its name, and a browser could run the old file with the new page (#393).
