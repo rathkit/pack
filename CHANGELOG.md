@@ -124,6 +124,7 @@ about stability.
 
 ### Fixed
 
+- A config in TypeScript that Node does not read itself (one with an `enum`, or any before Node 22.18) is bundled first, as one with imports without an extension was. It was an error.
 - The `rkp` command of the npm package passes on the signals it gets: when it was stopped, `rkp serve` went on and kept its port.
 - The `errors` and `warnings` of `build()` hold the messages that name a file and a line, which were left out: a build that failed on a missing import had no errors in its `BuildError`.
 - `rkp serve --https` on Node 22: a request for a WebSocket no longer ends the process that speaks TLS.

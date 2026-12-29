@@ -1664,7 +1664,8 @@ async function init(params) {
       // Node cannot follow imports without an extension or of a folder, which a TypeScript config often has; Vite bundles the config
       // to get around that, and so does this.
       // A configuration written for CommonJS (`__dirname`, `require`) fails the same way in an ES module, and bundling gives it the values.
-      const needsBundling = ['ERR_MODULE_NOT_FOUND', 'ERR_UNSUPPORTED_DIR_IMPORT'].includes(error?.code)
+      // Node before 22.18 does not read TypeScript by itself, and later ones only what is JavaScript without its types (no `enum`).
+      const needsBundling = ['ERR_MODULE_NOT_FOUND', 'ERR_UNSUPPORTED_DIR_IMPORT', 'ERR_UNKNOWN_FILE_EXTENSION', 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX'].includes(error?.code)
         || (error instanceof ReferenceError && /\b(__dirname|__filename|require) is not defined/.test(error.message));
       const bundled = needsBundling ? await importBundled(path.resolve(root, params.config)) : null;
       if (!bundled) throw new Error(`Cannot load ${params.config}: ${error.message}`);

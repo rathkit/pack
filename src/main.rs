@@ -1530,6 +1530,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         // With scripts as entries, `/` is the project's own page if it has one.
         let own = cwd.join("index.html");
         if served_pages.is_empty() && own.is_file() {
+            // (Read for telling later whether it has changed.)
+            let _ = rathkit_pack::reads::read(&own);
             served_pages.push(ServedPage { file: own, files: None });
         }
     } else {

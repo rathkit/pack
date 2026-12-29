@@ -232,14 +232,14 @@ try {
 // build began at, or, as here, a later one. They are as the build read them, and nothing is built again.
 {
   const at = mkdtempSync(join(tmpdir(), 'watch-saved-'));
-  const files = { 'main.js': 'import "./a.js"; import "./a.css"; console.log("main");\n', 'a.js': 'console.log("a");\n', 'a.css': 'p { color: red }\n', 'index.html': '<script type="module" src="./main.js"></script>\n', 'rathkit.config.mjs': 'export default {};\n' };
+  const files = { 'main.js': 'import "./a.js"; import "./a.css"; console.log("main");\n', 'a.js': 'console.log("a");\n', 'a.css': 'p { color: red }\n', 'index.html': '<script type="module" src="./main.js"></script>\n', 'rathkit.config.mjs': 'export default {};\n', 'package.json': '{ "name": "saved", "type": "module" }\n', 'tsconfig.json': '{}\n', '.env': 'VITE_A=1\n' };
   const soon = new Date(Date.now() + 60000);
   for (const [name, text] of Object.entries(files)) {
     writeFileSync(join(at, name), text);
     utimesSync(join(at, name), soon, soon);
   }
   let problem;
-  for (const args of [['bundle', 'main.js', '--outdir', 'out', '--watch'], ['serve', 'index.html', '--port', '0']]) {
+  for (const args of [['bundle', 'main.js', '--outdir', 'out', '--watch'], ['serve', 'index.html', '--port', '0'], ['serve', 'main.js', '--hmr', '--no-config', '--port', '0']]) {
     const child = spawn(bin, args, { cwd: at, stdio: ['ignore', 'pipe', 'pipe'] });
     const over = new Promise((r) => child.on('exit', r));
     let said = '';
