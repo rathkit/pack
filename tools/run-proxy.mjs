@@ -183,6 +183,8 @@ try {
     check((await ask(base, '/spa/no')).status === 404, `${name}bypass: false`);
     check((await ask(base, '/spa/data')).json().url === '/spa/data', `${name}bypass: nothing`);
     const down = await ask(base, '/down/x');
+    // (The answer and the message come by different ways, either one first.)
+    for (let i = 0; i < 200 && !said.err.includes('/down/x'); i++) await new Promise((r) => setTimeout(r, 25));
     check(down.status === 500 && /\[proxy\] \/down\/x/.test(said.err), `${name}a target that is not there is an error, and is said`, said.err);
 
     // Bodies: one with its length, larger than what the server takes itself, and one in pieces.

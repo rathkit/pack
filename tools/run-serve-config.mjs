@@ -39,10 +39,11 @@ const serve = async (server, { args = [], env = {} } = {}) => {
   const said = { out: '', err: '', code: null };
   child.stdout.on('data', (d) => (said.out += d));
   child.stderr.on('data', (d) => (said.err += d));
-  child.on('exit', (code) => (said.code = code));
+  // (`close`: all that it said has come in.)
+  child.on('close', (code) => (said.code = code));
   await until(() => said.code !== null || /serving at .*\n/.test(said.out), 'the server');
   const url = said.out.match(/serving at (https?:\/\/[^\s]+)/)?.[1];
-  return { url: url && new URL(url), said, stop: () => new Promise((r) => (said.code === null ? (child.on('exit', r), child.kill()) : r())) };
+  return { url: url && new URL(url), said, stop: () => new Promise((r) => (said.code === null ? (child.on('close', r), child.kill()) : r())) };
 };
 /** For a request over HTTPS: only the certificate this server made is trusted. */
 const trusted = () => ({ ca: readFileSync(join(dir, 'certs', 'dev-cert.pem')), servername: 'localhost' });
