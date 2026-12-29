@@ -1205,6 +1205,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         mode = if serve { "development" } else { "production" }.to_string();
     }
     let mut tsconfig_has_jsx = false;
+    if watch {
+        rathkit_pack::reads::remember_from(rathkit_pack::watch::file_clock());
+    }
     if let Some(text) = &tsconfig_raw {
         match rathkit_pack::tsconfig::TsConfig::raw(&rathkit_pack::resolve::RealFs::new(), text, &cwd) {
             Ok(config) => {
@@ -1233,11 +1236,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
     }
     // Plugins: a config file that lists them, named or found next to the project.
-    let config_file = match (&config_path, use_config) {
+    let config_file: Option<String> = match (&config_path, use_config) {
         (Some(path), _) => Some(path.clone()),
         (None, true) => ["rathkit.config.mjs", "rathkit.config.js", "rathkit.config.cjs", ".parcelrc"].iter().find(|f| rathkit_pack::reads::is_file(&cwd.join(f))).map(|f| f.to_string()),
         (None, false) => None,
     };
+    // (Node reads the file itself. What is in it now is for telling whether it changes after that.)
+    if let Some(file) = config_file.as_ref().filter(|_| watch) {
+        let _ = rathkit_pack::reads::read(&cwd.join(file));
+    }
     // Vite reads `paths` and `baseUrl` of a tsconfig.json only when told to (`resolve.tsconfigPaths`, or the plugin vite-tsconfig-paths). They
     // work here either way, but a file that `baseUrl` finds does not take the place of an installed package.
     if let Some(file) = config_file.as_ref().filter(|_| options.resolve.base_url.is_some()) {
@@ -2166,7 +2173,7 @@ struct ServedPage {
 
 /// The module scripts and style sheets of a page that are files of the project.
 fn page_files(page: &std::path::Path, cwd: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-    let html = std::fs::read_to_string(page)?;
+    let html = rathkit_pack::reads::read_to_string(page)?;
     let dir = page.parent().unwrap_or(cwd);
     let scripts = rathkit_pack::html::module_scripts(&html);
     if scripts.is_empty() {
@@ -3337,6 +3344,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         }
         let started = Instant::now();
         began = rathkit_pack::watch::file_clock();
+        rathkit_pack::reads::remember_from(began);
         if let Some(state) = &job.serve {
             state.rebuild_for(changed.iter().map(|(p, _)| p.clone()).collect(), chosen);
             if job.bundle_options.hmr && job.host.is_none() && !looked_again && !suppressed {
@@ -3417,7 +3425,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
 const NO_FILES: (std::time::SystemTime, u64) = (std::time::UNIX_EPOCH, u64::MAX);
 
 /// The stamps to keep after a build: those already known stay; a file seen for the first time gets the stamp it has now, unless
-/// it was written after the build began or at the same tick of the files' clock (the build may have read it before), in which case it gets one no real file has,
+/// it was written after the build began or at the same tick of the files' clock, and is not as the build read it: then it gets one no real file has,
 /// so the next look finds it changed. So does a file that is gone by now: the build read it. Only the `optional` ones may be missing from the
 /// start (a file a plugin waits for, a folder a glob names). `fresh` gets the files seen for the first time.
 fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: &std::collections::HashMap<std::path::PathBuf, Stamp>, optional: &std::collections::HashSet<&std::path::PathBuf>, began: std::time::SystemTime, fresh: &mut std::collections::HashSet<std::path::PathBuf>) -> std::collections::HashMap<std::path::PathBuf, Stamp> {
@@ -3426,7 +3434,7 @@ fn carry_stamps<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>, known: 
         let kept = known.get(path).cloned().unwrap_or_else(|| {
             fresh.insert(path.clone());
             match stamp(path) {
-                Some((modified, _)) if modified >= began => Some(NO_FILES),
+                Some(now) if now.0 >= began && !rathkit_pack::reads::is_as_read(path, now) => Some(NO_FILES),
                 None if !optional.contains(path) => Some(NO_FILES),
                 now => now,
             }
@@ -3468,8 +3476,20 @@ mod tests {
         // The files' clock moves in steps: a file with the very time the build began at may have been written after the build read it.
         std::fs::File::options().write(true).open(&during).unwrap().set_modified(began).unwrap();
         assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        // Unless the build read it, and it is as it was read.
+        rathkit_pack::reads::remember_from(began);
+        rathkit_pack::reads::read(&during).unwrap();
+        assert_eq!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        // Written again with a later time, or while the clock stood still: with the same time and the same size.
+        std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(60)).unwrap();
+        assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        rathkit_pack::reads::read(&during).unwrap();
+        assert_eq!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
+        std::fs::write(&during, "2").unwrap();
+        std::fs::File::options().write(true).open(&during).unwrap().set_modified(began + Duration::from_secs(60)).unwrap();
+        assert_ne!(carry_stamps(paths.iter(), &known, &none, began, &mut Default::default())[&during], stamp(&during));
         // A build that began later sees both as they are.
-        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(60), &mut Default::default());
+        let later = carry_stamps(paths.iter(), &known, &none, SystemTime::now() + Duration::from_secs(120), &mut Default::default());
         assert_eq!(later[&during], stamp(&during));
         std::fs::remove_dir_all(&dir).ok();
     }

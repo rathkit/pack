@@ -2,7 +2,7 @@
 // watchChange, closeWatcher), a changed config starts everything again, and Ctrl-C ends it cleanly.
 //   node tools/run-watch.mjs
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, openSync, writeSync, closeSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, utimesSync, readFileSync, existsSync, rmSync, mkdirSync, openSync, writeSync, closeSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -226,6 +226,48 @@ try {
   } catch (error) {
     if (process.platform !== 'win32') throw error;
   }
+}
+
+// Files saved right before the start. The clock that files are stamped with stands still for up to 16 ms (on Windows), so they can have the time the
+// build began at, or, as here, a later one. They are as the build read them, and nothing is built again.
+{
+  const at = mkdtempSync(join(tmpdir(), 'watch-saved-'));
+  const files = { 'main.js': 'import "./a.js"; import "./a.css"; console.log("main");\n', 'a.js': 'console.log("a");\n', 'a.css': 'p { color: red }\n', 'index.html': '<script type="module" src="./main.js"></script>\n', 'rathkit.config.mjs': 'export default {};\n' };
+  const soon = new Date(Date.now() + 60000);
+  for (const [name, text] of Object.entries(files)) {
+    writeFileSync(join(at, name), text);
+    utimesSync(join(at, name), soon, soon);
+  }
+  let problem;
+  for (const args of [['bundle', 'main.js', '--outdir', 'out', '--watch'], ['serve', 'index.html', '--port', '0']]) {
+    const child = spawn(bin, args, { cwd: at, stdio: ['ignore', 'pipe', 'pipe'] });
+    const over = new Promise((r) => child.on('exit', r));
+    let said = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', (d) => (said += d));
+    for (const from = Date.now(); !said.includes('watching') && Date.now() - from < 20000; ) await new Promise((r) => setTimeout(r, 20));
+    // Everything is looked at again after 2 seconds.
+    await new Promise((r) => setTimeout(r, 2500));
+    if (!said.includes('watching') || /changed|rebuilt/.test(said)) problem ??= `${args.join(' ')}\n${said}`;
+    // One that changes is seen.
+    writeFileSync(join(at, 'a.js'), 'console.log("b");\n');
+    utimesSync(join(at, 'a.js'), soon, new Date(soon.getTime() + 1000));
+    for (const from = Date.now(); !said.includes('rebuilt') && Date.now() - from < 10000; ) await new Promise((r) => setTimeout(r, 20));
+    if (!said.includes('rebuilt')) problem ??= `${args.join(' ')}: a change was not seen\n${said}`;
+    child.kill('SIGKILL');
+    await over;
+    writeFileSync(join(at, 'a.js'), files['a.js']);
+    utimesSync(join(at, 'a.js'), soon, soon);
+  }
+  try {
+    rmSync(at, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  } catch (error) {
+    if (process.platform !== 'win32') throw error;
+  }
+  if (problem) {
+    console.log(`FAIL files saved right before the start: ${problem}`);
+    process.exit(1);
+  }
+  console.log('files saved right before the start: nothing is built again until one changes');
 }
 
 // A file added while the first build runs. The build may have listed the folder already, and its watch is not there yet: the file has to come in
