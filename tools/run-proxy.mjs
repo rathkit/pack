@@ -234,7 +234,7 @@ try {
 }
 if (!passed) {
   // One line, whatever a request had in it.
-  console.log(`FAIL proxy: ${failed.message.replace(/[\r\n]+/g, ' | ')}`);
+  console.log(`FAIL proxy: ${failed.message.replace(/\n|\r/g, ' ')}`);
   process.exit(1);
 }
 console.log(`proxy: all ${checks} checks pass`);

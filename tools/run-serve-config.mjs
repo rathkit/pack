@@ -162,7 +162,7 @@ try {
 }
 if (!passed) {
   // One line, whatever a request had in it.
-  console.log(`FAIL serve config: ${failed.message.replace(/[\r\n]+/g, ' | ')}`);
+  console.log(`FAIL serve config: ${failed.message.replace(/\n|\r/g, ' ')}`);
   process.exit(1);
 }
 console.log(`serve config: all ${checks} checks pass`);

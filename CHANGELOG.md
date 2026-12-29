@@ -137,7 +137,7 @@ about stability.
 - A server build names the file of an installed package that has no `exports` (`import "pkg/dir"` becomes `pkg/dir/index.js`), which Node needs.
 - The files that a worker copies have one address, from the worker's own folder. The same worker could be written twice, and one of the two looked for its files in a folder that was not there.
 - In a script that is no ES module (`--format iife`) `import.meta.url` is the address of the script. It was `undefined`, so `new URL("./logo.png", import.meta.url)` stopped the script with an error.
-- With `--watch` and in `rkp serve`, a file that was written or added within about a millisecond of the first build reading it could be missed until its next change.
+- With `--watch` and in `rkp serve`, a file that was written or added within about a millisecond (15 on Windows) of the first build reading it could be missed until its next change.
 - When two plugins changed one file, the source map of the two together led to wrong lines, and a plugin that asked for it (`getCombinedSourcemap()`) could get places below zero, which some readers refuse. Maps now go back through every plugin to the lines as written.
 - A `[hash]` in `--entry-names` or `--chunk-names` is one of the finished file and of the files it loads. It was one of the sources, so a file
   that exported more, or a script whose style sheet had changed, could keep its name, and a browser could run the old file with the new page (#393).
