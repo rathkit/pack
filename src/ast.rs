@@ -106,6 +106,8 @@ pub mod flags {
     pub const ASSIGNED: u8 = 1 << 1;
     /// `Ident` with `ASSIGNED`: the old value is read too (`x += 1`, `x++`).
     pub const READ_ALSO: u8 = 1 << 2;
+    /// `BindingIdent`: the name of a `let` or `const` declarator whose value may be a constant, going by what kind of expression it is, or that has none.
+    pub const MAYBE_CONSTANT: u8 = 1 << 7;
     /// `TsEnum`: declared `const enum`.
     pub const TS_CONST: u8 = 1 << 1;
     /// `Array`, `Object`: a `...spread` element is followed by a comma, which stops the
