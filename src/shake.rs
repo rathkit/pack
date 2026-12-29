@@ -922,25 +922,29 @@ fn name_bytes(u: &Use) -> impl Iterator<Item = u8> + '_ {
 
 /// Every module-level name the subtree at `root_node` refers to, however deeply nested.
 fn collect_uses(ast: &crate::ast::Ast, semantic: &crate::semantic::Semantic, root: crate::semantic::ScopeId, defines: Option<&crate::define::Defines>, enums: Option<(&EnumTable, &Linked)>, id: ModuleId, root_node: NodeId, stack: &mut Vec<NodeId>, cond: Option<&CondCtx>) -> Vec<Use> {
-    use crate::ast::NodeKind;
-let mut uses = Vec::new();
+    use crate::ast::{BinOp, NodeKind};
+    let mut uses = Vec::new();
     stack.push(root_node);
     let mut written = crate::fxhash::FastSet::default();
     while let Some(node) = stack.pop() {
-        match ast[node].kind {
+        let kind = ast[node].kind;
+        // (This runs for every node of a program. What only one kind of node needs is asked for that kind alone.)
+        match kind {
             NodeKind::Assign { target, .. } => {
                 written.insert(target);
             }
             NodeKind::Update { arg, .. } | NodeKind::Unary { op: crate::ast::UnaryOp::Delete, arg } => {
                 written.insert(arg);
             }
+            NodeKind::If { test, cons, .. } => {
+                if let Some(c) = cond {
+                    c.checked.borrow_mut().extend(c.purity.checked_function(test).map(|global| (cons, global)));
+                }
+            }
             _ => {}
         }
         // `X.p = value;` inside a function: used only when `X` is, so what it uses is a use of `X`'s and not of this statement's.
-        if let (Some(c), NodeKind::If { test, cons, .. }) = (cond, ast[node].kind) {
-            c.checked.borrow_mut().extend(c.purity.checked_function(test).map(|global| (cons, global)));
-        }
-        if let (Some(c), true) = (cond, node != root_node) {
+        if let (NodeKind::ExprStmt(e), Some(c), true) = (kind, cond, node != root_node) {
             if let Some((on, value)) = conditional_write(ast, semantic, root, c.fresh, c.purity, node).or_else(|| c.class_of_checked(ast, semantic, root, node)) {
                 let mut inner = Vec::new();
                 let uses = collect_uses(ast, semantic, root, defines, enums, id, value, &mut inner, cond);
@@ -948,16 +952,16 @@ let mut uses = Vec::new();
                 continue;
             }
             // A call whose value nothing takes, of a function that only makes one: what its arguments use is not used by it.
-            if matches!(ast[node].kind, NodeKind::ExprStmt(e) if matches!(ast[e].kind, NodeKind::Call { .. } | NodeKind::New { .. }) && c.purity.expr_is_pure(e)) {
+            if matches!(ast[e].kind, NodeKind::Call { .. } | NodeKind::New { .. }) && c.purity.expr_is_pure(e) {
                 c.found.borrow_mut().push(Conditional { stmt: node, on: None, part: c.part.get(), uses: Vec::new() });
                 continue;
             }
         }
         // `config.debug` where nothing writes `config` is a value: the object is not used by it.
-        if matches!(ast[node].kind, NodeKind::Member { .. }) && !written.contains(&node) && defines.is_some_and(|d| d.frozen_value(ast, semantic, node).is_some()) {
+        if matches!(kind, NodeKind::Member { .. }) && !written.contains(&node) && defines.is_some_and(|d| d.frozen_value(ast, semantic, node).is_some()) {
             continue;
         }
-        match ast[node].kind {
+        match kind {
             NodeKind::Ident(_) => {
                 if let Some(symbol) = semantic.symbol_of(node) {
                     if semantic.symbol(symbol).scope == root {
@@ -1015,13 +1019,25 @@ let mut uses = Vec::new();
             _ => {}
         }
         // Names only a branch that never runs mentions are not used.
-        let dead = defines.and_then(|d| d.dead_branch(ast, semantic, node)).map(|d| d.node);
-        let rest = defines.and_then(|d| d.dead_rest(ast, semantic, node)).map_or(u32::MAX, |rest| ast[rest[0]].span.start);
-        ast.for_each_child(node, |child| {
-            if Some(child) != dead && ast[child].span.start < rest {
-                stack.push(child)
+        match (kind, defines) {
+            (NodeKind::If { .. } | NodeKind::Conditional { .. } | NodeKind::Binary { op: BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish, .. }, Some(defines)) => {
+                let dead = defines.dead_branch(ast, semantic, node).map(|d| d.node);
+                ast.for_each_child(node, |child| {
+                    if Some(child) != dead {
+                        stack.push(child)
+                    }
+                });
             }
-        });
+            (NodeKind::Block(_) | NodeKind::Case { .. }, Some(defines)) => {
+                let rest = defines.dead_rest(ast, semantic, node).map_or(u32::MAX, |rest| ast[rest[0]].span.start);
+                ast.for_each_child(node, |child| {
+                    if ast[child].span.start < rest {
+                        stack.push(child)
+                    }
+                });
+            }
+            _ => ast.for_each_child(node, |child| stack.push(child)),
+        }
     }
     // By symbol, then by the name or the path as it is written.
     uses.sort_by(|a, b| {
