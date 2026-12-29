@@ -987,7 +987,9 @@ impl Ast {
     /// Whether the text of `atom` may not be what the program says: half of a surrogate pair (`"\ud83d"`) is read as U+FFFD, which a Rust
     /// string can hold. Such a text has no known value and is equal to no other.
     pub fn lossy(&self, atom: Atom) -> bool {
-        self.atom(atom).contains('\u{fffd}')
+        // (Its first byte is one that text in most languages has none of, which is quicker to look for.)
+        let text = self.atom(atom);
+        text.as_bytes().contains(&0xef) && text.contains('\u{fffd}')
     }
 
     pub fn atom(&self, atom: Atom) -> &str {

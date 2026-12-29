@@ -391,8 +391,11 @@ impl Defines {
                 Some(value) => Some(value.clone()),
                 None => self.lookup(ast, sem, node)?.value.clone(),
             },
-            NodeKind::Ident(_) if self.imported_constant(sem, node).is_some() => self.imported_constant(sem, node).cloned(),
-            NodeKind::Ident(_) | NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
+            NodeKind::Ident(_) => match self.imported_constant(sem, node) {
+                Some(value) => Some(value.clone()),
+                None => self.lookup(ast, sem, node)?.value.clone(),
+            },
+            NodeKind::ImportMeta => self.lookup(ast, sem, node)?.value.clone(),
             NodeKind::Unary { op, arg } => match op {
                 UnaryOp::Not => Some(Const::Bool(!self.value(ast, sem, arg, full, depth + 1)?.truthy())),
                 UnaryOp::Typeof if self.builtin_function(ast, sem, arg) => Some(Const::Str("function".to_string())),
@@ -512,7 +515,16 @@ impl Defines {
 
     /// The part of `node` that can never run, when `node` is an `if`, a `?:` or a `&&`, `||`,
     /// `??` whose condition is a constant.
+    #[inline]
     pub fn dead_branch(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<Dead> {
+        // (Asked about every node of a program, and nearly all are none of these.)
+        match ast[node].kind {
+            NodeKind::If { .. } | NodeKind::Conditional { .. } | NodeKind::Binary { op: BinOp::LogAnd | BinOp::LogOr | BinOp::Nullish, .. } => self.branch_of(ast, sem, node),
+            _ => None,
+        }
+    }
+
+    fn branch_of(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<Dead> {
         match ast[node].kind {
             NodeKind::If { test, cons, alt } => {
                 let taken = self.truthiness(ast, sem, test)?;
@@ -541,11 +553,15 @@ impl Defines {
 
     /// The statements of a block, or of a `case`, that can never run because one before them always leaves: a `return`, or an `if` with a constant
     /// condition that does. None when something else refers to what they declare: functions and `var`s are there before the block runs.
+    #[inline]
     pub fn dead_rest<'a>(&self, ast: &'a Ast, sem: &Semantic, node: NodeId) -> Option<&'a [NodeId]> {
-        let list = match ast[node].kind {
-            NodeKind::Block(list) | NodeKind::Case { body: list, .. } => ast.list(list),
-            _ => return None,
-        };
+        match ast[node].kind {
+            NodeKind::Block(list) | NodeKind::Case { body: list, .. } => self.rest_of(ast, sem, ast.list(list)),
+            _ => None,
+        }
+    }
+
+    fn rest_of<'a>(&self, ast: &'a Ast, sem: &Semantic, list: &'a [NodeId]) -> Option<&'a [NodeId]> {
         let (_, before) = list.split_last()?;
         let at = before.iter().position(|&s| self.leaves(ast, sem, s, 0))?;
         let rest = &list[at + 1..];

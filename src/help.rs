@@ -87,7 +87,10 @@ fn written() -> impl Iterator<Item = &'static str> {
 
 /// Whether an option (without its dashes) takes a value, and then whether it can be given more than once.
 pub fn takes_value(name: &str) -> Option<bool> {
-    written().filter_map(|option| option.split_once(' ')).find(|(option, _)| option[2..] == *name).map(|(_, value)| value.ends_with("..."))
+    // (Asked in every build, so the text is not taken apart for it.)
+    let after = |line: &'static str| line.strip_prefix("--")?.strip_prefix(name)?.strip_prefix(' ').filter(|value| !value.starts_with('|'));
+    let (value, _) = OPTIONS.lines().filter_map(after).next()?.split_once(" | ")?;
+    Some(value.ends_with("..."))
 }
 
 /// The option someone may have meant: one that differs in a letter or two, or that has the same words.
@@ -114,6 +117,18 @@ fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_takes_a_value_is_what_the_text_says() {
+        for option in written() {
+            let (name, value) = option.split_once(' ').map_or((option, None), |(name, value)| (name, Some(value.ends_with("..."))));
+            let first = written().find(|o| o.split(' ').next() == Some(name) && o.contains(' ')).map(|o| o.ends_with("..."));
+            assert_eq!(takes_value(&name[2..]), first.or(value), "{option}");
+        }
+        assert_eq!(takes_value("minify"), None);
+        assert_eq!(takes_value("outfi"), None);
+        assert_eq!(takes_value(""), None);
+    }
 
     #[test]
     fn a_typo_names_what_was_meant() {
