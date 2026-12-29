@@ -241,6 +241,11 @@ impl Defines {
         self.list.iter().filter(|d| d.path.len() == 3 && d.path[0] == "import.meta" && d.path[1] == "env").map(|d| (d.path[2].clone(), d.replacement())).collect()
     }
 
+    /// What the definitions put in place, as source and as the texts they stand for.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.list.iter().flat_map(|d| [Some(d.text.as_str()), d.value.as_ref().and_then(|v| if let Const::Str(text) = v { Some(text.as_str()) } else { None })]).flatten()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.is_empty() && self.frozen.is_none()
     }

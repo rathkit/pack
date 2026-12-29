@@ -270,7 +270,7 @@ impl Bundler<'_> {
                 }
             }
         }
-        let code = strip_tags(&text).into_owned();
+        let code = self.tags.strip(&text).into_owned();
         Some((text, HmrModule { id: path, kind, code, deps, specs, refresh: is_refreshable, shape: shape(module), esm: module.kind == ModuleKind::Esm, passes: (!module.passes.is_empty() && !passed_on.contains("= await ")).then_some(passed_on) }))
     }
 

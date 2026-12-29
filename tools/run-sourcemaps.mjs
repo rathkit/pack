@@ -216,6 +216,30 @@ for (let p = 0; p < programs; p++) {
     }
   }
 }
+// Pack keeps track of what came from where with private characters. A program that has them itself, written out, as escapes or from a definition,
+// keeps every one, and its frames go to the right place too.
+{
+  const dir = join(tmp, "private");
+  mkdirSync(dir);
+  const lib = 'export const ICON = "\\ue000";\nexport const table = ["\ue000", "\ue00012\ue003abc\ue002", "\ue001", "\ue040\ue083", "\\ue0c1\\u{e0c2}"];\nexport function where() { return new Error("@lib").stack; }\n';
+  const main = 'import { ICON, table, where } from "./lib.js";\nfunction close() { return "\ue002"; }\nconsole.log(JSON.stringify([ICON + "x", close(), table, `\ue002${ICON}\ue003`, GIVEN].map((v) => escape(String(v)))));\nconsole.log(where().split("\\n")[1]);\n';
+  writeFileSync(join(dir, "lib.js"), lib);
+  writeFileSync(join(dir, "main.js"), main);
+  const text = (...parts) => parts.map((v) => escape(String(v)));
+  const table = ["\ue000", "\ue00012\ue003abc\ue002", "\ue001", "\ue040\ue083", "\ue0c1\ue0c2"];
+  const wanted = JSON.stringify(text("\ue000x", "\ue002", table, "\ue002\ue000\ue003", "\ue101"));
+  for (const mode of [[], ["--minify"], ["--format", "cjs"], ["--minify", "--sourcemap=inline"]]) {
+    const label = `private characters (${mode.join(" ")})`;
+    const b = spawnSync(bin, ["bundle", "main.js", "--outfile", "dist/main.js", "--define", 'GIVEN="\ue101"', "--sourcemap", ...mode], { cwd: dir, encoding: "utf8", timeout: LIMIT });
+    if (b.status !== 0) { failures++; console.log(`FAIL ${label}: ${b.error?.message ?? ""} ${b.stderr}`); continue; }
+    writeFileSync(join(dir, "dist", "package.json"), JSON.stringify({ type: mode.includes("cjs") ? "commonjs" : "module" }));
+    const r = spawnSync("node", ["--no-warnings", "--enable-source-maps", "dist/main.js"], { cwd: dir, encoding: "utf8", timeout: LIMIT });
+    const [values, frame] = r.stdout.split("\n");
+    checked++;
+    if (values !== wanted) { failures++; console.log(`FAIL ${label}: printed ${values || r.stderr}, not ${wanted}`); }
+    if (!/lib\.js:3:34\)?$/.test(frame)) { failures++; console.log(`FAIL ${label}: the frame is ${frame}, not lib.js:3:34`); }
+  }
+}
 console.log(failures ? `${failures} failure(s) in ${checked} frames` : `all ${checked} stack frames map back to their source`);
 if (!failures) try { rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} // Windows may still hold a file of a process that just ended
 else console.log(`kept ${tmp}`);
