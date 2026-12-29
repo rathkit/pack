@@ -428,7 +428,7 @@ macro_rules! borrow_again {
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, apart,
         emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, wrapped, splitting,
-        module_groups, plan, single_name, single_given, mapping, lines, marks, markable, cuts, nesting, only_living, keep_scans, scan_salt, reach,
+        module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
     };
@@ -1025,8 +1025,8 @@ struct Bundler<'a> {
     marks: Marks,
     /// Where the lines of the modules begin, by module number, for those that was found out about early.
     lines: std::sync::Arc<crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>>,
-    /// Modules whose text can be tagged: it holds none of the tag characters.
-    markable: Vec<bool>,
+    /// The characters of the tags: no text of the program has them.
+    tags: Tags,
     /// Per module, the comments written output leaves out, as `(start, end, what stands in their place)`, in order; see `comment_cuts`.
     cuts: Vec<std::sync::Arc<Vec<(u32, u32, &'static str)>>>,
     /// The output is minified, so the bodies of big CommonJS modules may be cut for the minifier (see `nest_plan`).
@@ -1193,29 +1193,112 @@ fn next_tag_byte(bytes: &[u8], mut from: usize) -> usize {
     bytes[from..].iter().position(|&b| b == 0xEE).map_or(bytes.len(), |i| from + i)
 }
 
-/// Whether a text has one of the characters that mark what came from where: such a module is written without marks.
-fn has_tag(bytes: &[u8]) -> bool {
-    let mut i = next_tag_byte(bytes, 0);
-    while i < bytes.len() {
-        if matches!(bytes.get(i + 1..i + 3), Some([0x80, 0x80..=0x83])) {
-            return true;
-        }
-        i = next_tag_byte(bytes, i + 1);
+/// The four characters that tag what came from where while a text is put together, for a source map: `U+E000` to `U+E003`, or the same place in one
+/// of the next blocks of 64 private characters when a program has those itself (icon fonts and tables of encodings do). In UTF-8 they are `EE`, this
+/// byte and `80` to `83`. A copy is `copy`, a number, `NUMBER_END`, the text and `CLOSE`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tags(u8);
+
+impl Default for Tags {
+    fn default() -> Tags {
+        Tags(0x80)
     }
-    false
+}
+
+/// The last byte of each tag.
+const TAG_COPY: u8 = 0x80;
+const TAG_REPLACEMENT: u8 = 0x81;
+const TAG_CLOSE: u8 = 0x82;
+const TAG_NUMBER_END: u8 = 0x83;
+
+impl Tags {
+    /// Tags that none of `texts` has. `None` when every block has one of its characters in use.
+    fn not_in<'t>(texts: impl Iterator<Item = &'t str>) -> Option<Tags> {
+        let mut used = 0u64;
+        for text in texts {
+            let bytes = text.as_bytes();
+            let mut i = next_tag_byte(bytes, 0);
+            while i < bytes.len() {
+                if let Some(&[block, 0x80..=0x83]) = bytes.get(i + 1..i + 3) {
+                    used |= 1 << (block & 0x3f);
+                }
+                i = next_tag_byte(bytes, i + 1);
+            }
+        }
+        (used != u64::MAX).then(|| Tags(0x80 | used.trailing_ones() as u8))
+    }
+
+    fn char(self, tag: u8) -> char {
+        char::from_u32(0xE000 | u32::from(self.0 & 0x3f) << 6 | u32::from(tag & 0x3f)).expect("a private character")
+    }
+
+    /// The tag that stands at `i`.
+    fn at(self, bytes: &[u8], i: usize) -> Option<u8> {
+        match bytes.get(i..i + 3) {
+            Some(&[0xEE, block, tag @ 0x80..=0x83]) if block == self.0 => Some(tag),
+            _ => None,
+        }
+    }
+
+    fn is_in(self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = next_tag_byte(bytes, 0);
+        while i < bytes.len() {
+            if self.at(bytes, i).is_some() {
+                return true;
+            }
+            i = next_tag_byte(bytes, i + 1);
+        }
+        false
+    }
+
+    /// `text` without its tags.
+    fn strip(self, text: &str) -> std::borrow::Cow<'_, str> {
+        if !self.is_in(text) {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let [copy, replacement, close, number_end] = [TAG_COPY, TAG_REPLACEMENT, TAG_CLOSE, TAG_NUMBER_END].map(|tag| self.char(tag));
+        let mut out = String::with_capacity(text.len());
+        let mut in_number = false;
+        for c in text.chars() {
+            if c == copy || c == replacement {
+                in_number = true;
+            } else if c == number_end {
+                in_number = false;
+            } else if c != close && !in_number {
+                out.push(c);
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
 }
 
 #[cfg(test)]
 mod tag_tests {
+    use super::*;
+
     #[test]
     fn tag_characters_are_found_wherever_they_stand() {
         for gap in 0..20 {
             for (c, tag) in [('\u{E000}', true), ('\u{E003}', true), ('\u{E004}', false), ('\u{D7FF}', false), ('\u{EE80}', false), ('î', false), ('\u{F000}', false)] {
                 let text = format!("{}{c}{}", "x".repeat(gap), "é".repeat(gap % 5));
-                assert_eq!(super::has_tag(text.as_bytes()), tag, "{text:?}");
-                assert_eq!(super::has_tag(format!("{}{text}", '\u{E010}').as_bytes()), tag, "after a near miss: {text:?}");
+                assert_eq!(Tags::default().is_in(&text), tag, "{text:?}");
+                assert_eq!(Tags::default().is_in(&format!("{}{text}", '\u{E010}')), tag, "after a near miss: {text:?}");
+                assert_eq!(Tags::not_in([text.as_str()].into_iter()), Some(Tags(if tag { 0x81 } else { 0x80 })), "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn tags_are_characters_that_no_text_has() {
+        let all: String = ('\u{E000}'..='\u{EFFF}').collect();
+        assert_eq!(Tags::not_in([all.as_str()].into_iter()), None);
+        let but_one = all.replace(['\u{EFC0}', '\u{EFC1}', '\u{EFC2}', '\u{EFC3}'], "");
+        let tags = Tags::not_in(["x", but_one.as_str()].into_iter()).expect("the last block");
+        assert_eq!(tags.char(TAG_COPY), '\u{EFC0}');
+        let text = format!("{but_one}{}12{}a{}", tags.char(TAG_COPY), tags.char(TAG_NUMBER_END), tags.char(TAG_CLOSE));
+        assert_eq!(tags.strip(&text), format!("{but_one}a"));
+        assert_eq!(tags.strip(&but_one), but_one);
     }
 }
 
@@ -1381,13 +1464,6 @@ impl Marks {
     }
 }
 
-// Private-use characters that tag text while it is assembled. `copy` is followed by a number
-// and `TAG_NUMBER_END`, then the text, then `TAG_CLOSE`.
-const TAG_COPY: char = '\u{E000}';
-const TAG_REPLACEMENT: char = '\u{E001}';
-const TAG_CLOSE: char = '\u{E002}';
-const TAG_NUMBER_END: char = '\u{E003}';
-
 /// The least source in bytes from which the modules are scanned side by side: the threads run since the files were read (measured on the benchmark
 /// workloads).
 const SCAN_PARALLEL_BYTES: usize = 48 * 1024;
@@ -1464,7 +1540,7 @@ impl<'a> Bundler<'a> {
             mapping: false,
             marks: Marks::default(),
             lines: Default::default(),
-            markable: Vec::new(),
+            tags: Tags::default(),
             cuts: Vec::new(),
             nesting: false,
             only_living: false,
@@ -1518,7 +1594,17 @@ impl<'a> Bundler<'a> {
         let written_as_read = !options.minify.any();
         self.only_living = written_as_read && layout;
         if self.mapping {
-            self.markable = graph.modules.iter().map(|m| !has_tag(m.source.as_bytes())).collect();
+            // Names and strings are looked at as they are read too: `"\ue000"` may be written as that character.
+            let read = graph.modules.iter().flat_map(|m| [Some(m.source.as_str()), m.path.to_str(), m.parsed.as_ref().map(|p| p.ast.all_names())]).flatten();
+            match Tags::not_in(read.chain(graph.defines.texts())) {
+                Some(tags) => self.tags = tags,
+                None => self.errors.push(Diagnostic {
+                    severity: crate::graph::Severity::Error,
+                    message: "a source map cannot be made: the program has characters from every block of U+E000 to U+EFFF, and one has to be free to keep track of what came from where. Build without a source map".to_string(),
+                    file: None,
+                    pos: None,
+                }),
+            }
         }
         self.tla_possible = !self.target.supports(crate::target::Feature::TopLevelAwait) && self.target.supports(crate::target::Feature::Generator) && !self.splitting && !options.hmr && (self.format == Format::Esm || (self.format == Format::Iife && self.global_name.is_none()));
         // Scan every module that will be emitted, collecting edits and the names they need.
@@ -2481,7 +2567,7 @@ impl<'a> Bundler<'a> {
         let mut run = 0;
         let mut i = 0;
         while i + 2 < bytes.len() {
-            // The tag characters are U+E000..U+E003, which UTF-8 writes as EE 80 80..83. Most
+            // The tags are characters that UTF-8 writes as EE, a byte and 80..83 (see `Tags`). Most
             // text has none of the lead byte for a long way, so look at eight bytes at a time.
             while i + 8 <= bytes.len() {
                 let word = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("eight bytes")) ^ 0xEEEE_EEEE_EEEE_EEEE;
@@ -2495,21 +2581,19 @@ impl<'a> Bundler<'a> {
             if i + 2 >= bytes.len() {
                 break;
             }
-            if bytes[i] != 0xEE || bytes[i + 1] != 0x80 || bytes[i + 2] > 0x83 {
+            let Some(tag) = self.tags.at(&bytes, i) else {
                 i += 1;
                 continue;
-            }
+            };
             while next_point < points.len() && points[next_point] <= i {
                 moved[next_point] = kept + points[next_point].saturating_sub(run);
                 next_point += 1;
             }
             bytes.copy_within(run..i, kept);
             kept += i - run;
-            let tag = bytes[i + 2];
             i += 3;
             run = i;
-            if tag == 0x82 {
-                // close
+            if tag == TAG_CLOSE {
                 if let Some((mark, replacement, from)) = open.pop() {
                     if kept > from || replacement {
                         spans.push(Span { start: from as u32, end: kept as u32, mark, replacement });
@@ -2518,7 +2602,7 @@ impl<'a> Bundler<'a> {
                         parent.2 = kept;
                     }
                 }
-            } else if tag != 0x83 {
+            } else if tag != TAG_NUMBER_END {
                 let mut j = i;
                 let mut mark = 0;
                 while bytes[j] != 0xEE {
@@ -2533,7 +2617,7 @@ impl<'a> Bundler<'a> {
                         spans.push(Span { start: parent.2 as u32, end: kept as u32, mark: parent.0, replacement: parent.1 });
                     }
                 }
-                open.push((mark, tag == 0x81, kept));
+                open.push((mark, tag == TAG_REPLACEMENT, kept));
             }
         }
         while next_point < points.len() {
@@ -5590,30 +5674,6 @@ fn identifier_from(text: &str) -> String {
     out
 }
 
-/// Whether `text` ends in `;`, not counting whitespace or the tags of a source map.
-fn ends_with_semicolon(text: &str) -> bool {
-    strip_tags(text).trim_end().ends_with(';')
-}
-
-/// `text` without the tags of a source map.
-fn strip_tags(text: &str) -> std::borrow::Cow<'_, str> {
-    if !has_tag(text.as_bytes()) {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut in_number = false;
-    for c in text.chars() {
-        match c {
-            TAG_COPY | TAG_REPLACEMENT => in_number = true,
-            TAG_NUMBER_END => in_number = false,
-            TAG_CLOSE => {}
-            _ if in_number => {}
-            c => out.push(c),
-        }
-    }
-    std::borrow::Cow::Owned(out)
-}
-
 /// Anchors for text that is not rewritten: the start of every word and punctuation mark inside
 /// copies of source, the start of every replacement, and the start of generated text between.
 fn synthetic_anchors(text: &str, spans: &[Span]) -> Vec<crate::minify::Anchor> {
@@ -5939,7 +5999,7 @@ impl Bundler<'_> {
             }
             let opened = self.open_replacement(&mut out, id, edit.start, edit.end);
             match &edit.shorthand {
-                Some(written) if *written != strip_tags(&text) => {
+                Some(written) if *written != self.tags.strip(&text) => {
                     out.push_str(crate::minify::shorthand_key(written));
                     out.push_str(": ");
                     out.push_str(&text);
@@ -5947,7 +6007,7 @@ impl Bundler<'_> {
                 _ => out.push_str(&text),
             }
             if opened {
-                out.push(TAG_CLOSE);
+                out.push(self.tags.char(TAG_CLOSE));
             }
             at = edit.end;
         }
@@ -6016,16 +6076,16 @@ impl Bundler<'_> {
             return;
         }
         let text = &self.graph.module(id).source[from as usize..to as usize];
-        if !self.mapping || !self.markable[id.index()] {
+        if !self.mapping {
             out.push_str(text);
             return;
         }
         let number = self.add_mark(id, from, to);
-        out.push(TAG_COPY);
+        out.push(self.tags.char(TAG_COPY));
         let _ = write!(out, "{number}");
-        out.push(TAG_NUMBER_END);
+        out.push(self.tags.char(TAG_NUMBER_END));
         out.push_str(text);
-        out.push(TAG_CLOSE);
+        out.push(self.tags.char(TAG_CLOSE));
     }
 
     /// Inserts generated text into rendered text. Inside a tagged copy of source, the copy is
@@ -6037,19 +6097,19 @@ impl Bundler<'_> {
             let mut open: Option<(usize, usize)> = None; // (mark, where its text begins)
             let mut i = 0;
             while i + 2 < bytes.len() && i < at {
-                if bytes[i] == 0xEE && bytes[i + 1] == 0x80 && bytes[i + 2] <= 0x83 {
-                    match bytes[i + 2] {
-                        0x80 | 0x81 => {
+                if let Some(tag) = self.tags.at(bytes, i) {
+                    match tag {
+                        TAG_COPY | TAG_REPLACEMENT => {
                             let mut j = i + 3;
                             while bytes[j] != 0xEE {
                                 j += 1;
                             }
                             let mark: usize = text[i + 3..j].parse().unwrap_or(0);
-                            open = (bytes[i + 2] == 0x80).then_some((mark, j + 3));
+                            open = (tag == TAG_COPY).then_some((mark, j + 3));
                             i = j + 3;
                             continue;
                         }
-                        0x82 => open = None,
+                        TAG_CLOSE => open = None,
                         _ => {}
                     }
                     i += 3;
@@ -6060,7 +6120,8 @@ impl Bundler<'_> {
             if let Some((mark, begins)) = open {
                 let Mark { module, start, end } = self.marks.get(mark);
                 let rest = self.add_mark(module, start + (at - begins) as u32, end);
-                let joined = format!("{TAG_CLOSE}{insertion}{TAG_COPY}{rest}{TAG_NUMBER_END}");
+                let [close, copy, number_end] = [TAG_CLOSE, TAG_COPY, TAG_NUMBER_END].map(|tag| self.tags.char(tag));
+                let joined = format!("{close}{insertion}{copy}{rest}{number_end}");
                 text.insert_str(at, &joined);
                 return;
             }
@@ -6071,13 +6132,13 @@ impl Bundler<'_> {
     /// Starts tagging a replacement for the source between `start` and `end`; the caller
     /// writes `TAG_CLOSE` after the text when this returns true.
     fn open_replacement(&self, out: &mut String, id: ModuleId, start: u32, end: u32) -> bool {
-        if !self.mapping || !self.markable[id.index()] {
+        if !self.mapping {
             return false;
         }
         let number = self.add_mark(id, start, end);
-        out.push(TAG_REPLACEMENT);
+        out.push(self.tags.char(TAG_REPLACEMENT));
         let _ = write!(out, "{number}");
-        out.push(TAG_NUMBER_END);
+        out.push(self.tags.char(TAG_NUMBER_END));
         true
     }
 
@@ -6127,7 +6188,7 @@ impl Bundler<'_> {
             }
         }
         let renamed_class = matches!(stmt.form, Form::Class { .. }) && (text.starts_with("let ") || text.starts_with("var "));
-        if (stmt.terminate || renamed_class) && !ends_with_semicolon(&text) {
+        if (stmt.terminate || renamed_class) && !self.tags.strip(&text).trim_end().ends_with(';') {
             text.push(';');
         }
         text.push_str(&self.render_trailer(id, stmt, names));

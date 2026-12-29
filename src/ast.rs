@@ -988,6 +988,11 @@ impl Ast {
         self.atom(atom).contains('\u{fffd}')
     }
 
+    /// Every name and string of the file, one after the other.
+    pub fn all_names(&self) -> &str {
+        &self.atoms.named.text
+    }
+
     pub fn atom(&self, atom: Atom) -> &str {
         self.atoms.get(atom)
     }

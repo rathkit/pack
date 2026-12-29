@@ -124,6 +124,8 @@ about stability.
 
 ### Fixed
 
+- A program that has characters from U+E000 to U+E003 (icon fonts, and packages with tables of encodings: `express` through `iconv-lite`) stopped a build with `--sourcemap`, or lost
+  the character U+E002 in what was written. Such files had no positions in the map either.
 - A config in TypeScript that Node does not read itself (one with an `enum`, or any before Node 22.18) is bundled first, as one with imports without an extension was. It was an error.
 - The `rkp` command of the npm package passes on the signals it gets: when it was stopped, `rkp serve` went on and kept its port.
 - The `errors` and `warnings` of `build()` hold the messages that name a file and a line, which were left out: a build that failed on a missing import had no errors in its `BuildError`.
