@@ -15,22 +15,24 @@ concurrency:
   group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
+# With the organization variable RUNS_ON set to `true`, the legs with an `rk` run on the organization's own machines (runners in rathkit/.github,
+# .github/runs-on.yml). Any other value, or none, runs every leg on GitHub's.
 jobs:
   check:
     # glibc: x64 and arm64, the oldest and the newest Node that runs the plugin host. The musl job below runs the same checks.
     # Runner images are pinned to a version, never `-latest`, so what runs does not change under us. The job names are what the main
     # ruleset requires: renaming or adding a leg means changing the ruleset too.
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.RUNS_ON == 'true' && matrix.rk && format('runs-on={0}-check-{1}/runner={2}', github.run_id, strategy.job-index, matrix.rk) || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: "ubuntu-24.04 node 24", os: ubuntu-24.04, node: 24, browser: true, other-browsers: true, baseline: true }
-          - { name: "ubuntu-24.04 node 26", os: ubuntu-24.04, node: 26, browser: true, other-browsers: true }
-          - { name: "ubuntu-26.04 node 24", os: ubuntu-26.04, node: 24, browser: true }
-          - { name: "ubuntu-26.04 node 26", os: ubuntu-26.04, node: 26, browser: true }
+          - { name: "ubuntu-24.04 node 24", os: ubuntu-24.04, rk: u24-x64, node: 24, browser: true, other-browsers: true, baseline: true }
+          - { name: "ubuntu-24.04 node 26", os: ubuntu-24.04, rk: u24-x64, node: 26, browser: true, other-browsers: true }
+          - { name: "ubuntu-26.04 node 24", os: ubuntu-26.04, rk: u26-x64, node: 24, browser: true }
+          - { name: "ubuntu-26.04 node 26", os: ubuntu-26.04, rk: u26-x64, node: 26, browser: true }
           - { name: "ubuntu-24.04-arm node 24", os: ubuntu-24.04-arm, node: 24 }
           - { name: "ubuntu-24.04-arm node 26", os: ubuntu-24.04-arm, node: 26 }
           - { name: "ubuntu-26.04-arm node 24", os: ubuntu-26.04-arm, node: 24 }
@@ -329,14 +331,14 @@ jobs:
   # on arm64 (tools/ci-musl.sh). The container's own Node is the one that runs the tests. No browser on Alpine.
   musl:
     name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.RUNS_ON == 'true' && matrix.rk && format('runs-on={0}-musl-{1}/runner={2}', github.run_id, strategy.job-index, matrix.rk) || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: "alpine (musl) node 24", os: ubuntu-24.04, node: 24 }
-          - { name: "alpine (musl) node 26", os: ubuntu-24.04, node: 26 }
+          - { name: "alpine (musl) node 24", os: ubuntu-24.04, rk: u24-x64, node: 24 }
+          - { name: "alpine (musl) node 26", os: ubuntu-24.04, rk: u24-x64, node: 26 }
           - { name: "alpine (musl, arm64) node 24", os: ubuntu-24.04-arm, node: 24 }
           - { name: "alpine (musl, arm64) node 26", os: ubuntu-24.04-arm, node: 26 }
     steps:
