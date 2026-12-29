@@ -4,41 +4,46 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Run by hand on a branch (`gh workflow run ci -r main`), for example to count clean runs in a row.
+  # Every leg, once a night on main and by hand on any branch (`gh workflow run ci -r <branch>`): before a release, or for a change that may
+  # behave differently on one system.
+  schedule:
+    - cron: "41 4 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A run started by hand has a group of its own, so it is not cancelled by a push and does not cancel another.
-  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  # A nightly run or one started by hand has a group of its own, so it is not cancelled by a push and does not cancel another.
+  group: ci-${{ contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && github.run_id || github.ref }}
   cancel-in-progress: true
 
-# With the organization variable RUNS_ON set to `true`, the legs with an `rk` run on the organization's own machines (runners in rathkit/.github,
-# .github/runs-on.yml). Any other value, or none, runs every leg on GitHub's.
+# A pull request and a push to main run one leg or more for each system (the first list of each matrix). The nightly run and a run started by hand
+# add the second list, which is the other versions of the same systems. Why: docs/ci-failures.md, "Which legs run when".
 jobs:
   check:
     # glibc: x64 and arm64, the oldest and the newest Node that runs the plugin host. The musl job below runs the same checks.
     # Runner images are pinned to a version, never `-latest`, so what runs does not change under us. The job names are what the main
     # ruleset requires: renaming or adding a leg means changing the ruleset too.
     name: ${{ matrix.name }}
-    runs-on: ${{ vars.RUNS_ON == 'true' && matrix.rk && format('runs-on={0}-check-{1}/runner={2}', github.run_id, strategy.job-index, matrix.rk) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: "ubuntu-24.04 node 24", os: ubuntu-24.04, rk: u24-x64, node: 24, browser: true, other-browsers: true, baseline: true }
-          - { name: "ubuntu-24.04 node 26", os: ubuntu-24.04, rk: u24-x64, node: 26, browser: true, other-browsers: true }
-          # The oldest Node that runs plugins, to the patch: what the README states.
-          - { name: "ubuntu-24.04 node 22.15", os: ubuntu-24.04, node: "22.15.0", browser: true }
-          - { name: "ubuntu-26.04 node 24", os: ubuntu-26.04, rk: u26-x64, node: 24, browser: true }
-          - { name: "ubuntu-26.04 node 26", os: ubuntu-26.04, rk: u26-x64, node: 26, browser: true }
-          - { name: "ubuntu-24.04-arm node 24", os: ubuntu-24.04-arm, node: 24 }
-          - { name: "ubuntu-24.04-arm node 26", os: ubuntu-24.04-arm, node: 26 }
-          - { name: "ubuntu-26.04-arm node 24", os: ubuntu-26.04-arm, node: 24 }
-          - { name: "ubuntu-26.04-arm node 26", os: ubuntu-26.04-arm, node: 26 }
+        # Node 22.15.0 is the oldest Node that runs plugins, to the patch: what the README states.
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+          '{"name": "ubuntu-24.04 node 24", "os": "ubuntu-24.04", "node": 24, "browser": true, "other-browsers": true, "baseline": true},
+          {"name": "ubuntu-24.04 node 26", "os": "ubuntu-24.04", "node": 26, "browser": true, "other-browsers": true},
+          {"name": "ubuntu-24.04 node 22.15", "os": "ubuntu-24.04", "node": "22.15.0", "browser": true},
+          {"name": "ubuntu-24.04-arm node 24", "os": "ubuntu-24.04-arm", "node": 24}',
+          contains(fromJSON('["pull_request", "push"]'), github.event_name) && ' ' || ',
+          {"name": "ubuntu-26.04 node 24", "os": "ubuntu-26.04", "node": 24, "browser": true},
+          {"name": "ubuntu-26.04 node 26", "os": "ubuntu-26.04", "node": 26, "browser": true},
+          {"name": "ubuntu-24.04-arm node 26", "os": "ubuntu-24.04-arm", "node": 26},
+          {"name": "ubuntu-26.04-arm node 24", "os": "ubuntu-26.04-arm", "node": 24},
+          {"name": "ubuntu-26.04-arm node 26", "os": "ubuntu-26.04-arm", "node": 26}')) }}
     env:
       # The TypeScript compiler the JSX and decorator programs are compared with.
       TS_MODULE: ${{ github.workspace }}/test-deps/node_modules/ts5
@@ -202,7 +207,7 @@ jobs:
       - run: python3 tools/fuzz-bundle.py --count 300
       - run: node tools/diff-real.mjs "$GITHUB_WORKSPACE/test-deps"
 
-  # macOS and Windows: the same checks as the glibc job, not yet required by the ruleset (it is made to require them after several green runs).
+  # macOS and Windows: the same checks as the glibc job, one leg of each required by the ruleset.
   # Steps that need Linux (the localhost note, Chrome) are left out; a step that fails here shows what still assumes Unix.
   check-os:
     name: ${{ matrix.name }}
@@ -211,21 +216,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: "macos-15 node 24", os: macos-15, node: 24 }
-          - { name: "macos-15 node 26", os: macos-15, node: 26 }
-          - { name: "macos-15-intel node 24", os: macos-15-intel, node: 24 }
-          - { name: "macos-15-intel node 26", os: macos-15-intel, node: 26 }
-          - { name: "macos-26 node 24", os: macos-26, node: 24 }
-          - { name: "macos-26 node 26", os: macos-26, node: 26 }
-          - { name: "macos-26-intel node 24", os: macos-26-intel, node: 24 }
-          - { name: "macos-26-intel node 26", os: macos-26-intel, node: 26 }
-          - { name: "windows-2025 node 24", os: windows-2025, node: 24 }
-          - { name: "windows-2025 node 26", os: windows-2025, node: 26 }
-          - { name: "windows-2022 node 24", os: windows-2022, node: 24 }
-          - { name: "windows-2022 node 26", os: windows-2022, node: 26 }
-          - { name: "windows-11-arm node 24", os: windows-11-arm, node: 24 }
-          - { name: "windows-11-arm node 26", os: windows-11-arm, node: 26 }
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+          '{"name": "macos-15 node 24", "os": "macos-15", "node": 24},
+          {"name": "windows-2025 node 26", "os": "windows-2025", "node": 26}',
+          contains(fromJSON('["pull_request", "push"]'), github.event_name) && ' ' || ',
+          {"name": "macos-15 node 26", "os": "macos-15", "node": 26},
+          {"name": "macos-15-intel node 24", "os": "macos-15-intel", "node": 24},
+          {"name": "macos-15-intel node 26", "os": "macos-15-intel", "node": 26},
+          {"name": "macos-26 node 24", "os": "macos-26", "node": 24},
+          {"name": "macos-26 node 26", "os": "macos-26", "node": 26},
+          {"name": "macos-26-intel node 24", "os": "macos-26-intel", "node": 24},
+          {"name": "macos-26-intel node 26", "os": "macos-26-intel", "node": 26},
+          {"name": "windows-2025 node 24", "os": "windows-2025", "node": 24},
+          {"name": "windows-2022 node 24", "os": "windows-2022", "node": 24},
+          {"name": "windows-2022 node 26", "os": "windows-2022", "node": 26},
+          {"name": "windows-11-arm node 24", "os": "windows-11-arm", "node": 24},
+          {"name": "windows-11-arm node 26", "os": "windows-11-arm", "node": 26}')) }}
     defaults:
       run:
         shell: bash
@@ -343,16 +350,18 @@ jobs:
   # on arm64 (tools/ci-musl.sh). The container's own Node is the one that runs the tests. No browser on Alpine.
   musl:
     name: ${{ matrix.name }}
-    runs-on: ${{ vars.RUNS_ON == 'true' && matrix.rk && format('runs-on={0}-musl-{1}/runner={2}', github.run_id, strategy.job-index, matrix.rk) || matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: "alpine (musl) node 24", os: ubuntu-24.04, rk: u24-x64, node: 24 }
-          - { name: "alpine (musl) node 26", os: ubuntu-24.04, rk: u24-x64, node: 26 }
-          - { name: "alpine (musl, arm64) node 24", os: ubuntu-24.04-arm, node: 24 }
-          - { name: "alpine (musl, arm64) node 26", os: ubuntu-24.04-arm, node: 26 }
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+          '{"name": "alpine (musl) node 24", "os": "ubuntu-24.04", "node": 24}',
+          contains(fromJSON('["pull_request", "push"]'), github.event_name) && ' ' || ',
+          {"name": "alpine (musl) node 26", "os": "ubuntu-24.04", "node": 26},
+          {"name": "alpine (musl, arm64) node 24", "os": "ubuntu-24.04-arm", "node": 24},
+          {"name": "alpine (musl, arm64) node 26", "os": "ubuntu-24.04-arm", "node": 26}')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
