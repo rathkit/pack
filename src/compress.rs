@@ -2359,8 +2359,9 @@ fn plan_with(source: &str, ast: &Ast, sem: &Semantic, tokens: &[Token], barriers
         }
     }
     ctx.swap_branches(&shared.tree.order);
-    ctx.drop_double_nots(&shared.tree.order);
-    ctx.not_equal(&shared.tree.order);
+    let nots: Vec<NodeId> = shared.tree.order.iter().copied().filter(|&n| matches!(ast[n].kind, NodeKind::Unary { op: UnaryOp::Not, .. })).collect();
+    ctx.drop_double_nots(&nots);
+    ctx.not_equal(&nots);
     ctx.join_expressions(&shared.tree.order);
     ctx.called_bodies(shared.uses, &mut moves);
     ctx.texts_before_typeof();
@@ -7763,7 +7764,7 @@ pub(crate) fn template_as_string(token: &str) -> Option<String> {
 /// so does ASCII. Only text is written so: mostly one script, with letters inside a word or several that go up and down, or as many ASCII letters. A table of characters (what may stand in a
 /// name, by range) goes up nearly every time, and its escapes compress better than the characters. `None` when there is nothing to change.
 fn plain_characters(token: &str) -> Option<String> {
-    if !(token.contains("\\u") || token.contains("\\x")) {
+    if !token.contains('\\') || !(token.contains("\\u") || token.contains("\\x")) {
         return None;
     }
     // Four hexadecimal digits, two, or as many as stand in braces: the number, and what is behind them.

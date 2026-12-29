@@ -208,42 +208,25 @@ const MANY_NODES: usize = 32 * 1024;
 /// The `let`s and `const`s of a module, in any scope, that have one constant value.
 fn own_constants(tree: &crate::parser::Parsed, defines: &Defines) -> Own {
     let (ast, sem) = (&tree.ast, &tree.semantic);
-    enum Found {
-        Constant(NodeId, SymbolId, Const),
-        /// What `for (let x of all)` declares has no value of its own there.
-        Loop(NodeId),
-    }
-    let found = crate::par::gather(ast.node_count(), MANY_NODES, |range| {
-        let mut found = Vec::new();
-        for n in range.map(|i| ast.node_id(i + 1)) {
-            match ast[n].kind {
-                NodeKind::ForIn { left, .. } | NodeKind::ForOf { left, .. } => found.push(Found::Loop(left)),
-                NodeKind::VarDecl { kind: VarKind::Let | VarKind::Const, decls } => {
-                    for &d in ast.list(decls) {
-                        let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
-                        // Nearly every initializer is something else: only what can be one of these values is worked out.
-                        if init.is_some_and(|i| !matches!(ast[i].kind, NodeKind::Bool(_) | NodeKind::Null | NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::Unary { .. } | NodeKind::Binary { .. })) {
-                            continue;
-                        }
-                        let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
-                        let s = sem.symbol(symbol);
-                        if s.reads == 0 || s.writes != init.is_some() as u32 || s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
-                            continue;
-                        }
-                        let value = match init {
-                            Some(init) => defines.eval(ast, sem, init).filter(replaceable),
-                            None => Some(Const::Undefined),
-                        };
-                        found.extend(value.map(|value| Found::Constant(n, symbol, value)));
-                    }
-                }
-                _ => {}
-            }
+    let mut found = Vec::new();
+    for (symbol, s) in sem.symbols() {
+        let Some(name) = s.decl.filter(|&name| s.reads != 0 && s.writes <= 1 && matches!(s.kind, SymbolKind::Let | SymbolKind::Const) && ast[name].has(flags::MAYBE_CONSTANT)) else { continue };
+        if s.flags & symbol_flags::DYNAMIC != 0 || sem.scope(s.scope).flags & scope_flags::HAS_EVAL != 0 {
+            continue;
         }
-        found
-    });
-    let loops: HashSet<NodeId> = found.iter().filter_map(|f| if let Found::Loop(left) = f { Some(*left) } else { None }).collect();
-    found.into_iter().filter_map(|f| if let Found::Constant(of, symbol, value) = f { (!loops.contains(&of)).then_some((symbol, value)) } else { None }).collect()
+        // The declarator is made when its value has been read, which is short here: it is one of the next nodes.
+        let init = (name.index() + 1..=ast.node_count()).find_map(|i| match ast[ast.node_id(i)].kind {
+            NodeKind::VarDeclarator { target, init } if target == name => Some(init),
+            _ => None,
+        });
+        let Some(init) = init.filter(|init| s.writes == init.is_some() as u32) else { continue };
+        let value = match init {
+            Some(init) => defines.eval(ast, sem, init).filter(replaceable),
+            None => Some(Const::Undefined),
+        };
+        found.extend(value.map(|value| (symbol, value)));
+    }
+    found
 }
 
 /// The constants a module exports, or may (which names leave it is the linker's to say).
@@ -354,6 +337,23 @@ fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
         NodeKind::ExportNamed(export) => ast.export(export).decl.unwrap_or(stmt),
         _ => stmt,
     };
+    // The variables that may be one. Most modules have none, and then there is nothing to look for in its functions.
+    let mut maybe: Vec<(SymbolId, Option<NodeId>)> = Vec::new();
+    for &stmt in ast.list(body) {
+        let NodeKind::VarDecl { kind: VarKind::Let, decls } = ast[inner(stmt)].kind else { continue };
+        for &d in ast.list(decls) {
+            let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
+            let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
+            let s = sem.symbol(symbol);
+            // (Its declaration is a write when it has a value.)
+            if s.kind == SymbolKind::Let && s.writes > init.is_some() as u32 && s.flags & symbol_flags::DYNAMIC == 0 {
+                maybe.push((symbol, init));
+            }
+        }
+    }
+    if maybe.is_empty() {
+        return Vec::new();
+    }
     // Only what nothing in the module calls is looked through, which is little. (A function nothing exports is dead code of the module's own.)
     let mut idle: Vec<(SymbolId, NodeId)> = Vec::new();
     for &stmt in ast.list(body) {
@@ -388,27 +388,14 @@ fn switches(tree: &crate::parser::Parsed, defines: &Defines) -> Vec<Switch> {
             ast.for_each_child(n, |child| stack.push(child));
         }
     }
-    if writes.is_empty() {
-        return Vec::new();
-    }
     let mut found = Vec::new();
-    for &stmt in ast.list(body) {
-        let NodeKind::VarDecl { decls, .. } = ast[inner(stmt)].kind else { continue };
-        for &d in ast.list(decls) {
-            let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
-            let Some(symbol) = matches!(ast[target].kind, NodeKind::BindingIdent(_)).then(|| sem.symbol_of(target)).flatten() else { continue };
-            let Some(by) = writes.get(&symbol) else { continue };
-            let s = sem.symbol(symbol);
-            // (Its declaration is a write when it has a value.)
-            if s.kind != SymbolKind::Let || s.writes as usize != by.len() + init.is_some() as usize || s.flags & symbol_flags::DYNAMIC != 0 {
-                continue;
-            }
-            let value = match init {
-                Some(init) => defines.eval(ast, sem, init).filter(replaceable),
-                None => Some(Const::Undefined),
-            };
-            found.extend(value.map(|value| Switch { symbol, value, by: by.clone() }));
-        }
+    for (symbol, init) in maybe {
+        let Some(by) = writes.get(&symbol).filter(|by| sem.symbol(symbol).writes as usize == by.len() + init.is_some() as usize) else { continue };
+        let value = match init {
+            Some(init) => defines.eval(ast, sem, init).filter(replaceable),
+            None => Some(Const::Undefined),
+        };
+        found.extend(value.map(|value| Switch { symbol, value, by: by.clone() }));
     }
     found
 }

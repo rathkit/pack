@@ -375,6 +375,24 @@ export default { build: { manifest: true }, environments: {
   check('an enum no plugin changed is still written as its values', file && !readFileSync(join(built.dir, 'dist', file), 'utf8').includes('Kind'), file && readFileSync(join(built.dir, 'dist', file), 'utf8'));
 }
 
+// So does a project with a compiler for style sheets: what Pack does for those comes before the plugins, and is no reason to compile a script.
+{
+  const built = app('jsx-kept', {
+    'start.jsx': 'export const page = <h1/>;',
+    'a.less': '@c: red; h1 { color: @c }',
+    'main.js': "import './a.less'; export { page } from './start.jsx';",
+    'node_modules/less/package.json': '{ "name": "less", "main": "less.js" }',
+    'node_modules/less/less.js': "module.exports = { render: async (text) => ({ css: text.replace('@c: red;', '').replace('@c', 'red'), imports: [] }) };",
+    'vite.config.js': `export default { environments: { client: { build: { outDir: 'dist', rolldownOptions: { input: 'main.js', preserveEntrySignatures: 'exports-only' } } } },
+      plugins: [{ name: 'own-jsx', enforce: 'pre', transform: (code, id) => (id.endsWith('.jsx') ? { code: code.replace('<h1/>', '"own"'), map: null } : null) }] };`,
+  });
+  const file = built.files.find((f) => f.endsWith('.js'));
+  const said = file ? node(built.dir, `const m = await import('./dist/${file}'); console.log(m.page);`) : built;
+  const sheet = built.files.find((f) => f.endsWith('.css'));
+  check('a plugin that compiles JSX itself gets it as written beside a compiler for style sheets', said.stdout === 'own\n', built.stderr + said.stderr);
+  check('and the style sheet is compiled', sheet && /color: ?red/.test(readFileSync(join(built.dir, 'dist', sheet), 'utf8')), built.stderr);
+}
+
 // Hooks run in the order they ask for (`order`), Vite's own steps between them; the shapes here are those of Nuxt's plugins.
 {
   const input = (file, more = '') => `environments: { client: { build: { outDir: 'dist', rolldownOptions: { input: '${file}', preserveEntrySignatures: 'exports-only' } } } }${more}`;

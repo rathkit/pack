@@ -645,6 +645,13 @@ impl<'a> Parser<'a> {
             if init.is_some() {
                 self.count_writes(target);
             }
+            // Nearly every initializer is something else: only what can be a plain value is looked at later (`frozen::own_constants`).
+            if kind != VarKind::Var
+                && init.is_none_or(|i| matches!(self.ast[i].kind, NodeKind::Bool(_) | NodeKind::Null | NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::Unary { .. } | NodeKind::Binary { .. }))
+                && matches!(self.ast[target].kind, NodeKind::BindingIdent(_))
+            {
+                self.ast.node_mut(target).flags |= flags::MAYBE_CONSTANT;
+            }
             let declarator = self.finish(NodeKind::VarDeclarator { target, init }, decl_start);
             self.push(declarator);
             if !self.eat(Punct::Comma)? {

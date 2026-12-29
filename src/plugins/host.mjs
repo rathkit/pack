@@ -1396,39 +1396,43 @@ const stylePlugin = async (projectRoot, cssConfig = {}, mode = 'production', com
   };
   return {
     name: 'rathkit:style-sheets',
-    async transform(code, id) {
-      const file = id.split('?')[0];
-      // The style block of a component (`App.vue?vue&type=style&index=0&lang.scss`) names its language at the end of the query.
-      const lang = /[?&]lang\.([\w.]+)$/.exec(id);
-      const named = lang ? `${file}.${lang[1]}` : file;
-      const kind = Object.entries(compilers).find(([k, { test }]) => available[k] && test.test(named))?.[0] ?? null;
-      const isStyle = kind || /\.(css|pcss|postcss)$/i.test(named);
-      if (!isStyle) return null;
-      if (!kind && !postcssSetup) return null;
-      let text = code;
-      if (kind) {
-        const resolve = async (source, importer) => {
-          try {
-            const r = await this.resolve(source, importer, { skipSelf: true });
-            return r && !r.external ? r.id.split('?')[0] : null;
-          } catch {
-            return null;
-          }
-        };
-        const { css, deps } = await compile[kind](code, file, named, resolve);
-        for (const dep of deps) if (dep !== file) this.addWatchFile(dep);
-        text = css;
-      }
-      if (postcssSetup) {
-        const { plugins, options } = postcssSetup;
-        const result = await postcssModule(plugins).process(text, { ...options, to: file, from: file, map: false });
-        for (const warning of result.warnings()) this.warn(`${warning.plugin ? `${warning.plugin}: ` : ''}${warning.text}`);
-        for (const message of result.messages) if (message.type === 'dependency' && message.file) this.addWatchFile(message.file);
-        text = result.css;
-      }
-      // A file read as CSS already keeps its extension's loader (`.module.css` has local names); what was compiled says which it is.
-      if (!kind) return { code: text };
-      return { code: text, moduleType: /\.module\.[\w]+$/i.test(named) ? 'local-css' : 'css' };
+    transform: {
+      // (No other module is asked about: that would have it compiled first, before the plugins with `enforce: 'pre'` that read JSX themselves.)
+      filter: { id: /\.(?:css|pcss|postcss|less|scss|sass|styl|stylus)(?:\?|$)|[?&]lang\.(?:[\w-]+\.)?(?:css|pcss|postcss|less|scss|sass|styl|stylus)$/i },
+      async handler(code, id) {
+        const file = id.split('?')[0];
+        // The style block of a component (`App.vue?vue&type=style&index=0&lang.scss`) names its language at the end of the query.
+        const lang = /[?&]lang\.([\w.]+)$/.exec(id);
+        const named = lang ? `${file}.${lang[1]}` : file;
+        const kind = Object.entries(compilers).find(([k, { test }]) => available[k] && test.test(named))?.[0] ?? null;
+        const isStyle = kind || /\.(css|pcss|postcss)$/i.test(named);
+        if (!isStyle) return null;
+        if (!kind && !postcssSetup) return null;
+        let text = code;
+        if (kind) {
+          const resolve = async (source, importer) => {
+            try {
+              const r = await this.resolve(source, importer, { skipSelf: true });
+              return r && !r.external ? r.id.split('?')[0] : null;
+            } catch {
+              return null;
+            }
+          };
+          const { css, deps } = await compile[kind](code, file, named, resolve);
+          for (const dep of deps) if (dep !== file) this.addWatchFile(dep);
+          text = css;
+        }
+        if (postcssSetup) {
+          const { plugins, options } = postcssSetup;
+          const result = await postcssModule(plugins).process(text, { ...options, to: file, from: file, map: false });
+          for (const warning of result.warnings()) this.warn(`${warning.plugin ? `${warning.plugin}: ` : ''}${warning.text}`);
+          for (const message of result.messages) if (message.type === 'dependency' && message.file) this.addWatchFile(message.file);
+          text = result.css;
+        }
+        // A file read as CSS already keeps its extension's loader (`.module.css` has local names); what was compiled says which it is.
+        if (!kind) return { code: text };
+        return { code: text, moduleType: /\.module\.[\w]+$/i.test(named) ? 'local-css' : 'css' };
+      },
     },
   };
 };

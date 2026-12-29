@@ -106,6 +106,8 @@ pub mod flags {
     pub const ASSIGNED: u8 = 1 << 1;
     /// `Ident` with `ASSIGNED`: the old value is read too (`x += 1`, `x++`).
     pub const READ_ALSO: u8 = 1 << 2;
+    /// `BindingIdent`: the name of a `let` or `const` declarator whose value may be a constant, going by what kind of expression it is, or that has none.
+    pub const MAYBE_CONSTANT: u8 = 1 << 7;
     /// `TsEnum`: declared `const enum`.
     pub const TS_CONST: u8 = 1 << 1;
     /// `Array`, `Object`: a `...spread` element is followed by a comma, which stops the
@@ -985,7 +987,9 @@ impl Ast {
     /// Whether the text of `atom` may not be what the program says: half of a surrogate pair (`"\ud83d"`) is read as U+FFFD, which a Rust
     /// string can hold. Such a text has no known value and is equal to no other.
     pub fn lossy(&self, atom: Atom) -> bool {
-        self.atom(atom).contains('\u{fffd}')
+        // (Its first byte is one that text in most languages has none of, which is quicker to look for.)
+        let text = self.atom(atom);
+        text.as_bytes().contains(&0xef) && text.contains('\u{fffd}')
     }
 
     /// Every name and string of the file, one after the other.
