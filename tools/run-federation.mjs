@@ -27,6 +27,7 @@ if (!browser) {
 const tmp = mkdtempSync(join(tmpdir(), 'federation-'));
 const types = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.html': 'text/html', '.css': 'text/css' };
 const servers = [];
+/** Serves a folder, at a free port for 0 (a fixed one may be taken; only addresses that a project of the tests names are). Gives the port. */
 const serve = (port, dir) => {
   const server = http.createServer((req, res) => {
     const path = resolve(dir, '.' + decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html'));
@@ -38,8 +39,8 @@ const serve = (port, dir) => {
     res.writeHead(200, { 'content-type': types[extname(path)] ?? 'application/octet-stream', 'access-control-allow-origin': '*', 'cache-control': 'no-store' });
     res.end(readFileSync(path));
   });
-  server.listen(port);
   servers.push(server);
+  return new Promise((done, fail) => server.on('error', fail).listen(port, () => done(server.address().port)));
 };
 
 // Builds a project of tests/federation with rathkit-pack into dist/ of a copy, so the sources stay clean.
@@ -342,8 +343,8 @@ scenario('a host and a remote built by rathkit-pack', async () => {
   const remote = await build('remote');
   const host = await build('host');
   serve(4210, remote);
-  serve(4211, host);
-  const r = await visit('http://localhost:4211/');
+  const port = await serve(0, host);
+  const r = await visit(`http://localhost:${port}/`);
   check('page finished', r.title === 'done', JSON.stringify(r));
   check('static import of the remote works', /button 19\.3\.1/.test(r.text ?? ''), r.text);
   check('the remote shares the host\'s React', /same=true/.test(r.text ?? '') && !/same=false/.test(r.text ?? ''), r.text);
@@ -364,8 +365,8 @@ if (haveRspack) {
       },
     });
     serve(4220, remote);
-    serve(4221, host);
-    const r = await visit('http://localhost:4221/');
+    const port = await serve(0, host);
+    const r = await visit(`http://localhost:${port}/`);
     check('page finished', r.title === 'done', JSON.stringify(r));
     check('the rspack remote\'s module runs', /button 19\.3\.1/.test(r.text ?? ''), r.text);
     check('and uses the host\'s React', /same=true/.test(r.text ?? '') && !/same=false/.test(r.text ?? ''), r.text);
@@ -453,10 +454,10 @@ scenario('an ES module container, prefix and eager shared packages, runtime plug
   const remote = await build('remote-module', { args: ['--minify'] });
   const host = await build('host-options', { args: ['--minify'] });
   serve(4250, remote);
-  serve(4251, host);
+  const port = await serve(0, host);
   check('the manifest has the name asked for', existsSync(join(remote, 'federation-manifest.json')));
   check('the container is an ES module', /^const base/.test(readFileSync(join(remote, 'remoteEntry.js'), 'utf8')) && /export const get/.test(readFileSync(join(remote, 'remoteEntry.js'), 'utf8')));
-  const r = await visit('http://localhost:4251/');
+  const r = await visit(`http://localhost:${port}/`);
   check('page finished', r.title === 'done', JSON.stringify(r));
   const text = r.text ?? '';
   check('a deep import of a shared package works in both', /map 2,4/.test(text) && /doubled 6/.test(text), text);
@@ -504,8 +505,8 @@ scenario('types: a remote publishes declarations and a host checks its imports a
   const mapped = copy('host-types', 'host-types-paths', false);
   await build('host-types', { entry: 'src/index.ts', as: 'host-types-paths', links: false, patch: withOption('mf.json', (j) => (j.dts = { consumeTypes: { updateTsConfig: true } })) });
   check('and asked for, tsconfig.json maps it too', JSON.parse(readFileSync(join(mapped, 'tsconfig.json'), 'utf8')).compilerOptions.paths?.['r3/Button']?.[0] === './@mf-types/r3/compiled-types/Button');
-  serve(4261, host);
-  const r = await visit('http://localhost:4261/');
+  const port = await serve(0, host);
+  const r = await visit(`http://localhost:${port}/`);
   check('and runs', r.title === 'done' && /typed:3/.test(r.text ?? ''), JSON.stringify(r));
 });
 
@@ -541,10 +542,10 @@ scenario('style sheets of an exposed module load with it, by the container and b
   const remote = await build('remote-css');
   const host = await build('host-css');
   serve(4270, remote);
-  serve(4271, host);
+  const port = await serve(0, host);
   const manifest = JSON.parse(readFileSync(join(remote, 'mf-manifest.json'), 'utf8'));
   check('the manifest lists the style sheet', manifest.exposes[0].assets.css.sync.length === 1 && manifest.exposes[0].assets.css.sync[0].endsWith('.css'), JSON.stringify(manifest.exposes));
-  const r = await visit('http://localhost:4271/');
+  const r = await visit(`http://localhost:${port}/`);
   check('the host gets the remote\'s styles through remoteEntry.js alone', r.title === 'done' && /rgb\(1, 2, 3\) 700/.test(r.text ?? ''), JSON.stringify(r));
 });
 
@@ -587,8 +588,8 @@ scenario('the other forms of a remote\'s address (script, promise), and containe
   serve(4210, remote);
   serve(4310, system);
   serve(4312, jsonp);
-  serve(4311, host);
-  const r = await visit('http://localhost:4311/');
+  const port = await serve(0, host);
+  const r = await visit(`http://localhost:${port}/`);
   check('page finished', r.title === 'done', JSON.stringify(r));
   check('all three load their module', /script button 19\.3\.1/.test(r.text ?? '') && /promise button 19\.3\.1/.test(r.text ?? '') && /system button 19\.3\.1/.test(r.text ?? '') && /jsonp button 19\.3\.1/.test(r.text ?? ''), r.text);
   check('no errors', !r.logs.some((l) => /EXCEPTION/.test(l)), r.logs.join('\n'));
@@ -599,8 +600,8 @@ scenario('a shared package written with only the exports the application reads (
   const sizes = readdirSync(host).filter((f) => f.endsWith('.js')).map((f) => [f, readFileSync(join(host, f)).length]).sort((a, b) => b[1] - a[1]);
   const small = sizes.find(([f]) => f === 'shaken-lodash-es.js');
   check('there is a small copy beside the full one', small && small[1] * 5 < sizes[0][1], JSON.stringify(sizes));
-  serve(4320, host);
-  const page = await openPage('http://localhost:4320/');
+  const port = await serve(0, host);
+  const page = await openPage(`http://localhost:${port}/`);
   try {
     const r = await page.settled(8000);
     check('it runs', r.title === 'done' && /mapped 2,4,6/.test(r.text ?? ''), JSON.stringify(r));
@@ -619,8 +620,8 @@ scenario('treeShaking of a package that reads another shared package: its small 
   const host = await build('host-shake-react', { links: false });
   check('a copy with only the exports in use is written', existsSync(join(host, 'shaken-ui-lib.js')), readdirSync(host).join(','));
   check('and it has no React of its own', existsSync(join(host, 'shaken-ui-lib.js')) && readFileSync(join(host, 'shaken-ui-lib.js'), 'utf8').length < 3000, existsSync(join(host, 'shaken-ui-lib.js')) ? String(readFileSync(join(host, 'shaken-ui-lib.js'), 'utf8').length) : '');
-  serve(4340, host);
-  const page = await openPage('http://localhost:4340/');
+  const port = await serve(0, host);
+  const page = await openPage(`http://localhost:${port}/`);
   try {
     const r = await page.settled(8000);
     check('the package uses the host\'s React', r.title === 'done' && /lib 19\.3\.1 same=true/.test(r.text ?? ''), JSON.stringify(r));
@@ -633,15 +634,15 @@ scenario('treeShaking of a package that reads another shared package: its small 
 
 scenario('a remote that is a module of the application (internal), imported statically and with import()', async () => {
   const host = await build('host-internal');
-  serve(4350, host);
-  const r = await visit('http://localhost:4350/');
+  const port = await serve(0, host);
+  const r = await visit(`http://localhost:${port}/`);
   check('it loads, with the application\'s React', r.title === 'done' && /internal thing 19\.3\.1 \| internal-label \| dyn:internal thing 19\.3\.1/.test(r.text ?? ''), JSON.stringify(r));
 });
 
 scenario('an application that is also a remote: code the entry and an exposed module share reads a shared package as it loads', async () => {
   const app = await build('app-both');
-  serve(4330, app);
-  const r = await visit('http://localhost:4330/');
+  const port = await serve(0, app);
+  const r = await visit(`http://localhost:${port}/`);
   check('it runs', r.title === 'done' && /version 19\.3\.1 ctx object react 19\.3\.1/.test(r.text ?? ''), JSON.stringify(r));
   check('no errors', !r.logs.some((l) => /EXCEPTION/.test(l)), r.logs.join('\n'));
 });
