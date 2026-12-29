@@ -59,7 +59,6 @@ about stability.
   does not keep `report`, nor does it in output that is not minified.
 - An assignment to a variable of a module that nothing reads (`encode = (data) => format(data)` in a function that sets up a library) is left
   out, with all that only it uses. So is one in a function that nothing calls.
-- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
 - A `let` or `const` that nothing assigns after its declaration (`let invalid = false` in a component that never sets it) decides what is used in the same way, in any scope.
 - So does a variable that only functions nothing calls assign: Svelte's flags for its asynchronous and older modes, in a program that turns neither on.
 - A module that `import()` loads has only what its exports and its effects use, as an entry has. Everything in it was kept.
@@ -106,6 +105,13 @@ about stability.
 - `--minify` writes fonts in style sheets shorter: names without single quotes as it did without double ones, `U+0460-052F` as `U+460-52F`, `U+1F00-1FFF` as
   `U+1F??`, and `src` with no space before `format()` and with one kind of quotes.
 - A line height in a minified style sheet has no more digits than browsers keep of it: `1.4285714286` is `1.42857143`.
+- What a build takes from a module that stays outside it (`--external`, `--packages=external`) is one `import` statement where it can be. There was one for the module
+  and one more for every name.
+- Each file of a build of several files has only the helper functions it uses. One that any file needed was in all of them.
+- Of a JSON file that a program only imports, the bundle has what the program reads: `import pkg from "./package.json"` and `pkg.version` is `"1.2.3"`, also
+  with `import { version }` and `import * as pkg`. It had the whole file and a CommonJS wrapper, which is left out for a file that is used whole too.
+- A variable that only code left out of the bundle would change is its first value, and what it decides goes with it. In a page made with Svelte nothing sets
+  a custom renderer, so the code for one is not in the bundle.
 
 ### Fixed
 
@@ -137,6 +143,8 @@ about stability.
 - `rkp migrate` reads scripts in `build.rollupOptions.input` of a Vite config, and prints no command for an `index.html` that is not there.
 - An import in an installed package is the installed package, not a file of the project that `baseUrl` of `tsconfig.json` finds under the same name (`mobx` and a `mobx.jsx`). With a `vite.config` this holds for the project's own files too, because Vite does not read `baseUrl`.
 - The JSX settings of a Vite config (`esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc.jsx`) are read, and win over `tsconfig.json`. A page whose two files disagreed was built with the wrong one and stopped with `h is not defined`.
+- Modules that stay outside a build are loaded in the order the program loads them. One that a deeper module imports could come after one that the entry imports later.
+- A field `__proto__` in a JSON file is a field. It was made the prototype of the object.
 
 ## 0.6.0-beta.0 - 2026-12-26
 

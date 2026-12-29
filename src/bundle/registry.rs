@@ -240,7 +240,9 @@ impl Bundler<'_> {
                 ("esm", format!("{}function (exports, module, __r) {{\n\"use strict\";\n{declare}{before}{header}{body}{after}\n}}", if waits { "async " } else { "" }))
             }
             Code::Wrapped { edits, json, .. } => {
-                let body = if *json {
+                let body = if *json && crate::json_names::may_name_the_prototype(&module.source) {
+                    format!("module.exports = JSON.parse({});", json_string(module.source.trim()))
+                } else if *json {
                     let trimmed = module.source.trim();
                     let from = (trimmed.as_ptr() as usize - module.source.as_ptr() as usize) as u32;
                     let mut body = String::from("module.exports = ");

@@ -1608,6 +1608,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             bundle_options.react_refresh = true;
         }
     }
+    // (A page in development loads as fast with the whole file, and an edit is less work.)
+    options.json_names = serve_state.is_none() && treeshake;
     if let (Some(state), Some(federation)) = (&serve_state, &options.federation) {
         // Declarations written after a rebuild are served as soon as they are there.
         let state = state.clone();
