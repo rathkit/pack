@@ -31,7 +31,8 @@ one step that publishes there.
 4. Make the tag signed, on that commit: `git tag -s v<version> -m v<version>`.
 5. Check it: `git tag -v v<version>` must say "Good signature", and `git cat-file -t v<version>` must say `tag`.
 6. Push the tag: `git push origin v<version>`.
-7. The `release` workflow builds seven platforms, runs the tests and a smoke build on each, writes `SHA256SUMS` and the SBOM,
+7. The `release` workflow builds seven platforms, each compiled with a profile of what runs when `rkp` builds the scripts of this
+   repository (`tools/profile.sh`), runs the tests and a smoke build on each, writes `SHA256SUMS` and the SBOM,
    signs every file with Sigstore, and creates the GitHub pre-release.
 8. The `npm` job (only when `NPM_PUBLISH` is `true`) waits for the owner to approve the `npm` environment, then stages the
    eight packages from the release (checked against `SHA256SUMS`) with provenance through npm trusted publishing: no npm token is stored anywhere.

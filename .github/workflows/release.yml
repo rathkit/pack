@@ -66,6 +66,17 @@ jobs:
         run: |
           flags=$(tools/libgcc.sh flags "$RUNNER_TEMP/libgcc")
           echo "RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+      # The program is compiled for what runs in real builds: it is built once to count that, then as it is released. Every step below
+      # compiles with this profile, so what is tested is what is packaged (the test files of the Macs aside).
+      - name: Learn from builds what runs often
+        shell: bash
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          rustup component add llvm-tools
+          if [ -n "$TRIPLE" ]; then rustup target add "$TRIPLE"; fi
+          tools/profile.sh target/rkp.profdata ${TRIPLE:+--target "$TRIPLE"}
+          echo "RUSTFLAGS=${RUSTFLAGS:-} -Cprofile-use=$(pwd -W 2>/dev/null || pwd)/target/rkp.profdata" >> "$GITHUB_ENV"
       - name: Build and test
         shell: bash
         env:
