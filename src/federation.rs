@@ -172,6 +172,8 @@ pub struct Federation {
     reads: Mutex<std::collections::BTreeMap<String, (Option<BTreeSet<String>>, bool)>>,
     /// The copies written with only some exports are built apart from the rest, from these settings.
     graph_options: Mutex<Option<crate::graph::GraphOptions>>,
+    /// The entries of the application, in the order of their wrappers.
+    entries: Mutex<Vec<PathBuf>>,
     bundle_options: Mutex<Option<crate::bundle::Options>>,
     shaken: Mutex<Vec<(String, String)>>,
     /// Why a shared package got no copy with only the exports in use, said once the build is done.
@@ -533,6 +535,7 @@ impl Federation {
             fallbacks: Mutex::new(HashMap::new()),
             reads: Mutex::new(std::collections::BTreeMap::new()),
             graph_options: Mutex::new(None),
+            entries: Mutex::new(Vec::new()),
             bundle_options: Mutex::new(None),
             shaken: Mutex::new(Vec::new()),
             shaken_skipped: Mutex::new(Vec::new()),
@@ -746,6 +749,22 @@ impl Federation {
         let mut internal: Vec<PathBuf> = Vec::new();
         let mut shaken: Vec<(String, String)> = Vec::new();
         let project = std::fs::read_to_string(self.cwd.join("package.json")).ok().and_then(|t| Json::parse(&t).ok());
+        // A package is loaded after the ones it reads; two that read each other are loaded together.
+        let reaches = |from: &str, to: &str| -> bool {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![from.to_string()];
+            while let Some(k) = stack.pop() {
+                if k == to {
+                    return true;
+                }
+                if seen.insert(k.clone()) {
+                    stack.extend(needs.get(&k).into_iter().flatten().cloned());
+                }
+            }
+            false
+        };
+        // The shared packages that one reads and has to find loaded.
+        let first = |id: &str| -> String { needs.get(id).into_iter().flatten().filter(|d| used.contains(*d) && d.starts_with("shared:") && *d != id && !reaches(d, id)).map(|d| quote(d)).collect::<Vec<_>>().join(", ") };
         let mut register = |item: &Shared, key: &str| {
             let (fallback, installed) = match &item.import {
                 Some(import) => {
@@ -811,7 +830,12 @@ impl Federation {
                 // Bundled in this chunk, with nothing to fetch, but run when first read: a package that reads another shared
                 // package has to wait for it, and an import would run it as soon as this chunk loads.
                 Some(path) if item.eager => format!("lib: () => rt.fallbackValue(require({}))", quote(&path.to_string_lossy())),
-                Some(path) => format!("get: () => import({}).then((ns) => () => rt.fallbackValue(ns))", quote(&path.to_string_lossy())),
+                Some(path) => {
+                    // Another application may take this copy before this one has loaded anything, and what the copy reads is this application's.
+                    let before = first(&format!("shared:{key}"));
+                    let import = format!("import({}).then((ns) => () => rt.fallbackValue(ns))", quote(&path.to_string_lossy()));
+                    if before.is_empty() { format!("get: () => {import}") } else { format!("get: () => Promise.all([{before}].map(start)).then(() => {import})") }
+                }
                 None => "consumeOnly: true, get: () => Promise.reject(new Error(\"the shared package is not bundled here and no other application provides it\"))".to_string(),
             };
             shared_lines.push(format!("    {}: {{ version: {version_text}, scope: [{scope}], shareConfig: {config}, {fetch}{shaken} }},\n", quote(key)));
@@ -879,20 +903,6 @@ impl Federation {
         // What `start.js` waits for: the packages and remotes the code imports statically.
         let mut preload = String::new();
         let loaded: BTreeSet<String> = shared_used.iter().map(|k| format!("shared:{k}")).filter(|k| used.contains(k)).collect();
-        // A package is loaded after the ones it reads; two that read each other are loaded together.
-        let reaches = |from: &str, to: &str| -> bool {
-            let mut seen = BTreeSet::new();
-            let mut stack = vec![from.to_string()];
-            while let Some(k) = stack.pop() {
-                if k == to {
-                    return true;
-                }
-                if seen.insert(k.clone()) {
-                    stack.extend(needs.get(&k).into_iter().flatten().cloned());
-                }
-            }
-            false
-        };
         for key in &shared_used {
             let id = format!("shared:{key}");
             if used.contains(&id) {
@@ -1024,6 +1034,7 @@ impl Federation {
         }
         let mut roots: Vec<String> = absolute.iter().enumerate().map(|(i, p)| self.wrap_entry(i, p)).collect();
         roots.push(self.core_path().to_string_lossy().into_owned());
+        *self.entries.lock().expect("entries") = absolute.clone();
         let mut alone = options.clone();
         alone.federation = None;
         alone.cache = None;
@@ -1046,8 +1057,11 @@ impl Federation {
         unreachable!("the loop returns")
     }
 
-    /// The entry point `entry` is built through: it starts the runtime first.
+    /// The entry point `entry` is built through: it starts the runtime first. (A style sheet of a page has nothing to wait for.)
     pub fn wrap_entry(&self, index: usize, entry: &Path) -> String {
+        if entry.extension().is_some_and(|e| matches!(e.to_string_lossy().as_ref(), "css" | "scss" | "sass" | "less" | "styl" | "pcss" | "postcss")) {
+            return entry.to_string_lossy().into_owned();
+        }
         let stem = entry.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "entry.js".to_string());
         format!("{ROOT}/entry/{index}/{stem}")
     }
@@ -1333,6 +1347,13 @@ impl Federation {
             let manifest = self.manifest_json(output, has_types);
             output.files.push(OutputFile { name: name.clone(), code: manifest, map: None, data: None, original: None, title: None });
         }
+        // From here on a chunk is that of the entry itself, not of its wrapper: a page looks for the file of its script, and so do plugins.
+        let entries: HashMap<String, String> = self.entries.lock().expect("entries").iter().enumerate().map(|(i, entry)| (self.wrap_entry(i, entry), entry.to_string_lossy().into_owned())).collect();
+        for chunk in &mut output.chunks {
+            if let Some(entry) = chunk.facade_module.as_ref().and_then(|m| entries.get(&m.replace('\\', "/"))) {
+                chunk.facade_module = Some(entry.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1357,18 +1378,18 @@ impl Federation {
             )
         };
         let get = if styles.is_empty() { "core().then((c) => c.container.get(module))".to_string() } else { "Promise.all([sheets(module), core().then((c) => c.container.get(module))]).then((both) => both[1])".to_string() };
-        if self.library_type == "module" {
-            let start = if self.public_path.is_some() || self.public_path_code.is_some() { base.clone() } else { "(import.meta.url.slice(0, import.meta.url.lastIndexOf('/') + 1))".to_string() };
-            return format!(
-                "const base = {start};\n{sheets}const core = () => import(/* @vite-ignore */ new URL({file}, base).href);\nexport const get = (module) => {get};\nexport const init = (scope, initScope, options) => core().then((c) => c.container.init(scope, initScope, options));\n",
-            );
-        }
         // A development server tells the pages that use this application to reload when it builds again.
         let reload = if hot {
             "  if (typeof EventSource !== 'undefined' && base) {\n    let opened = false;\n    const events = new EventSource(base + '__rathkit/events');\n    events.onmessage = (event) => {\n      const message = JSON.parse(event.data);\n      if (message.type === 'connected') {\n        if (opened) location.reload();\n        opened = true;\n      } else if (message.type === 'full-reload' || message.type === 'css-update') location.reload();\n    };\n  }\n"
         } else {
             ""
         };
+        if self.library_type == "module" {
+            let start = if self.public_path.is_some() || self.public_path_code.is_some() { base.clone() } else { "(import.meta.url.slice(0, import.meta.url.lastIndexOf('/') + 1))".to_string() };
+            return format!(
+                "const base = {start};\n{reload}{sheets}const core = () => import(/* @vite-ignore */ new URL({file}, base).href);\nexport const get = (module) => {get};\nexport const init = (scope, initScope, options) => core().then((c) => c.container.init(scope, initScope, options));\n",
+            );
+        }
         let container = format!("(() => {{\n  const base = {base};\n{reload}{sheets}  const core = () => import(/* @vite-ignore */ base + {file});\n  return {{\n    get: (module) => {get},\n    init: (scope, initScope, options) => core().then((c) => c.container.init(scope, initScope, options)),\n  }};\n}})()");
         let name = &self.library_name;
         match self.library_type.as_str() {

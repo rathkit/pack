@@ -62,6 +62,9 @@ about stability.
   the plugin is used ([#433](https://github.com/rathkit/pack/issues/433)).
 - `rkp bundle --app` writes to the `build.outDir` of the config, which was ignored unless an environment had one of its own. `--dts` writes the declarations beside the output when the
   `tsconfig.json` has a `rootDir` ([#434](https://github.com/rathkit/pack/issues/434)).
+- Module federation ([#436](https://github.com/rathkit/pack/issues/436)): a page can be the entry of a host or a remote, with `rkp bundle` and `rkp serve`. A shared package that reads another one
+  (React DOM reads React) works when a host takes the copy of a remote; it stopped with "was read before it was loaded". With the options of `@module-federation/vite` the container is an ES
+  module, as that plugin writes it, and no longer a script (`library: { type: 'var' }` gives a script). A host that is served reloads when such a remote changes.
 
 ## 0.7.0-beta.0 - 2026-12-29
 

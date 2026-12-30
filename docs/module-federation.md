@@ -12,7 +12,9 @@ Part of the [Rathkit Pack](../README.md) documentation.
   it speaks the container protocol of webpack, rspack and the Vite plugin. Checked in a browser: a host built here loads a
   remote built by rspack, and a host built by rspack loads a remote built here; a host built here also loads a remote
   built by Vite with `@module-federation/vite`. (`federation()` from that package is not run: its options are read and
-  the bundler does the work, so options it has beyond those of `ModuleFederationPlugin` are ignored.)
+  the bundler does the work, so options it has beyond those of `ModuleFederationPlugin` are ignored. As with that plugin,
+  the container is then an ES module, which a host names with `type: 'module'`.) The entry can be a page, whose scripts and
+  style sheets are built.
   - `exposes` become chunks that the container (`remoteEntry.js`, or an ES module with `library: { type: "module" }`;
     `var`, `window`, `self`, `global`, `this`, `assign`, `commonjs`, `umd`) loads on request, and `mf-manifest.json`
     lists them with the shared packages and their files (`manifest: false` writes none, `manifest.fileName` renames it).
