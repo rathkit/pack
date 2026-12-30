@@ -31,6 +31,10 @@ about stability.
 
 - A file that says in a comment how its JSX is compiled (`/** @jsxImportSource @emotion/react */`, `@jsx`, `@jsxFrag`, `@jsxRuntime`) is compiled that way. The comments were ignored, without a
   warning ([#422](https://github.com/rathkit/pack/issues/422)).
+- TypeScript in code without semicolons: a class field named `get`, `set` or `static` that only has a type (`get!: number`) was written as a syntax error, and `--minify` stopped
+  ([#425](https://github.com/rathkit/pack/issues/425)).
+- Code without semicolons in `rkp serve --hmr`: a call of an imported function was read as a call of the line before, when that line ends with JSX or a comment stands between the two
+  ([#426](https://github.com/rathkit/pack/issues/426)).
 
 ## 0.7.0-beta.0 - 2026-12-29
 

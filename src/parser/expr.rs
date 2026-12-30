@@ -1506,6 +1506,11 @@ impl<'a> Parser<'a> {
             self.ts_erase_from(start);
             return Ok(None);
         }
+        // `get!: number`, and the next field on the next line: without its type, `get` would begin a getter of that name. TypeScript writes a `;` too.
+        let opens = matches!(self.ast[key].kind, NodeKind::PropName(a) if matches!(self.ast.atom(a), "get" | "set" | "static"));
+        if self.ts && opens && value.is_none() && !self.at(Punct::RBrace) && self.src.as_bytes()[self.prev_end as usize - 1] != b';' {
+            self.ast.rewrite(self.prev_end, self.prev_end, ";");
+        }
         let field = self.finish_with(NodeKind::ClassField { key, value }, start, member_flags);
         if let Some(meta) = field_meta {
             self.ast.set_type_meta(field, meta);
