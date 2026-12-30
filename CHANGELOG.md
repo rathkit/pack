@@ -57,6 +57,7 @@ about stability.
 - Plugins' `renderStart`, `banner`, `footer`, `intro` and `outro` hooks are called ([#431](https://github.com/rathkit/pack/issues/431)).
 - `rkp bundle --app` and `rkp exec` empty an output folder in the project before they write to it, as Vite does, unless `build.emptyOutDir` is `false`. What the app's other
   environments write there stays, and so does `.git` ([#430](https://github.com/rathkit/pack/issues/430)).
+- `rkp exec vite build` builds with Pack. It was Vite's own build, and nothing said so ([#432](https://github.com/rathkit/pack/issues/432)).
 
 ## 0.7.0-beta.0 - 2026-12-29
 

@@ -599,6 +599,31 @@ export default { build: { manifest: true }, environments: {
   check('exec answers build and createBuilder, one after another', ran.status === 0 && written('a').includes('the first page') && written('b').includes('the second page'), ran.stdout + ran.stderr);
   check('the rest of Vite is the real one, and the command gets its arguments', ran.stdout.includes('framework the real one build 1'), ran.stdout + ran.stderr);
   check('exec ends as the command does', exec('fails.js').status === 3);
+  // Vite's own command line takes `createBuilder` from a file inside Vite: as version 8 writes it, as older ones do, and in a way we do not know.
+  const commandLine = (take) => `${take.top ?? ''}
+const run = async () => {
+  ${take.inside ?? ''}
+  const builder = await createBuilder({ configFile: false, build: { watch: process.argv[3] === '--watch' ? {} : null }, environments: { client: { build: { outDir: 'out/' + process.argv[2], rolldownOptions: { input: 'a.js' } } } } }, null);
+  await builder.buildApp();
+  await builder.runDevTools();
+};
+run().catch((error) => { console.error(error.message); process.exit(5); });
+`;
+  writeFileSync(join(dir, 'node_modules/vite/dist/node/inner.js'), "const E = () => { throw new Error('the inner createBuilder'); };\nconst n = { P: { createBuilder: E } };\nexport { E, n };\n");
+  const cli = (name, take, ...args) => {
+    writeFileSync(join(dir, 'node_modules/vite/dist/node/cli.js'), commandLine(take));
+    return exec('node_modules/vite/dist/node/cli.js', name, ...args);
+  };
+  const eight = { top: 'import { n as other, E as createBuilder } from "./inner.js";' };
+  const seven = { inside: 'const { createBuilder } = await import("./inner.js").then(function(n) { return n.P; });' };
+  for (const [name, take] of Object.entries({ eight, seven })) {
+    const ran = cli(name, take);
+    check(`Vite's own command line builds with Pack (${name})`, ran.status === 0 && written(name).includes('the first page'), ran.stdout + ran.stderr);
+  }
+  const watched = cli('watched', eight, '--watch');
+  check("vite build --watch stays Vite's", watched.status === 5 && watched.stderr.includes('the inner createBuilder'), watched.stderr);
+  const unknown = cli('unknown', { top: 'import * as all from "./inner.js"; const createBuilder = all.E;' });
+  check('a command line it does not know is left alone, and that is said', unknown.status === 5 && unknown.stderr.includes('rkp bundle --app'), unknown.stderr);
   const none = exec('nothing');
   check('exec says when there is no such command', none.status !== 0 && none.stderr.includes('there is no nothing in node_modules/.bin'), none.stderr);
 }
