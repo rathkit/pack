@@ -16,6 +16,13 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
+## Unreleased
+
+### Changed
+
+- The first build after `--watch` starts is nearly as fast as a build without it. What it keeps for the next build was worked out on one core; now it is shared out, as in a build
+  ([#416](https://github.com/rathkit/pack/issues/416)).
+
 ## 0.7.0-beta.0 - 2026-12-29
 
 Pack builds whole apps of Vite's frameworks: SvelteKit and React Router with `rkp bundle --app`, Astro and Nuxt with `rkp exec`. `rkp serve` serves html pages and follows the

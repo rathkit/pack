@@ -1642,8 +1642,15 @@ impl<'a> Bundler<'a> {
             NUMBERED.store(self.keep_scans, std::sync::atomic::Ordering::Relaxed);
         }
         let target = self.target;
+        // Where scans are kept, those of the last build are not work: only the first build, and one after a change to many files, has enough for threads.
+        let (new, new_bytes) = if self.keep_scans {
+            let new = included.iter().map(|&id| graph.module(id)).filter(|m| m.memo.scan.lock().unwrap().is_none());
+            new.fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.source.len()))
+        } else {
+            (included.len(), scan_bytes)
+        };
         let scan = || {
-            if !self.keep_scans && self.federation.is_none() && scan_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(included.len(), scan_bytes) {
+            if self.federation.is_none() && new_bytes >= SCAN_PARALLEL_BYTES && crate::par::worth_it(new, new_bytes) {
                 self.scan_in_parallel(&included);
             } else {
                 for id in included {
@@ -4026,9 +4033,15 @@ impl<'a> Bundler<'a> {
     /// collections (the keys it asked for, in order; the helpers; its code), so each module is scanned by a bundler of its own that
     /// records its keys, and the records are replayed here in module order: the same keys in the same order as scanning one after the
     /// other. A scan that made an error is made again here, so the errors keep their order.
+    /// With `keep_scans` the records are kept for the next build too, and a module that has a scan from the last one is left to `scan`.
     fn scan_in_parallel(&mut self, included: &[ModuleId]) {
         let this = &*self;
         let scanned = crate::par::map_big_first(included.len(), |i| this.graph.module(included[i]).source.len(), |i| {
+            let module = this.graph.module(included[i]);
+            if this.keep_scans && module.memo.scan.lock().unwrap().is_some() {
+                return None;
+            }
+            let key = (this.keep_scans && module.parsed.is_some()).then(|| this.scan_digest(module));
             let mut fork = this.scan_fork();
             fork.journal = Some(Vec::new());
             fork.scan(included[i]);
@@ -4037,16 +4050,23 @@ impl<'a> Bundler<'a> {
             let code = fork.code.remove(&included[i]);
             let journal = fork.journal.take().unwrap_or_default();
             let helpers = std::mem::take(&mut fork.helpers);
-            (clean, code, journal, helpers)
+            Some((clean, code, journal, helpers, key))
         });
-        for (&id, (clean, code, journal, helpers)) in included.iter().zip(scanned) {
-            match code {
-                Some(code) if clean => {
-                    for (key, from) in journal {
-                        self.register(key, from);
-                    }
+        for (&id, scanned) in included.iter().zip(scanned) {
+            match scanned {
+                Some((true, Some(code), journal, helpers, key)) => {
                     self.helpers.or(&helpers);
                     self.code.insert(id, code);
+                    if let Some(salt) = key {
+                        for (key, from) in &journal {
+                            self.register(key.clone(), *from);
+                        }
+                        self.scans_to_keep.push((id, salt, journal, helpers));
+                    } else {
+                        for (key, from) in journal {
+                            self.register(key, from);
+                        }
+                    }
                 }
                 _ => self.scan(id),
             }
