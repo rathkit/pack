@@ -127,6 +127,8 @@ const check = (ok, what, detail = '') => {
 };
 const haveTime = existsSync('/usr/bin/time');
 const modes = { plain: [], minify: ['--minify'], 'minify+map': ['--minify', '--sourcemap'] };
+// Without the minifier's cache: with it the second build of a program takes its text from there, and would say nothing of the memory a build needs.
+const options = { encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, RATHKIT_CACHE: 'off' } };
 const rows = [];
 for (const [name, make] of Object.entries(cases)) {
   if (only.length && !only.includes(name)) continue;
@@ -137,7 +139,7 @@ for (const [name, make] of Object.entries(cases)) {
     const out = join(tmp, `${name}-${mode.replace('+', '-')}.js`);
     const cmd = ['bundle', join(dir, 'main.js'), '--outfile', out, ...flags];
     const started = process.hrtime.bigint();
-    const r = haveTime ? spawnSync('/usr/bin/time', ['-f', 'RSS %M', bin, ...cmd], { encoding: 'utf8', maxBuffer: 1 << 28 }) : spawnSync(bin, cmd, { encoding: 'utf8', maxBuffer: 1 << 28 });
+    const r = haveTime ? spawnSync('/usr/bin/time', ['-f', 'RSS %M', bin, ...cmd], options) : spawnSync(bin, cmd, options);
     const ms = Number(process.hrtime.bigint() - started) / 1e6;
     const label = `${name} ${mode}`;
     check(r.status === 0, `${label}: the build succeeds`, (r.stderr ?? '').split('\n').slice(-5).join('\n'));

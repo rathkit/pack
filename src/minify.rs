@@ -788,24 +788,29 @@ impl Facts {
             }
             // What something at `at` is written inside, going outward: the innermost function that holds it, then the one that holds where that is
             // called, and so on. `visit` says whether to go on.
+            let holder = |at: u32| {
+                let mut cur = spans.partition_point(|&(start, _, _, _)| start <= at).checked_sub(1);
+                while let Some(k) = cur.filter(|&k| at >= spans[k].1) {
+                    cur = outer[k];
+                }
+                cur
+            };
+            let caller: Vec<Option<usize>> = spans.iter().map(|&(_, _, _, usage)| holder(usage)).collect();
             let holding = |at: u32, visit: &mut dyn FnMut(usize) -> bool| {
-                let mut at = at;
+                let mut cur = holder(at);
                 for _ in 0..=spans.len() {
-                    let i = spans.partition_point(|&(start, _, _, _)| start <= at);
-                    let mut cur = i.checked_sub(1);
-                    while let Some(k) = cur {
-                        if at < spans[k].1 {
-                            break;
-                        }
-                        cur = outer[k];
-                    }
                     let Some(k) = cur else { return };
                     if !visit(k) {
                         return;
                     }
-                    at = spans[k].3;
+                    cur = caller[k];
                 }
             };
+            // Where neither the scope of a call nor one around it declares anything, what is reached from there keeps no name from being given: not
+            // noted for a name of the top level or of another fragment. In a long row of functions that call the next, each reaches the names of all.
+            let root = sem.root_scope();
+            let declares = |s: ScopeId| std::iter::successors(Some(s), |&s| sem.scope(s).parent).any(|s| s != root && !sem.scope(s).symbols().is_empty());
+            let matters: Vec<bool> = spans.iter().map(|&(_, _, here, _)| declares(here)).collect();
             let mut extra: Vec<(ScopeId, usize)> = Vec::new();
             let takes_name: crate::fxhash::FastSet<SymbolId> = collapsed.iter().map(|&(param, _)| param).chain(collapsed_outer.iter().map(|&(param, _)| param)).collect();
             for &(node, sym, _) in &self.occurrences {
@@ -818,7 +823,9 @@ impl Facts {
                     if home.is_some_and(|h| h >= spans[k].0 && h < spans[k].1) {
                         return false;
                     }
-                    extra.push((spans[k].2, c));
+                    if matters[k] || home_of(c).is_some_and(|scope| scope != root) {
+                        extra.push((spans[k].2, c));
+                    }
                     true
                 });
             }
@@ -830,7 +837,9 @@ impl Facts {
                     let NodeKind::Ident(atom) = ast[node].kind else { continue };
                     let Some(&Some(k)) = outer_index.get(&atom) else { continue };
                     holding(ast[node].span.start, &mut |m| {
-                        captures[spans[m].2.index()].push((symbol_count + k) as u32);
+                        if matters[m] {
+                            captures[spans[m].2.index()].push((symbol_count + k) as u32);
+                        }
                         true
                     });
                 }

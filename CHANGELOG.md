@@ -22,6 +22,8 @@ about stability.
 
 - The first build after `--watch` starts is nearly as fast as a build without it. What it keeps for the next build was worked out on one core; now it is shared out, as in a build
   ([#416](https://github.com/rathkit/pack/issues/416)).
+- `--minify` is much faster on long rows of functions that are each called once, by the one before: 50,000 modules of that kind take 1.4 s instead of 3.7 s, and 630 MB instead of 840 with a
+  source map. The output is the same ([#420](https://github.com/rathkit/pack/issues/420)).
 
 ## 0.7.0-beta.0 - 2026-12-29
 
