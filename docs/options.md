@@ -127,7 +127,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--host HOST` | `host` | The address to listen on. Default `localhost`. `0.0.0.0` is every address of the machine. |
 | `--open[=/PAGE]` |  | Open the page in a browser. |
 | `--hmr` | `hmr` | Replace changed modules in the open page, instead of loading it again. |
-| `--react-refresh` | `reactRefresh` | `--hmr`: React components keep their state. On when the project has `react-refresh`. |
+| `--react-refresh` | `reactRefresh` | `--hmr`: React components keep their state. On when the project has `react-refresh` or a React plugin of Vite. |
 | `--no-react-refresh` | `reactRefresh` | Turn that off. |
 | `--https` | `https` | Serve over HTTPS, with a certificate made for this machine. |
 | `--https-cert FILE` | `https` | A certificate of your own (PEM). In the API: `https: { cert, key }`. |
@@ -156,6 +156,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 - `rkp exec COMMAND` runs a command of the project (from `node_modules/.bin`, or a JavaScript file) and answers its calls of Vite's `build` and `createBuilder`: `rkp exec astro build`.
   It is for frameworks that start Vite themselves and have no Vite config to build from. The rest of `vite` is the installed one, development servers included, and `build` with `watch`
   is left to it. It ends with the exit code of the command.
+- `rkp exec vite build` is `rkp bundle --app` with the options of Vite's command line. (`--watch` is left to Vite.)
 - `rkp exec storybook build` builds a Storybook that uses its Vite builder. (`rkp exec storybook dev` runs too, with Vite's server; the webpack builder is left as it is.)
 - `rkp exec vitest` runs Vitest with the project's modules and test files made ready by Pack, together, where Vite does them one by one. The configuration, the plugins, mocks and
   reports stay Vitest's. Vite still makes a module that a plugin of the project changes, that uses `import.meta.glob`, or that mocks (`vi.mock` and the like), and all of them

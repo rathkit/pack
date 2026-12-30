@@ -43,6 +43,12 @@ const serve = (port, dir) => {
   return new Promise((done, fail) => server.on('error', fail).listen(port, () => done(server.address().port)));
 };
 
+/** A port that nothing listens on, for a program that takes one. */
+const freePort = () => new Promise((done, fail) => {
+  const server = http.createServer();
+  server.on('error', fail).listen(0, () => { const { port } = server.address(); server.close(() => done(port)); });
+});
+
 // Builds a project of tests/federation with rathkit-pack into dist/ of a copy, so the sources stay clean.
 const copies = new Map();
 const copy = (name, as = name, links = true) => {
@@ -538,6 +544,84 @@ scenario('types stay fresh while serving: the folder of a remote in node_modules
   }
 });
 
+scenario('a page is the entry of a host and of a remote: its scripts and style sheets are found, and rkp serve shows both', async () => {
+  const files = (dir, all) => { for (const [name, text] of Object.entries(all)) { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text); } };
+  const make = (name, all) => { const dir = join(tmp, name); mkdirSync(dir); symlinkSync(testModules, join(dir, 'node_modules'), 'dir'); files(dir, { 'package.json': JSON.stringify({ name, dependencies: { react: '*' } }), ...all }); return dir; };
+  const page = (script) => `<!doctype html><html><head><title>start</title><link rel="stylesheet" href="./src/look.css"></head><body><p id="out"></p><script type="module" src="${script}"></script></body></html>`;
+  const remote = make('page-remote', {
+    'index.html': page('/src/index.js'),
+    'mf.json': JSON.stringify({ name: 'page_remote', exposes: { './label': './src/label.js' }, shared: { react: { singleton: true } }, dts: false }),
+    'src/index.js': "import('./boot.js');\n",
+    'src/boot.js': "import { label } from './label.js';\ndocument.getElementById('out').textContent = 'alone ' + label;\ndocument.title = 'done';\n",
+    'src/label.js': "import { version } from 'react';\nexport const label = 'label ' + version;\n",
+    'src/look.css': '#out { color: rgb(1, 2, 3) }\n',
+  });
+  const hostOf = (port) => ({
+    'index.html': page('./src/main.js'),
+    'mf.json': JSON.stringify({ name: 'page_host', remotes: { page_remote: `page_remote@http://localhost:${port}/remoteEntry.js` }, shared: { react: { singleton: true } }, dts: false }),
+    'src/main.js': "import { label } from 'page_remote/label';\nimport { version } from 'react';\ndocument.getElementById('out').textContent = `${label} in ${version} ${getComputedStyle(document.getElementById('out')).color}`;\ndocument.title = 'done';\n",
+    'src/look.css': '#out { color: rgb(4, 5, 6) }\n',
+  });
+  const bundle = async (dir, ...args) => {
+    const r = await new Promise((done) => { const child = spawn(bin, ['bundle', 'index.html', '--federation', 'mf.json', '--outdir', 'dist', ...args], { cwd: dir }); let text = ''; child.stderr.on('data', (d) => (text += d)); child.on('close', (status) => done({ status, text })); });
+    check(`${dir.split(sep).pop()} is built from its page`, r.status === 0, r.text);
+    return join(dir, 'dist');
+  };
+  const remotePort = await serve(0, await bundle(remote, '--minify'));
+  const host = make('page-host', hostOf(remotePort));
+  const port = await serve(0, await bundle(host, '--minify', '--entry-names=assets/[name]-[hash]'));
+  const alone = await visit(`http://localhost:${remotePort}/`);
+  check('the remote runs by itself', alone.title === 'done' && /alone label 19/.test(alone.text ?? ''), JSON.stringify(alone));
+  const r = await visit(`http://localhost:${port}/`);
+  check('the host shows what the remote exposes, with its own style sheet', r.title === 'done' && /label 19\S* in 19\S* rgb\(4, 5, 6\)/.test(r.text ?? ''), JSON.stringify(r));
+
+  const [first, second] = await Promise.all([freePort(), freePort()]);
+  files(host, hostOf(first));
+  const running = [[remote, first], [host, second]].map(([dir, at]) => spawn(bin, ['serve', 'index.html', '--federation', 'mf.json', '--port', String(at)], { cwd: dir, stdio: 'ignore' }));
+  try {
+    for (const at of [first, second]) for (let i = 0; i < 100 && !(await fetch(`http://localhost:${at}/`).then((a) => a.ok, () => false)); i++) await new Promise((done) => setTimeout(done, 100));
+    const served = await visit(`http://localhost:${second}/`);
+    check('served by rkp serve, both', served.title === 'done' && /label 19\S* in 19\S* rgb\(4, 5, 6\)/.test(served.text ?? ''), JSON.stringify(served));
+  } finally {
+    for (const child of running) child.kill();
+  }
+});
+
+scenario('the options of @module-federation/vite: the container is an ES module, as with Vite, and a change reloads the page of a host that is served', async () => {
+  const [first, second] = await Promise.all([freePort(), freePort()]);
+  const make = (name, options, code) => {
+    const dir = join(tmp, name);
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    symlinkSync(testModules, join(dir, 'node_modules'), 'dir');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, type: 'module', dependencies: { react: '*' } }));
+    writeFileSync(join(dir, 'index.html'), '<!doctype html><title>start</title><p id="out"></p><script type="module" src="/src/index.js"></script>');
+    writeFileSync(join(dir, 'vite.config.mjs'), `import { federation } from '@module-federation/vite';\nexport default { plugins: [federation(${JSON.stringify({ name, dts: false, shared: { react: { singleton: true } }, ...options })})] };\n`);
+    for (const [file, text] of Object.entries(code)) writeFileSync(join(dir, 'src', file), text);
+    return dir;
+  };
+  const remote = make('vremote', { filename: 'remoteEntry.js', exposes: { './label': './src/label.js' } }, { 'index.js': "import('./label.js');\n", 'label.js': "import { version } from 'react';\nexport const label = 'first ' + version;\n" });
+  const host = make('vhosted', { remotes: { vremote: { type: 'module', name: 'vremote', entry: `http://localhost:${first}/remoteEntry.js` } } }, { 'index.js': "import('./boot.js');\n", 'boot.js': "import { label } from 'vremote/label';\ndocument.getElementById('out').textContent = label;\ndocument.title = 'done';\n" });
+  const running = [[remote, first], [host, second]].map(([dir, port]) => spawn(bin, ['serve', 'index.html', '--config', 'vite.config.mjs', '--port', String(port)], { cwd: dir, stdio: 'ignore' }));
+  try {
+    for (const port of [first, second]) for (let i = 0; i < 200 && !(await fetch(`http://localhost:${port}/`).then((a) => a.ok, () => false)); i++) await new Promise((done) => setTimeout(done, 100));
+    const entry = await (await fetch(`http://localhost:${first}/remoteEntry.js`)).text();
+    check('the container is an ES module', /^export const init/m.test(entry), entry.slice(0, 300));
+    const page = await openPage(`http://localhost:${second}/`);
+    try {
+      const r = await page.settled(8000);
+      check('the host shows the remote', r.title === 'done' && /first 19/.test(r.text ?? ''), JSON.stringify(r));
+      writeFileSync(join(remote, 'src', 'label.js'), "import { version } from 'react';\nexport const label = 'second ' + version;\n");
+      let text = '';
+      for (let i = 0; i < 100 && !/second 19/.test(text); i++) { await new Promise((done) => setTimeout(done, 100)); text = String(await page.eval("document.getElementById('out')?.textContent").catch(() => '')); }
+      check('and shows a change in it', /second 19/.test(text), text);
+    } finally {
+      page.close();
+    }
+  } finally {
+    for (const child of running) child.kill();
+  }
+});
+
 scenario('style sheets of an exposed module load with it, by the container and by the manifest', async () => {
   const remote = await build('remote-css');
   const host = await build('host-css');
@@ -563,6 +647,10 @@ const dom = async (name, hostPort, buildHost, patch) => {
 const eager = (dir) => withOption('mf.json', (j) => { for (const k of Object.keys(j.shared)) j.shared[k].eager = true; })(dir);
 scenario('shared packages that read each other (react-dom reads react), lazy and eager', async () => {
   await dom('lazy', 4282, () => build('host-dom', { args: ['--minify'] }));
+});
+scenario('shared packages that read each other, taken from the remote: of two equal copies that of the application whose name is last is used', async () => {
+  const named = (dir) => withOption('mf.json', (j) => { if (j.exposes) j.name = 'zapp'; else j.remotes = { domapp: 'zapp@http://localhost:4280/remoteEntry.js' }; })(dir);
+  await dom('from the remote', 4284, () => build('host-dom', { args: ['--minify'], patch: named, as: 'host-dom-named' }), named);
 });
 scenario('shared packages that read each other, both eager', async () => {
   await dom('eager', 4283, () => build('host-dom', { args: ['--minify'], patch: eager, as: 'host-dom-eager' }), eager);

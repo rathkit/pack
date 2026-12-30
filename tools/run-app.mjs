@@ -599,6 +599,31 @@ export default { build: { manifest: true }, environments: {
   check('exec answers build and createBuilder, one after another', ran.status === 0 && written('a').includes('the first page') && written('b').includes('the second page'), ran.stdout + ran.stderr);
   check('the rest of Vite is the real one, and the command gets its arguments', ran.stdout.includes('framework the real one build 1'), ran.stdout + ran.stderr);
   check('exec ends as the command does', exec('fails.js').status === 3);
+  // Vite's own command line takes `createBuilder` from a file inside Vite: as version 8 writes it, as older ones do, and in a way we do not know.
+  const commandLine = (take) => `${take.top ?? ''}
+const run = async () => {
+  ${take.inside ?? ''}
+  const builder = await createBuilder({ configFile: false, build: { watch: process.argv[3] === '--watch' ? {} : null }, environments: { client: { build: { outDir: 'out/' + process.argv[2], rolldownOptions: { input: 'a.js' } } } } }, null);
+  await builder.buildApp();
+  await builder.runDevTools();
+};
+run().catch((error) => { console.error(error.message); process.exit(5); });
+`;
+  writeFileSync(join(dir, 'node_modules/vite/dist/node/inner.js'), "const E = () => { throw new Error('the inner createBuilder'); };\nconst n = { P: { createBuilder: E } };\nexport { E, n };\n");
+  const cli = (name, take, ...args) => {
+    writeFileSync(join(dir, 'node_modules/vite/dist/node/cli.js'), commandLine(take));
+    return exec('node_modules/vite/dist/node/cli.js', name, ...args);
+  };
+  const eight = { top: 'import { n as other, E as createBuilder } from "./inner.js";' };
+  const seven = { inside: 'const { createBuilder } = await import("./inner.js").then(function(n) { return n.P; });' };
+  for (const [name, take] of Object.entries({ eight, seven })) {
+    const ran = cli(name, take);
+    check(`Vite's own command line builds with Pack (${name})`, ran.status === 0 && written(name).includes('the first page'), ran.stdout + ran.stderr);
+  }
+  const watched = cli('watched', eight, '--watch');
+  check("vite build --watch stays Vite's", watched.status === 5 && watched.stderr.includes('the inner createBuilder'), watched.stderr);
+  const unknown = cli('unknown', { top: 'import * as all from "./inner.js"; const createBuilder = all.E;' });
+  check('a command line it does not know is left alone, and that is said', unknown.status === 5 && unknown.stderr.includes('rkp bundle --app'), unknown.stderr);
   const none = exec('nothing');
   check('exec says when there is no such command', none.status !== 0 && none.stderr.includes('there is no nothing in node_modules/.bin'), none.stderr);
 }
@@ -642,6 +667,57 @@ export default {
   check('the public folder is left out when the config says so', !plain.files.includes('robots.txt'), plain.files.join());
   const nothing = app('nothing', { 'main.js': '', 'vite.config.js': 'export default {};\n' });
   check('a project with no page and no input fails', nothing.status !== 0 && nothing.stderr.includes('index.html'), nothing.stderr);
+}
+
+// Vite's `build.emptyOutDir`: what an earlier build left goes, but only once this one has files to write, and only where it is safe.
+{
+  const old = { 'dist/client/assets/old-abc.js': 'old', 'dist/client/.git/HEAD': 'kept', 'dist/client/server/old.js': 'old', 'dist/client/server/deep/old.js': 'old', 'public/robots.txt': 'all\n' };
+  const both = (build = {}) => `export default { build: ${JSON.stringify(build)}, builder: {}, environments: { client: { build: { outDir: 'dist/client', rolldownOptions: { input: 'client.js' } } }, ssr: { build: { outDir: 'dist/client/server', rolldownOptions: { input: 'server.js' } } } } };\n`;
+  const small = { 'client.js': "console.log('client');\n", 'server.js': "console.log('server');\n" };
+  const emptied = app('emptied', { ...small, ...old, 'vite.config.js': both() });
+  check('old files of the output folder are gone', emptied.status === 0 && !emptied.files.some((f) => f.includes('old')) && emptied.files.includes('client/client.js') && emptied.files.includes('client/server/server.js'), emptied.files.join() + emptied.stderr);
+  check('a repository in it stays, and the public files are there', emptied.files.includes('client/.git/HEAD') && emptied.files.includes('client/robots.txt'), emptied.files.join());
+  const kept = app('kept', { ...small, ...old, 'vite.config.js': both({ emptyOutDir: false }) });
+  check('emptyOutDir: false keeps them', kept.status === 0 && kept.files.includes('client/assets/old-abc.js') && kept.files.includes('client/server/deep/old.js'), kept.files.join() + kept.stderr);
+  const failing = app('failing', { ...small, ...old, 'client.js': "import './nowhere.js';\n", 'server.js': "import './nowhere.js';\n", 'vite.config.js': both() });
+  check('a build that fails removes nothing', failing.status !== 0 && failing.files.includes('client/assets/old-abc.js') && failing.files.includes('client/server/old.js'), failing.files.join());
+
+  const folder = app('folder', { ...small, 'index.html': '<script type="module" src="/client.js"></script>\n', 'vite.config.js': "export default { build: { outDir: 'made/here', sourcemap: true } };\n" });
+  check('the output folder of the config is used', folder.status === 0 && existsSync(join(folder.dir, 'made/here/index.html')) && !folder.files.length && readdirSync(join(folder.dir, 'made/here/assets')).some((f) => f.endsWith('.map')), folder.stdout + folder.stderr);
+
+  const outside = (name, build) => {
+    const dir = join(top, name);
+    mkdirSync(join(dir, 'elsewhere'), { recursive: true });
+    writeFileSync(join(dir, 'elsewhere', 'mine.txt'), 'mine');
+    const run = app(`${name}/project`, { 'client.js': small['client.js'], 'vite.config.js': `export default { environments: { client: { build: { outDir: ${JSON.stringify(build.outDir)}, rolldownOptions: { input: 'client.js' } } } }, build: ${JSON.stringify({ emptyOutDir: build.emptyOutDir })} };\n` });
+    return { ...run, mine: existsSync(join(dir, 'elsewhere', 'mine.txt')), whole: existsSync(join(run.dir, 'client.js')) };
+  };
+  const away = outside('away', { outDir: '../elsewhere' });
+  check('a folder outside the project is not emptied, and that is said', away.status === 0 && away.mine && away.stderr.includes('is not emptied'), away.stderr);
+  const asked = outside('asked', { outDir: '../elsewhere', emptyOutDir: true });
+  check('unless the config asks for it', asked.status === 0 && !asked.mine, asked.stderr);
+  const own = outside('own', { outDir: '.', emptyOutDir: true });
+  check('the folder of the project itself is never emptied', own.whole && own.stderr.includes('holds the project'), own.stderr);
+}
+
+// The hooks between reading modules and writing files, and the texts plugins put around a chunk.
+{
+  const dir = join(top, 'around');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.js'), "console.log('a');\n");
+  writeFileSync(join(dir, 'rollup.config.mjs'), `const said = (name) => console.log('hook ' + name);
+export default { output: { banner: '/* config banner */' }, plugins: [
+  { name: 'one', buildEnd: () => said('buildEnd'), renderStart(output, input) { said(['renderStart', typeof output.entryFileNames, input.plugins.length > 1, typeof this.emitFile].join(' ')); }, renderChunk: () => (said('renderChunk'), null), generateBundle: () => said('generateBundle'),
+    banner: '/* text banner */', footer: (chunk) => '/* after ' + chunk.fileName + ' */' },
+  { name: 'two', renderStart: { order: 'pre', handler: () => said('renderStart first') }, banner() { return '/* banner of ' + this.meta?.rollupVersion?.length + ' */'; }, intro: () => '/* intro */', outro: () => '/* outro */' },
+] };\n`);
+  const run = spawnSync(bin, ['bundle', 'a.js', '--config', 'rollup.config.mjs', '--outdir', 'dist'], { cwd: dir, encoding: 'utf8' });
+  const hooks = [...`${run.stdout}${run.stderr}`.matchAll(/hook (.*)/g)].map((m) => m[1].trim()).join(', ');
+  check('renderStart is called, before the hooks that see files', run.status === 0 && hooks === 'buildEnd, renderStart first, renderStart string true function, renderChunk, generateBundle', hooks + run.stderr);
+  const [file] = existsSync(join(dir, 'dist')) ? readdirSync(join(dir, 'dist')) : [];
+  const text = file ? readFileSync(join(dir, 'dist', file), 'utf8') : '';
+  const order = ['/* config banner */', '/* text banner */', '/* banner of ', '/* intro */', "console.log", '/* outro */', `/* after ${file} */`].map((part) => text.indexOf(part));
+  check('banner, intro, outro and footer of plugins are around the code', order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), text);
 }
 
 // What goes wrong is said, and the command fails.

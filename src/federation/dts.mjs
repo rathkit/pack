@@ -1213,7 +1213,7 @@ function emit({ entries, outDir, tsConfigPath, bundle = false }) {
     common = done.common;
   } else {
     const options = compilerOptions(ts, tsConfigPath);
-    const program = ts.createProgram(entries, { ...options, declaration: true, emitDeclarationOnly: true, noEmit: false, outDir: target, declarationDir: undefined, declarationMap: false, sourceMap: false, composite: false, incremental: false, noEmitOnError: false, skipLibCheck: true, allowJs: true });
+    const program = ts.createProgram(entries, { ...options, declaration: true, emitDeclarationOnly: true, noEmit: false, outDir: target, declarationDir: undefined, rootDir: undefined, declarationMap: false, sourceMap: false, composite: false, incremental: false, noEmitOnError: false, skipLibCheck: true, allowJs: true });
     const result = program.emit(undefined, (file, text) => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, text);

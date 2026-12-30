@@ -54,6 +54,11 @@ const consumer = (body) => {
 check(consumer("const n: number = add(1, 2); const s: string = new Greeter('a').greet() + label(origin.x);").status === 0, 'a correct consumer type-checks');
 check(consumer("const bad: string = add(1, 2);").status !== 0, 'a wrong consumer is rejected');
 
+// A `rootDir` of the tsconfig (that of a whole workspace, say) does not change where they go: beside the output.
+write(project, 'tsconfig.wide.json', JSON.stringify({ extends: './tsconfig.json', compilerOptions: { rootDir: '..' } }));
+r = run(project, ['bundle', 'src/index.ts', '--outdir', 'wide', '--dts', '--tsconfig', 'tsconfig.wide.json']);
+check(r.status === 0 && existsSync(join(project, 'wide', 'index.d.ts')) && existsSync(join(project, 'wide', 'util.d.ts')), 'a rootDir in the tsconfig', r.stderr + r.stdout + readdirSync(join(project, 'wide')));
+
 // --dts-dir puts them elsewhere.
 r = run(project, ['bundle', 'src/index.ts', '--outfile', 'out/main.js', '--dts-dir', 'types']);
 check(r.status === 0 && existsSync(join(project, 'types', 'index.d.ts')) && !existsSync(join(project, 'out', 'index.d.ts')), '--dts-dir', r.stderr + r.stdout);

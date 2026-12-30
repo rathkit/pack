@@ -48,7 +48,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
   modules that accept it, those run again, and the page reloads when it reaches an entry that nothing accepts or when a file
   that is not a module changes; style sheets are swapped as before. What an importer reads from a replaced ES module is
   the new bindings (its exports object is the same one). React Fast Refresh is built in, and on when the project has `react` and
-  `react-refresh` installed (`--react-refresh` asks for it and says so if the package is missing, `--no-react-refresh` turns it off): modules
+  `react-refresh`, or one of Vite's plugins for React (they have a copy), installed (`--react-refresh` asks for it and says so if the package is missing, `--no-react-refresh` turns it off): modules
   of the project that use React register their components and the hooks of their functions as Babel's `react-refresh` plugin does,
   the page gets the runtime of the project's own package before its scripts, and a module whose exports are all components is
   replaced in place with the state of its components kept (a change to the hooks of a component, or `// @refresh reset`, starts its state again). A module that

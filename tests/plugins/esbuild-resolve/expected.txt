@@ -1,0 +1,3 @@
+{"./quiet/index.js":["file","quiet/index.js",false],"./loud.js":["file","loud.js",true],"./nowhere.js":"error"}
+one;100%:x | inner, asked for by main.js
+bytes of a file, grüße | a note | 0,255,7

@@ -649,22 +649,24 @@ const composeMaps = (outer, inner) => {
 // ---- esbuild plugins ---------------------------------------------------------------------------
 
 const NAMESPACE_PREFIX = '\0ns:';
-const idOf = (namespace, p) => (!namespace || namespace === 'file' ? p : `${NAMESPACE_PREFIX}${namespace}:${p}`);
+// (A namespace may have colons of its own: `angular:styles/global`.)
+const idOf = (namespace, p) => (!namespace || namespace === 'file' ? p : `${NAMESPACE_PREFIX}${namespace.replace(/[%:]/g, encodeURIComponent)}:${p}`);
 const splitId = (id) => {
   if (id.startsWith(NAMESPACE_PREFIX)) {
     const rest = id.slice(NAMESPACE_PREFIX.length);
     const colon = rest.indexOf(':');
-    return { namespace: rest.slice(0, colon), path: rest.slice(colon + 1) };
+    return { namespace: decodeURIComponent(rest.slice(0, colon)), path: rest.slice(colon + 1) };
   }
   return { namespace: 'file', path: id };
 };
 
 const esbuildKinds = { 'import-statement': 'import-statement', 'require-call': 'require-call', 'dynamic-import': 'dynamic-import', 'require-resolve': 'require-resolve' };
 
+// What the callbacks said of a module, for whichever plugin is asked next: id -> the `pluginData`, and the folder that its own imports start from.
+const pluginData = new Map();
+const resolveDirs = new Map();
 const adaptEsbuild = async (plugin) => {
   const onStart = [], onEnd = [], onResolve = [], onLoad = [], onDispose = [];
-  const pluginData = new Map(); // id -> pluginData from the callback that resolved it
-  const resolveDirs = new Map();
   const initialOptions = {
     entryPoints: cli.entries ?? [], bundle: true, outdir: cli.outdir, outfile: cli.outfile, format: cli.format === 'es' ? 'esm' : (cli.format ?? 'esm'), platform: cli.platformBrowser ? 'browser' : 'node',
     minify: !!cli.minify, minifyWhitespace: !!cli.minify, minifyIdentifiers: !!cli.minify, minifySyntax: !!cli.minify, sourcemap: !!cli.sourcemap, define: configOptions.define ?? {},
@@ -679,10 +681,11 @@ const adaptEsbuild = async (plugin) => {
     onResolve: (options, cb) => onResolve.push({ filter: options.filter, namespace: options.namespace, cb }),
     onLoad: (options, cb) => onLoad.push({ filter: options.filter, namespace: options.namespace, cb }),
     resolve: async (p, options = {}) => {
-      const result = await resolveId(p, options.importer ?? path.join(options.resolveDir ?? root, 'noop.js'), { isEntry: options.kind === 'entry-point', kind: options.kind ?? 'import-statement' }, adapted);
+      // (As in esbuild every plugin is asked, this one too: `pluginData` is how it knows its own question.)
+      const result = await resolveId(p, options.importer || path.join(options.resolveDir ?? root, 'noop.js'), { isEntry: options.kind === 'entry-point', kind: options.kind ?? 'import-statement', attributes: options.with, asked: options });
       if (!result) return { path: '', external: false, errors: [{ text: `Could not resolve "${p}"` }], warnings: [], namespace: '', suffix: '', pluginData: undefined, sideEffects: true, watchFiles: [], watchDirs: [] };
       const split = splitId(result.id);
-      return { path: split.path, namespace: split.namespace, external: !!result.external, errors: [], warnings: [], suffix: '', pluginData: pluginData.get(result.id), sideEffects: true, watchFiles: [], watchDirs: [] };
+      return { path: split.path, namespace: split.namespace, external: !!result.external, errors: [], warnings: [], suffix: '', pluginData: pluginData.get(result.id), sideEffects: result.sideEffects !== false && result.moduleSideEffects !== false, watchFiles: [], watchDirs: [] };
     },
     context: undefined,
   };
@@ -704,11 +707,13 @@ const adaptEsbuild = async (plugin) => {
     ...(onResolve.length && {
       async resolveId(source, importer, options) {
         const importerSplit = importer ? splitId(importer) : { namespace: 'file', path: '' };
-        const resolveDir = importer ? (resolveDirs.get(importer) ?? path.dirname(importerSplit.path)) : root;
+        const { asked } = options;
+        const from = asked ? { importer: asked.importer ?? '', namespace: asked.namespace ?? 'file' } : { importer: importerSplit.path, namespace: importerSplit.namespace };
+        const resolveDir = asked?.resolveDir ?? (importer ? (resolveDirs.get(importer) ?? path.dirname(importerSplit.path)) : root);
         for (const { filter, namespace, cb } of onResolve) {
-          if (namespace && namespace !== importerSplit.namespace && importer) continue;
+          if (namespace && namespace !== from.namespace && importer) continue;
           if (!test(filter, source)) continue;
-          const result = await cb({ path: source, importer: importerSplit.path, namespace: importerSplit.namespace, resolveDir, kind: options.isEntry ? 'entry-point' : esbuildKinds[options.kind] ?? 'import-statement', pluginData: importer ? pluginData.get(importer) : undefined, with: options.attributes ?? {} });
+          const result = await cb({ path: source, ...from, resolveDir, kind: options.isEntry ? 'entry-point' : esbuildKinds[options.kind] ?? 'import-statement', pluginData: asked ? asked.pluginData : importer ? pluginData.get(importer) : undefined, with: options.attributes ?? {} });
           if (!result) continue;
           for (const w of result.warnings ?? []) log('warn', `[${plugin.name}] ${w.text}`);
           if (result.errors?.length) throw new Error(`[${plugin.name}] ${result.errors.map((e) => e.text).join('\n')}`);
@@ -737,8 +742,10 @@ const adaptEsbuild = async (plugin) => {
           if (result.pluginData !== undefined) pluginData.set(id, result.pluginData);
           if (result.contents === undefined) continue;
           if (result.resolveDir) resolveDirs.set(id, result.resolveDir);
-          const bytes = typeof result.contents === 'string' ? null : Buffer.from(result.contents);
-          return { code: bytes ? undefined : result.contents, bytes: bytes ? bytes.toString('base64') : undefined, moduleType: result.loader ?? (namespace === 'file' ? undefined : 'js'), resolveDir: result.resolveDir };
+          // (Bytes that a loader reads as text are that text.)
+          const isText = typeof result.contents === 'string' || /^(?:[jt]sx?|json|css|local-css|global-css|text)$/.test(result.loader ?? (namespace === 'file' ? '' : 'js'));
+          const bytes = isText ? null : Buffer.from(result.contents);
+          return { code: bytes ? undefined : typeof result.contents === 'string' ? result.contents : Buffer.from(result.contents).toString('utf8'), bytes: bytes ? bytes.toString('base64') : undefined, moduleType: result.loader ?? (namespace === 'file' ? undefined : 'js'), resolveDir: result.resolveDir };
         }
         return null;
       },
@@ -1567,12 +1574,20 @@ const preloadPolyfillPlugin = () => {
   };
 };
 
-const bannerPlugin = (output) => {
-  const text = async (value, chunk) => (typeof value === 'function' ? await value(chunk) : value ?? '');
+/** The texts around a chunk, in the order they are asked for. */
+const WRAPPERS = ['banner', 'intro', 'outro', 'footer'];
+const bannerPlugin = (output, list) => {
+  // The config's text, then that of each plugin with a hook of the name (a function, or the text itself).
+  const text = async (name, chunk) => {
+    const value = output?.[name];
+    const parts = [typeof value === 'function' ? await value(chunk) : value];
+    for (const plugin of inHookOrder(list, name)) parts.push(handlerOf(plugin[name]) ? await callHook(plugin, name, [chunk]) : plugin[name]);
+    return parts.filter((part) => typeof part === 'string' && part !== '').join('\n');
+  };
   return {
     name: 'output-wrappers',
     async renderChunk(code, chunk) {
-      const [banner, intro, outro, footer] = await Promise.all([text(output.banner, chunk), text(output.intro, chunk), text(output.outro, chunk), text(output.footer, chunk)]);
+      const [banner, intro, outro, footer] = await Promise.all(WRAPPERS.map((name) => text(name, chunk)));
       if (!banner && !intro && !outro && !footer) return null;
       const parts = [banner, intro, code, outro, footer].filter((p) => p !== '');
       return { code: parts.join('\n'), map: null };
@@ -1750,6 +1765,8 @@ async function init(params) {
     const older = name === 'ssr' ? { resolve: { ...(settings.ssr?.resolve ?? {}), external: settings.ssr?.external, noExternal: settings.ssr?.noExternal }, build: { emitAssets: settings.build?.ssrEmitAssets } } : {};
     // (As in Vite, `build` of the config is that of every environment, which may have more to say.)
     const { ssr: _entry, ssrEmitAssets: _emit, outDir, ...shared } = settings.build ?? {};
+    // (The folder of a single build is that of the command line. An app has none there.)
+    if (cli.app && outDir !== undefined) shared.outDir = outDir;
     let options = mergeSettings({ build: shared }, mergeSettings(older, known ?? {}));
     if ((options.consumer ?? name) === 'client') options.resolve = { ...(config.resolve ?? {}), ...(options.resolve ?? {}) };
     options.define ??= {};
@@ -1837,7 +1854,6 @@ async function init(params) {
   // Webpack plugins may ask for modules with inline loaders (`loader.js!./template.html`) even without rules.
   if (rules || wp.plugins.length) post.push(adaptWebpackRules(rules ?? []));
   const output = config.output ? toArray(config.output)[0] : config.build?.rollupOptions?.output ? toArray(config.build.rollupOptions.output)[0] : null;
-  if (output && (output.banner || output.footer || output.intro || output.outro)) post.push(bannerPlugin(output));
   // `options` hooks may change the input options: `external`, and the plugin list itself (the CommonJS
   // plugin adds a resolver that way).
   // (A server build has an entry of its own: `build.ssr`, or the input of its environment. Astro's plugins add to it.)
@@ -1855,6 +1871,7 @@ async function init(params) {
   }
   list = flatten(inputOptions.plugins);
   optionsInput = inputOptions.input;
+  if (WRAPPERS.some((name) => output?.[name] || list.some((plugin) => plugin[name]))) post.push(bannerPlugin(output, list));
   const externals = inputOptions.external !== firstExternal ? toArray(inputOptions.external) : [];
   // Plugins written for webpack's compiler get one together; they are applied once, before the first build.
   const compilerPlugins = [];
@@ -2084,6 +2101,12 @@ let compilesFirst = false;
 /** The config is one of Vite's, whose own steps run between the plugins. */
 let isVite = false;
 
+/** What Rolldown calls the type of a file nobody gave one. (Its own plugins, that of React for one, take nothing else than a name.) */
+const typeByName = (id) => {
+  const extension = /\.(\w+)$/.exec(id.split('?')[0])?.[1].toLowerCase();
+  return { jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', json: 'json', css: 'css', txt: 'text' }[extension] ?? 'js';
+};
+
 async function transformModule(code, id, moduleType) {
   // Rollup knows the module (`getModuleInfo`) while its transform hooks run; @rollup/plugin-commonjs reads its `meta`.
   if (!moduleInfo.has(id)) moduleInfoFor(id, { id });
@@ -2109,7 +2132,7 @@ async function transformModule(code, id, moduleType) {
     if (hook.filter && (!matchesFilter(hook.filter.id, id) || !matchesFilter(hook.filter.code, current))) continue;
     const context = createContext(plugin, id);
     context.getCombinedSourcemap = () => composeAll(maps) ?? { version: 3, sources: [id], names: [], mappings: '' };
-    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type }], context);
+    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type ?? (source ? 'js' : typeByName(id)) }], context);
     if (result === null || result === undefined) continue;
     const object = typeof result === 'string' ? { code: result } : result;
     if (debug) console.error(`[host]   transform ${JSON.stringify(id.slice(-45))} => ${JSON.stringify(object.code ?? null)?.slice(0, 500)} meta=${JSON.stringify(object.meta)?.slice(0, 200)}`);
@@ -2335,6 +2358,12 @@ const handlers = {
     const name = await given(kind === 'asset' ? { type: 'asset', name: file.name, names: [file.name], originalFileName: file.original ?? null, originalFileNames: file.original ? [file.original] : [], source: '' } : file);
     if (typeof name !== 'string') throw new Error(`${kind}FileNames gave no name for "${file.name}"`);
     return name.replaceAll('[format]', 'es');
+  },
+
+  /** The modules are read and put together, and the files are about to be made. */
+  async renderStart({ options }) {
+    for (const plugin of hooksOf('renderStart')) await callHook(plugin, 'renderStart', [outputFor(options), { input: optionsInput === undefined ? cli.entries ?? [] : optionsInput, plugins }]);
+    return null;
   },
 
   async renderedChunks({ chunks }) {

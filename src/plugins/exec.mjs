@@ -19,9 +19,31 @@ function loaded(url, context, next) {
   }
 }
 
+
+/** Vite's own command line. It takes `createBuilder` from a file inside Vite: here it gets the one that Pack answers. (`--watch` stays Vite's.) */
+function commandLine(file) {
+  const text = fs.readFileSync(new URL(file), 'utf8');
+  // Vite 8 imports it at the top of the file, older ones where it is used.
+  const source = text.replace(/([\w$]+) as createBuilder\b/, '$1 as viteBuilder').replace(/const \{ createBuilder \} = await import\(("[^"]+")\)(?:\.then\(function ?\(n\) ?\{ ?return n\.[\w$]+;? ?\}\))?;/, '');
+  if (source === text) {
+    process.stderr.write('warning: rkp exec does not know the command line of this version of Vite, whose builds are its own. `rkp bundle --app --config vite.config.js` builds with Pack.\n');
+    return text;
+  }
+  return `${source}
+import { createBuilder as packBuilder } from './index.js';
+async function createBuilder(config, ...rest) {
+  if (config.build?.watch) return ${/ as viteBuilder\b/.test(source) ? 'viteBuilder' : "(await import('./index.js?rathkit-real')).createBuilder"}(config, ...rest);
+  const builder = await packBuilder(config);
+  builder.runDevTools ??= async () => {};
+  return builder;
+}
+`;
+}
+
 nodeModule.registerHooks({
   load(url, context, next) {
     const [file, query] = url.split('?');
+    if (/\/vite\/dist\/node\/cli\.js$/.test(file)) return { format: 'module', shortCircuit: true, source: commandLine(file) };
     if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return loaded(url, context, next);
     const real = JSON.stringify(`${file}?rathkit-real`);
     return {

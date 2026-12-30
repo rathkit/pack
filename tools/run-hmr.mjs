@@ -3,7 +3,7 @@
 // accepted at all (the page would reload).
 //   node tools/run-hmr.mjs
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, realpathSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -441,6 +441,36 @@ for (const name of ['rxjs', 'lodash', 'three']) {
           check((await evaluate('window.__page')) === first, 'and still no reload', explainReload(reactLog, hooksEdit));
           write2(app, 'App.jsx', readFileSync(join(app, 'App.jsx'), 'utf8') + 'export const notAComponent = 1;\n');
           check(await until60(async () => (await evaluate('window.__page')) !== first), 'a module that exports more than components reloads the page');
+        } finally {
+          react.kill();
+        }
+      }
+      // The same in a project that has Vite's plugin for React and no `react-refresh` of its own, as Vite's templates make it.
+      if (existsSync(join(testModules, '@vitejs', 'plugin-react'))) {
+        const app = join(dir, 'refresh-plugin-app');
+        cpSync(join(root, 'tests', 'hmr', 'refresh'), app, { recursive: true });
+        mkdirSync(join(app, 'node_modules', '@vitejs'), { recursive: true });
+        for (const name of ['react', 'react-dom', 'vite', '@vitejs/plugin-react']) symlinkSync(realpathSync(join(testModules, name)), join(app, 'node_modules', name), 'junction');
+        write2(app, 'vite.config.mjs', "import react from '@vitejs/plugin-react';\nexport default { plugins: [react()] };\n");
+        if (!existsSync(join(app, 'index.html'))) write2(app, 'index.html', '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/main.jsx"></script></body></html>\n');
+        const react = spawn(bin, ['serve', 'index.html', '--config', 'vite.config.mjs', '--hmr', '--port', '0'], { cwd: app, stdio: ['ignore', 'pipe', 'pipe'] });
+        let log = '';
+        react.stdout.on('data', (d) => (log += d));
+        react.stderr.on('data', (d) => (log += d));
+        try {
+          if (!(await until60(() => /(?:127\.0\.0\.1|localhost):\d+/.test(log)))) throw new Error('the server with the React plugin did not start: ' + log);
+          const url = `http://127.0.0.1:${/(?:localhost|127\.0\.0\.1):(\d+)/.exec(log)[1]}`;
+          await fetchBuilt(url, () => log);
+          const page = await (await fetch(url, { headers: { accept: 'text/html' } })).text();
+          check(!page.includes('/@react-refresh') && page.includes('/__rathkit/react-refresh.js'), "the runtime in Vite's React plugin is used", page);
+          await tab.navigate(url + '/');
+          const text = () => evaluate("document.getElementById('out')?.textContent");
+          check(await until60(async () => (await text()) === 'Hello count 0'), 'an app with the React plugin renders', String(await text()) + log);
+          const first = await evaluate('window.__page');
+          await evaluate("document.querySelector('button').click()");
+          write2(app, 'App.jsx', readFileSync(join(app, 'App.jsx'), 'utf8').replace('Hello', 'Howdy'));
+          check(await until60(async () => (await text()) === 'Howdy count 1'), 'and an edited component keeps its state', String(await text()) + log.slice(-400));
+          check((await evaluate('window.__page')) === first, 'without a reload there too');
         } finally {
           react.kill();
         }

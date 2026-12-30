@@ -39,6 +39,8 @@ about stability.
 
 ### Fixed
 
+- Plugins of esbuild ([#439](https://github.com/rathkit/pack/issues/439)): `build.resolve()` works again (it always failed in 0.7.0-beta.0), passes on `pluginData`, `namespace` and `resolveDir`, asks
+  every plugin and gives the `sideEffects` of the package. `contents` may be bytes for a loader that reads text, `pluginData` of one plugin reaches the others, and a namespace may have colons.
 - **Minified output could be wrong** ([#437](https://github.com/rathkit/pack/issues/437)), since 0.6.0-beta.0. With a variable that is declared without a value and assigned in one place (`let current;`),
   `const previous = current; current = next; return previous;` returned the new value. A call in an expression (`if (a) told(a)`) of a function that comes to nothing (`hook?.()` where `hook` is
   always `null`) left an operator with nothing after it, which does not parse. And the build stopped when a function with a name that starts with a letter outside ASCII, as Angular's `ɵ`, was moved.
@@ -54,6 +56,17 @@ about stability.
 - `resolve.alias` given as an object no longer stops working when a plugin adds an alias.
 - `rkp bundle --app` and `rkp exec`: without an input the page of the project (`index.html`) is built, and a build of pages that finds none fails instead of writing nothing. Pages are
   written at their place in the project, their scripts are named like Vite's (`assets/name-hash.js`), and `build.copyPublicDir: false` is followed.
+- Plugins' `renderStart`, `banner`, `footer`, `intro` and `outro` hooks are called ([#431](https://github.com/rathkit/pack/issues/431)).
+- `rkp bundle --app` and `rkp exec` empty an output folder in the project before they write to it, as Vite does, unless `build.emptyOutDir` is `false`. What the app's other
+  environments write there stays, and so does `.git` ([#430](https://github.com/rathkit/pack/issues/430)).
+- `rkp exec vite build` builds with Pack. It was Vite's own build, and nothing said so ([#432](https://github.com/rathkit/pack/issues/432)).
+- `rkp serve` works with the current `@vitejs/plugin-react`, and in a project that has this plugin but not the `react-refresh` package an edited component keeps its state: the copy inside
+  the plugin is used ([#433](https://github.com/rathkit/pack/issues/433)).
+- `rkp bundle --app` writes to the `build.outDir` of the config, which was ignored unless an environment had one of its own. `--dts` writes the declarations beside the output when the
+  `tsconfig.json` has a `rootDir` ([#434](https://github.com/rathkit/pack/issues/434)).
+- Module federation ([#436](https://github.com/rathkit/pack/issues/436)): a page can be the entry of a host or a remote, with `rkp bundle` and `rkp serve`. A shared package that reads another one
+  (React DOM reads React) works when a host takes the copy of a remote; it stopped with "was read before it was loaded". With the options of `@module-federation/vite` the container is an ES
+  module, as that plugin writes it, and no longer a script (`library: { type: 'var' }` gives a script). A host that is served reloads when such a remote changes.
 
 ## 0.7.0-beta.0 - 2026-12-29
 

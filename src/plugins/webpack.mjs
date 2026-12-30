@@ -1613,6 +1613,12 @@ class EntryPlugin {
   }
 }
 
+/** What `@module-federation/vite` does with its options: the container is an ES module, and a remote that does not say what it is is a script. */
+const ofVite = (options) => {
+  if (options?.varFilename) process.stderr.write(`warning: module federation: "varFilename" is not written; ${options.filename ?? 'remoteEntry.js'} is an ES module\n`);
+  return { library: { type: 'module' }, remoteType: 'script', ...options };
+};
+
 // ---- the webpack namespace --------------------------------------------------------------------
 
 /** `new ModuleFederationPlugin(options)`: the options are all that matters; module federation is done by the bundler itself. */
@@ -2163,7 +2169,7 @@ const installWebpackShims = () => {
     '@module-federation/enhanced': { value: { ModuleFederationPlugin }, match: (s) => s === '@module-federation/enhanced' || /^@module-federation\/enhanced\/(webpack|rspack)$/.test(s) },
     '@module-federation/rspack': { value: { ModuleFederationPlugin }, match: (s) => s === '@module-federation/rspack' },
     // The Vite plugin builds its own virtual modules and runtime; here its options are read and the bundler does the work.
-    '@module-federation/vite': { value: { federation: (options) => ({ name: 'rathkit:module-federation', __federationOptions: options }) }, match: (s) => s === '@module-federation/vite', force: !process.env.RATHKIT_REAL_FEDERATION_PLUGIN },
+    '@module-federation/vite': { value: { federation: (options) => ({ name: 'rathkit:module-federation', __federationOptions: ofVite(options) }) }, match: (s) => s === '@module-federation/vite', force: !process.env.RATHKIT_REAL_FEDERATION_PLUGIN },
   };
   globalThis.__rathkitShims = Object.fromEntries(Object.entries(table).map(([k, v]) => [k, v.value]));
   const urls = {};

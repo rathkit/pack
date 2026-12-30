@@ -285,7 +285,12 @@ impl ServeState {
     /// The page gets the runtime of React Fast Refresh, from this file of the `react-refresh` package. It is read now and made into a
     /// script that runs before the page's own, so React finds the hook it injects into.
     pub fn use_react_refresh(&self, runtime_file: &Path) -> std::io::Result<()> {
-        let source = std::fs::read_to_string(runtime_file)?;
+        let mut source = std::fs::read_to_string(runtime_file)?;
+        // (The copy in Vite's plugins is an ES module, and does not export all that is needed.)
+        if source.contains("\nexport function register(") {
+            source = format!("{source}\n").replace("\nexport default ", "\nvoid ").replace("\nexport ", "\n");
+            source.push_str("module.exports = { register, injectIntoGlobalHook, createSignatureFunctionForTransform, performReactRefresh, isLikelyComponentType };\n");
+        }
         let script = format!(
             "(function () {{\nvar process = {{ env: {{ NODE_ENV: 'development' }} }};\nvar module = {{ exports: {{}} }};\nvar exports = module.exports;\n{source}\nvar runtime = module.exports;\nruntime.injectIntoGlobalHook(window);\nwindow.__rathkit_refresh = runtime;\nwindow.$RefreshReg$ = function () {{}};\nwindow.$RefreshSig$ = function () {{ return function (type) {{ return type; }}; }};\n}})();\n"
         );
@@ -1100,13 +1105,22 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState) -> String {
             }
         }
     }
+    let refresh = state.refresh_runtime.lock().unwrap().is_some();
+    // Vite's plugin for React begins the page with a script that imports its runtime from Vite's server. The one below stands for it; without it,
+    // what the plugin puts around a component still finds its two functions.
+    if let Some(at) = out.find("\"/@react-refresh\"") {
+        if let (Some(start), Some(end)) = (out[..at].rfind("<script"), out[at..].find("</script>")) {
+            let stand_in = if refresh { "" } else { "<script>window.$RefreshReg$ = () => {}; window.$RefreshSig$ = () => (type) => type;</script>" };
+            out.replace_range(start..at + end + "</script>".len(), stand_in);
+        }
+    }
     let mut extra = String::new();
     for sheet in state.style_sheets() {
         if !out.contains(&format!("/{sheet}")) {
             extra.push_str(&format!("<link rel=\"stylesheet\" href=\"/{sheet}\">\n"));
         }
     }
-    if state.refresh_runtime.lock().unwrap().is_some() {
+    if refresh {
         extra.push_str("<script src=\"/__rathkit/react-refresh.js\"></script>\n");
     }
     extra.push_str("<script type=\"module\" src=\"/__rathkit/client.js\"></script>\n");

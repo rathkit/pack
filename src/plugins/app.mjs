@@ -55,6 +55,37 @@ async function resolveApp({ config, list, hookExternals, environmentNamed }) {
 /** The folder of an environment's files. */
 const outdirOf = (target) => path.resolve(root, settings.environments[target.name]?.build?.outDir ?? settings.build?.outDir ?? (target.name === 'client' ? cli.outdir ?? 'dist' : path.join(cli.outdir ?? 'dist', target.name)));
 
+/** Whether `dir` is a folder below `top`. */
+const isBelow = (dir, top) => {
+  const way = path.relative(top, dir);
+  return way !== '' && way !== '..' && !way.startsWith(`..${path.sep}`) && !path.isAbsolute(way);
+};
+
+/** Removes what is in `dir`, but for the files and folders of `kept`. */
+function emptyFolder(dir, kept) {
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name);
+    if (kept.includes(file)) continue;
+    if (kept.some((other) => isBelow(other, file))) emptyFolder(file, kept);
+    else fs.rmSync(file, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Vite's `build.emptyOutDir`: what an earlier build left in the folder goes, right before the files of this one are written. When the config does
+ * not say, only a folder inside the project is emptied. What another environment of the app writes stays, and so does `.git`.
+ */
+function emptyOutdir(target) {
+  const dir = outdirOf(target);
+  const wanted = settings.environments[target.name]?.build?.emptyOutDir ?? settings.build?.emptyOutDir;
+  if (wanted === false || !fs.existsSync(dir)) return;
+  if (path.resolve(root) === dir || isBelow(root, dir)) return log('warn', `the output folder ${dir} holds the project: it is not emptied`);
+  if (!isBelow(dir, root) && wanted !== true) return log('warn', `the output folder ${dir} is not in the project and is not emptied; build.emptyOutDir says whether it is`);
+  const others = Object.values(app.targets).filter((other) => other !== target).map((other) => [outdirOf(other), other.isBuilt]);
+  if (others.some(([other, isBuilt]) => other === dir && isBuilt)) return;
+  emptyFolder(dir, [path.join(dir, '.git'), ...others.map(([other]) => other)]);
+}
+
 /** The command line of one environment's build: that of the app, with what the config says about the environment. */
 function commandOf(target) {
   const { build } = target.config;
@@ -87,7 +118,19 @@ async function buildEnvironment(target, mayBeNone = false) {
   const key = String((globalThis[BUILDS] = (globalThis[BUILDS] ?? 0) + 1));
   const token = crypto.randomBytes(24).toString('hex');
   let output = [];
-  const collector = { name: 'rathkit:output', writeBundle(_options, bundle) { output = Object.values(bundle); } };
+  const collector = {
+    name: 'rathkit:output',
+    renderStart: {
+      order: 'pre',
+      handler() {
+        emptyOutdir(target);
+        // The files of `publicDir` go beside those of a page, first: a file of the build wins.
+        const { publicDir, build } = target.config;
+        if (target.config.consumer === 'client' && build.copyPublicDir !== false && publicDir && fs.existsSync(publicDir)) fs.cpSync(publicDir, outdirOf(target), { recursive: true });
+      },
+    },
+    writeBundle(_options, bundle) { output = Object.values(bundle); },
+  };
   const builds = (globalThis[HOSTED] ??= new Map());
   const sockets = new Set();
   // (Messages are small and answered one by one: put together by the system, each would wait 40 ms for the last to be confirmed.)
@@ -101,9 +144,6 @@ async function buildEnvironment(target, mayBeNone = false) {
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   try {
-    // The files of `publicDir` go beside those of a page, first: a file of the build wins.
-    const { publicDir, build } = target.config;
-    if (target.config.consumer === 'client' && build.copyPublicDir !== false && publicDir && fs.existsSync(publicDir)) fs.cpSync(publicDir, outdirOf(target), { recursive: true });
     // What the build prints goes where this process prints: its own standard output is the line to the program that started it.
     const child = spawn(process.env.RATHKIT_EXE, commandOf(target), { cwd: root, stdio: ['ignore', 2, 2], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
     const code = await new Promise((resolve, reject) => child.once('error', reject).once('exit', resolve));

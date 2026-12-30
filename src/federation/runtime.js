@@ -278,7 +278,9 @@ async function loadEntry(host, info) {
       return await root.System.import(entry);
     }
     if (type === 'commonjs' || type === 'cjs') {
-      const { createRequire } = await import(/* @vite-ignore */ 'node:module');
+      // (Not written in the call: a bundler for the browser would look for it.)
+      const builtin = 'node:module';
+      const { createRequire } = await import(/* @vite-ignore */ builtin);
       return createRequire(import.meta.url)(entry);
     }
     if (!root[entryGlobalName]) {

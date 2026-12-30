@@ -143,7 +143,7 @@ option. Their effects are checked with small plugins in `tests/plugins/esbuild-p
 | `build.onStart`, `build.onEnd`, `build.onDispose` | partly | they run; `onEnd`'s result has empty `errors` and `warnings` and no `metafile` or `outputFiles` (gap 11) | `tools/run-plugins.mjs`, `gap-plugin-onend-metafile` |
 | `build.onResolve({ filter, namespace })` | supported | arguments `path`, `importer`, `namespace`, `resolveDir`, `kind`, `pluginData`; results `path`, `namespace`, `external`, `pluginData`, `sideEffects`, `errors`, `warnings` | `tools/run-plugins.mjs` |
 | `build.onLoad({ filter, namespace })` | partly | `contents`, `loader`, `resolveDir`, `pluginData`, `errors`, `warnings` work; `suffix` is always empty, `with` is always `{}`, `watchFiles` and `watchDirs` are ignored (gap 11) | `tools/run-plugins.mjs` |
-| `build.resolve()` | supported | `suffix` is always empty (gap 11) | manual check in this audit; `tools/run-plugins.mjs` covers `onResolve` |
+| `build.resolve()` | supported | `suffix` is always empty (gap 11) | `tests/plugins/esbuild-resolve` |
 | `build.context` | gap | gap 11 | none |
 | `kind` values `entry-point`, `import-statement`, `require-call`, `dynamic-import`, `require-resolve` | supported | `import-rule` and `url-token` (CSS) are not passed | `tools/run-plugins.mjs` |
 
