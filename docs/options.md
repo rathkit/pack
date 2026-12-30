@@ -22,6 +22,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--global SPEC=NAME...` | `globals` | `iife`: the global an external module is read from, `react=React`. |
 | `--platform-browser` | `platform` | The program is for browsers: Node's own modules are not left outside. In the API: `platform: 'browser'`. |
 | `--target VERSION` | `target` | The oldest JavaScript the output may need: `es2015` to `es2025`, `esnext` (the default: nothing is rewritten), `es5`, or engines as `chrome80,safari14,node18`. |
+| `--supported NAME=true\|false...` | `supported` | One feature the output may use or not, whatever the target says, by esbuild's name for it: `async-await=false` rewrites `await` for `zone.js`. |
 | `--browserslist QUERIES` |  | The browsers when there is no `--target`, `'chrome >= 80, ie 11'`. Without it, the browserslist of the project is read. |
 | `--splitting` | `splitting` | Code that entries share, and code loaded with `import()`, goes to files of its own (`esm` only). |
 | `--watch` |  | Build again when a file changes, until stopped. |

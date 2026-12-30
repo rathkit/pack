@@ -784,6 +784,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut inject_files: Vec<String> = Vec::new();
     let mut tsconfig_raw: Option<String> = None;
     let mut target_given = false;
+    let mut supported: Vec<(String, bool)> = Vec::new();
     let mut browserslist_queries: Option<String> = None;
     let mut bundle_options = rathkit_pack::bundle::Options::default();
     let mut it = args.iter();
@@ -964,6 +965,17 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     }
                     Err(message) => {
                         eprintln!("error: --target: {message}");
+                        return Done::Exit(ExitCode::from(2));
+                    }
+                }
+            }
+            // --supported:async-await=false: one feature the output may use, or not, whatever the target says.
+            arg if arg == "--supported" || arg.starts_with("--supported:") => {
+                let spec = if arg == "--supported" { it.next().cloned().unwrap_or_default() } else { arg["--supported:".len()..].to_string() };
+                match spec.split_once('=') {
+                    Some((name, value @ ("true" | "false"))) => supported.push((name.to_string(), value == "true")),
+                    _ => {
+                        eprintln!("error: --supported takes a feature and true or false, such as --supported:async-await=false");
                         return Done::Exit(ExitCode::from(2));
                     }
                 }
@@ -1182,6 +1194,12 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: browserslist: {message}");
                 return Done::Exit(ExitCode::from(2));
             }
+        }
+    }
+    for (name, value) in &supported {
+        if let Err(message) = bundle_options.target.set_supported(name, *value) {
+            eprintln!("error: --supported: {message}");
+            return Done::Exit(ExitCode::from(2));
         }
     }
     // Entries with names are files of their own, named so.

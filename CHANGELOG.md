@@ -22,6 +22,7 @@ about stability.
 
 - `rkp exec vitest` runs Vitest with the project's modules made ready by Pack, all that the tests need in one go. Vitest, its configuration and the plugins stay as they are
   ([#44](https://github.com/rathkit/pack/issues/44)).
+- `--supported:NAME=true|false` (`supported` in the API) says of one feature whether the output may use it, whatever the target says: `--supported:async-await=false` rewrites `await` for `zone.js`.
 - `rkp exec storybook build` builds a Storybook that uses its Vite builder ([#43](https://github.com/rathkit/pack/issues/43)).
 - Pages of a Vite config may come from plugins: `resolveId` and `load` are asked for a page, `transformIndexHtml` hooks with the order `pre` run before its scripts are looked for,
   and a script of a page may be a module of a plugin.
