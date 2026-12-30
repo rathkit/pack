@@ -682,6 +682,9 @@ export default {
   const failing = app('failing', { ...small, ...old, 'client.js': "import './nowhere.js';\n", 'server.js': "import './nowhere.js';\n", 'vite.config.js': both() });
   check('a build that fails removes nothing', failing.status !== 0 && failing.files.includes('client/assets/old-abc.js') && failing.files.includes('client/server/old.js'), failing.files.join());
 
+  const folder = app('folder', { ...small, 'index.html': '<script type="module" src="/client.js"></script>\n', 'vite.config.js': "export default { build: { outDir: 'made/here', sourcemap: true } };\n" });
+  check('the output folder of the config is used', folder.status === 0 && existsSync(join(folder.dir, 'made/here/index.html')) && !folder.files.length && readdirSync(join(folder.dir, 'made/here/assets')).some((f) => f.endsWith('.map')), folder.stdout + folder.stderr);
+
   const outside = (name, build) => {
     const dir = join(top, name);
     mkdirSync(join(dir, 'elsewhere'), { recursive: true });

@@ -1758,6 +1758,8 @@ async function init(params) {
     const older = name === 'ssr' ? { resolve: { ...(settings.ssr?.resolve ?? {}), external: settings.ssr?.external, noExternal: settings.ssr?.noExternal }, build: { emitAssets: settings.build?.ssrEmitAssets } } : {};
     // (As in Vite, `build` of the config is that of every environment, which may have more to say.)
     const { ssr: _entry, ssrEmitAssets: _emit, outDir, ...shared } = settings.build ?? {};
+    // (The folder of a single build is that of the command line. An app has none there.)
+    if (cli.app && outDir !== undefined) shared.outDir = outDir;
     let options = mergeSettings({ build: shared }, mergeSettings(older, known ?? {}));
     if ((options.consumer ?? name) === 'client') options.resolve = { ...(config.resolve ?? {}), ...(options.resolve ?? {}) };
     options.define ??= {};
