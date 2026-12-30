@@ -603,6 +603,47 @@ export default { build: { manifest: true }, environments: {
   check('exec says when there is no such command', none.status !== 0 && none.stderr.includes('there is no nothing in node_modules/.bin'), none.stderr);
 }
 
+// Pages that come from plugins, as Storybook has them: the `config` hook writes to the config it is given, the page is a file elsewhere under
+// another name, and its script is a module of the plugin.
+{
+  const page = '<!doctype html>\n<html><head><title>[TITLE]</title></head>\n<body><!-- entry --></body></html>\n';
+  const plugin = `import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+const template = fileURLToPath(new URL('./template/view.html', import.meta.url));
+let page;
+export default {
+  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+  plugins: [{
+    name: 'pages',
+    config(config, { command }) {
+      config.build ||= {};
+      config.build.rolldownOptions = { ...config.build.rolldownOptions, input: template };
+      config.define = { ...config.define, WRITTEN: JSON.stringify('into the config of a ' + command) };
+      return { resolve: { alias: [{ find: '#more', replacement: fileURLToPath(new URL('./src/more.js', import.meta.url)) }] } };
+    },
+    configResolved(config) { page = config.root.replaceAll('\\\\', '/') + '/pages/view.html'; },
+    resolveId: (id) => (id === template ? page : id === 'virtual:/app.js' ? '\\0virtual:/app.js' : null),
+    load: (id) => (id.replaceAll('\\\\', '/') === page ? readFileSync(template, 'utf8') : id === '\\0virtual:/app.js' ? "import { one } from '@/one.js'; import { more } from '#more'; console.log(one, more, WRITTEN);" : null),
+    transformIndexHtml: { order: 'pre', handler: (html) => html.replace('<!-- entry -->', '<script type="module" src="virtual:/app.js"></script>') },
+  }, {
+    name: 'title',
+    transformIndexHtml: (html, { path, bundle }) => html.replace('[TITLE]', path + ' ' + Object.keys(bundle).length),
+  }],
+};
+`;
+  const made = app('pages', { 'template/view.html': page, 'src/one.js': "export const one = 'one';\n", 'src/more.js': "export const more = 'more';\n", 'vite.config.js': plugin });
+  const html = existsSync(join(made.dir, 'dist/pages/view.html')) ? readFileSync(join(made.dir, 'dist/pages/view.html'), 'utf8') : '';
+  const script = html.match(/src="\.\.\/(assets\/[\w-]+-[\w-]+\.js)"/)?.[1];
+  check('a page of a plugin is built, at its place in the project', made.status === 0 && html.includes('<title>/pages/view.html 1</title>') && script && made.files.includes(script), `${made.files.join()} ${html} ${made.stderr}`);
+  check('its script is a module of the plugin, and what a hook writes into the config counts', script && node(join(made.dir, 'dist'), `import './${script}'`).stdout.trim() === 'one more into the config of a build', script && readFileSync(join(made.dir, 'dist', script), 'utf8'));
+
+  const plain = app('index', { 'index.html': '<!doctype html><script type="module" src="/main.js"></script>\n', 'main.js': "console.log('main');\n", 'public/robots.txt': 'all\n', 'vite.config.js': 'export default { build: { copyPublicDir: false } };\n' });
+  check('without an input, the page of the project is built', plain.status === 0 && plain.files.includes('index.html') && plain.files.some((f) => /^assets\/main-.+\.js$/.test(f)), plain.files.join() + plain.stderr);
+  check('the public folder is left out when the config says so', !plain.files.includes('robots.txt'), plain.files.join());
+  const nothing = app('nothing', { 'main.js': '', 'vite.config.js': 'export default {};\n' });
+  check('a project with no page and no input fails', nothing.status !== 0 && nothing.stderr.includes('index.html'), nothing.stderr);
+}
+
 // What goes wrong is said, and the command fails.
 {
   const broken = app('broken', { ...sources, 'server.js': "import './nowhere.js';\n", 'framework.js': plugin.replace('BUILD', ''), 'vite.config.js': "import { framework } from './framework.js';\nexport default { plugins: [framework()] };\n" });

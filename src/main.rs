@@ -1553,18 +1553,32 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 continue;
             }
             let file = rathkit_pack::graph::absolute(&cwd, entry);
-            let html = match rathkit_pack::reads::read_to_string(&file) {
-                Ok(html) => html,
+            let host = plugin_host.as_ref().filter(|h| !h.info.style_only);
+            let read = match host {
+                Some(host) => host.page(entry, file, &cwd),
+                None => rathkit_pack::reads::read_to_string(&file).map(|html| (file, html)).map_err(|e| e.to_string()),
+            };
+            let (file, html) = match read {
+                Ok(page) => page,
                 Err(e) => {
                     eprintln!("error: {entry}: {e}");
                     return Done::Exit(ExitCode::FAILURE);
                 }
             };
             let dir = file.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.clone());
+            let mut by_plugin: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
             let scripts: Vec<(rathkit_pack::html::ScriptRef, std::path::PathBuf)> = rathkit_pack::html::module_scripts(&html)
                 .into_iter()
                 .map(|s| {
                     let path = if let Some(rooted) = s.src.strip_prefix('/') { rathkit_pack::graph::absolute(&cwd, rooted) } else { rathkit_pack::graph::absolute(&dir, &s.src) };
+                    if let Some(host) = host.filter(|_| !rathkit_pack::reads::is_file(&path)) {
+                        // No file: a module of a plugin, perhaps. The build asks for it by the name the page has for it.
+                        if let Ok(Some(found)) = host.resolve_id(&s.src, Some(&file.to_string_lossy()), false, "import-statement") {
+                            let id = std::path::PathBuf::from(found.id);
+                            by_plugin.insert(id.clone());
+                            return (s, id);
+                        }
+                    }
                     (s, path)
                 })
                 .collect();
@@ -1580,7 +1594,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: {entry} has no <script type=\"module\" src=\"...\"> to build");
                 return Done::Exit(ExitCode::FAILURE);
             }
-            expanded.extend(scripts.iter().chain(&styles).map(|(_, path)| path.to_string_lossy().into_owned()));
+            expanded.extend(scripts.iter().chain(&styles).map(|(s, path)| if by_plugin.contains(path) { s.src.clone() } else { path.to_string_lossy().into_owned() }));
             pages.push(Page { file, html, scripts, styles });
         }
         if !pages.is_empty() && outdir.is_none() {
@@ -2217,7 +2231,9 @@ fn write_pages(job: &Job, dir: &std::path::Path, output: &rathkit_pack::bundle::
     let sheets: Vec<&str> = output.files.iter().map(|f| f.name.as_str()).filter(|n| n.ends_with(css_extension)).collect();
     let public = job.cwd.join("public");
     // A page is written at its place under the folder that holds all the pages, so `index.html` and `nested/index.html` stay two files.
-    let root = pages_root(&job.pages).unwrap_or_else(|| job.cwd.clone());
+    // (Those of an app, under the folder of the project, as in Vite.)
+    let of_app = std::env::var_os("RATHKIT_BUILD_HOST").is_some();
+    let root = pages_root(&job.pages).filter(|_| !of_app || job.pages.iter().any(|p| !p.file.starts_with(&job.cwd))).unwrap_or_else(|| job.cwd.clone());
     for page in &job.pages {
         let mut html = page.html.clone();
         let under = page.file.strip_prefix(&root).ok().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
@@ -2225,7 +2241,9 @@ fn write_pages(job: &Job, dir: &std::path::Path, output: &rathkit_pack::bundle::
         let public_path = if job.options.public_path.starts_with('/') || job.options.public_path.contains("://") {
             job.options.public_path.clone()
         } else {
-            format!("{}{}", "../".repeat(under.components().count()), job.options.public_path)
+            let up = "../".repeat(under.components().count());
+            let path = job.options.public_path.as_str();
+            format!("{up}{}", if up.is_empty() { path } else { path.trim_start_matches("./") })
         };
         // Every change to the text, with the place it is made at; applied last first so the places of the others stay true.
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -2319,7 +2337,8 @@ fn write_pages(job: &Job, dir: &std::path::Path, output: &rathkit_pack::bundle::
         rathkit_pack::written::record(&target, rathkit_pack::written::Kind::Html, html.len() as u64);
         println!("{}  page", target.display());
     }
-    copy_public(&public, dir)
+    // (Of an app, the files of its public folder are there already, or not wanted: see `buildEnvironment` in app.mjs.)
+    if of_app { Ok(()) } else { copy_public(&public, dir) }
 }
 
 /// The folder that holds every page: pages are written under their place in it.

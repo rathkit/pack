@@ -73,8 +73,11 @@ function commandOf(target) {
   return args;
 }
 
-/** `builder.build(environment)`: the finished files, as Rollup's `generate` and `write` give them. */
-async function buildEnvironment(target) {
+/**
+ * `builder.build(environment)`: the finished files, as Rollup's `generate` and `write` give them. `mayBeNone`: a project need not have a page (an app
+ * that is only a server has the environment `client` all the same).
+ */
+async function buildEnvironment(target, mayBeNone = false) {
   if (!app.targets[target?.name]) throw new Error('builder.build() needs one of builder.environments');
   const { name } = target;
   // A framework may have changed what its builder says since (Astro sets the entries of the page once it knows them).
@@ -93,7 +96,7 @@ async function buildEnvironment(target) {
     socket.on('error', () => {});
     socket.pause();
     const copy = `${key}-${sockets.size}`;
-    builds.set(copy, { key, socket, token, target, collector, environment: app.environments[name], list: app.list, shared: app.sharesAll ? app.shared : null, minifyWorkers: !!(settings.environments.client?.build?.minify ?? cli.minify) });
+    builds.set(copy, { key, socket, token, target, collector, environment: app.environments[name], mayBeNone, list: app.list, shared: app.sharesAll ? app.shared : null, minifyWorkers: !!(settings.environments.client?.build?.minify ?? cli.minify) });
     import(`${pathToFileURL(app.file).href}?build=${copy}`).catch((error) => { log('error', error?.stack ?? error); socket.destroy(); });
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
@@ -130,7 +133,7 @@ export async function openBuilder(vite, inline) {
   return builderOf();
 }
 
-const builderOf = () => ({ environments: app.targets, config: app.resolved, build: buildEnvironment, buildApp: runBuildApp });
+const builderOf = () => ({ environments: app.targets, config: app.resolved, build: (target) => buildEnvironment(target), buildApp: runBuildApp });
 
 /** Runs the `buildApp` hooks and the config's `builder.buildApp`; when none of them builds anything, every environment is built. */
 async function runBuildApp() {
@@ -148,7 +151,7 @@ async function runBuildApp() {
   }
   await runOwn();
   const targets = Object.values(app.targets);
-  if (targets.every((target) => !target.isBuilt)) for (const target of targets) await buildEnvironment(target);
+  if (targets.every((target) => !target.isBuilt)) for (const target of targets) await buildEnvironment(target, targets.length > 1);
 }
 
 async function buildApp() {

@@ -105,6 +105,8 @@ let optionsInput;
 const HOOKS = ['resolveId', 'resolveDynamicImport', 'load', 'transform', 'moduleParsed', 'buildStart', 'buildEnd', 'renderChunk', 'generateBundle', 'writeBundle', 'closeBundle', 'closeWatcher', 'watchChange', 'resolveFileUrl', 'renderStart', 'banner', 'footer', 'intro', 'outro'];
 
 const toArray = (v) => (v === undefined || v === null || v === false ? [] : Array.isArray(v) ? v : [v]);
+/** `resolve.alias`, an object or a list, as a list. */
+const aliasList = (alias) => (Array.isArray(alias) ? alias : Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement })));
 const flatten = (list) => toArray(list).flatMap((item) => (Array.isArray(item) ? flatten(item) : [item])).filter(Boolean);
 const handlerOf = (hook) => (typeof hook === 'function' ? hook : hook && typeof hook.handler === 'function' ? hook.handler : null);
 
@@ -1721,11 +1723,21 @@ async function init(params) {
       // (Vite hands its hooks a config that has the sections the command line fills in; plugins write to them without checking.)
       // What the hooks before it returned is in it: a plugin may wrap the `builder.buildApp` of another (React Router does).
       const so = { ...config, ...Object.fromEntries(MERGED.filter((key) => settings[key] !== undefined).map((key) => [key, settings[key]])) };
-      const given = { ...so, root, build: { ...(so.build ?? {}) }, server: { ...(so.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
+      const { define, alias } = configOptions;
+      const resolve = { ...(config.resolve ?? {}), ...(alias ? { alias } : {}) };
+      const given = { ...so, root, ...(define && Object.keys(define).length ? { define: { ...define } } : {}), ...(config.resolve || alias ? { resolve } : {}), build: { ...(so.build ?? {}) }, server: { ...(so.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
+      const { conditions, mainFields } = resolve;
       const returned = await hook.call(createContext(plugin), given, { command, mode, isSsrBuild: !!cli.ssr });
+      // A hook may write to the config it is given, instead of returning what it changes or as well (Storybook sets the page to build this way).
+      for (const key of MERGED) if (settings[key] !== undefined || (given[key] !== undefined && (typeof given[key] !== 'object' || Object.keys(given[key] ?? {}).length > 0))) settings[key] = given[key];
+      if (given.define) configOptions.define = given.define;
+      if (given.resolve) {
+        if (given.resolve.alias) configOptions.alias = given.resolve.alias;
+        takeResolve({ conditions: given.resolve.conditions === conditions ? [] : given.resolve.conditions, mainFields: given.resolve.mainFields === mainFields ? [] : given.resolve.mainFields });
+      }
       if (returned) for (const key of MERGED) settings[key] = mergeSettings(settings[key], returned[key]);
       if (returned?.define) configOptions.define = { ...configOptions.define, ...returned.define };
-      if (returned?.resolve?.alias) configOptions.alias = [...toArray(configOptions.alias ?? []), ...(Array.isArray(returned.resolve.alias) ? returned.resolve.alias : Object.entries(returned.resolve.alias).map(([find, replacement]) => ({ find, replacement })))];
+      if (returned?.resolve?.alias) configOptions.alias = [...aliasList(configOptions.alias), ...aliasList(returned.resolve.alias)];
       takeResolve(returned?.resolve);
       const external = returned?.build?.rollupOptions?.external ?? returned?.build?.rolldownOptions?.external;
       if (external) hookExternals.push(...toArray(external));
@@ -1870,7 +1882,10 @@ async function init(params) {
   // (what asks for the graph of the build: the development server's hooks read it as `server.moduleGraph`)
   hooks.moduleGraph = !!cli.serve && ['handleHotUpdate', 'hotUpdate', 'configureServer'].some((name) => hooksOf(name).length > 0);
   // (an `options` hook may have replaced the input, as @rollup/plugin-multi-entry does)
-  const input = inputOptions.input !== firstInput ? inputOptions.input : ownInput ?? config.input ?? config.build?.rollupOptions?.input ?? config.build?.lib?.entry ?? webpackEntries(config.entry, config.context);
+  const input = inputOptions.input !== firstInput ? inputOptions.input : ownInput ?? config.input ?? config.build?.rollupOptions?.input ?? config.build?.lib?.entry ?? webpackEntries(config.entry, config.context)
+    // (The build of an app's pages starts from the page of the project when nothing is said, as in Vite.)
+    ?? (hosted && !environment.server && !(hosted.mayBeNone && !fs.existsSync(path.join(root, 'index.html'))) ? 'index.html' : undefined);
+  startsFromPage = !environment.server && Object.values(typeof input === 'string' ? [input] : input ?? []).some((file) => typeof file === 'string' && /\.html$/i.test(file));
   // How an environment's output is cut into files. (Settings of the config as a whole are among the environment's.)
   let ownOutput = [own.build?.rolldownOptions?.output ?? own.build?.rollupOptions?.output].flat()[0] ?? {};
   // (A plugin may say more about it: Nuxt puts what every page needs in one file this way.)
@@ -1897,7 +1912,7 @@ async function init(params) {
     hooks,
     define: Object.entries(configOptions.define).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]),
     // Aliases that are a name and a path (what `import.meta.glob` patterns need); the others (patterns, functions) work through the plugin.
-    aliases: toArray(Array.isArray(configOptions.alias) ? configOptions.alias : Object.entries(configOptions.alias ?? {}).map(([find, replacement]) => ({ find, replacement })))
+    aliases: aliasList(configOptions.alias)
       .filter((a) => typeof a?.find === 'string' && typeof a.replacement === 'string' && path.isAbsolute(a.replacement)).map((a) => [a.find, a.replacement]),
     conditions: resolveExtras.conditions,
     mainFields: resolveExtras.mainFields,
@@ -1959,10 +1974,12 @@ function manifestPlugin(given) {
 /** `entryFileNames`, `chunkFileNames` and `assetFileNames` of the environment that is built; a function is asked for each file (`fileName`). */
 let patterns = {};
 const inAssets = (extension) => (cli.environment ? path.posix.join(environment.options.build?.assetsDir ?? 'assets', `[name]-[hash]${extension}`) : undefined);
+/** The entry is a page: its scripts are named like the other files of an app. */
+let startsFromPage = false;
 function namePatterns(output) {
   // (The files of an app are where Vite has them: servers let browsers keep what is in `assets` for good.)
   const chunk = output.chunkFileNames ?? inAssets('.js');
-  patterns = { entry: output.entryFileNames, chunk, asset: output.assetFileNames ?? inAssets('[extname]'), paths: output.paths };
+  patterns = { entry: output.entryFileNames ?? (startsFromPage ? inAssets('.js') : undefined), chunk, asset: output.assetFileNames ?? inAssets('[extname]'), paths: output.paths };
   if (patterns.asset) cli.assetFileNames = patterns.asset;
   outputGiven = output;
   const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', 'es') : null);

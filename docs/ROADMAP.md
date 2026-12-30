@@ -148,7 +148,7 @@ Frameworks: Vite server-side rendering and the Environment API subset; SvelteKit
 
 Tools on top of a bundler, and Nx generators: Storybook, Vitest, Angular; Nx generators, conversions and module federation.
 
-- [ ] [7.5](https://github.com/rathkit/pack/issues/43) Storybook with a Vite or webpack builder runs on rkp `P1`
+- [x] [7.5](https://github.com/rathkit/pack/issues/43) Storybook with a Vite or webpack builder runs on rkp `P1`
 - [x] [7.6](https://github.com/rathkit/pack/issues/44) Vitest runs on rkp `P1`
 - [ ] [7.7](https://github.com/rathkit/pack/issues/45) Angular (esbuild builder) `P2`
 - [ ] [9.6](https://github.com/rathkit/pack/issues/46) Nx configuration generator, application and library generators, and a create-nx-workspace preset `P1`
