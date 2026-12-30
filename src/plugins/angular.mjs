@@ -28,6 +28,8 @@ const printed = (text, kind) => text.split(/\r?\n/).flatMap((line) => {
   return found && found[4] === kind ? [messageOf({ text: found[5], location: found[1] ? { file: found[1], line: Number(found[2]), column: Number(found[3]) - 1 } : null })] : [];
 });
 
+const isStyles = (options) => !!options.conditions?.includes('style');
+
 /** The command line for esbuild's options. */
 function commandOf(options, outdir, metafile) {
   const args = ['bundle'];
@@ -48,6 +50,8 @@ function commandOf(options, outdir, metafile) {
   if (options.sourcemap) args.push(options.sourcemap === true ? '--sourcemap' : `--sourcemap=${options.sourcemap}`);
   if (options.sourcesContent === false) args.push('--no-sources-content');
   if (options.target) args.push(`--target=${[].concat(options.target).join(',')}`);
+  // (Angular has `await` rewritten in an application with zone.js, which does not see it otherwise.)
+  for (const [name, value] of Object.entries(options.supported ?? {})) args.push(`--supported:${name}=${value}`);
   each('--external', options.external);
   each('--condition', options.conditions);
   each('--main-field', options.mainFields);
@@ -79,7 +83,8 @@ const allFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((
 /** The files in `dir` as those of a build into `options.outdir`, which nothing was written to. esbuild's hashes are capitals: Angular tells the name of an entry by them. */
 function resultOf(options, root, dir, metafile) {
   const outdir = path.resolve(root, options.outdir ?? '.');
-  const files = allFiles(dir).map((file) => ({ name: path.relative(dir, file).split(path.sep).join('/'), bytes: fs.readFileSync(file) }));
+  // (Pack writes a module beside a style sheet that is an entry. esbuild does not.)
+  const files = allFiles(dir).filter((file) => !isStyles(options) || !/\.js(?:\.map)?$/.test(file)).map((file) => ({ name: path.relative(dir, file).split(path.sep).join('/'), bytes: fs.readFileSync(file) }));
   const renamed = new Map();
   for (const { name } of files) {
     const now = name.replace(/-([0-9a-z]{8})(?=\.[a-z0-9]+(?:\.map)?$)/, (_, hash) => `-${hash.toUpperCase()}`);
@@ -96,6 +101,10 @@ function resultOf(options, root, dir, metafile) {
   const here = `${path.relative(root, dir).split(path.sep).join('/')}/`;
   const place = (name) => (name.startsWith(here) ? relative(name.slice(here.length)) : name);
   meta.outputs = Object.fromEntries(Object.entries(meta.outputs).map(([name, output]) => [place(name), { ...output, imports: output.imports.map((i) => (i.external ? i : { ...i, path: place(i.path) })), ...(output.cssBundle && { cssBundle: place(output.cssBundle) }) }]));
+  if (isStyles(options)) {
+    const entry = Object.values(meta.outputs).find((output) => output.entryPoint)?.entryPoint;
+    meta.outputs = Object.fromEntries(Object.entries(meta.outputs).filter(([name]) => !/\.js(?:\.map)?$/.test(name)).map(([name, output]) => [name, name.endsWith('.css') ? { ...output, entryPoint: entry } : output]));
+  }
   return { outputFiles, metafile: meta };
 }
 
@@ -129,7 +138,8 @@ async function run(args, root, plugins) {
 
 /** esbuild's `context`: the plugins are set up once, and each `rebuild` runs the program. */
 export async function context(esbuild, given) {
-  if (given.conditions?.includes('style') && !process.env.RATHKIT_NG_STYLES) return esbuild.context(given);
+  // The sheets of components are a build each, two for every component, and become text in the scripts: they are not worth a program each. The global one is.
+  if (isStyles(given) && Array.isArray(given.entryPoints)) return esbuild.context(given);
   const options = { ...given };
   const root = path.resolve(options.absWorkingDir ?? '.');
   const hooks = [];
@@ -175,8 +185,9 @@ export async function context(esbuild, given) {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-'));
       try {
         const metafile = path.join(dir, 'meta.json');
-        const { code, said } = await run(commandOf(options, path.join(dir, 'out'), metafile), root, plugins);
-        if (process.env.RATHKIT_PLUGIN_DEBUG) console.error(commandOf(options, path.join(dir, 'out'), metafile).join(' '), said);
+        const args = commandOf(options, path.join(dir, 'out'), metafile);
+        const { code, said } = await run(args, root, plugins);
+        if (process.env.RATHKIT_PLUGIN_DEBUG) console.error(args.join(' '), said);
         warnings.push(...printed(said, 'warning'));
         if (code === 0) Object.assign(result, resultOf(options, root, path.join(dir, 'out'), metafile));
         else if (!errors.length) errors.push(...printed(said, 'error'));
