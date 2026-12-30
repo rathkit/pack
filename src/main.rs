@@ -113,6 +113,17 @@ fn real_main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        // For Vitest under `rkp exec` (src/plugins/exec.mjs): the modules that its tests need, made ready for Vite's module runner.
+        Some((cmd, [])) if cmd == "--runner-modules" => {
+            let mut request = String::new();
+            match std::io::Read::read_to_string(&mut std::io::stdin(), &mut request).map_err(|e| e.to_string()).and_then(|_| rathkit_pack::bundle::answer_runner(&request)) {
+                Ok(answer) => help(&answer),
+                Err(message) => {
+                    eprintln!("error: --runner-modules: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some((cmd, files)) if cmd == "--graph" && !files.is_empty() => graph(files),
         Some((cmd, files)) if cmd == "--resolve-dump" && !files.is_empty() => resolve_dump(files),
         Some((cmd, files)) if cmd == "--ts-verdicts" && !files.is_empty() => ts_verdicts(files),

@@ -107,6 +107,7 @@ jobs:
       - run: node tools/run-plugins.mjs
       - run: node tools/run-ssr.mjs
       - run: node tools/run-app.mjs
+      - run: node tools/run-vitest.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
@@ -272,6 +273,7 @@ jobs:
       - run: node tools/run-plugins.mjs
       - run: node tools/run-ssr.mjs
       - run: node tools/run-app.mjs
+      - run: node tools/run-vitest.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs

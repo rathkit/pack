@@ -343,7 +343,7 @@ pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs"))] {
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs"))] {
             std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
         }
     }
@@ -361,7 +361,7 @@ pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
             return Err(format!("there is no {command} in node_modules/.bin, and no such file"));
         }
     };
-    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).status();
+    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).env("RATHKIT_VERSION", env!("CARGO_PKG_VERSION")).status();
     let _ = std::fs::remove_dir_all(&dir);
     status.map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run {command}: {e}"))
 }

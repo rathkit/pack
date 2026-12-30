@@ -21,6 +21,7 @@ leaf at the repository root on purpose: a `node_modules` or `package.json` above
 | `tools/run-federation.mjs` | `@rspack/core`, `@module-federation/enhanced`, `@module-federation/vite`, `vite`, `typescript`, `react`, `react-dom`, `lodash-es` |
 | `tools/run-hmr.mjs` | `react`, `react-dom`, `react-refresh`, `rxjs`, `lodash-es`, `three`, `vue`, `@vitejs/plugin-vue`, `svelte`, `@sveltejs/vite-plugin-svelte`, `vite` |
 | `tools/run-dts.mjs`, `tools/test-npm-wrapper.mjs` | `typescript` |
+| `tools/run-vitest.mjs` | `vitest`, `vite`, `happy-dom` |
 | `tools/run-target.mjs`, `tools/check-estree.mjs` | `acorn` |
 | `tools/diff-semver.mjs` | `semver` |
 | `tools/diff-real.mjs` | the packages in `node_modules` at the top level: `typescript`, `acorn`, `semver`, `rxjs`, `react` run |

@@ -18,6 +18,11 @@ about stability.
 
 ## Unreleased
 
+### Added
+
+- `rkp exec vitest` runs Vitest with the project's modules made ready by Pack, all that the tests need in one go. Vitest, its configuration and the plugins stay as they are
+  ([#44](https://github.com/rathkit/pack/issues/44)).
+
 ### Changed
 
 - A build with `--splitting` and `--sourcemap` that writes many chunks is faster: for the map of each chunk, Pack looked at the modules of all chunks. Of 1,500 small chunks it takes 0.29 s
@@ -37,6 +42,7 @@ about stability.
   ([#425](https://github.com/rathkit/pack/issues/425)).
 - Code without semicolons in `rkp serve --hmr`: a call of an imported function was read as a call of the line before, when that line ends with JSX or a comment stands between the two
   ([#426](https://github.com/rathkit/pack/issues/426)).
+- An error in a function called through its module (`(0, x.y)()`) is shown by source maps where the name of the function is, not a few columns after it.
 
 ## 0.7.0-beta.0 - 2026-12-29
 
