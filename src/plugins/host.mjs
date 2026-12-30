@@ -2092,6 +2092,12 @@ let compilesFirst = false;
 /** The config is one of Vite's, whose own steps run between the plugins. */
 let isVite = false;
 
+/** What Rolldown calls the type of a file nobody gave one. (Its own plugins, that of React for one, take nothing else than a name.) */
+const typeByName = (id) => {
+  const extension = /\.(\w+)$/.exec(id.split('?')[0])?.[1].toLowerCase();
+  return { jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', json: 'json', css: 'css', txt: 'text' }[extension] ?? 'js';
+};
+
 async function transformModule(code, id, moduleType) {
   // Rollup knows the module (`getModuleInfo`) while its transform hooks run; @rollup/plugin-commonjs reads its `meta`.
   if (!moduleInfo.has(id)) moduleInfoFor(id, { id });
@@ -2117,7 +2123,7 @@ async function transformModule(code, id, moduleType) {
     if (hook.filter && (!matchesFilter(hook.filter.id, id) || !matchesFilter(hook.filter.code, current))) continue;
     const context = createContext(plugin, id);
     context.getCombinedSourcemap = () => composeAll(maps) ?? { version: 3, sources: [id], names: [], mappings: '' };
-    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type }], context);
+    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type ?? (source ? 'js' : typeByName(id)) }], context);
     if (result === null || result === undefined) continue;
     const object = typeof result === 'string' ? { code: result } : result;
     if (debug) console.error(`[host]   transform ${JSON.stringify(id.slice(-45))} => ${JSON.stringify(object.code ?? null)?.slice(0, 500)} meta=${JSON.stringify(object.meta)?.slice(0, 200)}`);

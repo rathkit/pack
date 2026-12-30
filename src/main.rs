@@ -1702,8 +1702,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         bundle_options.hmr = true;
         treeshake = false;
         options.skip_unasked = true;
-        // React Fast Refresh needs the runtime of the project's own `react-refresh`.
-        let runtime = cwd.ancestors().map(|d| d.join("node_modules").join("react-refresh").join("cjs").join("react-refresh-runtime.development.js")).find(|f| f.is_file());
+        // React Fast Refresh needs the runtime of the project's own `react-refresh`, or the copy that Vite's plugins for React have in them.
+        let runtime = ["react-refresh/cjs/react-refresh-runtime.development.js", "@vitejs/plugin-react/dist/refresh-runtime.js", "@vitejs/plugin-react-swc/refresh-runtime.js"]
+            .iter()
+            .find_map(|file| cwd.ancestors().map(|d| d.join("node_modules").join(file)).find(|f| f.is_file()));
         let has_react = cwd.ancestors().any(|d| d.join("node_modules").join("react").join("package.json").is_file());
         let wanted = react_refresh.unwrap_or(runtime.is_some() && has_react);
         if wanted {

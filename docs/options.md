@@ -127,7 +127,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--host HOST` | `host` | The address to listen on. Default `localhost`. `0.0.0.0` is every address of the machine. |
 | `--open[=/PAGE]` |  | Open the page in a browser. |
 | `--hmr` | `hmr` | Replace changed modules in the open page, instead of loading it again. |
-| `--react-refresh` | `reactRefresh` | `--hmr`: React components keep their state. On when the project has `react-refresh`. |
+| `--react-refresh` | `reactRefresh` | `--hmr`: React components keep their state. On when the project has `react-refresh` or a React plugin of Vite. |
 | `--no-react-refresh` | `reactRefresh` | Turn that off. |
 | `--https` | `https` | Serve over HTTPS, with a certificate made for this machine. |
 | `--https-cert FILE` | `https` | A certificate of your own (PEM). In the API: `https: { cert, key }`. |
