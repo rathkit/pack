@@ -4312,9 +4312,9 @@ struct Scanner<'b, 'a> {
     /// The build's definitions, and for this module the properties of objects that nothing writes.
     defines: crate::define::Defines,
     edits: Vec<Edit>,
+    /// Where the expression statements begin that follow a statement without a `;` at its end (see `note_unended`).
+    unended: HashSet<u32>,
     /// Identifiers written as `{ a }` in an object, which become `{ a: renamed }`.
-    /// Where the expression statements of a statement list (a block, a function body, a case, the program) begin.
-    statement_starts: HashSet<u32>,
     shorthand: HashSet<NodeId>,
     /// Identifiers already handled by the statement form.
     skip: HashSet<NodeId>,
@@ -4349,7 +4349,7 @@ struct Scanner<'b, 'a> {
 
 impl<'b, 'a> Scanner<'b, 'a> {
     fn new(bundler: &'b mut Bundler<'a>, module: &'a Module, ast: &'a Ast, semantic: &'a Semantic, defines: crate::define::Defines) -> Scanner<'b, 'a> {
-        Scanner { hoisted: Default::default(), living: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), statement_starts: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
+        Scanner { hoisted: Default::default(), living: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), unended: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
     }
 }
 
@@ -4687,7 +4687,25 @@ impl<'a> Scanner<'_, 'a> {
     }
 
     /// Code written without semicolons: a line that begins with a name the bundle now writes as `(0, x.y)` or `(x)` would be read as a call
-    /// of what the line before it ends with. When that line does not end a statement, the new text starts with the `;` the author left out.
+    /// of what the line before it ends with. When no `;` ends the statement before, the new text starts with the one the author left out.
+    /// Notes which statements of a list, those of `range`, begin on a later line than the statement before them, which has no `;` at its end.
+    /// (The statements are asked, not the text: a comment may stand between them. An empty one may be what is left of a type.)
+    fn note_unended(&mut self, list: &[NodeId], range: std::ops::Range<usize>) {
+        let ast = self.ast;
+        let bytes = self.module.source.as_bytes();
+        for i in range {
+            let start = ast[list[i]].span.start;
+            if !matches!(ast[list[i]].kind, NodeKind::ExprStmt(_)) {
+                continue;
+            }
+            let Some(before) = list[..i].iter().rev().find(|&&n| !matches!(ast[n].kind, NodeKind::Empty)) else { continue };
+            let end = ast[*before].span.end;
+            if end <= start && bytes[end as usize - 1] != b';' && bytes[end as usize..start as usize].contains(&b'\n') {
+                self.unended.insert(start);
+            }
+        }
+    }
+
     fn guard_line_start(&self, start: u32, pieces: &mut Vec<Piece>) {
         let opens = match pieces.first() {
             Some(Piece::Text(text)) => text.starts_with('(') || text.starts_with('['),
@@ -4696,27 +4714,9 @@ impl<'a> Scanner<'_, 'a> {
         if !opens {
             return;
         }
-        // Only the first token of a statement that stands in a list: `if (a)\n b()` has no statement before `b()` to end.
-        if !self.statement_starts.contains(&start) {
-            return;
+        if self.unended.contains(&start) {
+            pieces.insert(0, Piece::Text(";".into()));
         }
-        let before = &self.module.source[..start as usize];
-        let trimmed = before.trim_end();
-        // Only a name that begins a line can be a statement of its own.
-        if trimmed.len() == before.len() || !before[trimmed.len()..].contains('\n') {
-            return;
-        }
-        let Some(last) = trimmed.chars().next_back() else { return };
-        let ends_expression = last.is_alphanumeric() || matches!(last, '_' | '$' | ')' | ']' | '}' | '\'' | '"' | '`');
-        if !ends_expression {
-            return;
-        }
-        // `return` and its like are followed by an expression, not by a new statement.
-        let word: String = trimmed.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$')).collect::<Vec<_>>().into_iter().rev().collect();
-        if matches!(word.as_str(), "return" | "typeof" | "void" | "delete" | "throw" | "await" | "yield" | "new" | "in" | "of" | "instanceof" | "case" | "else" | "do" | "extends" | "default" | "async") {
-            return;
-        }
-        pieces.insert(0, Piece::Text(";".into()));
     }
 
     fn ident(&mut self, node: NodeId) {
@@ -4928,8 +4928,8 @@ impl<'a> Scanner<'_, 'a> {
         let ast = self.ast;
         let size = |i: usize| (ast[list[i]].span.end - ast[list[i]].span.start) as usize;
         let walk = |scanner: &mut Scanner<'_, '_>, range: std::ops::Range<usize>| {
+            scanner.note_unended(list, range.clone());
             let statements = &list[range];
-            scanner.statement_starts.extend(statements.iter().filter(|&&n| matches!(ast[n].kind, NodeKind::ExprStmt(_))).map(|&n| ast[n].span.start));
             for &statement in statements {
                 scanner.walk_in(statement, wrapped, this_bound);
             }
@@ -4996,11 +4996,7 @@ impl<'a> Scanner<'_, 'a> {
         let ast = self.ast;
         self.note_name_hint(node);
         if let NodeKind::Program(list) | NodeKind::Block(list) | NodeKind::StaticBlock(list) | NodeKind::Case { body: list, .. } = ast[node].kind {
-            for &statement in ast.list(list) {
-                if matches!(ast[statement].kind, NodeKind::ExprStmt(_)) {
-                    self.statement_starts.insert(ast[statement].span.start);
-                }
-            }
+            self.note_unended(ast.list(list), 0..ast.list(list).len());
             let span = ast[node].span;
             // These hold nothing but the list (a `case` has a test as well).
             if (span.end - span.start) as usize >= scan_split_bytes().unwrap_or(BIG_LIST) && matches!(ast[node].kind, NodeKind::Program(_) | NodeKind::Block(_)) && self.walk_in_stretches(ast.list(list), wrapped, this_bound) {
