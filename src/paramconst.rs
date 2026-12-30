@@ -369,10 +369,11 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
     // calls pass is not known. Outside development the runtime's `jsx` and `jsxs` are passed a tag, props and perhaps a key, and no more.
     for module in &graph.modules {
         let Some(parsed) = module.parsed.as_ref().filter(|p| p.uses_jsx) else { continue };
-        if graph.jsx.automatic {
+        let jsx = graph.jsx_of(module);
+        if jsx.automatic {
             let Some(Edge::Module(target)) = module.record.jsx_runtime.and_then(|r| module.edges.get(r)) else { continue };
             for name in ["jsx", "jsxs", "jsxDEV", "Fragment"] {
-                if name == "jsxDEV" && !graph.jsx.dev {
+                if name == "jsxDEV" && !jsx.dev {
                     continue;
                 }
                 let called = match resolve_export(graph, *target, name) {
@@ -381,7 +382,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                     _ => None,
                 };
                 let Some(&c) = called else { continue };
-                if graph.jsx.dev || name == "Fragment" {
+                if jsx.dev || name == "Fragment" {
                     candidates[c].bad = true;
                     continue;
                 }
@@ -390,7 +391,7 @@ pub fn analyze(graph: &Graph, linked: &Linked, shaken: &crate::shake::Shaken) ->
                 }
             }
         } else {
-            for path in [&graph.jsx.factory, &graph.jsx.fragment] {
+            for path in [&jsx.factory, &jsx.fragment] {
                 let root = path.split('.').next().unwrap_or("");
                 let symbol = parsed.ast.find_atom(root).and_then(|atom| parsed.semantic.lookup_local(parsed.semantic.root_scope(), atom));
                 if let Some(&c) = symbol.and_then(|s| local[module.id.index()].get(&s)) {

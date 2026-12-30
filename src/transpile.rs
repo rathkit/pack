@@ -26,6 +26,8 @@ struct Edit {
 /// values, an enum with a member that is not a constant.
 pub fn transpile(source: &str, path: &str, options: ParseOptions, jsx: &JsxOptions) -> Option<(String, String)> {
     let parsed = crate::parser::parse(source, options).ok()?;
+    let own = if parsed.ast.uses_jsx { jsx.of_file(source) } else { None };
+    let jsx = own.as_ref().unwrap_or(jsx);
     let mut work = Work { source, path, parsed: &parsed, ast: &parsed.ast, jsx, ts: options.ts, edits: Vec::new(), runtime: Vec::new(), lines: Positions::new(source) };
     work.collect()?;
     Some(work.write())

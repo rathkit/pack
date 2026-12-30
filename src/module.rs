@@ -81,7 +81,7 @@ pub struct ExportEntry {
 
 /// A module's imports, exports and requests.
 /// How JSX becomes JavaScript.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsxOptions {
     /// `_jsx("div", { children })` from `<import_source>/jsx-runtime`, as React 17+ expects.
     /// Otherwise `factory("div", props, ...children)`.
@@ -100,6 +100,62 @@ impl Default for JsxOptions {
     }
 }
 
+impl JsxOptions {
+    /// What a file says of itself in the comments it begins with: `@jsxImportSource preact`, `@jsx h`, `@jsxFrag Fragment`, `@jsxRuntime classic`.
+    /// `None` for one that says nothing, which nearly all do. A file that names a function (`@jsx`) means that it is called, and one
+    /// that names a package that its runtime is used, whatever the project does, unless it names the runtime as well.
+    pub fn of_file(&self, source: &str) -> Option<JsxOptions> {
+        if !source.contains("@jsx") {
+            return None;
+        }
+        let mut own = self.clone();
+        let (mut runtime, mut factory, mut package) = (None, false, false);
+        for comment in first_comments(source) {
+            let mut words = comment.split_whitespace().map(|w| w.trim_start_matches('*')).filter(|w| !w.is_empty()).peekable();
+            while let Some(word) = words.next() {
+                if !matches!(word, "@jsx" | "@jsxFrag" | "@jsxImportSource" | "@jsxRuntime") {
+                    continue;
+                }
+                let Some(&value) = words.peek().filter(|v| !v.starts_with('@')) else { continue };
+                match word {
+                    "@jsx" => (own.factory, factory) = (value.to_string(), true),
+                    "@jsxFrag" => own.fragment = value.to_string(),
+                    "@jsxImportSource" => (own.import_source, package) = (value.to_string(), true),
+                    _ => runtime = Some(value == "automatic"),
+                }
+            }
+        }
+        own.automatic = runtime.unwrap_or(package || self.automatic && !factory);
+        Some(own)
+    }
+}
+
+/// The texts of the comments before the first statement of a file that is not a directive (`"use client"`).
+fn first_comments(source: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if rest.starts_with("#!") {
+        rest = rest.split_once('\n').map_or("", |(_, after)| after);
+    }
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if let Some(text) = rest.strip_prefix("/*") {
+            let Some((comment, after)) = text.split_once("*/") else { return found };
+            found.push(comment);
+            rest = after;
+        } else if let Some(text) = rest.strip_prefix("//") {
+            let (comment, after) = text.split_once('\n').unwrap_or((text, ""));
+            found.push(comment);
+            rest = after;
+        } else if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let Some((_, after)) = rest[1..].split_once(quote) else { return found };
+            rest = after;
+        } else {
+            return found;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ModuleRecord {
     pub requests: Vec<Request>,
@@ -113,6 +169,8 @@ pub struct ModuleRecord {
     pub uses_commonjs_globals: bool,
     /// For JSX compiled to the automatic runtime: the request for `jsx-runtime`.
     pub jsx_runtime: Option<usize>,
+    /// How the file has its JSX compiled, when it says so itself (see `JsxOptions::of_file`).
+    pub jsx: Option<Box<JsxOptions>>,
 }
 
 impl ModuleRecord {
