@@ -1673,9 +1673,9 @@ async function init(params) {
   if (compilesFirst) process.env.NODE_ENV ||= cli.serve ? 'development' : 'production';
   if (!hosted && !guest) installWebpackShims();
   for (const entry of cli.entries ?? []) usedChunkNames.add(`${path.basename(entry, path.extname(entry))}.js`);
-  let config = hosted?.shared?.config ?? params.object ?? {};
+  let config = hosted?.shared?.config ?? hosted?.object ?? params.object ?? {};
   const parcelrcOnly = params.config && /\.parcelrc$/.test(params.config);
-  if (params.config && !params.object && !parcelrcOnly && !hosted?.shared) {
+  if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
     // (A build of an app that shares nothing has a config, and plugins, of its own.)
     const url = pathToFileURL(path.resolve(root, params.config)).href + (hosted ? `?build=${hosted.key}` : '');
     let mod;
@@ -1886,9 +1886,10 @@ async function init(params) {
   // (so does a webpack rule that names sass-loader, less-loader or stylus-loader.)
   const ruleLoaders = flatten(rules ?? []).flatMap(function expand(r) { return [r, ...flatten(r.rules ?? []).flatMap(expand), ...flatten(r.oneOf ?? []).flatMap(expand)]; }).flatMap((r) => normalizeUse(r).map((u) => String(u.loader ?? '')));
   const ownPreprocessor = [...pre, ...list, ...post].some((plugin) => /less|sass|scss|stylus/i.test(plugin?.name ?? '')) || ruleLoaders.some((l) => /(?:^|[\\/])(?:sass|less|stylus)-loader(?:[\\/]|$)/.test(l));
-  const preprocessors = await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
+  // (Plugins of esbuild's do that themselves.)
+  const preprocessors = hosted?.object ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
-  if (hosted) plugins.push(hosted.collector);
+  if (hosted?.collector) plugins.push(hosted.collector);
   const { manifest } = environment.options.build ?? {};
   // An environment of a Vite config is built (`--environment NAME`, or `--ssr`, which is `ssr`): its files are named and referred to as the config says.
   const named = !!(cli.environment || cli.ssr);
