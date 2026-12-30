@@ -16,6 +16,21 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
+## 0.7.1-beta.0 - 2026-12-30
+
+**Update if you use `--minify` with 0.6.0-beta.0 or 0.7.0-beta.0.** It could write a program that does something else, without a message. This version is 0.7.0-beta.0 with that fixed, and
+nothing else is changed.
+
+### Fixed
+
+- **A value read before an assignment could be lost** ([#437](https://github.com/rathkit/pack/issues/437)), since 0.6.0-beta.0. With a variable that is declared without a value and assigned in
+  one place (`let current;`), `const previous = current; current = next; return previous;` returned the new value.
+- **Output that does not parse**, since 0.6.0-beta.0: a call in an expression (`if (a) told(a)`) of a function that comes to nothing (`hook?.()` where `hook` is always `null`) left an
+  operator with nothing after it.
+- The build stopped (`is not a char boundary`) when a function was moved whose name starts with a letter outside ASCII, as Angular's own names do (`ɵ`).
+
+`tools/run-bindings.mjs` compares 3,080 small programs with their minified form on every change. 0.7.0-beta.0 got 168 of them wrong.
+
 ## 0.7.0-beta.0 - 2026-12-29
 
 Pack builds whole apps of Vite's frameworks: SvelteKit and React Router with `rkp bundle --app`, Astro and Nuxt with `rkp exec`. `rkp serve` serves html pages and follows the

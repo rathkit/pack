@@ -135,3 +135,13 @@ fn a_var_that_is_declared_twice_keeps_its_alias() {
     );
     assert!(!text.is_empty());
 }
+
+/// `let x;` that is assigned in one place: what was read before that is not what it holds after. (tools/run-bindings.mjs has the combinations.)
+#[test]
+fn what_a_name_held_before_its_one_assignment_is_kept() {
+    let text = esm(
+        "before",
+        "let x; function set(i) { const p = x; x = i; return p; }\nlog.push(String(set(1)), set(2), x);\nfunction own() { let y; return { set(i) { const p = y; y = i; return [p, p]; } }; }\nconst o = own();\no.set(3);\nlog.push(o.set(4));\nlet z; function swap(i) { const { a } = { a: 1 }, p = z; z = a + i; return () => p; }\nswap(5);\nlog.push(swap(6)());",
+    );
+    assert!(!text.is_empty());
+}

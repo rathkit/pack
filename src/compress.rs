@@ -1765,6 +1765,18 @@ pub(crate) fn inlinable_constants(ast: &Ast, sem: &Semantic, tree: &Walk, shared
     out
 }
 
+/// Whether the declaration of `name` gives it its value. The one write of a `let x;` is an assignment that comes later: `let p = x; x = 1; use(p)`
+/// reads what `x` was before.
+fn set_where_declared(ast: &Ast, parent: &[Option<NodeId>], name: NodeId) -> bool {
+    std::iter::successors(Some(name), |n| parent[n.index()])
+        .find_map(|n| match ast[n].kind {
+            NodeKind::VarDeclarator { init: Some(_), .. } => Some(true),
+            NodeKind::VarDeclarator { init: None, .. } => Some(parent[n.index()].and_then(|decl| parent[decl.index()]).is_some_and(|l| matches!(ast[l].kind, NodeKind::ForIn { .. } | NodeKind::ForOf { .. }))),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Declarations `let n = t;` of a name that is read more than once and never assigned, where `t` is a name that is never assigned either (a
 /// parameter, or a `let` or `const` that is set where it is declared and comes before): the declarator by the nodes that read `n` and the
 /// symbol of `t`. Every read is the name `t`, and the declarator is left out; the names are tied so that both are written alike.
@@ -1809,7 +1821,7 @@ pub(crate) fn inlinable_aliases(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
             SymbolKind::Param => source.writes == 0 && (strict || (sem.scope(root).kind == ScopeKind::Module && sem.scope(root).flags & scope_flags::SLOPPY == 0) || sem.scope(source.scope).flags & scope_flags::ARROW != 0),
             SymbolKind::Const | SymbolKind::Let => {
                 // Read here and somewhere else: a name read only here is written where it is read (see `movable_values`), and its declaration is not there.
-                source.reads >= 2 && source.writes == 1 && !(source.scope == root && sem.scope(root).kind != ScopeKind::Module) && source.decl.is_some_and(|d| ast[d].span.end <= ast[n].span.start)
+                source.reads >= 2 && source.writes == 1 && !(source.scope == root && sem.scope(root).kind != ScopeKind::Module) && source.decl.is_some_and(|d| ast[d].span.end <= ast[n].span.start && (source.kind == SymbolKind::Const || set_where_declared(ast, parent, d)))
             }
             _ => false,
         };
@@ -4260,10 +4272,10 @@ impl Ctx<'_> {
     }
 
     /// A statement that is a value and nothing else (`null;`, what `null && f()` came to): it is not written, and so it is not part of a run of
-    /// expressions either.
+    /// expressions either. Not one whose value is written where its function is called: `a && (() => { null })()` needs it there.
     fn is_void_statement(&self, s: NodeId) -> bool {
         let NodeKind::ExprStmt(e) = self.ast[s].kind else { return false };
-        !self.ast[s].has(flags::DIRECTIVE) && self.in_statement_list(s) && self.defines.fold(self.ast, self.sem, e).is_some()
+        !self.ast[s].has(flags::DIRECTIVE) && self.in_statement_list(s) && !self.away.contains(&e) && self.defines.fold(self.ast, self.sem, e).is_some()
     }
 
     /// Whether statement `s` is written as one expression followed by a `;`: an expression statement, or an `if` that became one.

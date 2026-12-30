@@ -134,6 +134,9 @@ jobs:
       # a piece for every statement it must print what one pass prints.
       - if: matrix.baseline
         run: node tools/check-pieces.mjs
+      # What a variable holds before and after it is assigned: 3,080 small programs must give what they give without minifying.
+      - if: matrix.baseline
+        run: node tools/run-bindings.mjs
       - run: node tools/run-worstcase.mjs
       - run: node tools/run-writes.mjs
       - run: node tools/run-library.mjs
