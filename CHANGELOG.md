@@ -24,6 +24,8 @@ about stability.
   ([#416](https://github.com/rathkit/pack/issues/416)).
 - `--minify` is much faster on long rows of functions that are each called once, by the one before: 50,000 modules of that kind take 1.4 s instead of 3.7 s, and 630 MB instead of 840 with a
   source map. The output is the same ([#420](https://github.com/rathkit/pack/issues/420)).
+- `--minify` of a big program takes less memory (the TypeScript compiler 96 MB instead of 101), and its first build with `--watch` is about 4% faster: less of it is parsed twice, and memory is
+  no longer given back to the system before the output is written, unless a source map still has to be made ([#416](https://github.com/rathkit/pack/issues/416)).
 
 ## 0.7.0-beta.0 - 2026-12-29
 

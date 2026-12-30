@@ -522,14 +522,7 @@ fn private_names<'a>(summaries: &[&'a Summary<'a>], layout: &Layout, source: &st
 }
 
 fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, options: &Options, tree: Option<parser::Parsed>) -> Result<Unit<'s>, String> {
-    let mut parsed = match tree {
-        Some(parsed) => parsed,
-        None => parser::parse(text, super::relocate::piece(options.sloppy)).map_err(|e| format!("cannot minify: {e}"))?,
-    };
-    // All pieces are held at once, and there is room for more than twice the tokens they have: what follows goes there.
-    parsed.tokens.shrink_to_fit();
-    parsed.semantic.shrink();
-    let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
+    let (parsed, gone) = parse_piece(text, options, tree)?;
     let mut facts = Facts::default();
     facts.collect(&parsed.ast, &parsed.semantic, text);
     facts.occurrences.shrink_to_fit();
@@ -549,6 +542,19 @@ fn analyze<'s>(text: &'s str, range: &std::ops::Range<usize>, layout: &Layout, o
     let unresolved = counts.into_iter().collect();
     let group = layout.scope_at(range);
     Ok(Unit { source: text, group, parsed, facts, prep, gone, unresolved })
+}
+
+/// The syntax tree of a piece, and the `else` branches taken out of it. The same text gives the same tree, node for node.
+fn parse_piece(text: &str, options: &Options, tree: Option<parser::Parsed>) -> Result<(parser::Parsed, Vec<(u32, u32)>), String> {
+    let mut parsed = match tree {
+        Some(parsed) => parsed,
+        None => parser::parse(text, super::relocate::piece(options.sloppy)).map_err(|e| format!("cannot minify: {e}"))?,
+    };
+    // All pieces are held at once, and there is room for more than twice the tokens they have: what follows goes there.
+    parsed.tokens.shrink_to_fit();
+    parsed.semantic.shrink();
+    let gone = if options.syntax { drop_silent_else(text, &mut parsed) } else { Vec::new() };
+    Ok((parsed, gone))
 }
 
 fn second_round(options: &Options) -> bool {
@@ -674,9 +680,9 @@ fn second_look_in_parts(out: String, cuts: &[(usize, Part)], options: &Options, 
 /// The least a build has to parse, in bytes, for pieces to be let go.
 const LET_GO_BYTES: usize = 1 << 20;
 
-/// Which of the pieces to parse are let go once their names are known (see `in_pieces`): the smaller ones, up to 40% of the text. They are the
+/// Which of the pieces to parse are let go once their names are known (see `in_pieces`): the smaller ones, up to `share` percent of the text. They are the
 /// last to be written, when most of the big ones are gone.
-fn let_go(sizes: &[usize], parsed: impl Fn(usize) -> bool) -> Vec<bool> {
+fn let_go(sizes: &[usize], share: usize, parsed: impl Fn(usize) -> bool) -> Vec<bool> {
     let mut out = vec![false; sizes.len()];
     let mut order: Vec<usize> = (0..sizes.len()).filter(|&i| parsed(i)).collect();
     let all: usize = order.iter().map(|&i| sizes[i]).sum();
@@ -684,7 +690,7 @@ fn let_go(sizes: &[usize], parsed: impl Fn(usize) -> bool) -> Vec<bool> {
         return out;
     }
     order.sort_by_key(|&i| sizes[i]);
-    let mut left = all / 5 * 2;
+    let mut left = all / 100 * share;
     for i in order {
         let Some(rest) = left.checked_sub(sizes[i]) else { break };
         left = rest;
@@ -725,17 +731,20 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
 
     // 1. Parse and analyze every piece that was not kept.
     let parse = |i: usize| analyze(text_of(i), &ranges[i], layout, &options, trees.get(i).and_then(|t| t.lock().expect("tree").take()));
-    // A process that goes on building should not have grown for its first build: of a big one some pieces are let go once their names are
-    // known, and parsed again when they are written.
-    let lets_go = if keep { let_go(&sizes, |i| before[i].is_none()) } else { vec![false; ranges.len()] };
-    let noted: Vec<Mutex<Option<Summary<'static>>>> = ranges.iter().map(|_| Mutex::new(None)).collect();
+    // All pieces of a big build at once are the most memory it takes: some are let go once their names are known, and parsed again when they are
+    // written. More of them in a process that goes on building: that one still holds the text of the modules, and should take no more than another.
+    let share = if keep { 30 } else { 10 };
+    let lets_go = let_go(&sizes, share, |i| before[i].is_none());
+    let noted: Vec<Mutex<Option<(Summary<'static>, Facts, Option<Prep>)>>> = ranges.iter().map(|_| Mutex::new(None)).collect();
     let analyzed: Vec<Result<Option<Unit>, String>> = par_map(&sizes, |i| before[i].is_none(), |i| {
         if before[i].is_some() {
             return Ok(None);
         }
         let unit = parse(i)?;
         if lets_go[i] {
-            *noted[i].lock().expect("summary") = Some(Summary::of(&unit, &unit.parsed.ast.names()).owned());
+            // What was found of its names is small, and stays.
+            let summary = Summary::of(&unit, &unit.parsed.ast.names()).owned();
+            *noted[i].lock().expect("summary") = Some((summary, unit.facts, unit.prep));
             return Ok(None);
         }
         Ok(Some(unit))
@@ -746,7 +755,7 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     let groups: Vec<usize> = (0..ranges.len()).map(|i| layout.scope_at(&ranges[i])).collect();
     let names: Vec<Option<Names>> = par_map(&sizes, |i| before[i].is_none(), |i| units[i].lock().expect("unit").as_ref().map(|u| u.parsed.ast.names()));
     let fresh: Vec<Option<Summary>> = par_map(&sizes, |i| before[i].is_none(), |i| {
-        let noted = noted[i].lock().expect("summary").take();
+        let noted = noted[i].lock().expect("summary").as_mut().map(|(summary, _, _)| std::mem::take(summary));
         noted.or_else(|| units[i].lock().expect("unit").as_ref().zip(names[i].as_ref()).map(|(unit, names)| Summary::of(unit, names)))
     });
     let summaries: Vec<&Summary> = (0..ranges.len()).map(|i| fresh[i].as_ref().unwrap_or_else(|| &before[i].as_ref().expect("a piece is fresh or kept").summary)).collect();
@@ -766,13 +775,16 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
 
     // The top-level names of a piece that nothing else declares or reads: a constant among them that it reads once is written where it is
     // read, as one pass does (another piece would need the name).
-    let private: Vec<Vec<&str>> = if options.syntax { private_names(&summaries, layout, source) } else { vec![Vec::new(); ranges.len()] };
-
-    let settled: Vec<Vec<&str>> = if options.syntax { settled_names(&summaries, &groups, layout, source) } else { vec![Vec::new(); ranges.len()] };
+    let private = || if options.syntax { private_names(&summaries, layout, source) } else { vec![Vec::new(); ranges.len()] };
+    let settled = || if options.syntax { settled_names(&summaries, &groups, layout, source) } else { vec![Vec::new(); ranges.len()] };
+    // Each looks at every name of every piece: of a big bundle that is a millisecond or more.
+    let big = source.len() >= 1 << 20;
+    let (private, settled): (Vec<Vec<&str>>, Vec<Vec<&str>>) = if big { crate::par::join(private, settled) } else { (private(), settled()) };
 
     // 3. Name everything inside the pieces and write them: all but those kept whose names came out the same.
     let avoid = shared.as_ref().filter(|_| keep).map_or(0, |top| avoid_digest(&top.avoid));
-    let deps: Vec<u64> = if keep { (0..ranges.len()).map(|i| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i], &settled[i]))).collect() } else { Vec::new() };
+    let deps_at = |i: usize| shared.as_ref().map_or(0, |top| deps_of(summaries[i], &top.names[groups[i]], avoid, follows[i], &private[i], &settled[i]));
+    let deps: Vec<u64> = if keep { par_map(&sizes, |_| big, deps_at) } else { Vec::new() };
     let reused: Vec<bool> = (0..ranges.len()).map(|i| keep && before[i].as_ref().is_some_and(|k| k.deps == deps[i])).collect();
     let written: Vec<Result<(std::sync::Arc<str>, Vec<Anchor>), String>> = par_map(&sizes, |i| !reused[i], |i| {
         if reused[i] {
@@ -781,7 +793,13 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
         // One that was let go, or was kept and has other names now, is parsed here.
         let unit = match units[i].lock().expect("unit").take() {
             Some(unit) => unit,
-            None => parse(i)?,
+            None => match noted[i].lock().expect("facts").take() {
+                Some((_, facts, prep)) => {
+                    let (parsed, gone) = parse_piece(text_of(i), &options, None)?;
+                    Unit { source: text_of(i), group: groups[i], parsed, facts, prep, gone, unresolved: Vec::new() }
+                }
+                None => parse(i)?,
+            },
         };
         let known = crate::compress::Outside { own: private[i].iter().map(|n| n.to_string()).collect(), settled: settled[i].iter().map(|n| n.to_string()).collect(), inside: false, small: false, naming: unit.prep.is_some() && shared.is_some() };
         let plan = options.syntax.then(|| crate::compress::plan(unit.source, &unit.parsed.ast, &unit.parsed.semantic, &unit.parsed.tokens, &[], options.legacy, Some(&known), &unit.gone, options.unnames_classes(), options.strict, options.identifiers, options.lacks()));
@@ -834,14 +852,14 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     if keep {
         // What this build has is what the next one starts from.
         let build = BUILD.load(Ordering::Relaxed) as u64;
+        let entries = par_map(&sizes, |i| big && !reused[i], |i| match &before[i] {
+            Some(k) if reused[i] => k.clone(),
+            _ => std::sync::Arc::new(Kept { summary: summaries[i].owned(), deps: deps[i], written: written[i].0.clone() }),
+        });
         let mut all = KEPT.lock().expect("kept pieces");
         let map = all.get_or_insert_with(HashMap::default);
-        for i in 0..ranges.len() {
-            let entry = match &before[i] {
-                Some(k) if reused[i] => k.clone(),
-                _ => std::sync::Arc::new(Kept { summary: summaries[i].owned(), deps: deps[i], written: written[i].0.clone() }),
-            };
-            map.insert(keys[i], (build, entry));
+        for (key, entry) in keys.iter().zip(entries) {
+            map.insert(*key, (build, entry));
         }
         map.retain(|_, (used, _)| *used + 1 >= build);
         drop(all);
@@ -946,8 +964,9 @@ fn in_pieces(source: &str, layout: &Layout, ranges: &[std::ops::Range<usize>], o
     out.push_str(&tail);
     drop(shared);
     // Only much text parsed and written leaves enough to give back for it to be worth the time. A rebuild that writes one piece again
-    // would only have to ask for the same memory at the next edit.
-    if (0..ranges.len()).filter(|&i| !reused[i]).map(|i| sizes[i]).sum::<usize>() >= 2 << 20 {
+    // would only have to ask for the same memory at the next edit. And only a source map is made after this: without one the text is written
+    // to its file as it is, and giving memory back first is time the build waits for.
+    if anchors.is_some() && (0..ranges.len()).filter(|&i| !reused[i]).map(|i| sizes[i]).sum::<usize>() >= 2 << 20 {
         release_free_memory();
     }
     Ok(out)
