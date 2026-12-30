@@ -152,7 +152,8 @@ pub fn build(graph: &Graph, output: &Output, cwd: &Path, dir: Option<&Path>) -> 
                     imports.push(object(vec![("path", Json::String(path)), ("kind", Json::String("dynamic-import".into()))]));
                 }
                 exports = info.exports.iter().map(|e| Json::String(e.clone())).collect();
-                if info.is_entry {
+                // (The file of an `import()` starts from a module as well.)
+                if info.is_entry || info.is_dynamic_entry {
                     entry_point = info.facade_module.as_deref().map(|m| shown(cwd, m));
                 }
             }

@@ -1916,6 +1916,8 @@ async function init(params) {
     : typeof workerOutput?.chunkFileNames === 'string' ? workerOutput.chunkFileNames : inAssets('.js') ?? 'assets/[name]-[hash].js');
   const oneFile = named && (ownOutput.codeSplitting === false || ownOutput.inlineDynamicImports === true);
   if (named && !oneFile) readCodeGroups(ownOutput);
+  // (who is given the finished files; the hooks of a page are given them beside the page)
+  hooks.wholeBundle = hooks.generateBundle || hooks.writeBundle || plugins.some((p) => p.transformIndexHtml);
   hooks.moduleGraph ||= codeGroups.some((g) => g.tags?.length > 0);
   federationOptions ??= config.federation ?? config.moduleFederation ?? null;
   return {
@@ -2441,6 +2443,19 @@ const handlers = {
       }
     }
     return { files: result, deleted: files.map((f) => f.fileName).filter((n) => !(n in bundle)) };
+  },
+
+  /** The files plugins emitted that are not among `names`: all there is to ask when no plugin looks at the finished files. */
+  emittedFiles({ names }) {
+    const there = new Set(names);
+    const files = [];
+    for (const { fileName, name, source } of emitted.values()) {
+      if (source === undefined || there.has(fileName)) continue;
+      there.add(fileName);
+      const binary = typeof source !== 'string';
+      files.push({ fileName, name, type: 'asset', source: binary ? Buffer.from(source).toString('base64') : source, encoding: binary ? 'base64' : 'utf8' });
+    }
+    return { files, deleted: [] };
   },
 
   async writeBundle({ options, names }) {
