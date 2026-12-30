@@ -39,6 +39,10 @@ about stability.
 
 ### Fixed
 
+- **Minified output could be wrong** ([#437](https://github.com/rathkit/pack/issues/437)), since 0.6.0-beta.0. With a variable that is declared without a value and assigned in one place (`let current;`),
+  `const previous = current; current = next; return previous;` returned the new value. A call in an expression (`if (a) told(a)`) of a function that comes to nothing (`hook?.()` where `hook` is
+  always `null`) left an operator with nothing after it, which does not parse. And the build stopped when a function with a name that starts with a letter outside ASCII, as Angular's `ɵ`, was moved.
+  `tools/run-bindings.mjs` now compares 3,080 small programs with their minified form on every change.
 - A file that says in a comment how its JSX is compiled (`/** @jsxImportSource @emotion/react */`, `@jsx`, `@jsxFrag`, `@jsxRuntime`) is compiled that way. The comments were ignored, without a
   warning ([#422](https://github.com/rathkit/pack/issues/422)).
 - TypeScript in code without semicolons: a class field named `get`, `set` or `static` that only has a type (`get!: number`) was written as a syntax error, and `--minify` stopped

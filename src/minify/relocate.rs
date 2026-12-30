@@ -615,7 +615,8 @@ fn word_between(text: &str, word: &str, fits: impl Fn(&str, &str) -> bool) -> bo
         if (s == 0 || !ident(bytes[s - 1])) && (e >= bytes.len() || !ident(bytes[e])) && fits(&text[..s], &text[e..]) {
             return true;
         }
-        from = s + 1;
+        // (A word that is part of a longer one has no other that starts inside it.)
+        from = e;
     }
     false
 }
