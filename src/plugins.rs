@@ -746,6 +746,11 @@ impl PluginHost {
         self.call("watchChange", &format!("{{\"changes\":[{}]}}", items.join(","))).map(|_| ())
     }
 
+    /// What the plugins said of modules is dropped: the next build asks again.
+    pub fn forget(&self) -> Result<(), String> {
+        self.call("forget", "{}").map(|_| ())
+    }
+
     pub fn close_watcher(&self) -> Result<(), String> {
         self.call("closeWatcher", "{}").map(|_| ())
     }

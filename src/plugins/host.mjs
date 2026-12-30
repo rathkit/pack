@@ -2279,6 +2279,13 @@ const handlers = {
     return null;
   },
 
+  /** Every plugin is asked about every module again, as esbuild does for each build: they know what changed. */
+  forget() {
+    for (const kept of [loadCache, transformCache, emitted, moduleInfo]) kept.clear();
+    emittedChunks.length = 0;
+    return null;
+  },
+
   async closeWatcher() {
     for (const plugin of hooksOf('closeWatcher')) await callHook(plugin, 'closeWatcher', []);
     return null;

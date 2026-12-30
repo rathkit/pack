@@ -84,13 +84,15 @@ const allFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((
 function resultOf(options, root, dir, metafile) {
   const outdir = path.resolve(root, options.outdir ?? '.');
   // (Pack writes a module beside a style sheet that is an entry. esbuild does not.)
-  const outputFiles = allFiles(dir).filter((file) => !isStyles(options) || !/\.js(?:\.map)?$/.test(file)).map((file) => {
+  const meta = JSON.parse(fs.readFileSync(metafile, 'utf8'));
+  // (A build before this one may have left files.)
+  const made = new Set(Object.keys(meta.outputs).map((name) => path.resolve(root, name)));
+  const outputFiles = allFiles(dir).filter((file) => made.has(file)).filter((file) => !isStyles(options) || !/\.js(?:\.map)?$/.test(file)).map((file) => {
     const contents = new Uint8Array(fs.readFileSync(file));
     let hash;
     return { path: path.join(outdir, path.relative(dir, file)), contents, get hash() { return (hash ??= crypto.createHash('sha256').update(contents).digest('base64url').slice(0, 11)); }, get text() { return Buffer.from(contents).toString('utf8'); } };
   });
   const relative = (name) => path.relative(root, path.join(outdir, name)).split(path.sep).join('/');
-  const meta = JSON.parse(fs.readFileSync(metafile, 'utf8'));
   // (The metafile names the files from the working folder: those of the folder this build wrote to become those of the folder that was asked for.)
   const here = `${path.relative(root, dir).split(path.sep).join('/')}/`;
   const place = (name) => (name.startsWith(here) ? relative(name.slice(here.length)) : name);
@@ -102,8 +104,8 @@ function resultOf(options, root, dir, metafile) {
   return { outputFiles, metafile: meta };
 }
 
-/** Runs the program once, with `plugins` served to it from this process. */
-async function run(args, root, plugins) {
+/** Starts the program with `plugins` served to it from this process. `build()` is one build of it: what it said, and whether it went well. With `again` it stays for more. */
+async function start(args, root, plugins, again) {
   const key = String((globalThis[BUILDS] = (globalThis[BUILDS] ?? 0) + 1));
   const token = crypto.randomBytes(24).toString('hex');
   const builds = (globalThis[HOSTED] ??= new Map());
@@ -117,25 +119,63 @@ async function run(args, root, plugins) {
     import(`${host}?build=${copy}`).catch((error) => { console.error(error); socket.destroy(); });
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
-  try {
-    const child = spawn(process.env.RATHKIT_EXE, [...args, '--config', 'rathkit:plugins'], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
-    let said = '';
-    child.stderr.setEncoding('utf8').on('data', (text) => (said += text));
-    const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
-    return { code, said };
-  } finally {
+  const child = spawn(process.env.RATHKIT_EXE, [...args, ...(again ? ['--watch'] : []), '--config', 'rathkit:plugins'], { cwd: root, stdio: [again ? 'pipe' : 'ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_BUILD_HOST: `${server.address().port}:${token}`, ...(again && { RATHKIT_BUILD_WHEN_ASKED: '1' }) } });
+  let said = '';
+  let over = null;
+  let answer = null;
+  const settle = (ok) => {
+    if (!answer) return;
+    const [now, text] = [answer, said];
+    [answer, said] = [null, ''];
+    now({ ok, said: text });
+  };
+  child.stderr.setEncoding('utf8').on('data', (text) => {
+    said += text;
+    const end = again && /^rkp:built (well|with errors)\r?\n/m.exec(said);
+    if (!end) return;
+    said = said.slice(0, end.index);
+    settle(end[1] === 'well');
+  });
+  child.stdin?.on('error', () => {});
+  child.once('error', (error) => { said += `${error.message}\n`; over = 1; settle(false); });
+  child.once('close', (code) => {
+    over = code ?? 1;
     server.close();
     for (const socket of sockets) socket.destroy();
     for (const copy of builds.keys()) if (copy.startsWith(`${key}-`)) builds.delete(copy);
-  }
+    settle(over === 0);
+  });
+  let first = true;
+  return {
+    build: () => new Promise((resolve) => {
+      answer = resolve;
+      if (over !== null) return settle(over === 0);
+      if (!first) child.stdin.write('\n');
+      first = false;
+    }),
+    alive: () => over === null,
+    end: () => child.stdin?.end(),
+  };
 }
 
-/** esbuild's `context`: the plugins are set up once, and each `rebuild` runs the program. */
-export async function context(esbuild, given) {
+/** esbuild's `context`: the plugins are set up once, and each `rebuild` is a build of the same program. */
+export async function context(esbuild, given, again = true) {
   // The sheets of components are a build each, two for every component, and become text in the scripts: they are not worth a program each. The global one is.
   if (isStyles(given) && Array.isArray(given.entryPoints)) return esbuild.context(given);
   const options = { ...given };
   const root = path.resolve(options.absWorkingDir ?? '.');
+  let errors = [];
+  let warnings = [];
+  const take = (own, result) => {
+    errors.push(...(result?.errors ?? []).map((e) => messageOf(e, own.name)));
+    warnings.push(...(result?.warnings ?? []).map((w) => messageOf(w, own.name)));
+  };
+  // What a hook reports is kept as it is: the program prints only its text.
+  const heard = (own, cb) => async (args) => {
+    const answer = await Promise.resolve(cb(args)).catch((error) => ({ errors: [{ text: String(error?.message ?? error), detail: error }] }));
+    take(own, answer);
+    return answer?.errors?.length ? { errors: [{ text: 'reported' }] } : answer && { ...answer, warnings: [] };
+  };
   const hooks = [];
   for (const plugin of options.plugins ?? []) {
     const own = { name: plugin.name, start: [], end: [], dispose: [], resolve: [], load: [], build: null };
@@ -151,54 +191,47 @@ export async function context(esbuild, given) {
       resolve: (...args) => own.build.resolve(...args),
     });
   }
+  const plugins = hooks.map((own) => ({
+    name: own.name,
+    setup(build) {
+      own.build = build;
+      for (const [filter, cb] of own.resolve) build.onResolve(filter, heard(own, cb));
+      for (const [filter, cb] of own.load) build.onLoad(filter, heard(own, cb));
+    },
+  }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-'));
+  const clean = () => fs.rmSync(dir, { recursive: true, force: true });
+  process.once('exit', clean);
+  const metafile = path.join(dir, 'meta.json');
+  let program = null;
   const rebuild = async () => {
-    const errors = [];
-    const warnings = [];
-    const take = (own, result) => {
-      errors.push(...(result?.errors ?? []).map((e) => messageOf(e, own.name)));
-      warnings.push(...(result?.warnings ?? []).map((w) => messageOf(w, own.name)));
-    };
+    [errors, warnings] = [[], []];
     const result = { errors, warnings, outputFiles: undefined, metafile: undefined, mangleCache: undefined };
     await Promise.all(hooks.flatMap((own) => own.start.map(async (cb) => take(own, await cb()))));
     if (!errors.length) {
-      // What a hook reports is kept as it is: the program prints only its text.
-      const heard = (own, cb) => async (args) => {
-        const answer = await Promise.resolve(cb(args)).catch((error) => ({ errors: [{ text: String(error?.message ?? error), detail: error }] }));
-        const count = errors.length;
-        take(own, answer);
-        return errors.length > count ? { errors: [{ text: 'reported' }] } : answer && { ...answer, warnings: [] };
-      };
-      const plugins = hooks.map((own) => ({
-        name: own.name,
-        setup(build) {
-          own.build = build;
-          for (const [filter, cb] of own.resolve) build.onResolve(filter, heard(own, cb));
-          for (const [filter, cb] of own.load) build.onLoad(filter, heard(own, cb));
-        },
-      }));
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-'));
-      try {
-        const metafile = path.join(dir, 'meta.json');
-        const args = commandOf(options, path.join(dir, 'out'), metafile);
-        const { code, said } = await run(args, root, plugins);
-        if (process.env.RATHKIT_PLUGIN_DEBUG) console.error(args.join(' '), said);
-        warnings.push(...printed(said, 'warning'));
-        if (code === 0) Object.assign(result, resultOf(options, root, path.join(dir, 'out'), metafile));
-        else if (!errors.length) errors.push(...printed(said, 'error'));
-        if (code !== 0 && !errors.length) errors.push(messageOf({ text: said.trim() || `rkp ended with ${code}` }));
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
+      if (!program?.alive()) program = await start(commandOf(options, path.join(dir, 'out'), metafile), root, plugins, again);
+      const { ok, said } = await program.build();
+      if (process.env.RATHKIT_PLUGIN_DEBUG) console.error(commandOf(options, path.join(dir, 'out'), metafile).join(' '), said);
+      warnings.push(...printed(said, 'warning'));
+      if (ok) Object.assign(result, resultOf(options, root, path.join(dir, 'out'), metafile));
+      else if (!errors.length) errors.push(...printed(said, 'error'));
+      if (!ok && !errors.length) errors.push(messageOf({ text: said.trim() || 'rkp ended without a word' }));
     }
     for (const own of hooks) for (const cb of own.end) take(own, await cb(result));
     if (errors.length) throw new BuildFailure(errors, warnings);
     return result;
   };
-  return { rebuild, cancel: async () => {}, dispose: async () => { for (const own of hooks) for (const cb of own.dispose) cb(); } };
+  const dispose = async () => {
+    program?.end();
+    process.off('exit', clean);
+    clean();
+    for (const own of hooks) for (const cb of own.dispose) cb();
+  };
+  return { rebuild, cancel: async () => {}, dispose };
 }
 
 export async function build(esbuild, options) {
-  const one = await context(esbuild, options);
+  const one = await context(esbuild, options, false);
   try {
     return await one.rebuild();
   } finally {
