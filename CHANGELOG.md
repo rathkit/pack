@@ -27,6 +27,11 @@ about stability.
 - `--minify` of a big program takes less memory (the TypeScript compiler 96 MB instead of 101), and its first build with `--watch` is about 4% faster: less of it is parsed twice, and memory is
   no longer given back to the system before the output is written, unless a source map still has to be made ([#416](https://github.com/rathkit/pack/issues/416)).
 
+### Fixed
+
+- A file that says in a comment how its JSX is compiled (`/** @jsxImportSource @emotion/react */`, `@jsx`, `@jsxFrag`, `@jsxRuntime`) is compiled that way. The comments were ignored, without a
+  warning ([#422](https://github.com/rathkit/pack/issues/422)).
+
 ## 0.7.0-beta.0 - 2026-12-29
 
 Pack builds whole apps of Vite's frameworks: SvelteKit and React Router with `rkp bundle --app`, Astro and Nuxt with `rkp exec`. `rkp serve` serves html pages and follows the

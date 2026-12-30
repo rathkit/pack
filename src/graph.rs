@@ -361,6 +361,11 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// How the JSX of a module is compiled: as the project says, or the file itself.
+    pub fn jsx_of<'a>(&'a self, module: &'a Module) -> &'a JsxOptions {
+        module.record.jsx.as_deref().unwrap_or(&self.jsx)
+    }
+
     /// Hashes, for every module at once, everything it can reach through its imports: which each is, its file as it was read (for an ES module,
     /// what other modules can read of it: its imports and exports), and where its own imports go; `also` adds what the caller knows of each. Modules that import each other are one unit, so this takes as long as the
     /// graph is large, where a walk from each module takes as long as the square of it.
@@ -802,7 +807,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         if !links_alike(&graph.modules[at], &module) {
             *graph.kept_links.lock().unwrap() = None;
         }
-        if !needs_alike(&graph.modules[at], &module, options.jsx.automatic) {
+        if !needs_alike(&graph.modules[at], &module, module.record.jsx.as_deref().unwrap_or(&options.jsx).automatic) {
             *graph.kept_shake.lock().unwrap() = None;
         }
         graph.modules[at] = module;
@@ -816,6 +821,7 @@ fn needs_alike(a: &Module, b: &Module, automatic: bool) -> bool {
     let facts = |m: &Module| m.parsed.as_ref().map(|p| (p.evals, p.uses_jsx));
     a.side_effects == b.side_effects
         && a.record.jsx_runtime == b.record.jsx_runtime
+        && a.record.jsx == b.record.jsx
         && a.record.requests.iter().map(|r| r.kind).eq(b.record.requests.iter().map(|r| r.kind))
         && facts(a) == facts(b)
         // The classic transform's factory is looked up in the module's own names.
@@ -1538,7 +1544,9 @@ impl<'a> Context<'a> {
                         (parsed, as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                     }
                 }
-                let mut record = ModuleRecord::build_with(&parsed, &self.options.jsx, &self.options.defines);
+                let own_jsx = if parsed.ast.uses_jsx { self.options.jsx.of_file(&source).map(Box::new) } else { None };
+                let mut record = ModuleRecord::build_with(&parsed, own_jsx.as_deref().unwrap_or(&self.options.jsx), &self.options.defines);
+                record.jsx = own_jsx;
                 record.requests.extend(css_requests);
                 // Whatever needed module rules to parse is an ES module, import or export or not.
                 // `export =` and `import x = require()` are CommonJS written with TypeScript syntax.

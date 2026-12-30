@@ -7612,7 +7612,7 @@ impl Scanner<'_, '_> {
     /// runtime, `React.createElement(tag, props, ...children)` with the classic one.
     fn jsx_edit(&mut self, node: NodeId) {
         let ast = self.ast;
-        let jsx = self.bundler.graph.jsx.clone();
+        let jsx = self.bundler.graph.jsx_of(self.module).clone();
         let (tag, attrs, children) = match ast[node].kind {
             NodeKind::JsxElement(data) => {
                 let data = *ast.jsx(data);

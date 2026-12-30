@@ -472,9 +472,10 @@ impl Shaker<'_> {
         }
         // The classic JSX transform calls `React.createElement`, which the source never names.
         if let Some(tree) = module.parsed.as_ref() {
-            if tree.uses_jsx && !self.graph.jsx.automatic {
+            let jsx = self.graph.jsx_of(module);
+            if tree.uses_jsx && !jsx.automatic {
                 let parsed: &crate::parser::Parsed = tree;
-                for path in [&self.graph.jsx.factory, &self.graph.jsx.fragment] {
+                for path in [&jsx.factory, &jsx.fragment] {
                     let root = path.split('.').next().unwrap_or("");
                     if let Some(atom) = parsed.ast.find_atom(root) {
                         if let Some(symbol) = parsed.semantic.lookup_local(parsed.semantic.root_scope(), atom) {
