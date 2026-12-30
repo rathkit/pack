@@ -367,6 +367,18 @@ impl Graph {
     pub(crate) fn reach_hashes(&self, mut also: impl FnMut(ModuleId, &mut std::collections::hash_map::DefaultHasher)) -> Vec<u64> {
         use std::hash::{Hash, Hasher};
         let n = self.modules.len();
+        let interface = |module: &Module| {
+            *module.memo.interface.get_or_init(|| {
+                let mut r = std::collections::hash_map::DefaultHasher::new();
+                (format!("{:?}", module.record), module.side_effects).hash(&mut r);
+                r.finish()
+            })
+        };
+        // They are kept with the modules: the first build makes all of them, on all cores if they are many, and a later one the few that are new.
+        let new: Vec<&Module> = self.modules.iter().filter(|m| m.kind == ModuleKind::Esm && m.parsed.is_some() && m.memo.interface.get().is_none()).collect();
+        if crate::par::worth_it(new.len(), new.iter().map(|m| m.source.len()).sum()) {
+            crate::par::map(new.len(), |i| interface(new[i]));
+        }
         let own: Vec<u64> = (0..n)
             .map(|i| {
                 let id = ModuleId(i as u32);
@@ -376,11 +388,7 @@ impl Graph {
                 // What another module can read of an ES module is its imports and exports (and the numbers `also` adds); the text of its
                 // body does not reach them. The text of anything else (CommonJS, JSON, an asset, a style sheet) is read in more ways.
                 if module.kind == ModuleKind::Esm && module.parsed.is_some() && module.asset.is_none() && module.css.is_none() {
-                    module.memo.interface.get_or_init(|| {
-                        let mut r = std::collections::hash_map::DefaultHasher::new();
-                        (format!("{:?}", module.record), module.side_effects).hash(&mut r);
-                        r.finish()
-                    }).hash(&mut h);
+                    interface(module).hash(&mut h);
                 } else {
                     match module.stamp {
                         Some(stamp) => stamp.hash(&mut h),
