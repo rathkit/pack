@@ -2453,6 +2453,10 @@ impl<'a> Bundler<'a> {
         };
         let tagging = std::time::Instant::now();
         let (text, spans) = self.split_tags(raw, &mut layout);
+        // The modules this chunk holds something of: the marks are those of all chunks.
+        let mut held: Vec<u32> = spans.iter().map(|s| marks[s.mark].module.index() as u32).collect();
+        held.sort_unstable();
+        held.dedup();
         if timing {
             eprintln!("  split tags: {:.1} ms", tagging.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2467,7 +2471,7 @@ impl<'a> Bundler<'a> {
         let much = to_file.is_none() && options.sources_content && self.graph.modules.iter().map(|m| m.source.len()).sum::<usize>() >= crate::sourcemap::IN_PLACE_BYTES;
         let escape = || {
             let started = std::time::Instant::now();
-            let escaped = if much { self.escape_sources(marks) } else { Default::default() };
+            let escaped = if much { self.escape_sources(&held) } else { Default::default() };
             if timing && much {
                 eprintln!("  escape sources: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
             }
@@ -2475,7 +2479,7 @@ impl<'a> Bundler<'a> {
         };
         let index = || {
             let started = std::time::Instant::now();
-            let index = self.index_sources(marks, options, !settings.any());
+            let index = self.index_sources(&held, options, !settings.any());
             // Modules that came with maps of their own are not sources of this map: what those maps lead to is, and that is found by tracing.
             let own = index.1.values().all(Option::is_none);
             if let (Some(to), false) = (to_file, own) {
@@ -2917,10 +2921,7 @@ impl<'a> Bundler<'a> {
     /// What is worked out once about each module a chunk holds, by module number, beside the minifier and not by every range of the trace:
     /// where its lines begin, the map that came with it if it has one, and the path the map shows. With the minifier running this is the work of
     /// one thread: it is done long before the minifier, which more threads would only slow down.
-    fn index_sources(&self, marks: &[Mark], options: &Options, alone: bool) -> (crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>, crate::fxhash::FastMap<u32, String>) {
-        let mut ids: Vec<u32> = marks.iter().map(|m| m.module.index() as u32).collect();
-        ids.sort_unstable();
-        ids.dedup();
+    fn index_sources(&self, ids: &[u32], options: &Options, alone: bool) -> (crate::fxhash::FastMap<u32, std::sync::Arc<crate::sourcemap::Lines>>, crate::fxhash::FastMap<u32, Option<std::sync::Arc<crate::sourcemap::Input>>>, crate::fxhash::FastMap<u32, String>) {
         let one = |k: usize| {
             let module = &self.graph.modules[ids[k] as usize];
             (self.lines.get(&ids[k]).cloned().unwrap_or_else(|| std::sync::Arc::new(crate::sourcemap::Lines::new(&module.source))), shown_path(module, options))
@@ -2951,12 +2952,9 @@ impl<'a> Bundler<'a> {
     }
 
     /// The texts of the modules a chunk holds, escaped for a map's `sourcesContent`, by module number.
-    fn escape_sources(&self, marks: &[Mark]) -> crate::fxhash::FastMap<u32, String> {
-        let mut ids: Vec<u32> = marks.iter().map(|m| m.module.index() as u32).collect();
-        ids.sort_unstable();
-        ids.dedup();
+    fn escape_sources(&self, ids: &[u32]) -> crate::fxhash::FastMap<u32, String> {
         let texts: Vec<&str> = ids.iter().map(|&i| self.graph.modules[i as usize].source.as_str()).collect();
-        ids.into_iter().zip(crate::sourcemap::escape_texts(&texts)).collect()
+        ids.iter().copied().zip(crate::sourcemap::escape_texts(&texts)).collect()
     }
 
     /// The first part of a map whose sources are the modules of `spans` in the order they come, and which those are (as `Traced::sources` says it).

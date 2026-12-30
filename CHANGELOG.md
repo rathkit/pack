@@ -20,6 +20,8 @@ about stability.
 
 ### Changed
 
+- A build with `--splitting` and `--sourcemap` that writes many chunks is faster: for the map of each chunk, Pack looked at the modules of all chunks. Of 1,500 small chunks it takes 0.29 s
+  instead of 0.61 s.
 - The first build after `--watch` starts is nearly as fast as a build without it. What it keeps for the next build was worked out on one core; now it is shared out, as in a build
   ([#416](https://github.com/rathkit/pack/issues/416)).
 - `--minify` is much faster on long rows of functions that are each called once, by the one before: 50,000 modules of that kind take 1.4 s instead of 3.7 s, and 630 MB instead of 840 with a
