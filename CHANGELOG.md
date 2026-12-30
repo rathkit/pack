@@ -24,7 +24,7 @@ nothing else is changed.
 ### Fixed
 
 - **A value read before an assignment could be lost** ([#437](https://github.com/rathkit/pack/issues/437)), since 0.6.0-beta.0. With a variable that is declared without a value and assigned in
-  one place (`let current;`), `const previous = current; current = next; return previous;` returned the new value.
+  one place (`let current;`), `const previous = current; current = next; return previous;` returned the new value. The TypeScript compiler has one such place, in its formatter.
 - **Output that does not parse**, since 0.6.0-beta.0: a call in an expression (`if (a) told(a)`) of a function that comes to nothing (`hook?.()` where `hook` is always `null`) left an
   operator with nothing after it.
 - The build stopped (`is not a char boundary`) when a function was moved whose name starts with a letter outside ASCII, as Angular's own names do (`ɵ`).
