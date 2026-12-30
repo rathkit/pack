@@ -51,6 +51,14 @@ fn a_function_called_once_from_another_piece_is_written_there() {
     assert!(on.len() < off.len(), "{} !< {}", on.len(), off.len());
 }
 
+/// Angular's own names start with `ɵ`, which is two bytes: the search for such a name in a longer one stopped the build.
+#[test]
+fn a_function_whose_name_starts_with_a_letter_of_two_bytes_is_found_in_a_longer_word() {
+    let lib = format!("{}export function ɵa(a, b) {{ return a * 2 + b * 3 + a % 7; }}\n", padding(12));
+    let main = format!("import {{ ɵa, pad1 }} from './lib.js';\nconsole.log(pad1(1));\n{}function run(n) {{ return 'xɵa' + ɵa(n, 5); }}\nconsole.log(run(1), run(2));\n", "console.log('x'.repeat(40));\n".repeat(8));
+    both("two-bytes", &[("main.js", &main), ("lib.js", &lib)]);
+}
+
 #[test]
 fn a_name_the_function_reads_that_the_caller_declares_is_not_captured() {
     // `helper` reads the top-level `opts`; where it is called, a parameter `opts` shadows it.

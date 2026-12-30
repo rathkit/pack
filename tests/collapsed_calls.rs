@@ -62,3 +62,28 @@ fn a_function_that_reads_this_or_arguments_stays_a_function() {
         assert!(small(source).contains("function"), "{source}");
     }
 }
+
+/// A statement that does nothing is left out, but not when it is what stands where its function was called: `a && ` had nothing after it.
+#[test]
+fn a_call_whose_function_does_nothing_leaves_an_expression() {
+    for (source, wanted) in [
+        ("export function g(a) { a && (() => { 1; })(); return a }", "export function g(e){e&&1;return e}"),
+        ("export function g(a) { a && ((v) => { null?.(v); })(a); return a }", "export function g(e){e&&void 0;return e}"),
+        ("export function g(a) { if (a) (() => { null; })(); return a }", "export function g(e){e&&null;return e}"),
+    ] {
+        let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+        assert_eq!(minify(source, &options).unwrap().trim_end(), wanted, "{source}");
+    }
+    // One that is called in a row of statements, in a list of expressions, and twice.
+    for source in [
+        "let hook = null; function f(v) { hook?.(v) } export function g(a) { a.x = 1; f(a); a.y = 2; return a }",
+        "let hook = null; function f(v) { hook?.(v) } export function g(a) { a.x = 1, f(a), a.y = 2; return a }",
+        "let hook = null; function f(v) { hook?.(v) } export function g(a) { if (a) f(a); else a.b(); return a }",
+        "let hook = null; function f(v) { hook?.(v) } export function g(a) { for (const b of a) f(b); return [a, f(a)] }",
+    ] {
+        // (`verify` does not know `null?.(v)` as `void 0`. Minified again, the output has to parse; what it does is for tools/run-bindings.mjs.)
+        let options = Options { whitespace: true, identifiers: true, syntax: true, ..Options::default() };
+        let once = minify(source, &options).unwrap();
+        minify(&once, &options).unwrap_or_else(|e| panic!("{source}: {once}: {e}"));
+    }
+}
