@@ -80,6 +80,7 @@ ${sections.map((s) => `\n## ${s.title}\n\n| Option | API | |\n|---|---|---|\n${s
 - \`rkp exec COMMAND\` runs a command of the project (from \`node_modules/.bin\`, or a JavaScript file) and answers its calls of Vite's \`build\` and \`createBuilder\`: \`rkp exec astro build\`.
   It is for frameworks that start Vite themselves and have no Vite config to build from. The rest of \`vite\` is the installed one, development servers included, and \`build\` with \`watch\`
   is left to it. It ends with the exit code of the command.
+- \`rkp exec storybook build\` builds a Storybook that uses its Vite builder. (\`rkp exec storybook dev\` runs too, with Vite's server; the webpack builder is left as it is.)
 - \`rkp exec vitest\` runs Vitest with the project's modules and test files made ready by Pack, together, where Vite does them one by one. The configuration, the plugins, mocks and
   reports stay Vitest's. Vite still makes a module that a plugin of the project changes, that uses \`import.meta.glob\`, or that mocks (\`vi.mock\` and the like), and all of them
   with coverage, in browser mode, or where Vite's dependency optimizer is on for tests. A test on the text of a function (\`fn.toString()\`) sees it as it was written, not as

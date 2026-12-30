@@ -22,6 +22,9 @@ about stability.
 
 - `rkp exec vitest` runs Vitest with the project's modules made ready by Pack, all that the tests need in one go. Vitest, its configuration and the plugins stay as they are
   ([#44](https://github.com/rathkit/pack/issues/44)).
+- `rkp exec storybook build` builds a Storybook that uses its Vite builder ([#43](https://github.com/rathkit/pack/issues/43)).
+- Pages of a Vite config may come from plugins: `resolveId` and `load` are asked for a page, `transformIndexHtml` hooks with the order `pre` run before its scripts are looked for,
+  and a script of a page may be a module of a plugin.
 
 ### Changed
 
@@ -43,6 +46,10 @@ about stability.
 - Code without semicolons in `rkp serve --hmr`: a call of an imported function was read as a call of the line before, when that line ends with JSX or a comment stands between the two
   ([#426](https://github.com/rathkit/pack/issues/426)).
 - An error in a function called through its module (`(0, x.y)()`) is shown by source maps where the name of the function is, not a few columns after it.
+- What a plugin's `config` hook writes into the config it is given is no longer lost. Only what it returned was used.
+- `resolve.alias` given as an object no longer stops working when a plugin adds an alias.
+- `rkp bundle --app` and `rkp exec`: without an input the page of the project (`index.html`) is built, and a build of pages that finds none fails instead of writing nothing. Pages are
+  written at their place in the project, their scripts are named like Vite's (`assets/name-hash.js`), and `build.copyPublicDir: false` is followed.
 
 ## 0.7.0-beta.0 - 2026-12-29
 

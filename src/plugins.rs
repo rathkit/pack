@@ -620,9 +620,24 @@ impl PluginHost {
         Ok(result.as_str().map(str::to_string).unwrap_or_else(|| html.to_string()))
     }
 
+    /// A page that a build starts from: its file, and its text once the `transformIndexHtml` hooks with the order `pre` have had it. Both may come
+    /// from a plugin (`resolveId` and `load`).
+    pub fn page(&self, entry: &str, file: std::path::PathBuf, root: &Path) -> Result<(std::path::PathBuf, String), String> {
+        let id = self.resolve_id(entry, None, true, "import-statement")?.filter(|found| !found.external).map(|found| found.id);
+        let given = self.load(id.as_deref().unwrap_or(&file.to_string_lossy()))?.and_then(|loaded| loaded.code);
+        let file = id.map_or(file, std::path::PathBuf::from);
+        let html = match given {
+            Some(html) => html,
+            None => crate::reads::read_to_string(&file).map_err(|e| e.to_string())?,
+        };
+        let url = format!("/{}", file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/"));
+        let result = self.call("transformIndexHtml", &format!("{{\"html\":{},\"path\":{},\"stage\":\"source\"}}", quote(&html), quote(&url)))?;
+        Ok((file, result.as_str().map(str::to_string).unwrap_or(html)))
+    }
+
     /// Plugins' `transformIndexHtml` for a page of a finished build: they are given the built files too.
     pub fn transform_built_page(&self, html: &str, url: &str) -> Result<String, String> {
-        let result = self.call("transformIndexHtml", &format!("{{\"html\":{},\"path\":{},\"built\":true}}", quote(html), quote(url)))?;
+        let result = self.call("transformIndexHtml", &format!("{{\"html\":{},\"path\":{},\"stage\":\"built\"}}", quote(html), quote(url)))?;
         Ok(result.as_str().map(str::to_string).unwrap_or_else(|| html.to_string()))
     }
 

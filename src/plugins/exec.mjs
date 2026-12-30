@@ -1,5 +1,6 @@
 // `rkp exec COMMAND`: loaded before a command of Node's (`astro build`). Whoever imports `vite` gets the real one with two functions that
 // Pack answers: `createBuilder` and `build`. The server that `createServer` gives Vitest has its modules made ready by Pack (runner.mjs). Everything else (the dev server, `mergeConfig`, the parsers) is Vite's own.
+import fs from 'node:fs';
 import * as nodeModule from 'node:module';
 
 if (typeof nodeModule.registerHooks !== 'function') {
@@ -8,10 +9,20 @@ if (typeof nodeModule.registerHooks !== 'function') {
 }
 const host = new URL('./host.mjs', import.meta.url).href;
 const runner = new URL('./runner.mjs', import.meta.url).href;
+/** What Node loads. Where a command has hooks of `module.register` too, as Storybook does, Node 22.15 gives a CommonJS file without its text, and then refuses that. */
+function loaded(url, context, next) {
+  try {
+    return next(url, context);
+  } catch (error) {
+    if (error?.code !== 'ERR_INVALID_RETURN_PROPERTY_VALUE' || context.format || !url.startsWith('file:')) throw error;
+    return { format: 'commonjs', shortCircuit: true, source: fs.readFileSync(new URL(url)) };
+  }
+}
+
 nodeModule.registerHooks({
   load(url, context, next) {
     const [file, query] = url.split('?');
-    if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return next(url, context);
+    if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return loaded(url, context, next);
     const real = JSON.stringify(`${file}?rathkit-real`);
     return {
       format: 'module',

@@ -328,14 +328,19 @@ const injectTags = (html, tags) => {
   return html;
 };
 
-/** Vite's `transformIndexHtml`: functions, `{ order, handler }`, results as a string, `{ html, tags }` or a list of tags. */
-async function transformIndexHtml(html, url = '/', built = false) {
+/**
+ * Vite's `transformIndexHtml`: functions, `{ order, handler }`, results as a string, `{ html, tags }` or a list of tags. In a build, the hooks with
+ * the order `pre` run before the scripts of the page are looked for (`stage` is `source`), and the others once all is built (`built`).
+ */
+async function transformIndexHtml(html, url = '/', stage = null) {
+  const built = stage === 'built';
   const hooks = plugins
     .map((p) => ({ plugin: p, hook: p.transformIndexHtml }))
     .filter((h) => h.hook)
     .map((h) => ({ ...h, order: typeof h.hook === 'object' ? h.hook.order ?? h.hook.enforce : undefined, fn: typeof h.hook === 'function' ? h.hook : h.hook.handler ?? h.hook.transform }))
     .filter((h) => typeof h.fn === 'function');
-  const sorted = [...hooks.filter((h) => h.order === 'pre'), ...hooks.filter((h) => !h.order || (h.order !== 'pre' && h.order !== 'post')), ...hooks.filter((h) => h.order === 'post')];
+  const early = hooks.filter((h) => h.order === 'pre');
+  const sorted = stage === 'source' ? early : [...(built ? [] : early), ...hooks.filter((h) => !h.order || (h.order !== 'pre' && h.order !== 'post')), ...hooks.filter((h) => h.order === 'post')];
   const ctx = { path: url, filename: path.join(root, url.split('?')[0].replace(/^\//, '') || 'index.html'), server: dev.server ?? undefined, originalUrl: url };
   // After a build the hooks see what was built, as in Vite: every file of the output, and the page's entry chunk.
   if (built && lastBundle) {
@@ -398,5 +403,5 @@ Object.assign(handlers, {
   serveRequest,
   hotUpdate,
   wsMessage,
-  transformIndexHtml: ({ html, path: url, built }) => transformIndexHtml(html, url, !!built),
+  transformIndexHtml: ({ html, path: url, stage }) => transformIndexHtml(html, url, stage),
 });
