@@ -29,7 +29,7 @@ server settings of a Vite config, and the minifier leaves out more of what a pro
 
 In the container benchmark of this release (pack-bench `published/2026-12-30-b18a527-28a43bb.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on every
 workload in build time and memory (plain, minified and with a source map), size in bytes, with gzip and with brotli, rebuild time and memory in watch mode, and
-start, update and memory of the development server. It is not first in the first build after watch mode starts: Bun was ahead on 3 of 15 workloads minified and on 2 plain, esbuild on 1 plain
+start, update and memory of the development server. It is not first in the first build after watch mode starts: Bun was ahead on 3 of 15 workloads minified and on 2 plain, esbuild and Parcel 3 on 1 plain
 ([#416](https://github.com/rathkit/pack/issues/416)).
 
 Against the published run of 0.6.0-beta.0, beside which the other tools' builds were about 2% slower this time:
