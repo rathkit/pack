@@ -12,16 +12,15 @@ Site: <https://rathkit.com>
 
 Measured on 15 workloads in three modes (45 cases: the TypeScript compiler, three.js, lodash-es, React, rxjs, date-fns, Zod, D3,
 Preact, Vue, Solid and Svelte apps, a monorepo-style TypeScript app, two generated apps; plain, minified, minified with a source map),
-with Pack 0.6.0-beta.0 against Bun, esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha). Cases where the
+with Pack 0.7.0-beta.0 against Bun, esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha). Cases where the
 other tool's output did not do what the others do are not compared:
 
 - **Build:** the whole command took less time and less peak memory than each other tool, in every case.
-- **Size:** Pack's minified output is the smallest on all 15 workloads, in bytes and with gzip, often by less than 2%. With brotli
-  another tool is smaller on 4 of the 15. Without minifying, another tool is smaller on React, and on Preact when compressed.
-- **Rebuild in watch mode:** faster than every other tool on all 15 workloads, plain and minified (0.7 to 19.4 ms). It takes more memory than Bun on
-  the TypeScript compiler and three.js.
-- **Development server:** it started fastest and sent its hot update first on all 14 workloads that have a page (updates in 0.8 to
-  2.0 ms). It takes more memory than Parcel 3 on the 1,500-module app and than esbuild on three.js.
+- **Size:** Pack's minified output is the smallest on all 15 workloads, in bytes, with gzip and with brotli, often by less than 2%, and so is its
+  output without minifying.
+- **Rebuild in watch mode:** faster than every other tool on all 15 workloads, plain and minified (0.7 to 21.2 ms), and with less memory.
+- **Development server:** it started fastest and sent its hot update first on all 14 workloads that have a page (updates in 0.7 to
+  1.8 ms), and it takes the least memory.
 
 On Linux Pack hears of a change through the kernel's file events; macOS and Windows still poll. The type-check table has no figure
 for Pack's own checker yet. The method, the machine, the versions, every table and every case where another tool wins:
