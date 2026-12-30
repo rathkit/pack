@@ -156,6 +156,10 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 - `rkp exec COMMAND` runs a command of the project (from `node_modules/.bin`, or a JavaScript file) and answers its calls of Vite's `build` and `createBuilder`: `rkp exec astro build`.
   It is for frameworks that start Vite themselves and have no Vite config to build from. The rest of `vite` is the installed one, development servers included, and `build` with `watch`
   is left to it. It ends with the exit code of the command.
+- `rkp exec vitest` runs Vitest with the project's modules and test files made ready by Pack, together, where Vite does them one by one. The configuration, the plugins, mocks and
+  reports stay Vitest's. Vite still makes a module that a plugin of the project changes, that uses `import.meta.glob`, or that mocks (`vi.mock` and the like), and all of them
+  with coverage, in browser mode, or where Vite's dependency optimizer is on for tests. A test on the text of a function (`fn.toString()`) sees it as it was written, not as
+  Vite prints it.
 - `rkp migrate [DIR] [--write] [--no-run]` finds the bundler a project uses and prints the `rkp` commands that replace it; `--write` adds them to the scripts of package.json.
 - `rkp analyze META.json [--outfile REPORT.html]` makes a page that shows what is in a build, from what `--metafile` wrote.
 - `rkp check FILE.ts...` runs the optional checker, if it is installed; it finds some mistakes in types and does not replace `tsc` ([typechecker.md](typechecker.md)).

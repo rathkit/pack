@@ -80,7 +80,7 @@ pub fn hot_module(cwd: &std::path::Path, path: &std::path::Path, graph_options: 
     output.hmr.take()?.pop()
 }
 
-fn member(name: &ImportName) -> String {
+pub(super) fn member(name: &ImportName) -> String {
     match name {
         ImportName::Default => ".default".to_string(),
         ImportName::Named(n) if is_identifier_name(n) => format!(".{n}"),
@@ -104,13 +104,15 @@ impl Scanner<'_, '_> {
 
     /// How an import is spelled where it is used: a read of the exports object of the module it comes from.
     pub(super) fn registry_binding(&self, import: &ImportEntry) -> String {
-        format!("__rki{}{}", import.request, member(&import.name))
+        let (before, after) = self.bundler.import_name();
+        format!("{before}{}{after}{}", import.request, member(&import.name))
     }
 
     /// A reference to an imported name in a module of the table. Called, it must not call with the exports object as `this`.
     pub(super) fn registry_reference(&mut self, node: NodeId, sym: SymbolId) {
         let Some(import) = self.module.record.imports.iter().find(|i| i.local == sym) else { return };
         let text = self.registry_binding(import);
+        // (Vite writes it so, and Vitest shows the name in a message without what stands around it.)
         let text = if self.call_callees.contains(&node) && !matches!(import.name, ImportName::Namespace) { format!("(0, {text})") } else { text };
         self.push_ident_edit(node, vec![Piece::Text(text)]);
     }

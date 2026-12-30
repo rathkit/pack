@@ -59,6 +59,7 @@ const allowed = {
   'src/federation/runtime.js': 'a federation container loads its remotes, when configured',
   'src/federation/dts.mjs': 'federation type fetching, when remote types are configured',
   'src/plugins/page.mjs': 'text of vite/modulepreload-polyfill, which runs in the page and fetches files that page links to',
+  'src/plugins/runner.mjs': 'calls a function of Vitest that is named fetch and makes a module; nothing leaves the machine',
   'src/graph.rs': 'text of a helper that a program using ./a.wasm?init gets; it runs in that program',
 };
 const pattern = /TcpStream::connect|UdpSocket|net\.connect|https?\.(request|get)\(|\bfetch\(|XMLHttpRequest|new WebSocket|['"]node:https?['"]/;

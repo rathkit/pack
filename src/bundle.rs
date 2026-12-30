@@ -28,6 +28,7 @@ mod lower_es5_stmt;
 mod es5_helpers;
 mod refresh;
 mod registry;
+mod runner;
 mod std_decorators;
 
 use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
@@ -292,6 +293,8 @@ pub struct Options {
     pub file_name: Option<String>,
     /// Serve mode: `import.meta.hot` is the page's hot API (`globalThis.__rathkit_hot`) instead of nothing.
     pub hot: bool,
+    /// The modules one by one, as Vite's module runner takes them (see `runner.rs`). Goes with `hmr`.
+    pub runner: bool,
     /// Serve mode with module replacement: the modules are a table of functions (see `registry.rs`), not one scope-hoisted program.
     pub hmr: bool,
     /// With `hmr`: components keep their state when their module is replaced (React Fast Refresh; the page needs the runtime).
@@ -416,7 +419,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -426,7 +429,7 @@ macro_rules! borrow_again {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
-        drop_console, drop_debugger, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, apart,
+        drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, apart,
         emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, wrapped, splitting,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
@@ -445,6 +448,8 @@ enum Emitted {
     Text { raws: Vec<(String, crate::minify::Layout)>, chunk_infos: Vec<ChunkInfo>, settings: crate::minify::Options },
     /// Nothing is left to do (the modules of the development server).
     Done(Output),
+    /// The modules one by one, for Vite's module runner.
+    Modules(Vec<RunnerModule>),
 }
 
 /// A file of output.
@@ -464,6 +469,7 @@ pub struct OutputFile {
 
 /// The finished bundle.
 pub use registry::{HmrModule, hot_module};
+pub use runner::{RunnerModule, answer as answer_runner, runner_modules};
 
 pub struct Output {
     /// Every file, entries first.
@@ -971,6 +977,8 @@ struct Bundler<'a> {
     browser: bool,
     hot: bool,
     registry: bool,
+    /// As `registry`, written for Vite's module runner (see `runner.rs`).
+    runner: bool,
     react_refresh: bool,
     registry_externals: Vec<String>,
     /// The target lacks top-level await and the output can hold the whole program in an async function (one chunk, nothing exported).
@@ -1503,6 +1511,7 @@ impl<'a> Bundler<'a> {
             browser: false,
             hot: false,
             registry: false,
+            runner: false,
             react_refresh: false,
             registry_externals: Vec::new(),
             tla_possible: false,
@@ -1566,6 +1575,7 @@ impl<'a> Bundler<'a> {
         self.opens_files = options.opens_files;
         self.hot = options.hot;
         self.registry = options.hmr;
+        self.runner = options.runner;
         self.react_refresh = options.hmr && options.react_refresh;
         self.drop_console = options.drop_console;
         self.drop_debugger = options.drop_debugger;
@@ -1664,7 +1674,7 @@ impl<'a> Bundler<'a> {
             eprintln!("  scan: {:.1} ms ({} modules, {} KB){}", before_scan.elapsed().as_secs_f64() * 1000.0, n_scanned, scan_bytes / 1024, crate::par::memory_note());
         }
         if self.registry {
-            return self.run_registry(options).map(Emitted::Done);
+            return if self.runner { Ok(Emitted::Modules(self.run_runner(options))) } else { self.run_registry(options).map(Emitted::Done) };
         }
         // What each root (an entry, or with splitting a module loaded by `import()`) exports.
         let roots = self.roots();
@@ -1846,6 +1856,7 @@ impl<'a> Bundler<'a> {
         let (raws, mut chunk_infos, settings) = match emitted {
             Emitted::Text { raws, chunk_infos, settings } => (raws, chunk_infos, settings),
             Emitted::Done(output) => return Ok(output),
+            Emitted::Modules(_) => unreachable!("asked for by `runner_modules` alone"),
         };
         let marks = self.marks.take();
         // The chunks are independent from here on, so with several they are finished side by side.
@@ -3004,6 +3015,12 @@ impl<'a> Bundler<'a> {
                 at += 1;
             }
             let span = spans.get(at).filter(|s| s.start <= anchor.inp);
+            // A call of a name now written `(0, x.y)`: engines say of such a call that it is at the `(` of its arguments. Without a place of its
+            // own, that is where the name is, as it was for the call in the source.
+            let out_at = anchor.out as usize;
+            if at > 0 && out_at > 0 && code.as_bytes()[out_at - 1..].starts_with(b")(") && span.is_some_and(|s| !s.replacement && s.start == anchor.inp) && spans[at - 1].replacement && spans[at - 1].end == anchor.inp {
+                continue;
+            }
             let (line, column) = generated.at(anchor.out);
             let Some(span) = span else {
                 out.segments.add(line, column, None);
@@ -3998,6 +4015,7 @@ impl<'a> Bundler<'a> {
         fork.browser = self.browser;
         fork.hot = self.hot;
         fork.registry = self.registry;
+        fork.runner = self.runner;
         fork.react_refresh = self.react_refresh;
         fork.tla_possible = self.tla_possible;
         fork.drop_console = self.drop_console;
@@ -4867,6 +4885,9 @@ impl<'a> Scanner<'_, 'a> {
     fn load_pieces(&mut self, specifier: &str, kind: RequestKind) -> Option<Vec<Piece>> {
         let module = self.module;
         let index = module.record.request_index(specifier, kind)?;
+        if self.bundler.runner && kind == RequestKind::Dynamic {
+            return Some(vec![Piece::Text(self.bundler.runner_dynamic(module, index)?)]);
+        }
         let Edge::Module(target) = module.edges[index] else { return None };
         let from = Some(module.id);
         let target_kind = self.bundler.graph.module(target).kind;
@@ -5245,6 +5266,17 @@ impl<'a> Scanner<'_, 'a> {
                 let NodeKind::PropName(p) = ast[prop].kind else { unreachable!() };
                 let text = if ast.atom(p) == "id" { json_string(&self.module.path.to_string_lossy()) } else { "(void 0)".to_string() };
                 self.push(node, vec![Piece::Text(text)]);
+                return;
+            }
+            // (As Vitest writes it: a test sets the values of its worker. What is assigned to stays, and the module is left to Vite.)
+            NodeKind::Member { object, prop }
+                if self.bundler.runner && !self.written.contains(&node) && !ast[node].has(flags::COMPUTED) && matches!(ast[object].kind, NodeKind::ImportMeta) && matches!(ast[prop].kind, NodeKind::PropName(p) if ast.atom(p) == "env") =>
+            {
+                self.push(node, vec![Piece::Text(runner::META_ENV.into())]);
+                return;
+            }
+            NodeKind::ImportMeta if self.bundler.runner => {
+                self.push(node, vec![Piece::Text("__vite_ssr_import_meta__".into())]);
                 return;
             }
             // `import.meta.hot` in the dev server: the page's hot object for this module, or nothing before the client runs.
@@ -7533,7 +7565,7 @@ impl Scanner<'_, '_> {
         let graph = self.bundler.graph;
         if let Some(index) = module.record.jsx_runtime {
             if self.bundler.registry && !matches!(module.edges[index], Edge::Unresolved) {
-                return vec![Piece::Text(format!("__rki{index}.{name}"))];
+                return vec![Piece::Text(format!("{}{index}{}.{name}", self.bundler.import_name().0, self.bundler.import_name().1))];
             }
             match &module.edges[index] {
                 Edge::Module(target) => {

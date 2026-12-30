@@ -4,3 +4,4 @@
 .pnpm/babel-plugin-jsx-dom-expressions@0.40.14_@babel+core@7.29.7_supports-color@10.2.2_/node_modules/babel-plugin-jsx-dom-expressions/index.js
 .pnpm/object.assign@4.1.7/node_modules/object.assign/dist/browser.js
 .pnpm/svgo@4.1.0/node_modules/svgo/dist/svgo-node.cjs
+.pnpm/vitest@5.1.2_@types+node@26.6.5_happy-dom@21.0.4_vite@8.3.7_@types+node@26.6.5_esbuild@_83289c45d427694420edc1b835ac05fe/node_modules/vitest/dist/chunks/index.C7Nn66Gy.js
