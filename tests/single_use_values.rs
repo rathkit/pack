@@ -102,3 +102,18 @@ fn the_arguments_of_a_function_inside_belong_to_it_and_do_not_keep_the_outer_fun
     let out = small("function count() { return arguments.length; } export function g(a, b) { return count(a, b); }");
     assert!(out.contains("arguments"), "{out}");
 }
+
+#[test]
+fn a_function_stays_where_what_is_written_in_it_would_read_another_name() {
+    // `m` is written in `f`, and reads `total`. In `g` that is a parameter, so `f` stays where it is.
+    let rest = "export const add = (n) => { total += n; }; function m(x) { x.push(total); return x.length * total; } function f(y) { y.push(1); return m(y) + 1; }";
+    let out = small(&format!("let total = 5; {rest} export function g(total, z) {{ total++; return f(z) + total + total; }}"));
+    assert!(out.contains("function a(e){e.push(1);") && out.contains("return a(t)+e+e"), "{out}");
+    assert!(!out.contains("function i("), "{out}");
+    // With another name for the parameter it goes.
+    let out = small(&format!("let total = 5; {rest} export function g(sum, z) {{ sum++; return f(z) + sum + sum; }}"));
+    assert!(!out.contains("function a(") && out.contains("t.push(r)") && out.contains("t.length*r"), "{out}");
+    // So it does where the name is declared around all three: it is the same one.
+    let out = small("export function g(total, z) { total++; function m(x) { x.push(total); return x.length * total; } function f(y) { y.push(1); return m(y) + 1; } return f(z) + total + total; }");
+    assert!(!out.contains("function a(") && out.contains("t.push(e)") && out.contains("t.length*e"), "{out}");
+}

@@ -903,44 +903,58 @@ pub(crate) fn single_use_values(ast: &Ast, sem: &Semantic, tree: &Walk, shared_t
             up = parent[p.index()];
         }
     }
+    // Each is written in one other at most, so a walk outward ends or comes to where a walk was: a circle, when that was this one.
     let mut cyclic: crate::fxhash::FastSet<NodeId> = Default::default();
-    for &start in next.keys() {
+    let mut walked: crate::fxhash::FastMap<NodeId, usize> = Default::default();
+    for (turn, &start) in next.keys().enumerate() {
         let mut at = start;
-        for _ in 0..next.len() {
+        let met = loop {
+            match walked.get(&at) {
+                Some(&t) => break t == turn,
+                None => walked.insert(at, turn),
+            };
             match next.get(&at) {
                 Some(&n) => at = n,
-                None => break,
+                None => break false,
             }
-            if at == start {
-                cyclic.insert(start);
-                break;
-            }
+        };
+        while met && cyclic.insert(at) {
+            at = next[&at];
         }
     }
     out.retain(|(d, _, _)| !cyclic.contains(d));
     // What a function holds that is written in it (called there) is written where it is, so the names of those mean the same there as well.
-    let mut kids: crate::fxhash::FastMap<NodeId, Vec<NodeId>> = Default::default();
-    for (&d, &p) in &next {
-        kids.entry(p).or_default().push(d);
+    // A name that no inner scope declares means the same everywhere.
+    let mut inner: crate::fxhash::FastSet<crate::ast::Atom> = Default::default();
+    if !next.is_empty() {
+        inner.extend(sem.symbols().filter(|(_, s)| s.scope != sem.root_scope()).map(|(_, s)| s.name));
     }
+    let usage_of: crate::fxhash::FastMap<NodeId, NodeId> = out.iter().filter(|&&(d, v, _)| d == v).map(|&(d, _, usage)| (d, usage)).collect();
+    let mut scope_of_usage: crate::fxhash::FastMap<NodeId, crate::semantic::ScopeId> = Default::default();
     let mut bad: crate::fxhash::FastSet<NodeId> = Default::default();
-    for &(d, v, usage) in &out {
-        if d != v || !kids.contains_key(&d) {
-            continue;
-        }
-        let mut members = Vec::new();
-        let mut stack = vec![d];
-        while let Some(m) = stack.pop() {
-            members.push(m);
-            if let Some(list) = kids.get(&m) {
-                stack.extend(list.iter().copied());
+    for &m in next.keys().filter(|m| !cyclic.contains(m)) {
+        for &(name, sym, _) in free_of.get(&m).into_iter().flatten() {
+            if !inner.contains(&name) && sem.lookup(sem.root_scope(), name) == sym {
+                continue;
             }
-        }
-        let here = scope_at(sem, parent, usage, &mut scopes);
-        let inside = |at: u32| members.iter().any(|&m| at >= ast[m].span.start && at < ast[m].span.end);
-        let fine = members.iter().skip(1).all(|m| free_of.get(m).is_none_or(|list| list.iter().all(|&(name, sym, at)| inside(at) || sem.lookup(here, name) == sym)));
-        if !fine {
-            bad.insert(d);
+            // The functions that hold the declaration of the name, and those these are written in: what is written in one of them has the name with it.
+            let mut with_it: crate::fxhash::FastSet<NodeId> = Default::default();
+            let declared = sym.and_then(|s| sem.symbol(s).decl);
+            for holder in std::iter::successors(declared, |n| parent[n.index()]).filter(|n| called.contains(n)) {
+                let mut at = Some(holder);
+                while let Some(n) = at.filter(|&n| with_it.insert(n)) {
+                    at = next.get(&n).copied();
+                }
+            }
+            let mut around = next.get(&m).copied();
+            while let Some(d) = around.filter(|d| !cyclic.contains(d) && !with_it.contains(d)) {
+                around = next.get(&d).copied();
+                let Some(&usage) = usage_of.get(&d).filter(|_| !bad.contains(&d)) else { continue };
+                let here = *scope_of_usage.entry(d).or_insert_with(|| scope_at(sem, parent, usage, &mut scopes));
+                if sem.lookup(here, name) != sym {
+                    bad.insert(d);
+                }
+            }
         }
     }
     out.retain(|(d, _, _)| !bad.contains(d));

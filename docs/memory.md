@@ -7,13 +7,13 @@ A build's peak resident size is bounded, and `tools/run-worstcase.mjs` fails whe
 | A graph of N modules of about 150 bytes each | 64 MB + 16 KB per module (846 MB for 50,000) |
 | One module of S bytes | 64 MB + 48 x S (1,398 MB for 16 MB of source) |
 
-Measured with a release build on Linux, plain, minified and minified with a source map:
+Measured with a release build on Linux, plain, minified and minified with a source map, without the minifier's cache:
 
 | Case | Modules | Peak |
 | --- | --- | --- |
-| wide, chain, ring, star graphs | 50,000 | 355 to 479 MB |
-| one 16 MB module | 1 | 421 MB plain, 1.2 GB minified with a map |
-| a barrel of 5,000 re-exports | 5,002 | 35 MB |
+| wide, chain, ring, star graphs | 50,000 | 496 to 610 MB |
+| one 16 MB module | 1 | 483 MB plain, 772 MB minified with a map |
+| a barrel of 5,000 re-exports | 5,002 | 57 MB |
 
 What keeps it down: once the chunks' text is made, the per-module scans (edits, namespace lists, key references) are dropped before
 the minifier runs, unless the build is kept for a rebuild (watch, serve); what a module uses to name things is held only until the
