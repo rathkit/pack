@@ -832,6 +832,14 @@ impl PluginHost {
         Ok(Some(Transformed { code: text("code").unwrap_or_default(), map: text("map"), module_type: text("moduleType") }))
     }
 
+    /// Plugins' `renderStart`, before the finished files are shown to any of them.
+    fn render_start(&self, format: &str, dir: Option<&str>) -> Result<(), String> {
+        if self.has("renderStart") {
+            self.call("renderStart", &format!("{{\"options\":{{\"format\":{},\"dir\":{}}}}}", quote(format), opt_str(dir)))?;
+        }
+        Ok(())
+    }
+
     /// Tells the host of all the chunks there are, which `renderChunk` hooks are given beside the one they are asked about.
     fn rendered_chunks(&self, files: &[OutputFile], chunks: &[ChunkInfo]) -> Result<(), String> {
         if !self.has("renderChunk") {
@@ -1137,6 +1145,7 @@ fn shift_map(map: &str, lines: usize) -> String {
 ///
 /// A name with a `[hash]` has a mark in the place of the hash while `renderChunk` runs, as in Rollup: the hash is one of what the hooks leave.
 pub fn post_process(host: &PluginHost, output: &mut Output, format: &str, dir: Option<&str>) -> Result<(), String> {
+    host.render_start(format, dir)?;
     host.rendered_chunks(&output.files, &output.chunks)?;
     render_chunks(host, &mut output.files, &output.chunks, format)?;
     output.fill_in_hashes();

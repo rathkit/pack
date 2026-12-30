@@ -1567,12 +1567,20 @@ const preloadPolyfillPlugin = () => {
   };
 };
 
-const bannerPlugin = (output) => {
-  const text = async (value, chunk) => (typeof value === 'function' ? await value(chunk) : value ?? '');
+/** The texts around a chunk, in the order they are asked for. */
+const WRAPPERS = ['banner', 'intro', 'outro', 'footer'];
+const bannerPlugin = (output, list) => {
+  // The config's text, then that of each plugin with a hook of the name (a function, or the text itself).
+  const text = async (name, chunk) => {
+    const value = output?.[name];
+    const parts = [typeof value === 'function' ? await value(chunk) : value];
+    for (const plugin of inHookOrder(list, name)) parts.push(handlerOf(plugin[name]) ? await callHook(plugin, name, [chunk]) : plugin[name]);
+    return parts.filter((part) => typeof part === 'string' && part !== '').join('\n');
+  };
   return {
     name: 'output-wrappers',
     async renderChunk(code, chunk) {
-      const [banner, intro, outro, footer] = await Promise.all([text(output.banner, chunk), text(output.intro, chunk), text(output.outro, chunk), text(output.footer, chunk)]);
+      const [banner, intro, outro, footer] = await Promise.all(WRAPPERS.map((name) => text(name, chunk)));
       if (!banner && !intro && !outro && !footer) return null;
       const parts = [banner, intro, code, outro, footer].filter((p) => p !== '');
       return { code: parts.join('\n'), map: null };
@@ -1837,7 +1845,6 @@ async function init(params) {
   // Webpack plugins may ask for modules with inline loaders (`loader.js!./template.html`) even without rules.
   if (rules || wp.plugins.length) post.push(adaptWebpackRules(rules ?? []));
   const output = config.output ? toArray(config.output)[0] : config.build?.rollupOptions?.output ? toArray(config.build.rollupOptions.output)[0] : null;
-  if (output && (output.banner || output.footer || output.intro || output.outro)) post.push(bannerPlugin(output));
   // `options` hooks may change the input options: `external`, and the plugin list itself (the CommonJS
   // plugin adds a resolver that way).
   // (A server build has an entry of its own: `build.ssr`, or the input of its environment. Astro's plugins add to it.)
@@ -1855,6 +1862,7 @@ async function init(params) {
   }
   list = flatten(inputOptions.plugins);
   optionsInput = inputOptions.input;
+  if (WRAPPERS.some((name) => output?.[name] || list.some((plugin) => plugin[name]))) post.push(bannerPlugin(output, list));
   const externals = inputOptions.external !== firstExternal ? toArray(inputOptions.external) : [];
   // Plugins written for webpack's compiler get one together; they are applied once, before the first build.
   const compilerPlugins = [];
@@ -2335,6 +2343,12 @@ const handlers = {
     const name = await given(kind === 'asset' ? { type: 'asset', name: file.name, names: [file.name], originalFileName: file.original ?? null, originalFileNames: file.original ? [file.original] : [], source: '' } : file);
     if (typeof name !== 'string') throw new Error(`${kind}FileNames gave no name for "${file.name}"`);
     return name.replaceAll('[format]', 'es');
+  },
+
+  /** The modules are read and put together, and the files are about to be made. */
+  async renderStart({ options }) {
+    for (const plugin of hooksOf('renderStart')) await callHook(plugin, 'renderStart', [outputFor(options), { input: optionsInput === undefined ? cli.entries ?? [] : optionsInput, plugins }]);
+    return null;
   },
 
   async renderedChunks({ chunks }) {

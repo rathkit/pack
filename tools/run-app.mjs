@@ -644,6 +644,54 @@ export default {
   check('a project with no page and no input fails', nothing.status !== 0 && nothing.stderr.includes('index.html'), nothing.stderr);
 }
 
+// Vite's `build.emptyOutDir`: what an earlier build left goes, but only once this one has files to write, and only where it is safe.
+{
+  const old = { 'dist/client/assets/old-abc.js': 'old', 'dist/client/.git/HEAD': 'kept', 'dist/client/server/old.js': 'old', 'dist/client/server/deep/old.js': 'old', 'public/robots.txt': 'all\n' };
+  const both = (build = {}) => `export default { build: ${JSON.stringify(build)}, builder: {}, environments: { client: { build: { outDir: 'dist/client', rolldownOptions: { input: 'client.js' } } }, ssr: { build: { outDir: 'dist/client/server', rolldownOptions: { input: 'server.js' } } } } };\n`;
+  const small = { 'client.js': "console.log('client');\n", 'server.js': "console.log('server');\n" };
+  const emptied = app('emptied', { ...small, ...old, 'vite.config.js': both() });
+  check('old files of the output folder are gone', emptied.status === 0 && !emptied.files.some((f) => f.includes('old')) && emptied.files.includes('client/client.js') && emptied.files.includes('client/server/server.js'), emptied.files.join() + emptied.stderr);
+  check('a repository in it stays, and the public files are there', emptied.files.includes('client/.git/HEAD') && emptied.files.includes('client/robots.txt'), emptied.files.join());
+  const kept = app('kept', { ...small, ...old, 'vite.config.js': both({ emptyOutDir: false }) });
+  check('emptyOutDir: false keeps them', kept.status === 0 && kept.files.includes('client/assets/old-abc.js') && kept.files.includes('client/server/deep/old.js'), kept.files.join() + kept.stderr);
+  const failing = app('failing', { ...small, ...old, 'client.js': "import './nowhere.js';\n", 'server.js': "import './nowhere.js';\n", 'vite.config.js': both() });
+  check('a build that fails removes nothing', failing.status !== 0 && failing.files.includes('client/assets/old-abc.js') && failing.files.includes('client/server/old.js'), failing.files.join());
+
+  const outside = (name, build) => {
+    const dir = join(top, name);
+    mkdirSync(join(dir, 'elsewhere'), { recursive: true });
+    writeFileSync(join(dir, 'elsewhere', 'mine.txt'), 'mine');
+    const run = app(`${name}/project`, { 'client.js': small['client.js'], 'vite.config.js': `export default { environments: { client: { build: { outDir: ${JSON.stringify(build.outDir)}, rolldownOptions: { input: 'client.js' } } } }, build: ${JSON.stringify({ emptyOutDir: build.emptyOutDir })} };\n` });
+    return { ...run, mine: existsSync(join(dir, 'elsewhere', 'mine.txt')), whole: existsSync(join(run.dir, 'client.js')) };
+  };
+  const away = outside('away', { outDir: '../elsewhere' });
+  check('a folder outside the project is not emptied, and that is said', away.status === 0 && away.mine && away.stderr.includes('is not emptied'), away.stderr);
+  const asked = outside('asked', { outDir: '../elsewhere', emptyOutDir: true });
+  check('unless the config asks for it', asked.status === 0 && !asked.mine, asked.stderr);
+  const own = outside('own', { outDir: '.', emptyOutDir: true });
+  check('the folder of the project itself is never emptied', own.whole && own.stderr.includes('holds the project'), own.stderr);
+}
+
+// The hooks between reading modules and writing files, and the texts plugins put around a chunk.
+{
+  const dir = join(top, 'around');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.js'), "console.log('a');\n");
+  writeFileSync(join(dir, 'rollup.config.mjs'), `const said = (name) => console.log('hook ' + name);
+export default { output: { banner: '/* config banner */' }, plugins: [
+  { name: 'one', buildEnd: () => said('buildEnd'), renderStart(output, input) { said(['renderStart', typeof output.entryFileNames, input.plugins.length > 1, typeof this.emitFile].join(' ')); }, renderChunk: () => (said('renderChunk'), null), generateBundle: () => said('generateBundle'),
+    banner: '/* text banner */', footer: (chunk) => '/* after ' + chunk.fileName + ' */' },
+  { name: 'two', renderStart: { order: 'pre', handler: () => said('renderStart first') }, banner() { return '/* banner of ' + this.meta?.rollupVersion?.length + ' */'; }, intro: () => '/* intro */', outro: () => '/* outro */' },
+] };\n`);
+  const run = spawnSync(bin, ['bundle', 'a.js', '--config', 'rollup.config.mjs', '--outdir', 'dist'], { cwd: dir, encoding: 'utf8' });
+  const hooks = [...`${run.stdout}${run.stderr}`.matchAll(/hook (.*)/g)].map((m) => m[1].trim()).join(', ');
+  check('renderStart is called, before the hooks that see files', run.status === 0 && hooks === 'buildEnd, renderStart first, renderStart string true function, renderChunk, generateBundle', hooks + run.stderr);
+  const [file] = existsSync(join(dir, 'dist')) ? readdirSync(join(dir, 'dist')) : [];
+  const text = file ? readFileSync(join(dir, 'dist', file), 'utf8') : '';
+  const order = ['/* config banner */', '/* text banner */', '/* banner of ', '/* intro */', "console.log", '/* outro */', `/* after ${file} */`].map((part) => text.indexOf(part));
+  check('banner, intro, outro and footer of plugins are around the code', order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), text);
+}
+
 // What goes wrong is said, and the command fails.
 {
   const broken = app('broken', { ...sources, 'server.js': "import './nowhere.js';\n", 'framework.js': plugin.replace('BUILD', ''), 'vite.config.js': "import { framework } from './framework.js';\nexport default { plugins: [framework()] };\n" });
