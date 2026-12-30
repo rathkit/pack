@@ -105,6 +105,8 @@ pub enum AssetUrl {
 pub struct Found {
     pub id: String,
     pub external: bool,
+    /// Whether the package of the file says that it does something when it is loaded (`sideEffects`).
+    pub side_effects: bool,
     /// In a server build, for a request that names a package: whether the server can load it itself, and under what name.
     pub package: Option<(Loadable, String)>,
 }
@@ -1078,14 +1080,14 @@ fn answer(shared: &Shared, method: &str, params: Option<&Json>) -> Result<String
             let resolver = shared.resolver.lock().expect("resolver").clone();
             let Some(resolver) = resolver else { return Ok("null".to_string()) };
             match resolver(source, get("importer"), get("kind").unwrap_or("import-statement")) {
-                Some(Found { id, external, package }) => {
+                Some(Found { id, external, side_effects, package }) => {
                     let (package, name) = match package {
                         Some((Loadable::Installed, name)) => ("\"installed\"", quote(&name)),
                         Some((Loadable::Linked, name)) => ("\"linked\"", quote(&name)),
                         Some((Loadable::No, name)) => ("\"no\"", quote(&name)),
                         None => ("null", "null".to_string()),
                     };
-                    Ok(format!("{{\"id\":{},\"external\":{external},\"package\":{package},\"name\":{name}}}", quote(&id)))
+                    Ok(format!("{{\"id\":{},\"external\":{external},\"sideEffects\":{side_effects},\"package\":{package},\"name\":{name}}}", quote(&id)))
                 }
                 None => Ok("null".to_string()),
             }

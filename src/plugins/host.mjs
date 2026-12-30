@@ -649,22 +649,24 @@ const composeMaps = (outer, inner) => {
 // ---- esbuild plugins ---------------------------------------------------------------------------
 
 const NAMESPACE_PREFIX = '\0ns:';
-const idOf = (namespace, p) => (!namespace || namespace === 'file' ? p : `${NAMESPACE_PREFIX}${namespace}:${p}`);
+// (A namespace may have colons of its own: `angular:styles/global`.)
+const idOf = (namespace, p) => (!namespace || namespace === 'file' ? p : `${NAMESPACE_PREFIX}${namespace.replace(/[%:]/g, encodeURIComponent)}:${p}`);
 const splitId = (id) => {
   if (id.startsWith(NAMESPACE_PREFIX)) {
     const rest = id.slice(NAMESPACE_PREFIX.length);
     const colon = rest.indexOf(':');
-    return { namespace: rest.slice(0, colon), path: rest.slice(colon + 1) };
+    return { namespace: decodeURIComponent(rest.slice(0, colon)), path: rest.slice(colon + 1) };
   }
   return { namespace: 'file', path: id };
 };
 
 const esbuildKinds = { 'import-statement': 'import-statement', 'require-call': 'require-call', 'dynamic-import': 'dynamic-import', 'require-resolve': 'require-resolve' };
 
+// What the callbacks said of a module, for whichever plugin is asked next: id -> the `pluginData`, and the folder that its own imports start from.
+const pluginData = new Map();
+const resolveDirs = new Map();
 const adaptEsbuild = async (plugin) => {
   const onStart = [], onEnd = [], onResolve = [], onLoad = [], onDispose = [];
-  const pluginData = new Map(); // id -> pluginData from the callback that resolved it
-  const resolveDirs = new Map();
   const initialOptions = {
     entryPoints: cli.entries ?? [], bundle: true, outdir: cli.outdir, outfile: cli.outfile, format: cli.format === 'es' ? 'esm' : (cli.format ?? 'esm'), platform: cli.platformBrowser ? 'browser' : 'node',
     minify: !!cli.minify, minifyWhitespace: !!cli.minify, minifyIdentifiers: !!cli.minify, minifySyntax: !!cli.minify, sourcemap: !!cli.sourcemap, define: configOptions.define ?? {},
@@ -679,10 +681,11 @@ const adaptEsbuild = async (plugin) => {
     onResolve: (options, cb) => onResolve.push({ filter: options.filter, namespace: options.namespace, cb }),
     onLoad: (options, cb) => onLoad.push({ filter: options.filter, namespace: options.namespace, cb }),
     resolve: async (p, options = {}) => {
-      const result = await resolveId(p, options.importer ?? path.join(options.resolveDir ?? root, 'noop.js'), { isEntry: options.kind === 'entry-point', kind: options.kind ?? 'import-statement' }, adapted);
+      // (As in esbuild every plugin is asked, this one too: `pluginData` is how it knows its own question.)
+      const result = await resolveId(p, options.importer || path.join(options.resolveDir ?? root, 'noop.js'), { isEntry: options.kind === 'entry-point', kind: options.kind ?? 'import-statement', attributes: options.with, asked: options });
       if (!result) return { path: '', external: false, errors: [{ text: `Could not resolve "${p}"` }], warnings: [], namespace: '', suffix: '', pluginData: undefined, sideEffects: true, watchFiles: [], watchDirs: [] };
       const split = splitId(result.id);
-      return { path: split.path, namespace: split.namespace, external: !!result.external, errors: [], warnings: [], suffix: '', pluginData: pluginData.get(result.id), sideEffects: true, watchFiles: [], watchDirs: [] };
+      return { path: split.path, namespace: split.namespace, external: !!result.external, errors: [], warnings: [], suffix: '', pluginData: pluginData.get(result.id), sideEffects: result.sideEffects !== false && result.moduleSideEffects !== false, watchFiles: [], watchDirs: [] };
     },
     context: undefined,
   };
@@ -704,11 +707,13 @@ const adaptEsbuild = async (plugin) => {
     ...(onResolve.length && {
       async resolveId(source, importer, options) {
         const importerSplit = importer ? splitId(importer) : { namespace: 'file', path: '' };
-        const resolveDir = importer ? (resolveDirs.get(importer) ?? path.dirname(importerSplit.path)) : root;
+        const { asked } = options;
+        const from = asked ? { importer: asked.importer ?? '', namespace: asked.namespace ?? 'file' } : { importer: importerSplit.path, namespace: importerSplit.namespace };
+        const resolveDir = asked?.resolveDir ?? (importer ? (resolveDirs.get(importer) ?? path.dirname(importerSplit.path)) : root);
         for (const { filter, namespace, cb } of onResolve) {
-          if (namespace && namespace !== importerSplit.namespace && importer) continue;
+          if (namespace && namespace !== from.namespace && importer) continue;
           if (!test(filter, source)) continue;
-          const result = await cb({ path: source, importer: importerSplit.path, namespace: importerSplit.namespace, resolveDir, kind: options.isEntry ? 'entry-point' : esbuildKinds[options.kind] ?? 'import-statement', pluginData: importer ? pluginData.get(importer) : undefined, with: options.attributes ?? {} });
+          const result = await cb({ path: source, ...from, resolveDir, kind: options.isEntry ? 'entry-point' : esbuildKinds[options.kind] ?? 'import-statement', pluginData: asked ? asked.pluginData : importer ? pluginData.get(importer) : undefined, with: options.attributes ?? {} });
           if (!result) continue;
           for (const w of result.warnings ?? []) log('warn', `[${plugin.name}] ${w.text}`);
           if (result.errors?.length) throw new Error(`[${plugin.name}] ${result.errors.map((e) => e.text).join('\n')}`);
@@ -737,8 +742,10 @@ const adaptEsbuild = async (plugin) => {
           if (result.pluginData !== undefined) pluginData.set(id, result.pluginData);
           if (result.contents === undefined) continue;
           if (result.resolveDir) resolveDirs.set(id, result.resolveDir);
-          const bytes = typeof result.contents === 'string' ? null : Buffer.from(result.contents);
-          return { code: bytes ? undefined : result.contents, bytes: bytes ? bytes.toString('base64') : undefined, moduleType: result.loader ?? (namespace === 'file' ? undefined : 'js'), resolveDir: result.resolveDir };
+          // (Bytes that a loader reads as text are that text.)
+          const isText = typeof result.contents === 'string' || /^(?:[jt]sx?|json|css|local-css|global-css|text)$/.test(result.loader ?? (namespace === 'file' ? '' : 'js'));
+          const bytes = isText ? null : Buffer.from(result.contents);
+          return { code: bytes ? undefined : typeof result.contents === 'string' ? result.contents : Buffer.from(result.contents).toString('utf8'), bytes: bytes ? bytes.toString('base64') : undefined, moduleType: result.loader ?? (namespace === 'file' ? undefined : 'js'), resolveDir: result.resolveDir };
         }
         return null;
       },

@@ -618,9 +618,10 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
         let (external, builtins) = (options.external.clone(), options.node_builtins);
         let (server, alias) = (options.server, options.resolve.alias.clone());
         let root = cwd.to_path_buf();
+        let has_effects = |found: &crate::resolve::Resolved| found.package.as_ref().is_none_or(|p| p.file_has_side_effects(&found.path));
         host.set_resolver(Some(Arc::new(move |source: &str, importer: Option<&str>, kind: &str| {
             if (builtins && is_node_builtin(source)) || external.iter().any(|e| external_matches(e, source)) {
-                return Some(crate::plugins::Found { id: source.to_string(), external: true, package: None });
+                return Some(crate::plugins::Found { id: source.to_string(), external: true, side_effects: true, package: None });
             }
             let dir = importer.map(Path::new).and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(|| root.clone());
             let kind = if matches!(kind, "require-call" | "require-resolve") { ResolveKind::Require } else { ResolveKind::Import };
@@ -630,13 +631,13 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
                     // As for an import: the file is looked for without the query, which stays on the module's name.
                     let (bare, query) = source.split_once('?').filter(|(bare, query)| !bare.is_empty() && !query.contains(['/', '\\']))?;
                     let found = shared_resolver.resolve(&dir, bare, kind).ok()?;
-                    return Some(crate::plugins::Found { id: format!("{}?{query}", found.path.to_string_lossy()), external: false, package: None });
+                    return Some(crate::plugins::Found { id: format!("{}?{query}", found.path.to_string_lossy()), external: false, side_effects: has_effects(&found), package: None });
                 }
             };
             // (Whether the config leaves the package out is for the host to say, which has the config.)
             let package = (server && is_package_name(source) && !alias.iter().any(|a| a.matches(source))).then(|| loadable(&shared_resolver, &root, source, &found.path, kind));
             let package = package.map(|loads| (loads, shared_resolver.name_for_server(source, &found.path)));
-            Some(crate::plugins::Found { id: found.path.to_string_lossy().into_owned(), external: false, package })
+            Some(crate::plugins::Found { id: found.path.to_string_lossy().into_owned(), external: false, side_effects: has_effects(&found), package })
         })));
     }
     if let Some(graph) = patch_kept(&resolver, cwd, entries, options) {
