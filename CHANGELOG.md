@@ -27,16 +27,19 @@ server settings of a Vite config, and the minifier leaves out more of what a pro
 - `--minify` could write a syntax error for two `if`s in a row with the same body, when that body ends with an `if` and a `return`.
 - `--sourcemap` stopped the build of a program with characters from U+E000 to U+E003 (`express` has them through `iconv-lite`, icon fonts do too), or lost U+E002 from what was written.
 
-In the container benchmark of this release (pack-bench `published/2026-12-29-8b8090c-28a43bb.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on every
-workload in every measure: build time and memory (plain, minified and with a source map), size in bytes, with gzip and with brotli, rebuild time and memory in watch mode, and
-start, update and memory of the development server.
+In the container benchmark of this release (pack-bench `published/2026-12-30-b18a527-28a43bb.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on every
+workload in build time and memory (plain, minified and with a source map), size in bytes, with gzip and with brotli, rebuild time and memory in watch mode, and
+start, update and memory of the development server. It is not first in the first build after watch mode starts: Bun was ahead on 3 of 15 workloads minified and on 2 plain, esbuild and Parcel 3 on 1 plain
+([#416](https://github.com/rathkit/pack/issues/416)).
 
 Against the published run of 0.6.0-beta.0, beside which the other tools' builds were about 2% slower this time:
 
-- The Preact app (minified 6.6 ms instead of 6.2, plain 5.3 instead of 5.0) and the plain build of the Svelte app (6.0 instead of 5.6) were slower by more than that. The two versions run in turn on the same
-  machine show no such difference for Preact: the new one takes 2% less time minified and the same without. TypeScript builds in 77 ms instead of 102.
-- Of the 30 rebuilds 15 are faster and 15 slower, 8 of them by more than 5%: seven by 0.1 to 0.5 ms, and TypeScript with `--minify` by 1.9 (21.2 ms).
-- A build takes 1 to 1.5 MB more memory in most cases, because the program itself is larger (9.0 MB instead of 7.1): a build of one line takes more too. The development server takes a fifth less.
+- Pack's builds were 1% slower in the median. TypeScript builds in 77 ms instead of 102. Slower by 5% or more: the Solid app minified (8.9 ms instead of 8.3), the Svelte app plain
+  (6.1 instead of 5.6) and with a source map (8.5 instead of 8.1), and rxjs with a source map (8.8 instead of 8.4).
+- Of the 30 rebuilds 17 are faster and 13 slower, 7 of them by more than 5%: six by 0.1 to 0.6 ms, and TypeScript with `--minify` by 2.2 (21.5 ms).
+- A build takes 1 to 1.5 MB more memory in most cases, because the program itself is larger. The development server takes a fifth less.
+
+This section was corrected on 2026-12-30: the benchmark was run again on the released commit, and the first build in watch mode was missing.
 
 The corpus run of this version (run 52579627905) builds and checks all 68 projects.
 
