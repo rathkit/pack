@@ -80,22 +80,16 @@ function commandOf(options, outdir, metafile) {
 
 const allFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? allFiles(path.join(dir, entry.name)) : [path.join(dir, entry.name)]));
 
-/** The files in `dir` as those of a build into `options.outdir`, which nothing was written to. esbuild's hashes are capitals: Angular tells the name of an entry by them. */
+/** The files in `dir` as those of a build into `options.outdir`, which nothing was written to. (The hashes in the names are capitals, `RATHKIT_HASHES`, as those of esbuild: Angular tells the name of an entry by them.) */
 function resultOf(options, root, dir, metafile) {
   const outdir = path.resolve(root, options.outdir ?? '.');
   // (Pack writes a module beside a style sheet that is an entry. esbuild does not.)
-  const files = allFiles(dir).filter((file) => !isStyles(options) || !/\.js(?:\.map)?$/.test(file)).map((file) => ({ name: path.relative(dir, file).split(path.sep).join('/'), bytes: fs.readFileSync(file) }));
-  const renamed = new Map();
-  for (const { name } of files) {
-    const now = name.replace(/-([0-9a-z]{8})(?=\.[a-z0-9]+(?:\.map)?$)/, (_, hash) => `-${hash.toUpperCase()}`);
-    if (now !== name) renamed.set(path.posix.basename(name), path.posix.basename(now));
-  }
-  const swap = (text) => (renamed.size ? text.replace(/[\w.~$@+-]*-[0-9a-z]{8}\.[a-z0-9]+(?:\.map)?/g, (name) => renamed.get(name) ?? name) : text);
-  const relative = (name) => path.relative(root, path.join(outdir, swap(name))).split(path.sep).join('/');
-  const outputFiles = files.map(({ name, bytes }) => {
-    const contents = /\.(?:[cm]?js|css|map)$/.test(name) && renamed.size ? Buffer.from(swap(bytes.toString('utf8'))) : bytes;
-    return { path: path.join(outdir, swap(name)), contents: new Uint8Array(contents), hash: crypto.createHash('sha256').update(contents).digest('base64url').slice(0, 11), get text() { return Buffer.from(this.contents).toString('utf8'); } };
+  const outputFiles = allFiles(dir).filter((file) => !isStyles(options) || !/\.js(?:\.map)?$/.test(file)).map((file) => {
+    const contents = new Uint8Array(fs.readFileSync(file));
+    let hash;
+    return { path: path.join(outdir, path.relative(dir, file)), contents, get hash() { return (hash ??= crypto.createHash('sha256').update(contents).digest('base64url').slice(0, 11)); }, get text() { return Buffer.from(contents).toString('utf8'); } };
   });
+  const relative = (name) => path.relative(root, path.join(outdir, name)).split(path.sep).join('/');
   const meta = JSON.parse(fs.readFileSync(metafile, 'utf8'));
   // (The metafile names the files from the working folder: those of the folder this build wrote to become those of the folder that was asked for.)
   const here = `${path.relative(root, dir).split(path.sep).join('/')}/`;
@@ -124,7 +118,7 @@ async function run(args, root, plugins) {
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   try {
-    const child = spawn(process.env.RATHKIT_EXE, [...args, '--config', 'rathkit:plugins'], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
+    const child = spawn(process.env.RATHKIT_EXE, [...args, '--config', 'rathkit:plugins'], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
     let said = '';
     child.stderr.setEncoding('utf8').on('data', (text) => (said += text));
     const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
@@ -218,7 +212,7 @@ function buildSync(options) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-'));
   try {
     const metafile = path.join(dir, 'meta.json');
-    const { status, stderr } = spawnSync(process.env.RATHKIT_EXE, [...commandOf(options, path.join(dir, 'out'), metafile), '--no-config'], { cwd: root, encoding: 'utf8' });
+    const { status, stderr } = spawnSync(process.env.RATHKIT_EXE, [...commandOf(options, path.join(dir, 'out'), metafile), '--no-config'], { cwd: root, encoding: 'utf8', env: { ...process.env, RATHKIT_HASHES: 'capitals' } });
     const [errors, warnings] = [printed(stderr, 'error'), printed(stderr, 'warning')];
     if (status !== 0) throw new BuildFailure(errors.length ? errors : [messageOf({ text: stderr.trim() })], warnings);
     return { errors, warnings, ...resultOf(options, root, path.join(dir, 'out'), metafile) };
