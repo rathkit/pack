@@ -47,16 +47,20 @@ for (const name of names) {
     }
   }
 }
-// The names of the output are templates: the small builds that a loader's result is run in have a made-up name, which must not go into one.
-if (!only.length || only.includes('webpack-extract-css')) {
-  const out = join(tmp, 'extract-names');
-  const b = spawnSync(bin, ['bundle', 'main.js', '--outdir', out, '--splitting', '--entry-names=static/[name].[hash]', '--chunk-names=static/[name].[hash]'], { cwd: join(base, 'webpack-extract-css'), encoding: 'utf8' });
+// What a loader makes of a style sheet is run in a small build of its own, which is one file whatever the main build writes, and whose entry has a made-up name.
+for (const [what, flags, sheetName] of [
+  ['name templates', ['--splitting', '--entry-names=static/[name].[hash]', '--chunk-names=static/[name].[hash]'], /^static.main\..+\.css$/],
+  ['a file for each module', ['--preserve-modules'], /\.css$/],
+]) {
+  if (only.length && !only.includes('webpack-extract-css')) break;
+  const out = join(tmp, `extract-${what.replace(/ /g, '-')}`);
+  const b = spawnSync(bin, ['bundle', 'main.js', '--outdir', out, ...flags], { cwd: join(base, 'webpack-extract-css'), encoding: 'utf8' });
   builds++;
-  const written = existsSync(join(out, 'static')) ? readdirSync(join(out, 'static')) : [];
-  const sheet = written.find((f) => /^main\..+\.css$/.test(f));
-  if (b.status !== 0 || !sheet || !readFileSync(join(out, 'static', sheet), 'utf8').includes('.card_x1')) {
+  const written = existsSync(out) ? readdirSync(out, { recursive: true }).map(String) : [];
+  const sheet = written.find((f) => sheetName.test(f));
+  if (b.status !== 0 || !sheet || !readFileSync(join(out, sheet), 'utf8').includes('.card_x1')) {
     failed++;
-    console.log(`FAIL webpack-extract-css with name templates (exit ${b.status}, wrote ${written.join(', ') || 'nothing'}): ${b.stderr}`);
+    console.log(`FAIL webpack-extract-css with ${what} (exit ${b.status}, wrote ${written.join(', ') || 'nothing'}): ${b.stderr}`);
   }
 }
 

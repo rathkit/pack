@@ -3935,7 +3935,13 @@ impl<'a> Bundler<'a> {
     fn node_mode(&self, module: Option<ModuleId>) -> bool {
         let Some(id) = module else { return true };
         let m = self.graph.module(id);
-        m.path.extension().is_some_and(|e| e == "mjs") || m.package.as_ref().is_some_and(|p| p.is_module)
+        let name = m.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        // (The package speaks for its JavaScript and TypeScript files. What a plugin made of `App.vue` is not one that Node could run.)
+        match name.split('?').next().unwrap_or_default().rsplit_once('.').map(|(_, extension)| extension) {
+            Some("mjs") => true,
+            Some("js" | "jsx" | "ts" | "tsx" | "mts") | None => m.package.as_ref().is_some_and(|p| p.is_module),
+            _ => false,
+        }
     }
 
     /// The text that stands for `binding`, as seen from code in `from`.

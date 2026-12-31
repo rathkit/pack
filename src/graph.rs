@@ -1761,7 +1761,7 @@ impl<'a> Context<'a> {
                 && !self.is_external(&request.specifier)
         };
         let asked: Vec<usize> = (0..requests.len()).filter(|&at| theirs(&requests[at])).collect();
-        let sources: Vec<(&str, &str)> = asked.iter().map(|&at| (requests[at].specifier.as_str(), plugin_kind(requests[at].kind))).collect();
+        let sources: Vec<_> = asked.iter().map(|&at| (requests[at].specifier.as_str(), plugin_kind(requests[at].kind), requests[at].attrs.as_slice())).collect();
         let mut told: Vec<Option<Told>> = requests.iter().map(|_| None).collect();
         for (at, answer) in asked.into_iter().zip(host.resolve_ids(&sources, Some(&file.to_string_lossy()), false)) {
             told[at] = Some(answer);
@@ -1815,7 +1815,7 @@ impl<'a> Context<'a> {
         }
         let kind = if matches!(request.kind, RequestKind::Require | RequestKind::Resolve) { ResolveKind::Require } else { ResolveKind::Import };
         if let Some(host) = &self.options.plugins {
-            match told.unwrap_or_else(|| host.resolve_id(specifier, Some(&file.to_string_lossy()), false, plugin_kind(request.kind))) {
+            match told.unwrap_or_else(|| host.resolve_ids(&[(specifier, plugin_kind(request.kind), &request.attrs)], Some(&file.to_string_lossy()), false).pop().expect("an answer")) {
                 Ok(Some(found)) if found.external => return Target::External(found.id),
                 Ok(Some(found)) => return Target::Path(PathBuf::from(found.id)),
                 Ok(None) => {}

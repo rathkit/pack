@@ -846,6 +846,36 @@ const optionsOf = (options) => {
   return Object.fromEntries(new URLSearchParams(text));
 };
 
+/**
+ * A request is text, and the options of a loader an object: `loader??NAME` stands for the options with that name, as in webpack. The name
+ * says where the options are in the rules, so that it is the same in every build.
+ */
+const namedOptions = new Map();
+const optionNames = new WeakMap();
+const nameOptions = (options, name) => {
+  if (!options || typeof options !== 'object' || optionNames.has(options)) return;
+  name = typeof options.ident === 'string' ? options.ident : name;
+  optionNames.set(options, name);
+  namedOptions.set(name, options);
+};
+const nameRuleOptions = (list, at) =>
+  list.forEach((rule, i) => {
+    if (!rule || typeof rule !== 'object') return;
+    const here = `${at}[${i}]`;
+    nameOptions(rule.options, here);
+    if (typeof rule.use !== 'function') toArray(rule.use).forEach((use, j) => nameOptions(use?.options, `${here}.use[${j}]`));
+    for (const key of ['rules', 'oneOf']) if (rule[key]) nameRuleOptions(flatten(rule[key]), `${here}.${key}`);
+  });
+/** What a loader's options are in a request. */
+const optionsInRequest = (options) => {
+  if (typeof options === 'string') return options;
+  if (!options || !Object.keys(options).length) return '';
+  // (Options that a function made are not in the rules: their content names them.)
+  if (!optionNames.has(options)) nameOptions(options, `made-${crypto.createHash('sha256').update(JSON.stringify(options, (_, v) => (typeof v === 'function' || v instanceof RegExp ? String(v) : v))).digest('hex').slice(0, 16)}`);
+  return `??${optionNames.get(options)}`;
+};
+const optionsOfRequest = (text) => (text?.startsWith('??') && namedOptions.get(text.slice(2))) || text;
+
 /** webpack's loader-runner: pitching loaders left to right, then normal loaders right to left. */
 const runLoaders = async (resource, query, uses) => {
   const dir = path.dirname(resource);
@@ -856,11 +886,11 @@ const runLoaders = async (resource, query, uses) => {
   const missingDependencies = [];
   const moduleShim = new NormalModule(resource + query);
   moduleShim.loaders = loaders.map((l) => ({ loader: l.file, options: l.options, ident: undefined, type: undefined }));
-  const requestOf = (from) => [...loaders.slice(from).map((l) => l.file + (typeof l.options === 'string' ? l.options : '')), resource + query].join('!');
+  const requestOf = (from) => [...loaders.slice(from).map((l) => l.file + optionsInRequest(l.options)), resource + query].join('!');
   // What the running loader looks at is `state`; the context is one object for the whole chain, as in webpack,
   // so that what plugins add to it (through NormalModule's `loader` hook) is there for every loader.
   const state = { i: 0, done: null, flags: { async: false } };
-  const loaderObjects = loaders.map((l) => ({ path: l.file, request: l.file, query: typeof l.options === 'string' ? l.options : '', options: l.options, ident: undefined, normal: l.fn, pitch: l.pitch, raw: l.raw, data: l.data, pitchExecuted: false, normalExecuted: false }));
+  const loaderObjects = loaders.map((l) => ({ path: l.file, request: l.file + optionsInRequest(l.options), query: typeof l.options === 'string' ? l.options : '', options: l.options, ident: undefined, normal: l.fn, pitch: l.pitch, raw: l.raw, data: l.data, pitchExecuted: false, normalExecuted: false }));
   const compilation = getCompilation();
   const warn = (e) => {
     log('warn', `[${loaders[state.i]?.request}] ${e?.message ?? e}`);
@@ -1012,6 +1042,9 @@ const decodeInline = (text) => JSON.parse(Buffer.from(text, 'base64url').toStrin
 const resolveInlineRequest = async (request, importer) => {
   // A module made up to be run (see extractStyleSheet) imports relative to the file it was made from.
   if (importer && evalStore.has(importer)) importer = path.join(evalStore.get(importer).dir, 'noop.js');
+  // `./a.vue.css!=!loader!./a.vue`: the module is to be treated as a file of the first name (webpack's `matchResource`).
+  const named = /^([^!]+)!=!(.*)$/s.exec(request);
+  if (named) request = named[2];
   const m = /^(!!|-!|!)?(.*)$/s.exec(request);
   const prefix = m[1] ?? '';
   const parts = m[2].split('!');
@@ -1021,18 +1054,26 @@ const resolveInlineRequest = async (request, importer) => {
   for (const part of parts.filter(Boolean)) {
     const [spec, ...q] = part.split('?');
     const req = createRequire(path.join(dir, 'noop.js'));
-    const file = spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
+    const alias = wp.config?.resolveLoader?.alias?.[spec];
+    const file = typeof alias === 'string' ? alias : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
     loaders.push({ loader: file, options: q.length ? '?' + q.join('?') : undefined });
   }
   const resolved = await resolveId(resourceSpec, importer, { kind: 'import-statement', onlyPlugins: false }, null);
   if (!resolved || resolved.external) return null;
   const joiner = resolved.id.includes('?') ? '&' : '?';
-  return { id: `${resolved.id}${joiner}${INLINE_MARK}${encodeInline({ prefix, loaders })}` };
+  return { id: `${resolved.id}${joiner}${INLINE_MARK}${encodeInline({ prefix, loaders, as: named ? (path.isAbsolute(named[1]) ? named[1] : path.resolve(dir, named[1])) : undefined })}` };
 };
 
-const ruleMatches = (rule, resource, query, nested = false) => {
+/** What a rule asks of the import's attributes (`with: { type: 'text' }`): one that the import does not have is an empty text. */
+const attributesMatch = (wanted, attributes) => Object.entries(wanted).every(([key, test]) => testRule(test, attributes?.[key] ?? ''));
+
+const ruleMatches = (rule, resource, query, nested = false, attributes = undefined) => {
+  // `mimetype` is about data URLs, and `dependency: 'url'` about `new URL()`: neither is a file that is imported.
+  if (rule.mimetype !== undefined || (rule.dependency !== undefined && !testRule(rule.dependency, 'esm') && !testRule(rule.dependency, 'commonjs'))) return false;
+  const wanted = rule.with ?? rule.assert;
+  if (wanted && !attributesMatch(wanted, attributes)) return false;
   if (rule.resource !== undefined) return testRule(rule.resource, resource) && (rule.resourceQuery === undefined || testRule(rule.resourceQuery, query));
-  const conditions = rule.test !== undefined || rule.include !== undefined || rule.exclude !== undefined || rule.resourceQuery !== undefined;
+  const conditions = rule.test !== undefined || rule.include !== undefined || rule.exclude !== undefined || rule.resourceQuery !== undefined || wanted !== undefined;
   // A rule nested in `rules` or `oneOf` with no condition of its own matches; at the top, one with only `oneOf` or `rules` does.
   if (!conditions && !nested && !rule.oneOf && !rule.rules) return false;
   if (rule.test !== undefined && !testRule(rule.test, resource)) return false;
@@ -1043,14 +1084,14 @@ const ruleMatches = (rule, resource, query, nested = false) => {
 };
 
 /** The rules that apply to a file, in order: a rule, then the rules nested in it (`rules`: all that match; `oneOf`: the first that matches). */
-const matchRules = (list, resource, query) => {
+const matchRules = (list, resource, query, attributes) => {
   const out = [];
   const visit = (rule, nested) => {
-    if (!ruleMatches(rule, resource, query, nested)) return;
+    if (!ruleMatches(rule, resource, query, nested, attributes)) return;
     out.push(rule);
     for (const child of flatten(rule.rules ?? [])) visit(child, true);
     if (rule.oneOf) {
-      const first = flatten(rule.oneOf).find((child) => ruleMatches(child, resource, query, true));
+      const first = flatten(rule.oneOf).find((child) => ruleMatches(child, resource, query, true, attributes));
       if (first) visit(first, true);
     }
   };
@@ -1144,13 +1185,35 @@ const assetModule = (type, rule, resource, query, content, outputOptions) => {
   return `var __webpack_public_path__ = ${JSON.stringify(publicPath ?? process.env.RATHKIT_PUBLIC_PATH ?? '')};\nmodule.exports = __webpack_public_path__ + ${JSON.stringify(fileName)};\n`;
 };
 
+/** What loaders make is a script, whatever it was made from; the name says whether it may have types or JSX in it. */
+const scriptKind = (file) => ({ '.ts': 'ts', '.mts': 'ts', '.cts': 'ts', '.tsx': 'tsx', '.jsx': 'jsx' })[path.extname(file).toLowerCase()] ?? 'js';
+
+const EXTRACTS = /(?:mini-css-extract-plugin[\\/]dist[\\/]loader|@rspack[\\/]core[\\/]dist[\\/]cssExtractLoader|@rslib[\\/]core[\\/]dist[\\/]libCssExtractLoader)\.js$/;
+
 const adaptWebpackRules = (rules) => {
-  const list = flatten(rules);
+  let list = [], asksAttributes = false, taken = null;
+  const asks = (rule) => !!rule && (rule.with !== undefined || rule.assert !== undefined || flatten([rule.rules ?? [], rule.oneOf ?? []]).some(asks));
+  // Plugins put rules of their own in the compiler's options (vue-loader's): the list is the one that is there when a module is asked for.
+  const refresh = () => {
+    const now = (wp.active && getCompiler().options.module?.rules) || rules;
+    if (now === taken) return;
+    taken = now;
+    list = flatten(now);
+    nameRuleOptions(list, 'ruleSet');
+    asksAttributes = list.some(asks);
+  };
   return {
     name: 'webpack-loaders',
-    async resolveId(source, importer) {
+    async resolveId(source, importer, options) {
       if (evalStore.has(source)) return { id: source };
-      if (!source.includes('!') || source.startsWith('\0')) return null;
+      if (source.startsWith('\0')) return null;
+      refresh();
+      if (asksAttributes && !source.includes('!') && Object.keys(options?.attributes ?? {}).length) {
+        const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+        if (!resolved || resolved.external) return resolved;
+        return { ...resolved, id: `${resolved.id}${resolved.id.includes('?') ? '&' : '?'}${INLINE_MARK}${encodeInline({ attributes: options.attributes })}` };
+      }
+      if (!source.includes('!')) return null;
       return resolveInlineRequest(source, importer);
     },
     async load(id) {
@@ -1166,32 +1229,38 @@ const adaptWebpackRules = (rules) => {
       const resource = queryAt < 0 ? id : id.slice(0, queryAt);
       const query = queryAt < 0 ? '' : id.slice(queryAt);
       if (!path.isAbsolute(resource) || !fs.existsSync(resource)) return null;
-      const matched = matchRules(list, resource, query);
+      refresh();
+      const asAt = inline?.as?.indexOf('?') ?? -1;
+      const asFile = !inline?.as ? resource : asAt < 0 ? inline.as : inline.as.slice(0, asAt);
+      const matched = matchRules(list, asFile, !inline?.as ? query : asAt < 0 ? '' : inline.as.slice(asAt), inline?.attributes);
       const pre = matched.filter((r) => r.enforce === 'pre'), post = matched.filter((r) => r.enforce === 'post'), normal = matched.filter((r) => !r.enforce);
       let uses;
-      if (inline) {
-        const mine = inline.loaders;
+      if (inline?.loaders) {
+        const mine = inline.loaders.map((l) => ({ ...l, options: optionsOfRequest(l.options) }));
         if (inline.prefix === '!!') uses = mine;
         else if (inline.prefix === '-!') uses = [...post.flatMap(normalizeUse), ...mine];
         else if (inline.prefix === '!') uses = [...post.flatMap(normalizeUse), ...mine, ...pre.flatMap(normalizeUse)];
+        // (With a name of its own the rules' loaders come after those of the request, as in webpack.)
+        else if (inline.as) uses = [...post.flatMap(normalizeUse), ...normal.flatMap(normalizeUse), ...mine, ...pre.flatMap(normalizeUse)];
         else uses = [...post.flatMap(normalizeUse), ...mine, ...normal.flatMap(normalizeUse), ...pre.flatMap(normalizeUse)];
       } else uses = [...post, ...normal, ...pre].flatMap(normalizeUse);
       // A rule with a `type` of asset modules turns the file, or what its loaders made of it, into a URL, a data URL or a string.
       const assetRule = [...pre, ...normal, ...post].reverse().find((r) => typeof r.type === 'string' && r.type.startsWith('asset'));
-      if (assetRule && !inline) {
+      if (assetRule && !inline?.loaders) {
         const content = uses.length ? (await runLoaders(resource, query, uses)).content : await fs.promises.readFile(resource);
         return { code: assetModule(assetRule.type, assetRule, resource, query, content, getCompilation().outputOptions), moduleType: 'js' };
       }
       if (uses.length === 0) return null;
-      // mini-css-extract-plugin's loader needs webpack's module graph; the style sheet goes through this bundler's own instead.
-      if (/mini-css-extract-plugin[\\/]dist[\\/]loader\.js$/.test(uses[0].loader)) {
+      // mini-css-extract-plugin's loader, and those of Rspack and Rslib, need webpack's module graph; the style sheet goes through this bundler's own instead.
+      if (EXTRACTS.test(uses[0].loader)) {
         const rest = uses.slice(1);
         if (rest.length === 0) return { code: await fs.promises.readFile(resource, 'utf8'), moduleType: 'css' };
         const { code } = await runLoaders(resource, query, rest);
         return extractStyleSheet(code, resource);
       }
       const { code } = await runLoaders(resource, query, uses);
-      return { code, moduleType: 'js' };
+      // What the loaders of a request with a name made is a file of that name (`App.vue.ts`).
+      return { code, moduleType: inline?.as ? scriptKind(asFile) : 'js' };
     },
   };
 };
