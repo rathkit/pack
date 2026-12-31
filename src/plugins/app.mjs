@@ -86,13 +86,66 @@ function emptyOutdir(target) {
   emptyFolder(dir, [path.join(dir, '.git'), ...others.map(([other]) => other)]);
 }
 
+/** The options that name a file which tells of the whole build: each environment writes one of its own, and `writeReports` puts them together. */
+const REPORTS = ['--list-files', '--metafile', '--depfile'];
+
+/** Where the build of an environment writes its part of a report. */
+const partOf = (option, target) => path.join(app.dir, `${Object.keys(app.targets).indexOf(target.name)}${option}.json`);
+
+/** Writes what `--list-files`, `--metafile` and `--depfile` ask for, from the parts of the environments and the files copied from their public folders. */
+function writeReports() {
+  const built = Object.values(app.targets).filter((target) => target.isBuilt);
+  const parts = (option) => built.map((target) => partOf(option, target)).filter((file) => fs.existsSync(file)).map((file) => fs.readFileSync(file, 'utf8'));
+  const real = fs.realpathSync(root);
+  const shown = (file) => path.relative(root, file).split(path.sep).join('/');
+  const written = [];
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    written.push(file);
+  };
+  const unique = (list) => [...new Set(list)];
+  const copied = built.flatMap((target) => target.copied ?? []);
+  const asked = app.reports;
+  if (asked['--depfile']) {
+    const all = parts('--depfile').map((text) => JSON.parse(text));
+    const read = unique([...all.flatMap((part) => part.read), ...copied.map(({ from, folder }) => shown(from) + (folder ? '/' : ''))]).sort();
+    // What one environment did not find may be there for the next.
+    const missing = unique(all.flatMap((part) => part.missing)).filter((name) => !read.includes(name)).sort();
+    write(asked['--depfile'], `${JSON.stringify({ read, missing })}\n`);
+  }
+  if (asked['--metafile']) {
+    const all = parts('--metafile').map((text) => JSON.parse(text));
+    const outputs = Object.assign({}, ...all.map((part) => part.outputs));
+    for (const { to, folder } of copied) {
+      const name = path.relative(real, fs.realpathSync(to)).split(path.sep).join('/');
+      if (!folder) outputs[name] ??= { bytes: fs.statSync(to).size, inputs: {}, imports: [], exports: [], kind: 'public' };
+    }
+    write(asked['--metafile'], `${JSON.stringify({ ...all[0], inputs: Object.assign({}, ...all.map((part) => part.inputs)), outputs })}\n`);
+  }
+  if (asked['--list-files']) {
+    const files = parts('--list-files').flatMap((text) => text.split('\n')).filter((file) => file && !isBelow(file, app.dir));
+    fs.writeFileSync(asked['--list-files'], unique([...files, ...copied.filter(({ folder }) => !folder).map(({ to }) => to), ...written]).map((file) => `${file}\n`).join(''));
+  }
+}
+
+/** The files and folders of a public folder, each with its place in the output. */
+const publicFiles = (dir, outdir) => [{ from: dir, to: outdir, folder: true }, ...fs.readdirSync(dir, { recursive: true }).map((name) => ({ from: path.join(dir, name), to: path.join(outdir, name), folder: fs.statSync(path.join(dir, name)).isDirectory() }))];
+
 /** The command line of one environment's build: that of the app, with what the config says about the environment. */
 function commandOf(target) {
   const { build } = target.config;
   const given = [];
+  app.reports ??= {};
   for (let i = 0; i < cli.args.length; i++) {
     const arg = cli.args[i];
     if (arg === '--app' || arg === '--minify') continue;
+    const report = REPORTS.find((option) => arg === option || arg.startsWith(`${option}=`));
+    if (report) {
+      app.reports[report] = path.resolve(root, arg === report ? cli.args[++i] : arg.slice(report.length + 1));
+      given.push(`${report}=${partOf(report, target)}`);
+      continue;
+    }
     if (['--outdir', '--config', '--mode'].includes(arg)) i++;
     else if (!/^--(?:outdir|config|mode)=/.test(arg)) given.push(arg);
   }
@@ -126,7 +179,10 @@ async function buildEnvironment(target, mayBeNone = false) {
         emptyOutdir(target);
         // The files of `publicDir` go beside those of a page, first: a file of the build wins.
         const { publicDir, build } = target.config;
-        if (target.config.consumer === 'client' && build.copyPublicDir !== false && publicDir && fs.existsSync(publicDir)) fs.cpSync(publicDir, outdirOf(target), { recursive: true });
+        if (target.config.consumer === 'client' && build.copyPublicDir !== false && publicDir && fs.existsSync(publicDir)) {
+          fs.cpSync(publicDir, outdirOf(target), { recursive: true });
+          target.copied = publicFiles(publicDir, outdirOf(target));
+        }
       },
     },
     writeBundle(_options, bundle) { output = Object.values(bundle); },
@@ -196,10 +252,12 @@ async function runBuildApp() {
 
 async function buildApp() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-app-'));
+  app.dir = dir;
   app.file = path.join(dir, 'host.mjs');
   fs.writeFileSync(app.file, ownSource, { mode: 0o600 });
   try {
     await runBuildApp();
+    if (app.reports) writeReports();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
