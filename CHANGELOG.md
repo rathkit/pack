@@ -37,6 +37,7 @@ about stability.
   - A rule with `with: { type: 'text' }` is used for imports that have the attribute, and not for all. Rules for `new URL()` only (`dependency: 'url'`) and for data URLs (`mimetype`) are not used for imports.
   - A loader that puts another loader into a request no longer loses the options of that one when they are an object.
   - Style sheets extracted with the loaders of Rspack and Rslib go through Pack's own style sheets, as with `mini-css-extract-plugin`.
+- Rspack's own `DefinePlugin`, `ProvidePlugin`, `BannerPlugin`, `IgnorePlugin` and `NormalModuleReplacementPlugin` in an `rspack.config.js` are carried out. They did nothing, without a warning, and `BannerPlugin` failed the build.
 - Plugins get the attributes of an import (`with { type: 'text' }`) in `resolveId`. They were always empty.
 - A component (`App.vue`) in a package with `"type": "module"` that imports CommonJS with `__esModule` gets its `default`, as in webpack. Node's rule is for JavaScript and TypeScript files.
 
