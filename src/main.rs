@@ -2514,6 +2514,7 @@ fn child_build(job: &Job, entry: &str, _global: &str) -> Result<(String, Vec<(St
     options.sourcemap = rathkit_pack::bundle::SourceMapMode::None;
     options.minify = Default::default();
     options.entry_names = Vec::new();
+    (options.preserve_modules, options.preserve_root, options.preserve_entries) = (false, None, 0);
     options.file_name = None;
     // (The entry can have a made-up name, which is not one for a template.)
     (options.entry_template, options.chunk_template, options.namer) = (None, None, None);

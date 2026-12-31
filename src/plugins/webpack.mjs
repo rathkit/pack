@@ -1275,10 +1275,14 @@ const builtinPlugins = {
   },
 };
 
+/** What Pack does itself, with its own options (`--minify`). */
+const ownWork = new Set(['SwcJsMinimizerRspackPlugin', 'LightningCssMinimizerRspackPlugin']);
+
 class Compiler {
   __internal__registerBuiltinPlugin(plugin) {
     const make = builtinPlugins[plugin.name];
     if (make) make(this, plugin.options || {});
+    else if (ownWork.has(plugin.name)) return;
     else log('warn', `Rspack's built-in plugin ${plugin.name} is not carried out`);
   }
   constructor(context, options) {
@@ -2144,13 +2148,15 @@ const provideAdapter = () => ({
 /** The plugin from the config as a webpack plugin of this file, if it is one of the built-in kinds. */
 const builtInPlugin = (raw) => {
   const name = raw?.constructor?.name;
+  // Rspack's are carried out in Rust, and keep what they were made with in `_args`.
+  const [first, second] = Array.isArray(raw?._args) ? raw._args : [];
   switch (name) {
-    case 'DefinePlugin': return new DefinePlugin(raw.definitions);
+    case 'DefinePlugin': return new DefinePlugin(raw.definitions ?? first);
     case 'EnvironmentPlugin': return Object.assign(new EnvironmentPlugin([]), { keys: raw.keys, defaultValues: raw.defaultValues });
-    case 'ProvidePlugin': return new ProvidePlugin(raw.definitions);
-    case 'BannerPlugin': return new BannerPlugin(raw.options);
-    case 'IgnorePlugin': return new IgnorePlugin(raw.options);
-    case 'NormalModuleReplacementPlugin': return new NormalModuleReplacementPlugin(raw.resourceRegExp, raw.newResource);
+    case 'ProvidePlugin': return new ProvidePlugin(raw.definitions ?? first);
+    case 'BannerPlugin': return new BannerPlugin(raw.options ?? first);
+    case 'IgnorePlugin': return new IgnorePlugin(raw.options ?? first);
+    case 'NormalModuleReplacementPlugin': return new NormalModuleReplacementPlugin(raw.resourceRegExp ?? first, raw.newResource ?? second);
     // Something that looks like DefinePlugin (a `definitions` table) is treated as one.
     default: return raw?.definitions && typeof raw.apply === 'function' ? new DefinePlugin(raw.definitions) : null;
   }

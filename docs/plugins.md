@@ -16,7 +16,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
     A `[hash]` in a file name is made after `renderChunk`, so the hooks see a stand-in of the same length (`!~0002~!`) in its place.
   - **esbuild** plugins (`setup(build)` with `onResolve`/`onLoad`/`onStart`/`onEnd`, namespaces, `pluginData`,
     `resolveDir`, loaders).
-  - **webpack** loaders (`module.rules`: pitching, inline `!!loader!file` requests, `raw`, async, `this.getOptions`,
+  - **webpack** loaders (`module.rules`: pitching, inline `!!loader!file` and `name!=!loader!file` requests, `raw`, async, `this.getOptions`,
     `this.loadModule`/`importModule`, `type: asset/*`) **and plugins written against the compiler**: a real
     Tapable, `compiler` and `compilation` with the hooks webpack runs in its order (`environment` ... `make`,
     `finishModules`, `seal`, `processAssets` by stage, `emit`, `afterEmit`, `done`), assets (`emitAsset`,

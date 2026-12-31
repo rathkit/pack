@@ -27,7 +27,11 @@ webpack's runtime or its caches do nothing.
 | `module.rules` (`test`, `include`, `exclude`, `resourceQuery`, `resource`, `use`, `loader`, `options`, `enforce`) | works | | every loader fixture |
 | `module.rules` `oneOf`, nested `rules` | works | | `cfg-rules-oneof-issuer` |
 | `module.rules` `type: asset`, `asset/resource`, `asset/inline`, `asset/source`; `parser.dataUrlCondition`; `generator.filename` / `publicPath` / `dataUrl` | works | | `asset-*` |
-| `module.rules` `issuer`, `issuerLayer`, `dependency`, `mimetype`, `scheme` | no | not read | gap 3 |
+| `module.rules` `with` (import attributes) | works | a module imported with and without attributes is two modules when a rule asks for them | `tests/plugins/webpack-requests` |
+| `module.rules` `dependency`, `mimetype` | partly | rules for `new URL()` only, or for data URLs, are not used for imports; other files than imported ones do not go through rules | `tests/plugins/webpack-requests` |
+| `module.rules` `issuer`, `issuerLayer`, `scheme` | no | not read | gap 3 |
+| rules that a plugin adds (`compiler.options.module.rules`, as `VueLoaderPlugin` does) | works | | `tests/plugins/webpack-requests` |
+| requests with a name (`name.ts!=!loader!file`), options in requests (`loader??name`) | works | | `tests/plugins/webpack-requests` |
 | `module.noParse` | works | | `cfg-noparse` |
 | `resolve.alias` (including `name$`) | works | | `cfg-resolve-alias` |
 | `resolve.extensions` (with `...`) | works | | `cfg-resolve-extensions` |
@@ -37,7 +41,7 @@ webpack's runtime or its caches do nothing.
 | `resolve.extensionAlias` | works | `.js` meaning `.ts` also works with no config | `cfg-resolve-extensionalias` |
 | `resolve.fallback`, `resolve.alias` `false` | works | `false` gives an empty module | `cfg-resolve-fallback` |
 | `resolve.plugins`, `resolve.symlinks`, `resolve.roots`, `resolve.exportsFields` | no | not read | gap 3 |
-| `resolveLoader` | partly | loaders are resolved from the project like Node does | |
+| `resolveLoader` | partly | loaders are resolved from the project like Node does; `alias` is read for loaders in requests | |
 | `externals` (string, RegExp, object, function, callback form, promise, array) | works | the module type in `commonjs x` picks the import; a global (`var X`) is imported by its name, not read from `window` | `cfg-externals`, `cfg-externals-function`, `webpack-node-externals` |
 | `externalsType`, `externalsPresets` | no | gap 3 | |
 | `devtool` | works | `source-map`, `inline-*`, `hidden-*`, `nosources-*`; the `eval` kinds make none | `cfg-devtool` |

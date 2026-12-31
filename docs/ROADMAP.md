@@ -159,7 +159,7 @@ Tools on top of a bundler, and Nx generators: Storybook, Vitest, Angular; Nx gen
 
 Rspack and Rsbuild: a spike first, then the Rsbuild configuration and plugin API, Rspack native loaders and plugins, Rslib.
 
-- [ ] [6.1](https://github.com/rathkit/pack/issues/49) Spike: Rsbuild and Rslib examples through a configuration adapter and a plugin shim `P0`
+- [x] [6.1](https://github.com/rathkit/pack/issues/49) Spike: Rsbuild and Rslib examples through a configuration adapter and a plugin shim `P0`
 - [ ] [6.2](https://github.com/rathkit/pack/issues/50) Rsbuild configuration and plugin API `P0`
 - [ ] [6.3](https://github.com/rathkit/pack/issues/51) Rspack native loaders and plugins: builtin:swc-loader, builtin:lightningcss-loader, CSS extract, copy, define, minimizers `P0`
 - [ ] [6.4](https://github.com/rathkit/pack/issues/52) Rslib: library mode on Rsbuild `P1`

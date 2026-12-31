@@ -1,0 +1,2 @@
+(a note with options) last
+"a note\n"

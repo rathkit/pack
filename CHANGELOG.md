@@ -30,7 +30,16 @@ about stability.
 ### Fixed
 
 - `rkp bundle --app` with `--list-files`, `--metafile` or `--depfile`: the file tells of all environments. It had only the one built last, and not the files copied from `public/`.
-- A webpack configuration with `mini-css-extract-plugin` and a template for the names of the output (`--entry-names=[name]-[hash]`): the build failed at the first style sheet.
+- A webpack configuration with `mini-css-extract-plugin` and a template for the names of the output (`--entry-names=[name]-[hash]`), or with `--preserve-modules`: the build failed at the first style sheet.
+- webpack loaders and rules:
+  - Requests that give the module a name (`App.vue.ts!=!loader!App.vue`), which newer versions of the Vue and Svelte loaders make, are understood.
+  - Rules that a plugin adds are used. Those of `VueLoaderPlugin` were not.
+  - A rule with `with: { type: 'text' }` is used for imports that have the attribute, and not for all. Rules for `new URL()` only (`dependency: 'url'`) and for data URLs (`mimetype`) are not used for imports.
+  - A loader that puts another loader into a request no longer loses the options of that one when they are an object.
+  - Style sheets extracted with the loaders of Rspack and Rslib go through Pack's own style sheets, as with `mini-css-extract-plugin`.
+- Rspack's own `DefinePlugin`, `ProvidePlugin`, `BannerPlugin`, `IgnorePlugin` and `NormalModuleReplacementPlugin` in an `rspack.config.js` are carried out. They did nothing, without a warning, and `BannerPlugin` failed the build.
+- Plugins get the attributes of an import (`with { type: 'text' }`) in `resolveId`. They were always empty.
+- A component (`App.vue`) in a package with `"type": "module"` that imports CommonJS with `__esModule` gets its `default`, as in webpack. Node's rule is for JavaScript and TypeScript files.
 
 ## 0.8.0-beta.0 - 2026-12-31
 

@@ -816,11 +816,12 @@ impl PluginHost {
 
     /// The first plugin's answer to `resolveId`, if any claims the request.
     pub fn resolve_id(&self, source: &str, importer: Option<&str>, is_entry: bool, kind: &str) -> Result<Option<Resolved>, String> {
-        self.resolve_ids(&[(source, kind)], importer, is_entry).pop().expect("an answer for each question")
+        self.resolve_ids(&[(source, kind, &[])], importer, is_entry).pop().expect("an answer for each question")
     }
 
-    /// `resolve_id` for several imports of one module, asked at the same time as Rollup does. The answers are in the order of `sources`.
-    pub fn resolve_ids(&self, sources: &[(&str, &str)], importer: Option<&str>, is_entry: bool) -> Vec<Result<Option<Resolved>, String>> {
+    /// `resolve_id` for several imports of one module, asked at the same time as Rollup does. Of each
+    /// it says the name, the kind and the attributes (`with { type: "text" }`). The answers are in the order of `sources`.
+    pub fn resolve_ids(&self, sources: &[(&str, &str, &[(String, String)])], importer: Option<&str>, is_entry: bool) -> Vec<Result<Option<Resolved>, String>> {
         if !self.has("resolveId") {
             return sources.iter().map(|_| Ok(None)).collect();
         }
@@ -828,10 +829,18 @@ impl PluginHost {
         // Names that no filter of a plugin matches are not asked about again.
         let asked: Vec<bool> = {
             let unwanted = self.unwanted.lock().expect("unwanted names");
-            sources.iter().map(|(source, _)| !unwanted.contains(*source)).collect()
+            sources.iter().map(|(source, ..)| !unwanted.contains(*source)).collect()
         };
-        let questions: Vec<String> =
-            sources.iter().zip(&asked).filter(|(_, asked)| **asked).map(|((source, kind), _)| format!("{{\"source\":{},\"importer\":{importer},\"isEntry\":{is_entry},\"kind\":{},\"onlyPlugins\":true}}", quote(source), quote(kind))).collect();
+        let questions: Vec<String> = sources
+            .iter()
+            .zip(&asked)
+            .filter(|(_, asked)| **asked)
+            .map(|((source, kind, attributes), _)| {
+                let attributes = attributes.iter().map(|(key, value)| format!("{}:{}", quote(key), quote(value))).collect::<Vec<_>>().join(",");
+                let attributes = if attributes.is_empty() { attributes } else { format!(",\"attributes\":{{{attributes}}}") };
+                format!("{{\"source\":{},\"importer\":{importer},\"isEntry\":{is_entry},\"kind\":{}{attributes},\"onlyPlugins\":true}}", quote(source), quote(kind))
+            })
+            .collect();
         let resolved = |source: &str, result: Json| {
             (!matches!(result, Json::Null)).then(|| Resolved {
                 id: result.get("id").and_then(Json::as_str).unwrap_or(source).to_string(),
@@ -840,7 +849,7 @@ impl PluginHost {
             })
         };
         let mut answers = if questions.is_empty() { Vec::new() } else { self.call_together("resolveId", &questions) }.into_iter();
-        let mut answer = |&(source, _): &(&str, &str), asked: bool| {
+        let mut answer = |source: &str, asked: bool| {
             if !asked {
                 return Ok(None);
             }
@@ -851,7 +860,7 @@ impl PluginHost {
             }
             Ok(resolved(source, result))
         };
-        sources.iter().zip(asked).map(|(source, asked)| answer(source, asked)).collect()
+        sources.iter().zip(asked).map(|((source, ..), asked)| answer(source, asked)).collect()
     }
 
     /// `moduleParsed`, as soon as one module is read and its imports are known (not when the whole graph is). Plugins
