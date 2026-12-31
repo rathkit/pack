@@ -46,10 +46,6 @@ about stability.
 
 - Plugins of esbuild ([#439](https://github.com/rathkit/pack/issues/439)): `build.resolve()` works again (it always failed in 0.7.0-beta.0), passes on `pluginData`, `namespace` and `resolveDir`, asks
   every plugin and gives the `sideEffects` of the package. `contents` may be bytes for a loader that reads text, `pluginData` of one plugin reaches the others, and a namespace may have colons.
-- **Minified output could be wrong** ([#437](https://github.com/rathkit/pack/issues/437)), since 0.6.0-beta.0. With a variable that is declared without a value and assigned in one place (`let current;`),
-  `const previous = current; current = next; return previous;` returned the new value. A call in an expression (`if (a) told(a)`) of a function that comes to nothing (`hook?.()` where `hook` is
-  always `null`) left an operator with nothing after it, which does not parse. And the build stopped when a function with a name that starts with a letter outside ASCII, as Angular's `ɵ`, was moved.
-  `tools/run-bindings.mjs` now compares 3,080 small programs with their minified form on every change.
 - A file that says in a comment how its JSX is compiled (`/** @jsxImportSource @emotion/react */`, `@jsx`, `@jsxFrag`, `@jsxRuntime`) is compiled that way. The comments were ignored, without a
   warning ([#422](https://github.com/rathkit/pack/issues/422)).
 - TypeScript in code without semicolons: a class field named `get`, `set` or `static` that only has a type (`get!: number`) was written as a syntax error, and `--minify` stopped
@@ -72,6 +68,21 @@ about stability.
 - Module federation ([#436](https://github.com/rathkit/pack/issues/436)): a page can be the entry of a host or a remote, with `rkp bundle` and `rkp serve`. A shared package that reads another one
   (React DOM reads React) works when a host takes the copy of a remote; it stopped with "was read before it was loaded". With the options of `@module-federation/vite` the container is an ES
   module, as that plugin writes it, and no longer a script (`library: { type: 'var' }` gives a script). A host that is served reloads when such a remote changes.
+
+## 0.7.1-beta.0 - 2026-12-30
+
+**Update if you use `--minify` with 0.6.0-beta.0 or 0.7.0-beta.0.** It could write a program that does something else, without a message. This version is 0.7.0-beta.0 with that fixed, and
+nothing else is changed.
+
+### Fixed
+
+- **A value read before an assignment could be lost** ([#437](https://github.com/rathkit/pack/issues/437)), since 0.6.0-beta.0. With a variable that is declared without a value and assigned in
+  one place (`let current;`), `const previous = current; current = next; return previous;` returned the new value. The TypeScript compiler has one such place, in its formatter.
+- **Output that does not parse**, since 0.6.0-beta.0: a call in an expression (`if (a) told(a)`) of a function that comes to nothing (`hook?.()` where `hook` is always `null`) left an
+  operator with nothing after it.
+- The build stopped (`is not a char boundary`) when a function was moved whose name starts with a letter outside ASCII, as Angular's own names do (`ɵ`).
+
+`tools/run-bindings.mjs` compares 3,080 small programs with their minified form on every change. 0.7.0-beta.0 got 168 of them wrong.
 
 ## 0.7.0-beta.0 - 2026-12-29
 
