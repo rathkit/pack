@@ -1,4 +1,4 @@
-// ---- Rsbuild ---------------------------------------------------------------------------
+// ---- Rspack's native loaders, and Rsbuild ----------------------------------------------
 // Rsbuild's plugins and settings end up in a configuration for Rspack, which Rsbuild itself makes (`initConfigs`). It is read as any other
 // webpack configuration is, without the parts that are this bundler's own work: compiling scripts, taking style sheets out, minifying.
 
@@ -34,7 +34,9 @@ function rsbuildRule(rule, seen) {
   if (uses) {
     for (const use of uses) if (/^builtin:swc-loader$/.test(loaderOf(use))) seen(use.options ?? {});
     // (A sheet that a script gets as text is not one the output is made of, so it is minified by its loader.)
-    const kept = uses.some((use) => RSBUILD_WHOLE.test(loaderOf(use))) ? [] : uses.filter((use) => !RSBUILD_NATIVE.test(loaderOf(use)) || (/lightningcss/.test(loaderOf(use)) && use.options?.minify));
+    let kept = uses.some((use) => RSBUILD_WHOLE.test(loaderOf(use))) ? [] : uses.filter((use) => !RSBUILD_NATIVE.test(loaderOf(use)) || (/lightningcss/.test(loaderOf(use)) && use.options?.minify));
+    // (Beside other loaders the script compiler stays in its place: what they are given, or make, is its work.)
+    if (kept.length > 0) kept = uses.filter((use) => kept.includes(use) || /^builtin:swc-loader$/.test(loaderOf(use)));
     took = kept.length < uses.length;
     delete out.loader;
     delete out.options;
@@ -54,6 +56,34 @@ function rsbuildRule(rule, seen) {
   }
   const worked = took || rule.oneOf || rule.rules;
   return worked && !out.oneOf && !out.rules && empty({ ...out, use: out.use ?? [] }) ? null : out;
+}
+
+/** Options of the script compiler that change what a program does and are not used here. */
+const unusedOptions = ({ jsc, env } = {}) => [
+  jsc?.experimental?.plugins?.length && 'jsc.experimental.plugins', jsc?.transform?.constModules && 'jsc.transform.constModules', env?.mode && 'env.mode (add polyfills by hand)',
+  (jsc?.target || env?.targets) && 'the target (give it with --target)',
+].filter(Boolean);
+
+/** Whether a configuration names a loader or a plugin that is left out for what is done here. */
+const usesNative = (config) => {
+  const inRule = (rule) => !!rule && typeof rule === 'object' && ([rule.loader, ...toArray(typeof rule.use === 'function' ? [] : rule.use ?? [])].some((use) => /^builtin:/.test(String((typeof use === 'string' ? use : use?.loader) ?? '')))
+    || [...toArray(rule.oneOf ?? []), ...toArray(rule.rules ?? [])].some(inRule));
+  return toArray(config.module?.rules ?? []).some(inRule) || toArray(config.plugins ?? []).some((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name));
+};
+
+/** A configuration for Rspack without the rules and plugins for what is done here; the settings of its script compiler are in `native`. */
+function withoutNative(config, ofRsbuild = false) {
+  let options = null;
+  const rules = toArray(config.module?.rules ?? []).map((rule) => rsbuildRule(rule, (given) => { options ??= given; })).filter((rule) => rule !== null);
+  const unused = options && !ofRsbuild ? unusedOptions(options) : [];
+  if (unused.length > 0) process.stderr.write(`warning: builtin:swc-loader: not used: ${unused.join(', ')}\n`);
+  const react = options?.jsc?.transform?.react;
+  return {
+    ...config,
+    module: { ...config.module, rules },
+    plugins: (config.plugins ?? []).filter((plugin) => plugin && !RSBUILD_PLUGINS.has(plugin.constructor?.name)),
+    ...(react ? { native: { jsx: { mode: react.runtime ?? null, importSource: react.importSource ?? null, factory: react.pragma ?? null, fragment: react.pragmaFrag ?? null } } } : {}),
+  };
 }
 
 /** The hooks around a build. Rsbuild's own build calls them, and its configuration has none of them: they are noted when a plugin registers them. */
@@ -131,11 +161,8 @@ async function rsbuildConfig(file) {
   if (configs.length > 1) throw new Error(`The config has several environments (${configs.map((c) => c.name).join(', ')}): name one with --environment`);
   const [made] = configs;
   await call('onBeforeCreateCompiler', { bundlerConfigs: configs, environments });
-  const config = { ...made };
-  let compile = null;
-  config.module = { ...made.module, rules: (made.module?.rules ?? []).map((rule) => rsbuildRule(rule, (options) => { compile ??= options; })).filter((rule) => rule !== null) };
+  const config = withoutNative({ ...made, module: { rules: [], ...made.module } }, true);
   const sheets = (made.plugins ?? []).find((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name))?.options ?? {};
-  config.plugins = (made.plugins ?? []).filter((plugin) => plugin && !RSBUILD_PLUGINS.has(plugin.constructor?.name));
   // The files of a page are modules here.
   for (const plugin of config.plugins) {
     if (plugin.constructor?.name !== 'HtmlRspackPlugin') continue;
@@ -144,14 +171,12 @@ async function rsbuildConfig(file) {
   config.plugins.push(rsbuildAround(call, environments, configs, made.name));
   const pattern = (value, extension) => (typeof value === 'string' ? value.replace(/\[(?:contenthash|chunkhash|fullhash|hash)(:\d+)?\]/g, '[hash$1]').replaceAll('[ext]', extension) : null);
   const output = made.output ?? {};
-  const react = compile?.jsc?.transform?.react ?? {};
   config.rsbuild = {
     names: {
       entry: pattern(output.filename, '.js'), first: pattern(output.filename, '.js'), chunk: pattern(output.chunkFilename, '.js'), asset: pattern(output.assetModuleFilename, '[extname]'),
       css: pattern(sheets.filename, '.css'), cssChunk: pattern(sheets.chunkFilename, '.css'), asks: false,
     },
     platform: toArray(made.target).some((target) => /^(?:async-)?node/.test(target)) ? 'node' : 'browser',
-    jsx: { mode: react.runtime ?? null, importSource: react.importSource ?? null, factory: react.pragma ?? null, fragment: react.pragmaFrag ?? null },
   };
   // (It has been chosen.)
   cli.environment = undefined;

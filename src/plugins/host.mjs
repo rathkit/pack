@@ -821,10 +821,18 @@ const builtinLoaders = {
     if (!this.getOptions()?.minify) return source;
     return ask('minifySheet', { code: String(source) });
   },
+  // As the last one it leaves the script to the bundler (see `kindOfScript`); another loader after it is given JavaScript.
+  async 'builtin:swc-loader'(source) {
+    const callback = this.async();
+    if (this.loaderIndex === 0) return callback(null, source);
+    const compiled = await ask('compile', { code: String(source), id: this.resourcePath });
+    callback(null, compiled ? compiled.code : source, compiled?.map ? JSON.parse(compiled.map) : null);
+  },
 };
 
 const loadLoader = async (request, context) => {
   if (Object.hasOwn(builtinLoaders, request)) return { fn: builtinLoaders[request], file: request };
+  if (request.startsWith('builtin:')) throw new Error(`Rspack's ${request} is not supported`);
   const key = `${context}\0${request}`;
   if (!loaderModules.has(key)) {
     const req = createRequire(path.join(context, 'noop.js'));
@@ -1067,7 +1075,7 @@ const resolveInlineRequest = async (request, importer) => {
     const [spec, ...q] = part.split('?');
     const req = createRequire(path.join(dir, 'noop.js'));
     const alias = wp.config?.resolveLoader?.alias?.[spec];
-    const file = typeof alias === 'string' ? alias : Object.hasOwn(builtinLoaders, spec) ? spec : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
+    const file = typeof alias === 'string' ? alias : spec.startsWith('builtin:') ? spec : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
     loaders.push({ loader: file, options: q.length ? '?' + q.join('?') : undefined });
   }
   const resolved = await resolveId(resourceSpec, importer, { kind: 'import-statement', onlyPlugins: false }, null);
@@ -1202,6 +1210,15 @@ const assetModule = (type, rule, resource, query, content, outputOptions) => {
 /** What loaders make is a script, whatever it was made from; the name says whether it may have types or JSX in it. */
 const scriptKind = (file) => ({ '.ts': 'ts', '.mts': 'ts', '.cts': 'ts', '.tsx': 'tsx', '.jsx': 'jsx' })[path.extname(file).toLowerCase()] ?? 'js';
 
+/** What the loaders `uses` made of a file is: a script that is still to be compiled when Rspack's compiler is the last of them. */
+const kindOfScript = (uses, file) => {
+  if (uses[0]?.loader !== 'builtin:swc-loader') return 'js';
+  const syntax = optionsOf(uses[0].options)?.jsc?.parser;
+  const kind = scriptKind(file);
+  // (A file of another kind that a loader made a script of: SVGR's components are JSX.)
+  return kind === 'js' ? (syntax?.syntax === 'typescript' ? (syntax.tsx === false ? 'ts' : 'tsx') : 'jsx') : kind;
+};
+
 const EXTRACTS = /(?:mini-css-extract-plugin[\\/]dist[\\/]loader|@rspack[\\/]core[\\/]dist[\\/]cssExtractLoader|@rslib[\\/]core[\\/]dist[\\/]libCssExtractLoader)\.js$/;
 
 const adaptWebpackRules = (rules) => {
@@ -1277,7 +1294,7 @@ const adaptWebpackRules = (rules) => {
       // often run in the build, with `importModule`: there it would be about a file of this disk.)
       if (code.includes('___CSS_LOADER_URL_IMPORT_')) code = code.replace(/^(?:var|const) (___CSS_LOADER_URL_IMPORT_\d+___) = new URL\(("(?!data:)(?:[^"\\]|\\.)*"), import\.meta\.url\);$/gm, 'import $1 from $2;');
       // What the loaders of a request with a name made is a file of that name (`App.vue.ts`).
-      return { code, moduleType: inline?.as ? scriptKind(asFile) : 'js' };
+      return { code, moduleType: inline?.as ? scriptKind(asFile) : kindOfScript(uses, asFile) };
     },
   };
 };
@@ -1813,6 +1830,7 @@ async function init(params) {
     config = await config;
     if (Array.isArray(config)) config = config[0] ?? {};
   }
+  if (!config.rsbuild && usesNative(config)) config = withoutNative(config);
   configOptions = { define: { ...(config.define ?? {}) }, alias: config.resolve?.alias ?? config.alias };
   // webpack's `mode` sets `process.env.NODE_ENV` (`optimization.nodeEnv` names another value, or false for none).
   {
@@ -2059,7 +2077,7 @@ async function init(params) {
       .filter((a) => typeof a?.find === 'string' && typeof a.replacement === 'string' && path.isAbsolute(a.replacement)).map((a) => [a.find, a.replacement]),
     conditions: resolveExtras.conditions,
     mainFields: resolveExtras.mainFields,
-    jsx: config.rsbuild?.jsx ?? jsxSettings(config),
+    jsx: config.native?.jsx ?? jsxSettings(config),
     extensions: Array.isArray(config.resolve?.extensions) ? config.resolve.extensions.filter((e) => typeof e === 'string') : [],
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,

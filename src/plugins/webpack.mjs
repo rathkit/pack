@@ -1273,6 +1273,63 @@ const builtinPlugins = {
       });
     });
   },
+
+  /** Files copied into the output as they are, or as a `transform` makes them. */
+  CopyRspackPlugin(compiler, options) {
+    const slashes = (file) => file.split(path.sep).join('/');
+    const stat = (file) => fs.statSync(file, { throwIfNoEntry: false });
+    const walk = (dir) => fs.readdirSync(dir).sort().flatMap((name) => (stat(path.join(dir, name))?.isDirectory() ? walk(path.join(dir, name)) : [path.join(dir, name)]));
+    const patterns = (options.patterns ?? []).map((given) => (typeof given === 'string' ? { from: given } : given)).sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    const copy = async (compilation, pattern) => {
+      if (pattern.preservePermissions || pattern.copyPermissions) log('warn', 'CopyRspackPlugin: file permissions are not copied');
+      const { from, to = '', force = false, globOptions = {}, transform } = pattern;
+      const context = path.resolve(compiler.context, pattern.context ?? '.');
+      const source = path.resolve(context, from);
+      const found = stat(source);
+      const base = found?.isDirectory() ? source : found ? path.dirname(source) : context;
+      let files;
+      if (found) files = found.isDirectory() ? walk(source) : [source];
+      else if (!/[*?{]/.test(source)) files = [];
+      else {
+        // A pattern: the files below the folder that it names before its first special character.
+        const pathOf = slashes(source);
+        const start = pathOf.slice(0, pathOf.search(/[*?{]/)).replace(/\/[^/]*$/, '') || '/';
+        const wanted = globOf(pathOf);
+        const matches = globOptions.caseSensitiveMatch === false ? new RegExp(wanted.source, 'i') : wanted;
+        files = stat(start)?.isDirectory() ? walk(start).filter((file) => matches.test(slashes(file))) : [];
+      }
+      const ignored = toArray(globOptions.ignore ?? []).map((glob) => globOf(slashes(glob)));
+      files = files.filter((file) => {
+        const below = slashes(path.relative(base, file));
+        return !(globOptions.dot === false && /(?:^|\/)\./.test(below)) && !ignored.some((glob) => glob.test(slashes(file)) || glob.test(below));
+      });
+      if (files.length === 0) {
+        if (!pattern.noErrorOnMissing) compilation.errors.push(new WebpackError(`CopyRspackPlugin: nothing is found at '${from}' in ${context}`));
+        return;
+      }
+      for (const file of files) {
+        compilation.fileDependencies.add(file);
+        const below = slashes(path.relative(base, file));
+        const target = typeof to === 'function' ? await to({ context, absoluteFilename: file }) : to;
+        const type = pattern.toType ?? (/\[[a-z]+(?::[^\]]+)?\]/i.test(target) ? 'template' : target === '' || /[\\/]$/.test(target) || path.extname(target) === '' ? 'dir' : 'file');
+        let data = await fs.promises.readFile(file);
+        const change = typeof transform === 'function' ? transform : transform?.transformer;
+        if (change) data = Buffer.from(await change(data, file));
+        const filled = type === 'template' ? fillTemplate(target, { filename: below, contentHash: hashText(data, 20) }) : type === 'dir' ? path.join(target, below) : target;
+        const name = slashes(path.isAbsolute(filled) ? path.relative(compiler.outputPath, filled) : path.normalize(filled));
+        // (A file that is there is kept, unless the pattern says otherwise.)
+        if (compilation.assets[name] && !force) continue;
+        const info = typeof pattern.info === 'function' ? pattern.info({ absoluteFilename: file, sourceFilename: below, filename: name, toType: type }) : pattern.info;
+        if (compilation.assets[name]) compilation.updateAsset(name, new RawSource(data));
+        else compilation.emitAsset(name, new RawSource(data), { copied: true, sourceFilename: slashes(path.relative(compiler.context, file)), ...info });
+      }
+    };
+    compiler.hooks.thisCompilation.tap('CopyRspackPlugin', (compilation) => {
+      compilation.hooks.processAssets.tapPromise({ name: 'CopyRspackPlugin', stage: Compilation.PROCESS_ASSETS_STAGE_ADDITIONAL }, async () => {
+        for (const pattern of patterns) await copy(compilation, pattern);
+      });
+    });
+  },
 };
 
 /** What Pack does itself, with its own options (`--minify`). */
