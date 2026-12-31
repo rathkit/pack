@@ -4,7 +4,7 @@
 // Rsbuild is installed apart from the other test packages, because it brings an Rspack of its own:
 //   pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts          (RATHKIT_RSBUILD_DEPS names another folder)
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -281,25 +281,29 @@ const library = async () => {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     writeFileSync(join(root, file), text);
   }
+  // Rslib 1.1.5 stops on Windows at a style sheet of a library with a file for each module: those are built with Pack alone there.
+  const alone = process.platform === 'win32' ? /^(each|each-cjs|kept)\// : /^$/;
+  if (process.platform === 'win32') writeFileSync(join(root, 'rslib.config.mjs'), libraryFiles['rslib.config.mjs'].replace(/\],\n\}\);$/, '].filter((library) => library.bundle !== false),\n});'));
   const own = await run(root, process.execPath, [join(realpathSync(modules), '@rslib', 'core', 'bin', 'rslib.js'), 'build']);
   check('Rslib builds the libraries', own.code === 0, own.output);
   writeFileSync(join(root, 'rslib.config.mjs'), libraryFiles['rslib.config.mjs'].replaceAll('./own/', './pack/'));
   const pack = await run(root, bin, ['bundle', '--config', 'rslib.config.mjs']);
   check('Pack builds the libraries', pack.code === 0 && !/warning/.test(pack.output), pack.output);
   const files = (who) => (existsSync(join(root, who)) ? readdirSync(join(root, who), { recursive: true, withFileTypes: true }) : []).filter((f) => f.isFile()).map((f) => join(f.parentPath, f.name).slice(join(root, who).length + 1).replaceAll('\\', '/')).sort();
-  check('the libraries have the same files', files('own').length > 10 && files('own').join() === files('pack').join(), `\n--- Rslib\n${files('own').join('\n')}\n--- Pack\n${files('pack').join('\n')}`);
+  const compared = files('pack').filter((f) => !alone.test(f));
+  check('the libraries have the same files', files('own').length > 5 && files('own').join() === compared.join() && files('pack').length > 20, `\n--- Rslib\n${files('own').join('\n')}\n--- Pack\n${files('pack').join('\n')}`);
   const read = (file) => (existsSync(join(root, file)) ? readFileSync(join(root, file), 'utf8') : '');
-  const rules = (who) => files(who).filter((f) => f.endsWith('.css')).map((f) => `${f} ${read(`${who}/${f}`).replace(/\.[\w-]+ ?\{/g, '.x{').replace(/\s|\/\*.*?\*\//g, '').replaceAll(';}', '}')}`).join('\n');
+  const rules = (who) => files(who).filter((f) => f.endsWith('.css') && !alone.test(f)).map((f) => `${f} ${read(`${who}/${f}`).replace(/\.[\w-]+ ?\{/g, '.x{').replace(/\s|\/\*.*?\*\//g, '').replaceAll(';}', '}')}`).join('\n');
   check('and the same style sheets', rules('own') === rules('pack'), `\n--- Rslib\n${rules('own')}\n--- Pack\n${rules('pack')}`);
   await Promise.all([['import', 'esm/index.js'], ['require', 'cjs/index.cjs'], ['require', 'umd/index.js'], ['global', 'umd/index.js'], ['amd', 'umd/index.js'], ['import', 'each/index.js'], ['require', 'each-cjs/index.cjs']].map(async ([kind, file]) => {
     // (A package of modules has no `require` for a `.js` file: the copy is one that Node reads as CommonJS.)
     const said = await Promise.all(['own', 'pack'].map((who) => {
       const from = join(root, who, file);
       const to = kind === 'require' && file.endsWith('.js') ? from.replace(/\.js$/, '.copy.cjs') : from;
-      if (to !== from && existsSync(from)) writeFileSync(to, readFileSync(from));
+      try { if (to !== from) copyFileSync(from, to); } catch {} // (A file that is missing is told by the program that uses it.)
       return run(root, process.execPath, ['use.mjs', kind, to]);
     }));
-    check(`the library ${file}, by ${kind}`, said[0].code === 0 && said[0].output === said[1].output, `\n--- Rslib\n${said[0].output}\n--- Pack\n${said[1].output}`);
+    check(`the library ${file}, by ${kind}`, (alone.test(file) ? said[1].code === 0 && said[1].output !== '' : said[0].code === 0 && said[0].output === said[1].output), `\n--- Rslib\n${said[0].output}\n--- Pack\n${said[1].output}`);
   }));
   check('a banner is the first line', read('pack/esm/index.js').startsWith('/* said first */'), read('pack/esm/index.js').slice(0, 100));
   check('JSX is kept when the library asks for it', /<section>don't <\w+ label="go">/.test(read('pack/kept/index.jsx')) && !/createElement|jsx-runtime/.test(read('pack/kept/index.jsx')), read('pack/kept/index.jsx'));
