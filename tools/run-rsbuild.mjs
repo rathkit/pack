@@ -358,6 +358,86 @@ for (const name of show ? Object.keys(projects) : []) {
     check(`${name}${page}: the pages are the same`, said[0] === said[1], `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
   }
 }
+
+// The development server: the same pages as Rsbuild's own, a change that reaches the page, and the settings and hooks of the server.
+const ports = await Promise.all(Array.from({ length: 2 * Object.keys(projects).length + 2 }, () => new Promise((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); })));
+const started = [];
+const start = async (cwd, command, args, port) => {
+  const { NODE_ENV: _, ...env } = process.env;
+  const child = spawn(command, args, { cwd, env: { ...env, NO_COLOR: '1' } });
+  const own = { child, port, output: '', closed: new Promise((done) => child.once('close', done)) };
+  for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text) => (own.output += text));
+  started.push(own);
+  for (const stop = Date.now() + 20000; Date.now() < stop && child.exitCode === null; await new Promise((r) => setTimeout(r, 50))) {
+    const answer = await fetch(`http://localhost:${port}/`, { headers: { accept: 'text/html' } }).catch(() => null);
+    if (answer?.ok && (await answer.text()).includes('<script')) break;
+  }
+  return own;
+};
+const serving = new Map();
+await Promise.all(Object.keys(projects).map(async (name) => {
+  const chosen = name === 'environments' ? ['--environment', 'web'] : [];
+  const [a, b] = [ports.pop(), ports.pop()];
+  // (Not at the same time: hooks of a project write the same file.)
+  const own = await start(join(dir, name), process.execPath, [rsbuild, 'dev', '--port', String(a), ...chosen], a);
+  serving.set(name, [own, await start(join(dir, name), bin, ['serve', '--config', 'rsbuild.config.mjs', '--port', String(b), ...chosen], b)]);
+}));
+const seen = async (expression, wanted = (value) => value !== null) => {
+  let got = null;
+  for (const stop = Date.now() + 10000; Date.now() < stop && !wanted(got); await new Promise((r) => setTimeout(r, 30))) got = await show.evaluate(expression).catch(() => null);
+  return got;
+};
+for (const name of show ? Object.keys(projects) : []) {
+  for (const page of pagesOf[name] ?? ['/']) {
+    const said = [];
+    for (const { port, output } of serving.get(name)) {
+      errors.length = 0;
+      await show.navigate(`http://localhost:${port}${page}`);
+      said.push((await seen(state)) ?? `nothing\n${errors.join('\n')}\n${output}`);
+    }
+    check(`${name}${page}: the pages of the development servers are the same`, !said[0].startsWith('nothing') && said[0] === said[1].replaceAll('rgb(4,5,6)', '#040506'), `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
+  }
+  const style = Object.keys(projects[name]).find((file) => projects[name][file] === base);
+  if (!style) continue;
+  writeFileSync(join(dir, name, style), base.replace('1, 2, 3', '3, 2, 1'));
+  const color = await seen('getComputedStyle(document.body).color', (value) => value === 'rgb(3, 2, 1)');
+  check(`${name}: a change reaches the page`, color === 'rgb(3, 2, 1)', `${color}\n${serving.get(name)[1].output}`);
+}
+{
+  const root = join(dir, 'server');
+  const [target, given] = [ports.pop(), ports.pop()];
+  const behind = createServer((request, response) => response.writeHead(200, { 'content-type': 'text/plain' }).end(`${request.url} ${request.headers['x-added']}`)).listen(target, '127.0.0.1');
+  const files = {
+    'package.json': '{ "type": "module" }', 'src/index.js': 'globalThis.ready = true;', 'static/one.txt': 'one', 'public/two.txt': 'two',
+    'rsbuild.config.mjs': `const plugin = { name: 'trial', setup(api) {
+  api.modifyRsbuildConfig((config, { mergeRsbuildConfig }) => mergeRsbuildConfig(config, { server: { headers: { 'x-plugin': 'yes' } } }));
+  for (const name of ['onBeforeBuild', 'onAfterBuild', 'onAfterDevCompile', 'onCloseDevServer']) api[name](() => console.log('CALLED ' + name));
+  api.onAfterStartDevServer(({ port, routes }) => console.log('CALLED started ' + port + ' ' + JSON.stringify(routes)));
+  api.onBeforeStartDevServer(({ server }) => { server.middlewares.use('/of-plugin', (_, response) => response.end('plugin')); return () => console.log('CALLED after'); });
+} };
+export default { plugins: [plugin], server: { port: ${given}, headers: { 'x-own': 'own' }, publicDir: [{ name: 'static' }, { name: 'public' }], setup: ({ server, action }) => { server.middlewares.use('/of-setup', (_, response) => response.end(action)); },
+  proxy: [{ pathFilter: ['/api', '/more'], target: 'http://127.0.0.1:${target}', pathRewrite: { '^/api': '/real' }, on: { proxyReq: (request) => request.setHeader('x-added', 'added') } }] } };`,
+  };
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+  const own = await start(root, bin, ['serve', '--config', 'rsbuild.config.mjs'], given);
+  const get = async (path) => { const answer = await fetch(`http://localhost:${given}${path}`).catch(() => null); return answer ? `${answer.status} ${answer.headers.get('x-own')} ${answer.headers.get('x-plugin')} ${await answer.text()}` : 'no answer'; };
+  for (const [path, wanted] of [['/one.txt', '200 own yes one'], ['/two.txt', '200 own yes two'], ['/of-setup', '200 null null dev'], ['/of-plugin', '200 null null plugin'], ['/api/x', '200 null null /real/x added'], ['/more/y', '200 null null /more/y added']]) {
+    const got = await get(path);
+    check(`the server's ${path}`, got === wanted, `${got}\n${own.output}`);
+  }
+  own.child.kill('SIGINT');
+  await own.closed;
+  const called = own.output.match(/CALLED .*/g) ?? [];
+  // (A process on Windows is ended without being told.)
+  const wanted = ['CALLED after', `CALLED started ${given} [{"entryName":"index","pathname":"/"}]`, 'CALLED onAfterDevCompile', ...(process.platform === 'win32' ? [] : ['CALLED onCloseDevServer'])];
+  check('the hooks around the server', called.join('\n') === wanted.join('\n'), own.output);
+  behind.close();
+}
+for (const { child } of started) child.kill();
+await Promise.all(started.map(({ closed }) => closed));
 await show?.close();
 server.close();
 console.log(failed ? `${failed} of ${checks} checks failed (${dir})` : `all ${checks} Rsbuild checks pass`);

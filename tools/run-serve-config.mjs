@@ -110,6 +110,14 @@ try {
     await stop();
   }
   {
+    mkdirSync(join(dir, 'other'), { recursive: true });
+    writeFileSync(join(dir, 'other', 'mine.txt'), 'mine');
+    const { url, stop } = await serve("{}, publicDir: 'other'");
+    check((await get(url, '/mine.txt')).text === 'mine', 'publicDir: a file of the folder it names');
+    check((await get(url, '/shown.pem')).status === 404, 'publicDir: and none of public/');
+    await stop();
+  }
+  {
     const { url, stop } = await serve('{}', { args: ['--port', '0'] });
     check((await get(url, '/', { host: 'example.test' })).status === 403, 'without allowedHosts a foreign name is refused');
     check((await get(url, '/__rathkit/client.js')).text.includes('const overlays = true;'), 'the overlay is there without a setting');

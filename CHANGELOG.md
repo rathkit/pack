@@ -20,6 +20,7 @@ about stability.
 
 ### Added
 
+- `rkp serve --config rsbuild.config.ts` shows the pages of an Rsbuild project, with its server settings, middlewares, proxy rules and hooks.
 - `rkp bundle --config rslib.config.ts` builds the libraries of an Rslib project. What is different is listed in `docs/plugins.md`.
 - `--jsx preserve` keeps JSX as it is written, for libraries whose users compile it.
 - `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
@@ -33,10 +34,13 @@ about stability.
 - Plugins are asked about all imports of a module at the same time, as in Rollup, and not one after another. With this a rebuild of `ng serve` takes 0.19 s instead of 0.21.
 - Plugins with filters (those of esbuild, and `filter` of Rollup's hooks) are not asked about imports that none of the filters matches.
 - In a rebuild with plugins, a module whose loaded text is what it was is not sent to the program again, and plugins are asked to load all files that a module brings in at once.
-  With this and the change before, a rebuild of `ng serve` takes 0.132 s instead of 0.155, on the same small application.
+  With this and the change before, a rebuild of `ng serve` takes 0.132 s instead of 0.155, on the same small application. That is as long as with
+  Angular's own build (a median of 0.135 s for both, in ten runs of each).
 
 ### Fixed
 
+- `rkp serve` shows the page that a plugin of the configuration makes (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), and not one of its own; with several entries, each page loads its own script. `publicDir` of a Vite config is used.
+- webpack's `done` and `afterEmit` hooks are called under `rkp serve`.
 - `--preserve-modules` with a webpack configuration for Vue: the files for the parts of a component had the whole request of their loaders in the name, which could be longer than a file system allows.
 - With a webpack or Rspack configuration that makes its page (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), a chunk that is loaded later brings its style sheets with it. They were written, and nothing loaded them.
 - The page gets the style sheets of its scripts also when sheets and scripts are named by different patterns.

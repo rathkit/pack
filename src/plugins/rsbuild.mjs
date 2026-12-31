@@ -87,7 +87,8 @@ function withoutNative(config, ofRsbuild = false) {
 }
 
 /** The hooks around a build. Rsbuild's own build calls them, and its configuration has none of them: they are noted when a plugin registers them. */
-const RSBUILD_AROUND = ['onBeforeCreateCompiler', 'onAfterCreateCompiler', 'onBeforeBuild', 'onBeforeEnvironmentCompile', 'onAfterEnvironmentCompile', 'onAfterBuild', 'onCloseBuild'];
+const RSBUILD_AROUND = ['onBeforeCreateCompiler', 'onAfterCreateCompiler', 'onBeforeBuild', 'onBeforeEnvironmentCompile', 'onAfterEnvironmentCompile', 'onAfterBuild', 'onCloseBuild',
+  'onBeforeDevCompile', 'onAfterDevCompile', 'onDevCompileDone', 'onBeforeStartDevServer', 'onAfterStartDevServer', 'onCloseDevServer'];
 
 /** Notes what the plugins of `rsbuild` register for those hooks; the result calls one of them. */
 function rsbuildHooks(rsbuild) {
@@ -105,7 +106,9 @@ function rsbuildHooks(rsbuild) {
   }
   return async (name, params) => {
     const { pre, normal, post } = noted.get(name);
-    for (const handler of [...pre, ...normal, ...post]) await handler(params);
+    const answers = [];
+    for (const handler of [...pre, ...normal, ...post]) answers.push(await handler(params));
+    return answers;
   };
 }
 
@@ -117,7 +120,7 @@ const rsbuildAround = (call, environments, bundlerConfigs, name) => {
       const before = async () => {
         const isWatch = !!watchMode;
         if (isFirstCompile) await call('onAfterCreateCompiler', { compiler, environments });
-        await call('onBeforeBuild', { bundlerConfigs, environments, isWatch, isFirstCompile });
+        await call(cli.serve ? 'onBeforeDevCompile' : 'onBeforeBuild', { bundlerConfigs, environments, isWatch, isFirstCompile });
         await call('onBeforeEnvironmentCompile', { bundlerConfig: bundlerConfigs[0], environment: environments[name], isWatch, isFirstCompile });
       };
       compiler.hooks.run.tapPromise('rathkit:rsbuild', before);
@@ -126,12 +129,62 @@ const rsbuildAround = (call, environments, bundlerConfigs, name) => {
         const about = { isFirstCompile, stats, isWatch: !!watchMode };
         isFirstCompile = false;
         await call('onAfterEnvironmentCompile', { ...about, environment: environments[name], time: 0 });
-        await call('onAfterBuild', { ...about, environments });
+        for (const name of cli.serve ? ['onAfterDevCompile', 'onDevCompileDone'] : ['onAfterBuild']) await call(name, { ...about, environments });
       });
-      compiler.hooks.shutdown.tapPromise('rathkit:rsbuild', () => call('onCloseBuild'));
+      compiler.hooks.shutdown.tapPromise('rathkit:rsbuild', () => call(cli.serve ? 'onCloseDevServer' : 'onCloseBuild'));
     },
   };
 };
+
+/** `server.proxy` of Rsbuild (http-proxy-middleware) as rules of Vite's kind. */
+function rsbuildProxy(proxy) {
+  const rules = {};
+  const given = Array.isArray(proxy) ? proxy : Object.entries(proxy ?? {}).map(([pathFilter, to]) => ({ pathFilter, ...(typeof to === 'string' ? { target: to } : to) }));
+  for (const { pathFilter = '/', pathRewrite, on, bypass, ...options } of given) {
+    const paths = toArray(pathFilter);
+    if (paths.some((filter) => typeof filter !== 'string' || /[*!]/.test(filter))) {
+      log('warn', 'server.proxy: a rule whose `pathFilter` is a function or a pattern is not used');
+      continue;
+    }
+    const rewrites = typeof pathRewrite === 'object' && pathRewrite ? Object.entries(pathRewrite).map(([from, to]) => [new RegExp(from), to]) : [];
+    // (The first that fits is used.)
+    const rewrite = typeof pathRewrite === 'function' ? pathRewrite : (url) => { const found = rewrites.find(([from]) => from.test(url)); return found ? url.replace(...found) : url; };
+    const rule = {
+      ...options,
+      ...(pathRewrite ? { rewrite } : {}),
+      // (`true` leaves the request to the server, as its own address does here.)
+      ...(bypass ? { bypass: async (req, res, all) => { const to = await bypass(req, res, all); return to === true ? req.url : to; } } : {}),
+      configure: (events) => { for (const [event, handler] of Object.entries(on ?? {})) events.on(event, handler); },
+    };
+    for (const filter of paths) rules[filter] ??= rule;
+  }
+  return rules;
+}
+
+/** `server` of Rsbuild's configuration as that of Vite's, and a plugin for what is done around the start of the server. */
+function rsbuildServer({ server: given = {} }, call, environments) {
+  for (const name of ['historyApiFallback', 'htmlFallback', 'base', 'middlewareMode']) if (given[name] && given[name] !== '/' && given[name] !== true && given[name] !== 'index') log('warn', `The setting "server.${name}" is not used`);
+  const { target } = given.open && typeof given.open === 'object' && !Array.isArray(given.open) ? given.open : { target: given.open };
+  const folders = given.publicDir === false ? [] : toArray(given.publicDir ?? {}).map(({ name = 'public' }) => path.resolve(root, name));
+  const settingsOf = { port: given.port ?? 3000, strictPort: given.strictPort, host: given.host, https: given.https, headers: given.headers, allowedHosts: given.allowedHosts, cors: given.cors, open: toArray(target)[0], proxy: rsbuildProxy(given.proxy), publicDirs: folders };
+  const plugin = {
+    name: 'rathkit:rsbuild-server',
+    async configureServer(own) {
+      const { port } = own.config.server;
+      const reload = () => own.ws.send({ type: 'full-reload' });
+      const server = { port, middlewares: own.middlewares, httpServer: null, sockWrite: (type) => { if (/^(?:full-reload|static-changed|content-changed)$/.test(type)) reload(); }, close: async () => {}, printUrls() {}, open: async () => {} };
+      const after = [];
+      for (const setup of toArray(given.setup ?? [])) after.push(await setup({ action: 'dev', server, environments }));
+      after.push(...await call('onBeforeStartDevServer', { server, environments }));
+      return async () => {
+        for (const run of after) if (typeof run === 'function') await run();
+        const routes = Object.values(environments).flatMap(({ htmlPaths }) => Object.entries(htmlPaths ?? {}).map(([entryName, file]) => ({ entryName, pathname: `/${file.replace(/(?:^|\/)index\.html$|\.html$/, '')}` })));
+        await call('onAfterStartDevServer', { port, routes, environments });
+      };
+    },
+  };
+  return { settings: settingsOf, plugin };
+}
 
 /** The configuration that Rsbuild makes of an `rsbuild.config.*`, as one for webpack; what else is taken from it is in `rsbuild`. */
 async function rsbuildConfig(file) {
@@ -144,6 +197,8 @@ async function rsbuildConfig(file) {
     const { distPath } = content.output ?? {};
     content.output = { ...content.output, distPath: { ...(typeof distPath === 'string' ? {} : distPath), root: path.resolve(root, cli.outdir) } };
   }
+  // (Hot updates are this server's own. Without them, plugins leave out the runtimes of Rspack's.)
+  if (cli.serve) content.dev = { ...content.dev, hmr: false };
   content.mode ??= mode === 'development' ? 'development' : 'production';
   const rsbuild = await core.createRsbuild({ cwd: root, config: content, loadEnv: { mode }, ...(cli.environment ? { environment: [cli.environment] } : {}) });
   rsbuild.removePlugins(RSBUILD_LEFT_OUT);
@@ -178,6 +233,15 @@ async function rsbuildConfig(file) {
     },
     platform: toArray(made.target).some((target) => /^(?:async-)?node/.test(target)) ? 'node' : 'browser',
   };
+  if (cli.serve) {
+    if (config.rsbuild.platform === 'node') throw new Error(`The environment "${made.name}" is for Node: the development server runs the program in a browser`);
+    const { settings: server, plugin } = rsbuildServer({
+      // (What plugins made of it. Which hosts and origins are answered is only what the config itself says: Rsbuild answers any host without it.)
+      server: { ...rsbuild.getNormalizedConfig().server, cors: content.server?.cors, allowedHosts: content.server?.allowedHosts },
+    }, call, environments);
+    config.server = server;
+    config.plugins.push(plugin);
+  }
   // (It has been chosen.)
   cli.environment = undefined;
   return config;

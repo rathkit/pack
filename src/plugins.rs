@@ -1377,6 +1377,8 @@ pub struct ServerSettings {
     pub no_overlay: bool,
     /// The page to open in a browser when the server is up.
     pub open: Option<String>,
+    /// The folders whose files are served as they are; without a config it is `public`.
+    pub public_dirs: Option<Vec<std::path::PathBuf>>,
 }
 
 impl ServerSettings {
@@ -1396,6 +1398,7 @@ impl ServerSettings {
             cors: list("cors"),
             no_overlay: json.get("overlay").and_then(Json::as_bool) == Some(false),
             open: text("open"),
+            public_dirs: json.get("publicDirs").map(|_| list("publicDirs").into_iter().map(std::path::PathBuf::from).collect()),
         }
     }
 }

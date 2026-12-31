@@ -2162,6 +2162,8 @@ const wpAdapter = () => ({
     const emit = await wpEmit();
     if (!emit) for (const name of Object.keys(bundle)) delete bundle[name];
     else wpSync(bundle);
+    // (Nothing is written for the development server.)
+    if (cli.serve) await wpAfterEmit(Object.keys(bundle), bundle);
   },
   async writeBundle(options, bundle) {
     await wpAfterEmit(Object.keys(bundle), bundle);
