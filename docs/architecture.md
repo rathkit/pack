@@ -24,6 +24,8 @@ conditions, `node_modules`, `main` fields) plus the bundler extras (`tsconfig.js
 job: it produces a flat arena of nodes with spans into the source text (`src/ast.rs`) instead of copying text, and TypeScript is removed by editing
 the original text rather than by printing a new tree, so the bytes that are not types are never re-written.
 
+A file of 64 KB or more is itself parsed on several threads (`src/parser/ahead.rs`, [single-module-parse.md](single-module-parse.md)).
+
 Why it makes the build fast: every later stage works on spans of the original text and on integer ids, so a module costs little memory
 and nothing is formatted until the output is written.
 

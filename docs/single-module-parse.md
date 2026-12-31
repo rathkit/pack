@@ -1,18 +1,20 @@
 # One very large module
 
-Decision for [#130](https://github.com/rathkit/pack/issues/130): Pack does not cut the parse of one module between threads. It is revisited when a second kind of workload needs it.
+A file of 64 KB or more is parsed on several threads (`src/parser/ahead.rs`). This page says how that stays exact.
+[#130](https://github.com/rathkit/pack/issues/130) had first decided against it, because the places to cut cannot be found without reading the text as the parser does.
+The way out is not to need them to be right.
 
-## What is measured
+## How it works
 
-The TypeScript 5.9 compiler is one 9 MB file with about 200,000 lines. Its top level is flat (about 10,000 column-0 statements, not one big wrapper), so statement boundaries exist. On the benchmark machine the graph phase takes 110 ms and is one parse, followed by a scan of 40 ms and the minifier pieces (62 and 24 ms). The same file parsed alone, with the scope analysis, takes 160 to 235 ms on a loaded machine (`parser::parse`, five runs).
+- Lines that look like the start of a statement (`function`, `var` and so on) are picked before anything is known of the text around them. A helper thread parses
+  the statements from each, up to the next.
+- The parser that reads the file from its start takes what a helper made only when it comes to that very place, in a list of statements and in the state the helper started in.
+  What follows then depends on nothing else, so the result is the one a single thread gives, down to the number of every node, name, symbol and scope.
+- A place that was no start of a statement (a line in a comment or a template) is never come to, and what was made there is dropped. A wrong guess costs time, not correctness.
 
-## Why not now
+The tests in `src/parser/ahead.rs` compare a file parsed in segments with the same file parsed in one, and the errors of both.
 
-- Boundaries cannot be found without reading the text the way the parser does. A statement can start after a regular expression, a template string with a nested template, or a line break where no semicolon was written. A cut found by a cheaper scan that is wrong gives a different tree, so every cut needs the lexer's state (regular expression or division, template depth, ASI) and a check that the neighbor agrees. That is a second lexing pass over the whole file on one thread before any thread can start.
-- The parser builds scopes while it reads, and the arena of nodes is numbered in reading order. Pieces parsed apart need their node numbers and symbol numbers shifted when joined, and a scope analysis that crosses pieces: `var` and function declarations are hoisted to the whole file, and a later statement can use a name an earlier piece declares. Joining is serial and touches every identifier.
-- Everything after the parse (scan, link, the minifier pieces) sees one tree. Output bytes must stay identical to the serial parse; the proof needs the tree compared node by node for every fixture, which is a test suite of its own.
-- The bound on the gain: with a perfect eight-way split and no join cost, 110 ms of the graph phase becomes about 15 ms for this one workload; the boundary scan and the join are not free, so a realistic gain is a part of that. No other benchmark workload has a module over 1 MB (three.js is a few classes), so the work serves one input.
+## What it gives
 
-## What would change this
-
-A second workload with one module that is more than a few megabytes (generated code, a bundled library shipped as one file), or a parser that already keeps its scope analysis apart from the tree. The cheapest first step then is a parse that only finds the top-level statement boundaries, run in parallel with the read, with the cuts checked against the serial parse in a test.
+The TypeScript 5.9 compiler is one file of 9 MB. Its graph phase (`RATHKIT_TIMING=1`, three runs of 0.8.0-beta.0 each, on the development machine with 16 threads) takes 45 to 52 ms, and
+103 to 107 ms when the program may use one core.
