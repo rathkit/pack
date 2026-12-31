@@ -21,6 +21,20 @@ about stability.
 Tools that are built on a bundler run on Pack: Vitest, Storybook and Angular, each with `rkp exec` before the command it has now. Plugins of esbuild and Vite work in more cases, and
 `@rathkit/nx-plugin` gets generators in a release of its own.
 
+In the container benchmark of this release (pack-bench `published/2026-12-31-f83b39c-b6e6f31.json`, [docs/benchmarks.md](docs/benchmarks.md)) Pack is first on every
+workload in build time and memory (plain, minified and with a source map), size in bytes, with gzip and with brotli, first build, rebuild time and memory in watch mode, and
+start, update and memory of the development server. Outputs of other tools that do not work are not compared. The first build in
+watch mode, where 0.7.0-beta.0 was behind in some cases, is close in two: the TypeScript compiler with `--minify` (155 ms, Bun 158) and Zod with `--minify` (11.4 ms, Bun 11.8).
+
+Against the published run of 0.7.0-beta.0:
+
+- The first build in watch mode takes a fifth less time in the median. It is now timed seven times, not once, so the two runs are not measured alike.
+- Builds take as long as before (0.3% more in the median, where the other tools took 1% less). Slowest against before: lodash-es plain, 10.7 ms instead of 10.3.
+- Of the 30 rebuilds 14 are faster. Six are slower by more than 5%, each by 0.1 to 0.3 ms.
+- Minifying the TypeScript compiler takes 98 MB instead of 103. Watching it with `--minify` takes 98 MB instead of 91.
+
+The corpus run of this version (run 52881196990) builds and checks all 68 projects.
+
 ### Added
 
 - `rkp exec vitest` runs Vitest with the project's modules made ready by Pack, all that the tests need in one go. Vitest, its configuration and the plugins stay as they are
