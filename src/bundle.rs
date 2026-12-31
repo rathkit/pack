@@ -1618,7 +1618,7 @@ impl<'a> Bundler<'a> {
         self.preserve_entries = options.preserve_entries;
         self.federation = options.federation.clone();
         self.format = options.format;
-        self.splitting = (self.preserve || (options.splitting && options.format == Format::Esm)) && options.format != Format::Iife && !options.hmr;
+        self.splitting = (self.preserve || options.splitting) && options.format != Format::Iife && !options.hmr;
         self.global_name = options.global_name.clone();
         self.module_groups = options.module_groups.clone();
         self.globals = options.globals.clone();
@@ -6126,12 +6126,18 @@ impl Bundler<'_> {
                     let file = self.plan.root_chunk.get(id).map(|&c| self.plan.chunks[c].file.as_str()).unwrap_or("");
                     let from = &self.plan.chunks[self.emitting].file;
                     let script = json_string(&relative_specifier(from, file));
+                    // The other file is CommonJS as well, and is loaded as this one loads the files it shares.
+                    let load = match self.format {
+                        Format::Cjs if self.legacy => format!("Promise.resolve().then(function () {{ return require({script}); }})"),
+                        Format::Cjs => format!("Promise.resolve().then(() => require({script}))"),
+                        _ => format!("import({script})"),
+                    };
                     match self.plan.root_chunk.get(id).and_then(|&c| self.sheets_of.get(c)).filter(|list| !list.is_empty()) {
                         Some(list) => {
                             let list: Vec<String> = list.iter().map(|sheet| json_string(&relative_specifier(from, sheet))).collect();
-                            out.push_str(&format!("__withSheets({script}, [{}], import.meta.url, () => import({script}))", list.join(", ")));
+                            out.push_str(&format!("__withSheets({script}, [{}], import.meta.url, () => {load})", list.join(", ")));
                         }
-                        None => out.push_str(&format!("import({script})")),
+                        None => out.push_str(&load),
                     }
                 }
             }
@@ -6664,7 +6670,7 @@ impl Bundler<'_> {
             false
         };
         let overridden;
-        let names = if format == Format::Cjs && self.preserve {
+        let names = if format == Format::Cjs && self.splitting {
             let mut local = names.clone();
             for (dep, keys) in &links.imports[chunk] {
                 let call = if in_circle(*dep) { "()" } else { "" };
