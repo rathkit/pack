@@ -16,7 +16,10 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
-## Unreleased
+## 0.8.0-beta.0 - 2026-12-31
+
+Tools that are built on a bundler run on Pack: Vitest, Storybook and Angular, each with `rkp exec` before the command it has now. Plugins of esbuild and Vite work in more cases, and
+`@rathkit/nx-plugin` gets generators in a release of its own.
 
 ### Added
 
