@@ -1247,7 +1247,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         eprintln!("error: --app builds every environment of the config from the entries it names: no entry, --outfile, --ssr, --environment, watch or serve with it");
         return Done::Exit(ExitCode::from(2));
     }
-    if serve && (ssr || environment.is_some()) {
+    // (An environment of Rsbuild is a configuration of its own, and may be one for the browser.)
+    let of_rsbuild = config_path.as_deref().and_then(|c| std::path::Path::new(c).file_name()).is_some_and(|n| n.to_string_lossy().starts_with("rsbuild.config."));
+    if serve && (ssr || environment.is_some() && !of_rsbuild) {
         eprintln!("error: --ssr and --environment are for a build; the development server runs the program for the browser");
         return Done::Exit(ExitCode::from(2));
     }
@@ -1746,6 +1748,14 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     if https && serve_state.is_none() {
         eprintln!("error: --https is for rkp serve");
         return Done::Exit(ExitCode::from(2));
+    }
+    // Pages that a plugin makes for several entries each load the script of their own.
+    if serve && entries.len() > 1 && bundle_options.format == rathkit_pack::bundle::Format::Esm && plugin_host.as_ref().is_some_and(|host| host.info.loads_sheets) {
+        if hmr {
+            eprintln!("warning: --hmr puts all entries in one script, and the pages of this config load one each: they are reloaded instead");
+            hmr = false;
+        }
+        bundle_options.splitting = true;
     }
     if hmr {
         if serve_state.is_none() {

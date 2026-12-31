@@ -992,6 +992,18 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
         None if state.ask_for_map(name) => state.files.lock().unwrap().get(name).cloned(),
         other => other,
     };
+    // A page that a plugin made (`HtmlWebpackPlugin`, Rsbuild) is prepared as any other: `/`, `/about.html`, `/about`.
+    let opened = request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
+    let made = |name: String| state.files.lock().unwrap().get(&name).cloned().map(|bytes| (name, bytes));
+    let page = match name {
+        _ if name.is_empty() || name.ends_with('/') => made(format!("{name}index.html")),
+        _ if name.ends_with(".html") => found.clone().map(|bytes| (name.to_string(), bytes)),
+        _ if opened && found.is_none() => made(format!("{name}.html")),
+        _ => None,
+    };
+    if let Some((file, bytes)) = page {
+        return respond_page(connection, state, &String::from_utf8_lossy(&bytes), &state.cwd.join(file), path, true);
+    }
     if let Some(bytes) = found {
         return respond(connection, 200, &with_cors(vec![("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())]), &bytes);
     }
@@ -1014,12 +1026,15 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
             None => None,
         };
         if let Some((html, file)) = html {
-            return respond_page(connection, state, &html, &file, path);
+            return respond_page(connection, state, &html, &file, path, false);
         }
     }
     // Files from `public/`, then from the project.
     let exposed = *state.exposed.lock().unwrap();
-    let bases: Vec<PathBuf> = if exposed { vec![state.cwd.join("public")] } else { vec![state.cwd.join("public"), state.cwd.clone()] };
+    let mut bases: Vec<PathBuf> = state.settings.public_dirs.clone().unwrap_or_else(|| vec![state.cwd.join("public")]);
+    if !exposed {
+        bases.push(state.cwd.clone());
+    }
     for base in bases {
         if let Some(file) = safe_join(&base, path) {
             // Dependencies and the project's own configuration are not for pages.
@@ -1037,20 +1052,22 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
         }
     }
     // An address that is no file, opened in a browser: the page's own script decides what is shown there (a router), as with Vite.
-    let opened = request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
     if opened && !name.rsplit('/').next().unwrap_or("").contains('.') {
+        if let Some((file, bytes)) = made("index.html".to_string()).filter(|_| state.pages.is_empty()) {
+            return respond_page(connection, state, &String::from_utf8_lossy(&bytes), &state.cwd.join(file), path, true);
+        }
         let page = state.pages.first().unwrap_or(&index);
         if let Ok(html) = std::fs::read_to_string(page) {
-            return respond_page(connection, state, &html, page, path);
+            return respond_page(connection, state, &html, page, path, false);
         }
     }
     respond(connection, 404, &[], b"Not found")
 }
 
-/// Answers with a page of the project, `file`, for the address `path`.
-fn respond_page(connection: &mut Connection, state: &ServeState, html: &str, file: &Path, path: &str) -> std::io::Result<()> {
+/// Answers with a page of the project, `file`, for the address `path`. One that a plugin `made` names its scripts and sheets itself.
+fn respond_page(connection: &mut Connection, state: &ServeState, html: &str, file: &Path, path: &str, made: bool) -> std::io::Result<()> {
     let transformed = state.host.as_ref().and_then(|host| host.transform_index_html(html, path).ok());
-    let page = prepare_page(transformed.as_deref().unwrap_or(html), file.parent().unwrap_or(&state.cwd), state);
+    let page = prepare_page(transformed.as_deref().unwrap_or(html), file.parent().unwrap_or(&state.cwd), state, made);
     respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into()), ("cache-control".into(), "no-store".into())], page.as_bytes())
 }
 
@@ -1076,7 +1093,7 @@ fn default_page(state: &ServeState) -> String {
 }
 
 /// Points an html file's scripts at the built files, and adds the style sheets and the reload client.
-fn prepare_page(html: &str, page_dir: &Path, state: &ServeState) -> String {
+fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> String {
     let entries = state.entries.lock().unwrap().clone();
     let mut out = html.to_string();
     // What the page names, from where the page is. A style sheet that is built is among those added below, so its own tag goes.
@@ -1115,7 +1132,7 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState) -> String {
         }
     }
     let mut extra = String::new();
-    for sheet in state.style_sheets() {
+    for sheet in state.style_sheets().into_iter().filter(|_| !made) {
         if !out.contains(&format!("/{sheet}")) {
             extra.push_str(&format!("<link rel=\"stylesheet\" href=\"/{sheet}\">\n"));
         }

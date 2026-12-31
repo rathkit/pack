@@ -267,6 +267,7 @@ function serverSettings(given = {}) {
     allowedHosts: given.allowedHosts === true ? ['*'] : list(given.allowedHosts ?? []),
     cors: list(origins ?? []),
     overlay: given.hmr?.overlay !== false,
+    publicDirs: given.publicDirs ?? (settings.publicDir === false ? [] : [path.resolve(root, settings.publicDir ?? 'public')]),
     open: given.open === true ? '' : typeof given.open === 'string' ? given.open : null,
   };
 }

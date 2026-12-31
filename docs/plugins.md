@@ -53,7 +53,10 @@ Part of the [Rathkit Pack](../README.md) documentation.
     The names of files, folders for each kind of file, environment files, `html` settings and the public folder are Rsbuild's. Of the plugin API, `transform`, `resolve`, `processAssets`, `modifyHTML`,
     `modifyHTMLTags`, the hooks that change the configuration, and `onBeforeCreateCompiler`, `onAfterCreateCompiler`, `onBeforeBuild`, `onBeforeEnvironmentCompile`, `onAfterEnvironmentCompile`,
     `onAfterBuild` and `onCloseBuild` are called. `--environment NAME` chooses one of several environments, `--mode` is Rsbuild's `--env-mode`, and `--watch` works.
-    What is different: the output folder is that of `--outdir` and is not emptied first; the scripts of a page are modules; the minimizers' own options are not read; `rkp serve` shows a plain page and not the configured one ([#455](https://github.com/rathkit/pack/issues/455)).
+    What is different: the output folder is that of `--outdir` and is not emptied first; the scripts of a page are modules; the minimizers' own options are not read.
+    `rkp serve --config rsbuild.config.ts` shows the pages of the configuration, with `server.port`, `host`, `https`, `headers`, `proxy`, `publicDir`, `cors`, `open` and `setup`, and calls the hooks around the
+    development server. Changes are sent by Pack's own server: the hot updates of the framework plugins are not used, and a page is reloaded. Other hosts are answered only when `server.allowedHosts` says so;
+    a page is found by its name and `index.html` is the page of any other address (`historyApiFallback` and `htmlFallback` are not read).
     Checked by `tools/run-rsbuild.mjs`, which builds projects with React, Vue, Svelte, Solid and Sass, with file queries, hooks and two environments, with both tools, and compares the pages in a browser.
   - **Rslib.** `rkp bundle --config rslib.config.ts` builds the libraries of an [Rslib](https://rslib.rs) project (1.x), each as the config says: `format` (`esm`, `cjs`, `umd`, `iife`), `bundle`, `source.entry`,
     `autoExternal`, `output.externals`, `target`, `filename.js`, `distPath`, `minify` and `sourceMap`, `autoExtension`, `syntax`, `dts`, `banner`, `footer`, `umdName`, and JSX that is kept. Entries and folders
