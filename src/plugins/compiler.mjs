@@ -13,18 +13,20 @@ const HOT_PLUGINS = new Set(['HotModuleReplacementPlugin', 'ReactRefreshRspackPl
 /** A configuration of Rspack's as it is built here: the names of its files, and none of the parts that are this bundler's own work. */
 function rspackBuild(made, ofRsbuild) {
   const config = withoutNative({ ...made, module: { rules: [], ...made.module } }, ofRsbuild);
-  const sheets = (made.plugins ?? []).find((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name))?.options ?? {};
+  const sheets = (made.plugins ?? []).find((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name) || plugin?.constructor?.name === 'MiniCssExtractPlugin')?.options ?? {};
   // The files of a page are modules here.
   for (const plugin of config.plugins) {
     if (plugin.constructor?.name !== 'HtmlRspackPlugin') continue;
     for (const options of [plugin.options, plugin.userOptions, plugin._args?.[0]]) if (options && typeof options === 'object' && options.scriptLoading !== 'blocking') options.scriptLoading = 'module';
   }
   const pattern = (value, extension) => (typeof value === 'string' ? value.replace(/\[(?:contenthash|chunkhash|fullhash|hash)(:\d+)?\]/g, '[hash$1]').replaceAll('[ext]', extension) : null);
-  const output = made.output ?? {};
+  // (What webpack and Rspack have when nothing is said.)
+  const output = { filename: '[name].js', ...made.output };
+  output.chunkFilename ??= typeof output.filename === 'string' ? output.filename : undefined;
   config.rsbuild = {
     names: {
       entry: pattern(output.filename, '.js'), first: pattern(output.filename, '.js'), chunk: pattern(output.chunkFilename, '.js'), asset: pattern(output.assetModuleFilename, '[extname]'),
-      css: pattern(sheets.filename, '.css'), cssChunk: pattern(sheets.chunkFilename, '.css'), asks: false,
+      css: pattern(sheets.filename ?? output.cssFilename, '.css'), cssChunk: pattern(sheets.chunkFilename ?? output.cssChunkFilename ?? (sheets.filename ?? output.cssFilename), '.css'), asks: false,
     },
     platform: toArray(made.target).some((target) => /^(?:async-)?node/.test(target)) ? 'node' : 'browser',
   };
