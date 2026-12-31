@@ -2,7 +2,8 @@
 
 Part of the [Rathkit Pack](../README.md) documentation.
 
-Pack writes the files you ask for, changes the files you point it at, and deletes none of yours. `node tools/run-writes.mjs` checks this section: it
+Pack writes the files you ask for, changes the files you point it at, and deletes files of yours in one case only: an app build
+empties its output folder first, as Vite does (below). `node tools/run-writes.mjs` checks this section: it
 runs each command in a folder of its own (with `HOME`, the cache folder and the temporary folder inside it), compares the whole folder before and
 after, and fails if anything appears, changes or goes that is not listed here.
 
@@ -10,7 +11,11 @@ after, and fails if anything appears, changes or goes that is not listed here.
   (`--sourcemap`), `.LEGAL.txt` (`--legal-comments=linked` or `external`), `.d.ts` files (`--dts`; `--dts-dir` names their folder), the file of
   `--metafile` and of `--depfile`, the files of a module federation build (`remoteEntry.js`, `mf-manifest.json`, an `@mf-types` folder and its zip), and, for a page,
   the page, its scripts and style sheets, the images it names and the files of `public/`.
-- **It never empties an output folder.** A file that is already there stays unless the build writes a file of the same name. A page build does not
+- **`rkp bundle --app`, and `rkp exec` with a framework that builds through Vite's builder, empty the output folder** before they write to it: every file and
+  folder in it is deleted, whoever made it. `build.emptyOutDir: false` in the Vite config keeps them. Never deleted are `.git` in that folder and what
+  another environment of the same app wrote. A folder outside the project is emptied only with `build.emptyOutDir: true`, and one that holds the project never is.
+  (A tool that `rkp exec` starts may delete files itself, as it does without Pack.)
+- **Every other build leaves what is in the output folder.** A file that is already there stays unless the build writes a file of the same name. A page build does not
   write the empty stand-in script that a style sheet gets as an entry, so what the build prints, what `--list-files` lists and what the metafile's
   `outputs` holds are the files that are on disk.
 - **A build that would write over one of its own input files stops** with an error; `--allow-overwrite` lets it.
