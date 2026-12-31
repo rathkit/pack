@@ -2,7 +2,7 @@
 // declarations (tsc from the test-deps folder for the last: pnpm install --dir test-deps).
 //   node tools/run-library.mjs
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, mkdirSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -72,6 +72,59 @@ const entries = ['src/index.ts', 'src/only.ts', 'src/extra.ts'];
   check(keys("console.log(typeof require('./dist/only.cjs'))") === 'function', 'an entry that is only a default is module.exports');
   // A module no entry reaches by name still keeps all its exports.
   check(keys("const k = Object.keys(require('./dist/lib/text.cjs')); console.log(k.includes('lower') && k.includes('shout'))") === 'true', 'a module keeps the exports nothing in the library uses');
+}
+
+// Of such a library: files that import their style sheets, short names, and JSX that stays JSX.
+{
+  const dir = mkdtempSync(join(tmp, 'kept-'));
+  const write = (file, text) => { mkdirSync(dirname(join(dir, file)), { recursive: true }); writeFileSync(join(dir, file), text); };
+  write('tsconfig.json', '{ "compilerOptions": { "jsx": "react-jsx" } }');
+  write('node_modules/mini/package.json', '{ "type": "module", "exports": { "./jsx-runtime": "./runtime.js" } }');
+  write('node_modules/mini/runtime.js', "export const Fragment = 'F', jsx = (t, p) => (typeof t === 'function' ? t(p) : { t, ...p }), jsxs = jsx;");
+  write('src/index.tsx', `import Box, { row as Row } from './box';
+import * as box from './box';
+import './look.css';
+const list: number[] = [1, 2];
+export const tree = <Box title="two
+     lines" q='it"s'>
+  don't stop // not a comment
+  /* nor this */ \`tick\` and &amp; "quote
+  {/* gone */}
+  {list.map((n: number) => <Row key={n} n={n!}>{n > 1 ? <b>big</b> : "small"}</Row>)}
+  {...list}
+  <box.row n={(3 as number)} />
+  <></> import x from 'y'; export {'{'}
+  <Row n={0}>
+     ' " \` \${"$"}{1}
+  </Row
+  >
+</Box>;
+{ const Row = (p: any) => 'inner'; console.log(<Row></Row>); }
+console.log(JSON.stringify(tree));`);
+  write('src/box.tsx', "import s from './box.module.css';\nexport default function (p: any) { return <div {...p} class={s.x}>{p.children}</div>; }\nexport const row = ({ n, children }: any) => <p id={`r${n}`}>{children}</p>;");
+  write('src/box.module.css', '.x { color: red }');
+  write('src/look.css', '@import "./base.css"; b { margin: 0 }');
+  write('src/base.css', 'i { background: url(./dot.png) }');
+  write('src/dot.png', 'x'.repeat(20000));
+  const plain = run(dir, ['bundle', 'src/index.tsx', '--jsx-import-source=mini', '--outfile=plain.mjs']);
+  const wanted = spawnSync(process.execPath, ['plain.mjs'], { cwd: dir, encoding: 'utf8' }).stdout;
+  check(plain.status === 0 && wanted.includes('"id":"r3"'), 'the program itself', plain.stderr + wanted);
+  const kept = run(dir, ['bundle', 'src/index.tsx', '--preserve-modules', '--css-imports', '--module-names', 'short', '--jsx', 'preserve', '--out-extension:.js=.jsx', '--outdir', 'kept']);
+  check(kept.status === 0, 'a build that keeps JSX', kept.stderr);
+  const out = files(dir, 'kept/').map((f) => f.replace(/dot-[^.]+/, 'dot'));
+  check(out.join() === ['base.css', 'box.jsx', 'box.module.jsx', 'box_module.css', 'dot.png', 'index.jsx', 'look.css'].map((f) => `kept/${f}`).join(), 'short names, and no file that is only there for a sheet', out.join());
+  const index = readFileSync(join(dir, 'kept', 'index.jsx'), 'utf8');
+  check(/import "\.\/base\.css";\nimport "\.\/look\.css";/.test(index), 'a file imports its sheets, in their order', index);
+  check(!/createElement|runtime/.test(index), 'there is no runtime of JSX in it', index);
+  const again = run(dir, ['bundle', 'kept/index.jsx', '--jsx-import-source=mini', '--outfile=again.mjs']);
+  const said = spawnSync(process.execPath, ['again.mjs'], { cwd: dir, encoding: 'utf8' }).stdout;
+  check(again.status === 0 && said.replace(/"class":"[^"]+"/g, '') === wanted.replace(/"class":"[^"]+"/g, ''), 'and it does the same once it is built', `${again.stderr}\n${wanted}\n${said}`);
+  const cjs = run(dir, ['bundle', 'src/index.tsx', '--preserve-modules', '--css-imports', '--jsx-import-source=mini', '--format', 'cjs', '--packages=external', '--outdir', 'cjs']);
+  check(cjs.status === 0 && /require\("\.\/base\.css"\);\nrequire\("\.\/look\.css"\);/.test(readFileSync(join(dir, 'cjs', 'index.js'), 'utf8')), 'the same in CommonJS', cjs.stderr);
+  for (const [args, message] of [[['--jsx=preserve', '--minify'], '--jsx=preserve'], [['--css-imports'], '--css-imports needs'], [['--module-names=odd'], '--module-names is']]) {
+    const refused = run(dir, ['bundle', 'src/index.tsx', '--outfile=no.js', ...args]);
+    check(refused.status === 2 && refused.stderr.includes(message), `${args.join(' ')} is refused`, refused.stderr);
+  }
 }
 
 // --write-exports, and the package found by its own name.

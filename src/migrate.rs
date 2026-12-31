@@ -22,7 +22,7 @@ const CONFIG_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts"];
 /// esbuild options that `rkp bundle` stops with an error on (docs/esbuild-conformance.md: the rows that are gaps).
 const ESBUILD_GAPS: &[&str] = &[
     "--outbase", "--supported:", "--mangle-props", "--reserve-props", "--mangle-quoted", "--mangle-cache", "--line-limit", "--charset=ascii", "--sourcemap=both", "--source-root",
-    "--sourcefile", "--drop-labels", "--ignore-annotations", "--jsx=preserve", "--jsx-side-effects", "--analyze", "--abs-paths", "--log-override", "--servedir", "--serve=",
+    "--sourcefile", "--drop-labels", "--ignore-annotations", "--jsx-side-effects", "--analyze", "--abs-paths", "--log-override", "--servedir", "--serve=",
     "--serve-fallback", "--certfile", "--keyfile", "--stdin", "--watch=forever",
 ];
 /// Folders the search for a config file does not enter.

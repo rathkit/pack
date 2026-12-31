@@ -2,16 +2,16 @@
 // Rsbuild's plugins and settings end up in a configuration for Rspack, which Rsbuild itself makes (`initConfigs`). It is read as any other
 // webpack configuration is, without the parts that are this bundler's own work: compiling scripts, taking style sheets out, minifying.
 
-/** Rsbuild's core, from the project. */
-async function rsbuildCore(file) {
+/** The package `name` of the project that has the configuration `file`. */
+async function packageOf(name, file) {
   for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
-    const home = path.join(dir, 'node_modules', '@rsbuild', 'core');
+    const home = path.join(dir, 'node_modules', ...name.split('/'));
     if (fs.existsSync(path.join(home, 'package.json'))) {
       const { exports: given, main } = JSON.parse(fs.readFileSync(path.join(home, 'package.json'), 'utf8'));
       const pick = (value) => (typeof value === 'string' ? value : value && typeof value === 'object' ? pick(value.import ?? value.node ?? value.default) : undefined);
       return import(pathToFileURL(path.join(home, pick(given?.['.'] ?? given) ?? main ?? 'dist/index.js')).href);
     }
-    if (dir === path.dirname(dir)) throw new Error(`@rsbuild/core is not installed: ${path.basename(file)} needs it`);
+    if (dir === path.dirname(dir)) throw new Error(`${name} is not installed: ${path.basename(file)} needs it`);
   }
 }
 
@@ -135,7 +135,7 @@ const rsbuildAround = (call, environments, bundlerConfigs, name) => {
 
 /** The configuration that Rsbuild makes of an `rsbuild.config.*`, as one for webpack; what else is taken from it is in `rsbuild`. */
 async function rsbuildConfig(file) {
-  const core = await rsbuildCore(file);
+  const core = await packageOf('@rsbuild/core', file);
   const mode = cli.mode || (cli.serve ? 'development' : 'production');
   const loaded = await core.loadConfig({ cwd: root, path: file, command: cli.serve ? 'dev' : 'build', envMode: mode });
   const content = { ...loaded.content };

@@ -105,7 +105,7 @@ rkp bundle src/main.ts --outfile dist/app.mjs
   the default for a list of formats; `--exports named` always writes an `exports` object). The CommonJS files say their names the way Node
   reads them, so `import { name } from "./x.cjs"` works. `--preserve-modules` (with `--preserve-modules-root DIR`, default the folder the
   sources share) writes a file for each module in the folders the sources are in, with every module keeping all its exports; what is bundled
-  from `node_modules` goes under `_deps/`. In CommonJS files the other files of the build are read when a name is used, so files that import one
+  from `node_modules` goes under `_deps/`. With `--css-imports` each file imports the style sheet of its module, with `--module-names short` a component is `Counter.js` and not `Counter.vue.js`, and `--jsx preserve` keeps JSX as it is written. In CommonJS files the other files of the build are read when a name is used, so files that import one
   another in a circle work. `--write-exports[=FILE]` sets `main`, `module`, `types` and the `exports` map (a subpath for each entry, `.` for
   `index`, with `types`, `import` and `require` conditions) in the `package.json`, keeping its other fields. A file that does not exist is made from the project's `package.json`, which is left as it is. The file need not be the project's own `package.json`: a build that must not change its own inputs (a task runner hashes `package.json`) names a copy in the output folder, for example `rkp bundle src/index.ts --outdir dist --format esm,cjs
   --write-exports=dist/package.json`; the paths in the exports are then relative to that file. The exports name the files after their

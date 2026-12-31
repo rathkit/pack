@@ -108,7 +108,7 @@ export interface Options {
   assetNames?: string;
   /** What copied files' addresses start with. */
   publicPath?: string;
-  jsx?: 'automatic' | 'classic';
+  jsx?: 'automatic' | 'classic' | 'preserve';
   /** Compile JSX to `jsxDEV` of `<jsxImportSource>/jsx-dev-runtime`, told where each element is written (React's development builds). `tsconfig.json` `"jsx": "react-jsxdev"` does the same. */
   jsxDev?: boolean;
   jsxImportSource?: string;

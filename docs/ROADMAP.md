@@ -162,7 +162,7 @@ Rspack and Rsbuild: a spike first, then the Rsbuild configuration and plugin API
 - [x] [6.1](https://github.com/rathkit/pack/issues/49) Spike: Rsbuild and Rslib examples through a configuration adapter and a plugin shim `P0`
 - [x] [6.2](https://github.com/rathkit/pack/issues/50) Rsbuild configuration and plugin API `P0`
 - [x] [6.3](https://github.com/rathkit/pack/issues/51) Rspack native loaders and plugins: builtin:swc-loader, builtin:lightningcss-loader, CSS extract, copy, define, minimizers `P0`
-- [ ] [6.4](https://github.com/rathkit/pack/issues/52) Rslib: library mode on Rsbuild `P1`
+- [x] [6.4](https://github.com/rathkit/pack/issues/52) Rslib: library mode on Rsbuild `P1`
 - [ ] [6.5](https://github.com/rathkit/pack/issues/53) An @rspack/core-compatible API so an unchanged Rsbuild runs, if the spike says it pays `P2`
 
 ### 0.10.0-beta.0

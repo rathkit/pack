@@ -55,6 +55,11 @@ Part of the [Rathkit Pack](../README.md) documentation.
     `onAfterBuild` and `onCloseBuild` are called. `--environment NAME` chooses one of several environments, `--mode` is Rsbuild's `--env-mode`, and `--watch` works.
     What is different: the output folder is that of `--outdir` and is not emptied first; the scripts of a page are modules; the minimizers' own options are not read; `rkp serve` shows a plain page and not the configured one ([#455](https://github.com/rathkit/pack/issues/455)).
     Checked by `tools/run-rsbuild.mjs`, which builds projects with React, Vue, Svelte, Solid and Sass, with file queries, hooks and two environments, with both tools, and compares the pages in a browser.
+  - **Rslib.** `rkp bundle --config rslib.config.ts` builds the libraries of an [Rslib](https://rslib.rs) project (1.x), each as the config says: `format` (`esm`, `cjs`, `umd`, `iife`), `bundle`, `source.entry`,
+    `autoExternal`, `output.externals`, `target`, `filename.js`, `distPath`, `minify` and `sourceMap`, `autoExtension`, `syntax`, `dts`, `banner`, `footer`, `umdName`, and JSX that is kept. Entries and folders
+    are the config's, so none are given on the command line, and there is no `--watch`. What is different: folders are not emptied first; the parts of a Vue component have files of their own; names inside the
+    files are others; declarations are written one for each file; `redirect`, `externalHelpers`, `shims`, `exe`, `wasm`, the format `mf`, and functions or patterns in `output.externals` are not supported.
+    Checked by `tools/run-rsbuild.mjs`: six libraries of one project have the same files and style sheets as Rslib's, and do the same when used.
   - **Vite's environments.** `--ssr` builds the environment `ssr` and `--environment NAME` another one of the config, one for each command; without either it is `client`.
     Plugins get `this.environment` (`name`, `mode`, `config`), `options.ssr` in `resolveId`, `load` and `transform`, `isSsrBuild`, `configEnvironment` (for the environment that is built)
     and `applyToEnvironment`. Checked by `tools/run-ssr.mjs`. 
