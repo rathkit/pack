@@ -491,6 +491,9 @@ async function ownResolution(source, importer, options) {
   return left ? { id: found.name, external: true } : found;
 }
 
+/** Whether a `resolveId` hook of the plugin may run for `source`: what its filters say, which is the same each time. */
+const mayResolve = (plugin, source) => (plugin.mayResolve ? plugin.mayResolve(source) : !plugin.resolveId.filter || matchesFilter(plugin.resolveId.filter.id, source));
+
 /** `skip`: plugins that are not asked, each about one import: those that are waiting for this answer. */
 async function resolveId(source, importer, options, skip) {
   const skips = skip ?? [];
@@ -509,8 +512,7 @@ async function resolveId(source, importer, options, skip) {
   let found;
   for (const plugin of hooksOf('resolveId')) {
     if (isSkipped(plugin)) continue;
-    const hook = plugin.resolveId;
-    if (hook.filter && !matchesFilter(hook.filter.id, source)) continue;
+    if (!mayResolve(plugin, source)) continue;
     if (isVite && placeOf(plugin, 'resolveId') > 0 && found === undefined) {
       found = await ownResolution(source, importer, options);
       if (found) break;
@@ -724,6 +726,8 @@ const adaptEsbuild = async (plugin) => {
       },
     }),
     ...(onResolve.length && {
+      // (Whatever the namespace: that of the importer may be another next time.)
+      mayResolve: (source) => onResolve.some(({ filter }) => test(filter, source)),
       async resolveId(source, importer, options) {
         const importerSplit = importer ? splitId(importer) : { namespace: 'file', path: '' };
         const { asked } = options;
@@ -2314,7 +2318,8 @@ const handlers = {
 
   async resolveId({ source, importer, isEntry, kind, attributes, onlyPlugins }) {
     const result = await resolveId(source, importer ?? undefined, { isEntry: !!isEntry, kind: kind ?? 'import-statement', attributes: attributes ?? {}, custom: {}, onlyPlugins: !!onlyPlugins }, null);
-    if (!result) return null;
+    // `false`: no hook will ever be asked about this name, so the program need not ask for it again.
+    if (!result) return hooksOf('resolveDynamicImport').length || hooksOf('resolveId').some((plugin) => mayResolve(plugin, source)) ? null : false;
     if (isEntry) moduleInfoFor(result.id, { isEntry: true });
     // A result from the bundler's own resolution has no plugin behind it.
     // `output.paths`: what the output imports in place of a module that stays outside.

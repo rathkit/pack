@@ -181,6 +181,8 @@ pub struct PluginHost {
     /// The Node process; none when the build is one of an app, whose process holds the plugins (see `connect`).
     child: Mutex<Option<Child>>,
     next: AtomicU64,
+    /// Names no plugin has a filter for: an import of one is not asked about (see `resolve_ids`).
+    unwanted: Mutex<HashSet<String>>,
     pub info: HostInfo,
 }
 
@@ -489,7 +491,7 @@ impl PluginHost {
             let _ = std::fs::remove_dir(&dir);
         }
         ready?;
-        let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), info: HostInfo::default() };
+        let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), unwanted: Mutex::default(), info: HostInfo::default() };
         let params = format!(
             "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"app\":{},\"args\":{},\"serve\":{}}}}}",
             quote(&root.to_string_lossy()),
@@ -797,8 +799,13 @@ impl PluginHost {
             return sources.iter().map(|_| Ok(None)).collect();
         }
         let importer = opt_str(importer);
+        // Names that no filter of a plugin matches are not asked about again.
+        let asked: Vec<bool> = {
+            let unwanted = self.unwanted.lock().expect("unwanted names");
+            sources.iter().map(|(source, _)| !unwanted.contains(*source)).collect()
+        };
         let questions: Vec<String> =
-            sources.iter().map(|(source, kind)| format!("{{\"source\":{},\"importer\":{importer},\"isEntry\":{is_entry},\"kind\":{},\"onlyPlugins\":true}}", quote(source), quote(kind))).collect();
+            sources.iter().zip(&asked).filter(|(_, asked)| **asked).map(|((source, kind), _)| format!("{{\"source\":{},\"importer\":{importer},\"isEntry\":{is_entry},\"kind\":{},\"onlyPlugins\":true}}", quote(source), quote(kind))).collect();
         let resolved = |source: &str, result: Json| {
             (!matches!(result, Json::Null)).then(|| Resolved {
                 id: result.get("id").and_then(Json::as_str).unwrap_or(source).to_string(),
@@ -806,7 +813,19 @@ impl PluginHost {
                 side_effects: result.get("sideEffects").and_then(Json::as_bool),
             })
         };
-        self.call_together("resolveId", &questions).into_iter().zip(sources).map(|(answer, (source, _))| answer.map(|result| resolved(source, result))).collect()
+        let mut answers = if questions.is_empty() { Vec::new() } else { self.call_together("resolveId", &questions) }.into_iter();
+        let mut answer = |&(source, _): &(&str, &str), asked: bool| {
+            if !asked {
+                return Ok(None);
+            }
+            let result = answers.next().expect("an answer for each question")?;
+            if result.as_bool() == Some(false) {
+                self.unwanted.lock().expect("unwanted names").insert(source.to_string());
+                return Ok(None);
+            }
+            Ok(resolved(source, result))
+        };
+        sources.iter().zip(asked).map(|(source, asked)| answer(source, asked)).collect()
     }
 
     /// `moduleParsed`, as soon as one module is read and its imports are known (not when the whole graph is). Plugins
