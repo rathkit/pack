@@ -82,6 +82,13 @@ const cases = [
   { name: '--write-exports edits package.json', args: ['bundle', 'src/main.ts', '--outdir', 'dist', '--splitting', '--write-exports'], created: ['proj/dist/main.js'], modified: ['proj/package.json'] },
   { name: 'a page and public/', args: ['bundle', 'index.html', '--outdir', 'dist'], created: ['proj/dist/index.html', 'proj/dist/page.js', 'proj/dist/robots.txt', 'proj/dist/style.css'] },
   { name: '--metafile lists a page, its files and the maps', args: ['bundle', 'index.html', '--outdir', 'dist', '--sourcemap', '--metafile=meta.json'], created: ['proj/dist/index.html', 'proj/dist/page.js', 'proj/dist/page.js.map', 'proj/dist/robots.txt', 'proj/dist/style.css', 'proj/dist/style.css.map', 'proj/meta.json'] },
+  // An app build empties its output folder, as Vite does: the one case in which files of the user go.
+  // (`unlisted`: `--list-files` leaves out what an app build copies from `public/`, issue 448.)
+  { name: '--app empties the output folder, but for .git', args: ['bundle', '--app', '--config', 'vite.config.js'], setup: (p) => put(join(p, 'dist/.git/config'), 'kept\n'), created: ['proj/dist/index.html', 'proj/dist/robots.txt', 'proj/dist/assets/*.js', 'proj/dist/assets/*.css'], deleted: ['proj/dist/old.txt'], unlisted: true },
+  { name: '--app with emptyOutDir: false deletes nothing', args: ['bundle', '--app', '--config', 'vite.config.js'], setup: (p) => put(join(p, 'vite.config.js'), "export default { build: { outDir: 'dist', emptyOutDir: false } };\n"), created: ['proj/dist/index.html', 'proj/dist/robots.txt', 'proj/dist/assets/*.js', 'proj/dist/assets/*.css'], unlisted: true },
+  { name: '--app deletes nothing in a folder outside the project', args: ['bundle', '--app', '--config', 'vite.config.js'], setup: (p) => { put(join(p, 'vite.config.js'), "export default { build: { outDir: '../beside' } };\n"); put(join(p, '../beside/mine.txt'), 'mine\n'); }, created: ['beside/index.html', 'beside/robots.txt', 'beside/assets/*.js', 'beside/assets/*.css'], unlisted: true },
+  { name: '--app deletes nothing in a folder that holds the project', args: ['bundle', '--app', '--config', 'vite.config.js'], setup: (p) => put(join(p, 'vite.config.js'), "export default { build: { outDir: '..', emptyOutDir: true } };\n"), created: ['index.html', 'robots.txt', 'assets/*.js', 'assets/*.css'], unlisted: true },
+  { name: 'a build that is no app build leaves the folder, whatever the config says', args: ['bundle', 'src/main.ts', '--outdir', 'dist', '--config', 'vite.config.js'], setup: (p) => put(join(p, 'vite.config.js'), "export default { build: { emptyOutDir: true } };\n"), created: ['proj/dist/*.js'] },
   { name: 'a build over its own input stops', args: ['bundle', 'src/main.ts', '--outfile', 'src/main.ts'], created: [], expectFail: true },
   { name: 'rkp migrate prints', args: ['migrate'], created: [] },
   { name: 'rkp migrate --write edits package.json', args: ['migrate', '--write'], modified: ['proj/package.json'] },
@@ -138,7 +145,7 @@ for (const c of cases) {
     if (status !== 200) problem = `the server answered ${status}`;
   } else {
     // A build also says what it wrote: `--list-files` (the Node API's `files`) and the metafile are compared with the folder below.
-    const lists = c.args[0] === 'bundle' && !c.expectFail;
+    const lists = c.args[0] === 'bundle' && !c.expectFail && !c.unlisted;
     const listFile = join(sandboxes, `list-${listed++}.txt`);
     const r = spawnSync(bin, lists ? [...c.args, `--list-files=${listFile}`] : c.args, { cwd: p, env, encoding: 'utf8', timeout: 120000 });
     c.listFile = lists ? listFile : null;
