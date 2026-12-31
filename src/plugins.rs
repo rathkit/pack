@@ -32,6 +32,15 @@ pub struct JsxSettings {
     pub fragment: Option<String>,
 }
 
+/// An answer of the host that is on its way.
+struct Answer(Result<std::sync::mpsc::Receiver<Result<Json, String>>, String>);
+
+impl Answer {
+    fn wait(self) -> Result<Json, String> {
+        self.0?.recv().map_err(|_| "the plugin host stopped".to_string())?
+    }
+}
+
 /// What the host found out when it loaded the configuration.
 #[derive(Debug, Default, Clone)]
 pub struct HostInfo {
@@ -176,6 +185,14 @@ struct Shared {
     stdin: Mutex<Box<dyn Write + Send>>,
 }
 
+/// The text the last build got for a module, with its number.
+pub type Known = Option<(u64, Arc<String>)>;
+
+fn load_question(id: &str, again: bool, known: &Known) -> String {
+    let number = known.as_ref().map_or("null".to_string(), |(number, _)| number.to_string());
+    format!("{{\"id\":{},\"again\":{again},\"known\":{number}}}", quote(id))
+}
+
 pub struct PluginHost {
     shared: Arc<Shared>,
     /// The Node process; none when the build is one of an app, whose process holds the plugins (see `connect`).
@@ -183,6 +200,8 @@ pub struct PluginHost {
     next: AtomicU64,
     /// Names no plugin has a filter for: an import of one is not asked about (see `resolve_ids`).
     unwanted: Mutex<HashSet<String>>,
+    /// The `load` of modules that were asked for before their turn (see `load_ahead`), each with the text the program has of it.
+    ahead: Mutex<HashMap<String, (Known, Answer)>>,
     pub info: HostInfo,
 }
 
@@ -493,7 +512,7 @@ impl PluginHost {
             let _ = std::fs::remove_dir(&dir);
         }
         ready?;
-        let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), unwanted: Mutex::default(), info: HostInfo::default() };
+        let mut host = PluginHost { shared, child: Mutex::new(child), next: AtomicU64::new(1), unwanted: Mutex::default(), ahead: Mutex::default(), info: HostInfo::default() };
         let params = format!(
             "{{\"root\":{},\"config\":{},\"cli\":{{\"entries\":{},\"outdir\":{},\"outfile\":{},\"format\":{},\"minify\":{},\"sourcemap\":{},\"splitting\":{},\"external\":{},\"loaders\":[{}],\"platformBrowser\":{},\"mode\":{},\"ssr\":{},\"environment\":{},\"app\":{},\"args\":{},\"serve\":{}}}}}",
             quote(&root.to_string_lossy()),
@@ -685,11 +704,16 @@ impl PluginHost {
 
     /// Asks everything in one write, and waits for all the answers: the host works on them side by side.
     fn call_together(&self, method: &str, params: &[String]) -> Vec<Result<Json, String>> {
+        self.send(method, params).into_iter().map(Answer::wait).collect()
+    }
+
+    /// Asks everything in one write. The answers are waited for one by one.
+    fn send(&self, method: &str, params: &[String]) -> Vec<Answer> {
         let mut lines = String::new();
         let mut answers = Vec::with_capacity(params.len());
         {
             let mut pending = self.shared.pending.lock().expect("pending");
-            let Some(pending) = pending.as_mut() else { return params.iter().map(|_| Err("the plugin host stopped".to_string())).collect() };
+            let Some(pending) = pending.as_mut() else { return params.iter().map(|_| Answer(Err("the plugin host stopped".to_string()))).collect() };
             for params in params {
                 let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
                 lines.push_str(&format!("{{\"id\":{},\"method\":{},\"params\":{params}}}\n", quote(&id), quote(method)));
@@ -702,7 +726,7 @@ impl PluginHost {
             let mut stdin = self.shared.stdin.lock().expect("stdin");
             stdin.write_all(lines.as_bytes()).and_then(|()| stdin.flush()).map_err(|e| format!("the plugin host is gone: {e}"))
         };
-        answers.into_iter().map(|rx| sent.clone().and_then(|()| rx.recv().map_err(|_| "the plugin host stopped".to_string())?)).collect()
+        answers.into_iter().map(|rx| Answer(sent.clone().map(|()| rx))).collect()
     }
 
     /// `--app`: runs the plugins' `buildApp` hooks, which build the environments; done when they are.
@@ -849,14 +873,35 @@ impl PluginHost {
         );
     }
 
+    /// Asks for modules that were just found, all of them at once; `load` has the answers. Each of them has to be loaded.
+    pub fn load_ahead(&self, modules: Vec<(String, Known)>, again: bool) {
+        if !self.has("load") {
+            return;
+        }
+        let questions: Vec<String> = modules.iter().map(|(id, known)| load_question(id, again, known)).collect();
+        let answers = self.send("load", &questions);
+        self.ahead.lock().expect("loads").extend(modules.into_iter().zip(answers).map(|((id, known), answer)| (id, (known, answer))));
+    }
+
+    /// A build is starting: what an earlier one asked for and did not take is not for this one.
+    pub fn forget_ahead(&self) {
+        self.ahead.lock().expect("loads").clear();
+    }
+
     /// `again`: more builds follow, so the host keeps the text to compare the next one with. `known`: the text the last build got, with its number;
     /// when it is the same now, the host says so instead of sending it.
-    pub fn load(&self, id: &str, again: bool, known: Option<(u64, Arc<String>)>) -> Result<Option<Loaded>, String> {
+    pub fn load(&self, id: &str, again: bool, known: Known) -> Result<Option<Loaded>, String> {
         if !self.has("load") {
             return Ok(None);
         }
-        let number = known.as_ref().map_or("null".to_string(), |(number, _)| number.to_string());
-        let result = self.call("load", &format!("{{\"id\":{},\"again\":{again},\"known\":{number}}}", quote(id)))?;
+        let (known, answer) = match self.ahead.lock().expect("loads").remove(id) {
+            Some(asked) => asked,
+            None => {
+                let question = load_question(id, again, &known);
+                (known, self.send("load", &[question]).pop().expect("an answer for each question"))
+            }
+        };
+        let result = answer.wait()?;
         if matches!(result, Json::Null) {
             return Ok(None);
         }

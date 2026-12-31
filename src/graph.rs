@@ -707,6 +707,9 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
         let path = shared.paths[slot].clone();
         shared.entry_paths.insert(path);
     }
+    if let Some(host) = &options.plugins {
+        host.forget_ahead();
+    }
     let threads = if options.threads == 0 { crate::par::workers() } else { options.threads };
     let state = (Mutex::new(shared), Condvar::new());
     let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: threads.max(1) };
@@ -1074,12 +1077,17 @@ impl<'a> Context<'a> {
                     if !held.is_empty() {
                         shared.held.insert(slot, held);
                     }
+                    let before = shared.paths.len();
                     for (at, path, asset) in found {
                         if asset {
                             shared.as_assets.insert(path.path.clone());
                             self.any_assets.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         module.edges[at] = Edge::Module(ModuleId(shared.register(path) as u32));
+                    }
+                    // (With the lock held: a worker that takes one of them finds that it was asked for.)
+                    if let Some(host) = self.options.plugins.as_ref().filter(|_| shared.paths.len() > before + 1) {
+                        self.load_ahead(host, &shared.paths[before..]);
                     }
                     shared.diagnostics.extend(diagnostics);
                     shared.modules[slot] = Some(module);
@@ -1089,6 +1097,14 @@ impl<'a> Context<'a> {
             shared.pending -= 1;
             self.hand_out(shared, team, 0);
         }
+    }
+
+    /// Asks the plugins for files that were just found, in one message: one by one each would take a message and wait for its answer.
+    fn load_ahead(&self, host: &crate::plugins::PluginHost, paths: &[PathBuf]) {
+        let cache = self.options.cache.as_ref();
+        // Only names `process` is sure to ask for: a query can be one that this program answers itself.
+        let asked = paths.iter().map(|path| (path.to_string_lossy().into_owned(), path)).filter(|(id, _)| !id.contains('?') && !id.starts_with("\0browser-external:"));
+        host.load_ahead(asked.map(|(id, path)| (id, cache.and_then(|cache| cache.loaded_text(path)))).collect(), cache.is_some());
     }
 
     /// The requests of a module that are not followed until a name of theirs is asked for: those that it only passes on, when neither it nor
