@@ -157,23 +157,23 @@ Tools on top of a bundler, and Nx generators: Storybook, Vitest, Angular; Nx gen
 
 ### 0.9.0-beta.0
 
-Rspack and Rsbuild: a spike first, then the Rsbuild configuration and plugin API, Rspack native loaders and plugins, Rslib.
+Pack in place of the other tools, from their configurations, their commands and in code (`rkp(tool, …)`, [design](design/rkp-in-code.md)): webpack, Rspack, Rsbuild and Rslib first, then the rest.
 
 - [x] [6.1](https://github.com/rathkit/pack/issues/49) Spike: Rsbuild and Rslib examples through a configuration adapter and a plugin shim `P0`
 - [x] [6.2](https://github.com/rathkit/pack/issues/50) Rsbuild configuration and plugin API `P0`
 - [x] [6.3](https://github.com/rathkit/pack/issues/51) Rspack native loaders and plugins: builtin:swc-loader, builtin:lightningcss-loader, CSS extract, copy, define, minimizers `P0`
 - [x] [6.4](https://github.com/rathkit/pack/issues/52) Rslib: library mode on Rsbuild `P1`
 - [x] [6.5](https://github.com/rathkit/pack/issues/53) An @rspack/core-compatible API so an unchanged Rsbuild runs, if the spike says it pays `P2`
-
-### 0.10.0-beta.0
-
-Other bundlers' configurations: tsup, tsdown, unbuild, Rolldown, Parcel, Farm and the Bun.build API shape.
-
 - [ ] [6.6](https://github.com/rathkit/pack/issues/54) tsup, tsdown and unbuild configurations `P1`
 - [ ] [6.7](https://github.com/rathkit/pack/issues/55) Rolldown configuration and its options `P1`
 - [ ] [6.8](https://github.com/rathkit/pack/issues/56) Parcel: the plugin set and configuration that projects use `P1`
 - [ ] [6.9](https://github.com/rathkit/pack/issues/57) Farm configuration `P2`
 - [ ] [6.10](https://github.com/rathkit/pack/issues/58) Bun.build API shape `P2`
+
+### 0.10.0-beta.0
+
+From another tool's options to Pack's own, with a report of every setting ([#463](https://github.com/rathkit/pack/issues/463)); shorter documentation, on the site ([#464](https://github.com/rathkit/pack/issues/464)).
+
 - [ ] [2.12](https://github.com/rathkit/pack/issues/78) An optional type checker package, the fastest, leanest and smallest to date, with nothing added to the rkp binary `P2`
 
 ### 1.0.0-rc.1

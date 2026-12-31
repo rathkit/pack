@@ -63,25 +63,31 @@ await server.close();
   declarations into one file.
 - `target` is a year (`es2020`, `esnext`) or engines (`chrome80,safari14,node18`); syntax an engine lacks is lowered.
 
-### In place of `rspack(options)`
+### In place of `webpack(options)` or `rspack(options)`
 
-A program that calls Rspack calls Pack instead, with the same options:
+Put the tool's name first and leave everything else as it is:
 
 ```js
-import { rkp } from '@rathkit/pack'; // was: import { rspack } from '@rspack/core';
+import { rkp } from '@rathkit/pack';
 
-const compiler = rkp({ mode: 'production', entry: './src/index.js', output: { path: `${import.meta.dirname}/dist` } });
-compiler.run((error, stats) => {
-  console.log(error ?? stats.toString());
-  compiler.close(() => {});
-});
+webpack(options, callback); // before
+rkp('webpack', options, callback); // after
 ```
 
-The compiler has `run`, `watch`, `close` and the `hooks` that plugins use, and a list of configurations works too. Plugins are those of
-`@rspack/core`, or the same names here (`new rkp.DefinePlugin({ … })`). Scripts are ES modules, so a page needs `<script type="module">`, as the pages of
-`HtmlRspackPlugin` have. A tool that calls Rspack itself, such as Rsbuild, is run with `rkp exec rsbuild build`.
+`rkp('rspack', …)` does the same for Rspack. You get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
+`webpack` or `@rspack/core` that your project has. The files are plain scripts, CommonJS or ES modules, as your configuration asks.
 
-Node 22.15 or later is needed when a config lists plugins, and for `rkp(options)`.
+The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build`, `rkp exec rspack serve`.
+
+This is meant for the move. Without a name, `rkp(options)` takes Pack's own options and is the same as `build(options)`.
+
+What is different:
+
+- A change reloads the page. Hot updates that keep its state do not work yet.
+- License comments are in `main.js.LEGAL.txt`, not `main.js.LICENSE.txt`.
+- `lazyCompilation` does nothing: every file is built before it is asked for.
+
+This, and a config that lists plugins, needs Node 22.15 or later.
 
 What works and what is tested: https://github.com/rathkit/pack#readme. How to check a release:
 https://github.com/rathkit/pack/blob/main/docs/verifying.md.

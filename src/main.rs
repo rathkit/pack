@@ -2716,15 +2716,11 @@ fn run_build(job: &Job) -> Outcome {
                 Err(message) => eprintln!("warning: optimization.splitChunks.cacheGroups: {message}; the chunks are made without them"),
             }
         } else if !host.info.split_groups.is_empty() {
-            eprintln!("warning: optimization.splitChunks.cacheGroups only shape the chunks with --splitting (the esm format); this build makes one file");
+            eprintln!("warning: optimization.splitChunks.cacheGroups only shape the chunks with --splitting ; this build makes one file");
         }
     }
     if entries.len() > job.entries.len() {
         // Every chunk a plugin asked for is a file of its own.
-        if bundle_options.format != rathkit_pack::bundle::Format::Esm {
-            eprintln!("error: a plugin emitted chunks, which need the esm format (--format esm)");
-            return outcome;
-        }
         bundle_options.splitting = true;
     }
     // `--preserve-modules`: every module of the project is an entry too, so each keeps all its exports and has a file of its own.

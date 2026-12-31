@@ -1,5 +1,8 @@
 # From webpack
 
+To try Pack without changing the project, run its own command with Pack: `rkp exec webpack build` or `rkp exec webpack serve`. In code,
+`rkp('webpack', options, callback)` takes the place of `webpack(options, callback)`. The rest of this page is about the move to `rkp`'s own commands.
+
 `--config webpack.config.js` reads the entry, `resolve.alias`, `module.rules` (loaders and `type: 'asset/*'`) and `plugins` of a
 webpack config. `DefinePlugin`, `EnvironmentPlugin`, `ProvidePlugin`, `BannerPlugin`, `IgnorePlugin`, `NormalModuleReplacementPlugin`
 and `EntryPlugin` are built in, so `webpack` need not be installed for the config to load; `MiniCssExtractPlugin` is done by the

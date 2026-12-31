@@ -58,7 +58,7 @@ Part of the [Rathkit Pack](../README.md) documentation.
     development server. Changes are sent by Pack's own server: the hot updates of the framework plugins are not used, and a page is reloaded. Other hosts are answered only when `server.allowedHosts` says so;
     a page is found by its name and `index.html` is the page of any other address (`historyApiFallback` and `htmlFallback` are not read).
     Rsbuild's own commands run unchanged with `rkp exec rsbuild build` and `rkp exec rsbuild dev`: Rsbuild does what it always does, all environments, its server and its report of the sizes included,
-    and the compilers that it asks `@rspack/core` for are Pack's. In a program of your own, `rkp(options)` from `@rathkit/pack` takes the place of `rspack(options)`
+    and the compilers that it asks `@rspack/core` for are Pack's. In a program of your own, `rkp('rspack', options)` from `@rathkit/pack` takes the place of `rspack(options)`
     ([npm/pack/README.md](../npm/pack/README.md)). The hot updates of Rspack (`HotModuleReplacementPlugin`, React Refresh) are left out there too: a page is reloaded.
     Checked by `tools/run-rsbuild.mjs`, which builds projects with React, Vue, Svelte, Solid and Sass, with file queries, hooks and two environments, with both tools, and compares the pages in a browser.
   - **Rslib.** `rkp bundle --config rslib.config.ts` builds the libraries of an [Rslib](https://rslib.rs) project (1.x), each as the config says: `format` (`esm`, `cjs`, `umd`, `iife`), `bundle`, `source.entry`,

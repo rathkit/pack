@@ -20,7 +20,9 @@ about stability.
 
 ### Added
 
-- `rkp(options)` in `@rathkit/pack` replaces `rspack(options)` in a program: the same options, and a compiler with the same `run`, `watch`, `close` and `hooks`.
+- `rkp('webpack', options, callback)` replaces `webpack(options, callback)` in a program, and `rkp('rspack', …)` replaces `rspack(…)`: the same options, the same kind of compiler, and the types of the tool that is installed. `rkp(options)` takes Pack's own options, as `build` does.
+- `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build` and `rkp exec rspack serve` run those commands with the builds made by Pack.
+- `--splitting` works with `--format cjs` and `--format iife`. With `iife` the files are plain scripts that find one another by a global (`--chunk-global`), so a page needs no `type="module"`.
 - `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands with the builds made by Pack.
 - `rkp serve --config rsbuild.config.ts` shows the pages of an Rsbuild project, with its server settings, middlewares, proxy rules and hooks.
 - `rkp bundle --config rslib.config.ts` builds the libraries of an Rslib project. What is different is listed in `docs/plugins.md`.
