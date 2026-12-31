@@ -259,6 +259,7 @@ export const small = () => <small className={styles.little}>small</small>;`,
 import { readFileSync, existsSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
 import * as React from 'react';
 import * as Runtime from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -267,7 +268,7 @@ const seen = [];
 registerHooks({ load(url, context, next) { if (!url.endsWith('.css')) return next(url, context); seen.push(url.split('/').pop()); return { format: context.format === 'commonjs' || !context.importAttributes ? 'commonjs' : 'module', source: '', shortCircuit: true }; } });
 const [kind, file] = process.argv.slice(2);
 const load = {
-  import: () => import(file), require: () => createRequire(import.meta.url)(file),
+  import: () => import(pathToFileURL(file).href), require: () => createRequire(import.meta.url)(file),
   global: () => { const all = { React: { ...React, runtime: Runtime } }; all.globalThis = all; all.self = all; vm.runInNewContext(readFileSync(file, 'utf8'), all); return all['A.Library']; },
   amd: () => { let made; const define = (names, make) => { made = make(...names.map((name) => ({ react: React, 'react/jsx-runtime': Runtime })[name])); }; define.amd = {}; const all = { define }; all.globalThis = all; all.self = all; vm.runInNewContext(readFileSync(file, 'utf8'), all); return made; },
 };
