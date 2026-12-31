@@ -1593,23 +1593,40 @@ const externalPlugin = (external) => {
  * webpack's `externals`: a string, a RegExp, an object (`{ request: value }`), a function (`({ context, request }, callback)`, the older
  * `(context, request, callback)`, or one that returns a promise) or an array of these. A request an entry matches is left out of the
  * bundle and imported as written; the global or module type an entry names for it (`{ react: 'React' }`, `commonjs lodash`) is not used.
+ *
+ * With `page` (a build in place of webpack's own, see compiler.mjs) a global is a module that has it as its exports. `page.type` is what a name without a
+ * type is, and `page.loaded` are the modules that the library's own wrapper gets.
  */
-const webpackExternalsPlugin = (externals) => {
+const webpackExternalsPlugin = (externals, page = null) => {
   const tests = flatten(toArray(externals));
   // What an entry answers is `true`, or the module to import in place of the request: `commonjs lodash`, `module lodash`, `node-commonjs fs`
   // (a type and a name), or a name. A global (`var jQuery`, or a bare name where the type is `var`, as for a page) is not carried out: the request is imported.
   const answer = (value, source) => {
     if (value === undefined || value === false) return null;
+    if (page) return globalOf(value, source);
     const text = Array.isArray(value) ? value[0] : value;
     if (typeof text !== 'string') return source;
     const typed = /^(commonjs2?|commonjs-module|commonjs-static|node-commonjs|module|import|module-import|promise|script|umd2?|amd|system|var|window|self|global|this|assign|jsonp)\s+(.+)$/.exec(text);
     if (typed) return /^(commonjs2?|commonjs-module|commonjs-static|node-commonjs|module|import|module-import)$/.test(typed[1]) && !typed[2].includes(' ') ? typed[2] : source;
     return !cli.platformBrowser && /^[@\w./:-]+$/.test(text) ? text : source;
   };
+  const globalOf = (value, source) => {
+    if (page.loaded.has(source)) return source;
+    const list = toArray(value === true ? source : value && typeof value === 'object' && !Array.isArray(value) ? value[page.type] ?? value.root ?? value.commonjs2 ?? value.commonjs ?? source : value);
+    const [, type = page.type, first] = /^(?:(commonjs2?|commonjs-module|commonjs-static|node-commonjs|module|import|module-import|promise|script|umd2?|amd|system|var|window|self|global|this|assign|jsonp)\s+)?([^]+)$/.exec(String(list[0]));
+    const rest = list.slice(1).map((name) => `[${JSON.stringify(name)}]`).join('');
+    if (/commonjs|^module|^import/.test(type)) return rest ? { code: `module.exports = require(${JSON.stringify(first)})${rest};` } : first;
+    if (/^(?:window|self|global|this)$/.test(type)) return { code: `module.exports = ${type === 'global' || type === 'this' ? 'globalThis' : type}[${JSON.stringify(first)}]${rest};` };
+    if (type === 'promise') return { code: `export default await (${first});` };
+    if (/^(?:script|system|jsonp)$/.test(type)) throw new Error(`externals: the type "${type}" of "${source}" is not supported`);
+    return { code: `module.exports = ${first}${rest};` };
+  };
+  const made = new Map();
   const decide = async (test, source, importer) => {
     const context = importer ? path.dirname(importer) : root;
-    if (typeof test === 'string') return test === source ? source : null;
-    if (test instanceof RegExp) return (test.lastIndex = 0), test.test(source) ? source : null;
+    const matched = () => (page ? globalOf(source, source) : source);
+    if (typeof test === 'string') return test === source ? matched() : null;
+    if (test instanceof RegExp) return (test.lastIndex = 0), test.test(source) ? matched() : null;
     if (typeof test === 'function') {
       return new Promise((resolve, reject) => {
         const done = (error, value) => (error ? reject(error) : resolve(answer(value, source)));
@@ -1627,10 +1644,15 @@ const webpackExternalsPlugin = (externals) => {
       if (options.isEntry || source.startsWith('\0')) return null;
       for (const test of tests) {
         const id = await decide(test, source, importer);
+        if (id?.code) {
+          made.set(`\0external:${source}`, id.code);
+          return `\0external:${source}`;
+        }
         if (id) return { id, external: true };
       }
       return null;
     },
+    load: (id) => (made.has(id) ? { code: made.get(id), moduleType: 'js' } : null),
   };
 };
 
@@ -1992,7 +2014,7 @@ async function init(params) {
     if (external) pre.push(externalPlugin(external));
   }
   if (config.external || config.build?.rollupOptions?.external) pre.push(externalPlugin(config.external ?? config.build.rollupOptions.external));
-  if (config.externals && !config.external) pre.push(webpackExternalsPlugin(config.externals));
+  if (config.externals && !config.external) pre.push(webpackExternalsPlugin(config.externals, hosted?.compiler ? pageOf(config) : null));
   {
     const dirs = toArray(config.resolve?.modules).filter((d) => typeof d === 'string' && path.isAbsolute(d));
     if (dirs.length) pre.push(modulesPlugin(dirs));

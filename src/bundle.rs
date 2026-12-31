@@ -256,6 +256,8 @@ pub struct Options {
     /// Split into several files: one per entry, one per module loaded with `import()`, and
     /// shared chunks for what several of those use. Needs the esm format.
     pub splitting: bool,
+    /// What stands at the end of each entry's file.
+    pub entry_footer: Option<String>,
     /// With `splitting` and `Format::Iife`: how the scripts find one another on the page.
     pub scripts: Option<Scripts>,
     pub format: Format,
@@ -432,7 +434,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -1628,7 +1630,7 @@ impl<'a> Bundler<'a> {
         self.preserve_root = options.preserve_root.clone();
         self.preserve_entries = options.preserve_entries;
         self.federation = options.federation.clone();
-        self.scripts = (options.format == Format::Iife && options.splitting && !options.preserve_modules && !options.hmr).then(|| options.scripts.clone().unwrap_or_else(|| Scripts { name: "rkpChunks".into(), base: None }));
+        self.scripts = (options.format == Format::Iife && options.splitting && !options.preserve_modules && !options.hmr).then(|| options.scripts.clone().unwrap_or_else(|| Scripts { name: "rkpChunks".into(), base: None, apart: false, around: None }));
         self.format = if self.scripts.is_some() { Format::Cjs } else { options.format };
         self.splitting = (self.preserve || options.splitting) && self.format != Format::Iife && !options.hmr;
         self.global_name = options.global_name.clone();
@@ -2587,7 +2589,7 @@ impl<'a> Bundler<'a> {
             linked: !needs.is_empty() || raw.contains("require") || self.script_links.iter().any(|(needs, _)| needs.contains(&c)),
             waits: *waits,
             outside: self.globals.iter().filter(|(spec, _)| raw.contains(&format!("require({})", json_string(spec)))).map(|(spec, name)| (spec.as_str(), name.as_str())).collect(),
-            global: self.global_name.as_deref().filter(|_| chunk.is_entry),
+            given: scripts.around.clone().or_else(|| self.global_name.as_deref().map(scripts::global)).filter(|_| chunk.is_entry),
         };
         Some(scripts::around(scripts, &file, options.minify.whitespace, self.legacy))
     }
@@ -2598,10 +2600,11 @@ impl<'a> Bundler<'a> {
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
         let wrapped;
-        let options = match self.script_around(c, &raw, options) {
+        let options = match self.script_around(c, &raw, options).or_else(|| options.entry_footer.clone().filter(|_| self.plan.chunks[c].is_entry).map(|after| (String::new(), after))) {
             Some((before, after)) => {
                 let mut changed = options.clone();
-                changed.banner_js = Some(options.banner_js.iter().cloned().chain([before]).collect::<Vec<_>>().join("\n"));
+                let banner = options.banner_js.iter().cloned().chain(Some(before).filter(|text| !text.is_empty())).collect::<Vec<_>>().join("\n");
+                changed.banner_js = Some(banner).filter(|text| !text.is_empty());
                 changed.footer_js = Some([after].into_iter().chain(options.footer_js.clone()).collect::<Vec<_>>().join("\n"));
                 wrapped = changed;
                 &wrapped

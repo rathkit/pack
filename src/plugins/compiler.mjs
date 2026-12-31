@@ -10,12 +10,117 @@ const FRONT = Symbol.for('rathkit.front');
 /** Settings that Rsbuild and others make for Rspack's own way of updating a page: the plugins for it are left out, and a page is reloaded. */
 const HOT_PLUGINS = new Set(['HotModuleReplacementPlugin', 'ReactRefreshRspackPlugin', 'ReactRefreshPlugin', 'PreactRefreshRspackPlugin']);
 
+const forNode = (options) => toArray(options.target || 'web').some((target) => /^(?:async-)?node|^electron[\d.]*-(?:main|preload)|^nwjs|^node-webkit/.test(target));
+
+/** The kind of files that a configuration asks for: ES modules, CommonJS (for Node.js), or plain scripts, which is what webpack and Rspack write for a page. */
+const formatOf = (options) => {
+  const { type } = libraryOf(options) ?? {};
+  if (options.experiments?.outputModule || options.output?.module || type === 'module' || type === 'modern-module') return 'esm';
+  return forNode(options) && !SCRIPT_LIBRARIES.has(type) ? 'cjs' : 'iife';
+};
+
+/** The library that a configuration makes: `{ name, type, part, amd }`, with the older settings (`libraryTarget`, `libraryExport`) read as well. */
+function libraryOf(options) {
+  const output = options.output ?? {};
+  const entries = typeof options.entry === 'object' && !Array.isArray(options.entry) ? Object.values(options.entry ?? {}) : [];
+  const given = output.library ?? entries.find((entry) => entry?.library)?.library;
+  const type = given?.type ?? output.libraryTarget;
+  if (given === undefined && type === undefined) return null;
+  const whole = given && typeof given === 'object' && !Array.isArray(given) && ['name', 'type', 'export'].some((key) => key in given);
+  return { name: whole ? given.name : given, type: type ?? (output.module ? 'module' : 'var'), part: toArray((whole ? given.export : undefined) ?? output.libraryExport ?? []) };
+}
+const SCRIPT_LIBRARIES = new Set(['var', 'assign', 'assign-properties', 'this', 'window', 'self', 'global', 'amd', 'amd-require', 'umd', 'umd2', 'jsonp']);
+
+/**
+ * How a library's exports are given out: the text before an entry's exports and after it, or for files of CommonJS a line at the end (`footer`).
+ * `outside` are the external modules, by the name they are asked for, each with its names in a page, for CommonJS and for AMD.
+ */
+function libraryAround(library, format, globalObject, outside) {
+  if (!library || format === 'esm') return null;
+  const at = (parts) => parts.map((part) => `[${JSON.stringify(part)}]`).join('');
+  const part = at(library.part);
+  const names = (kind) => toArray((library.name && typeof library.name === 'object' && !Array.isArray(library.name) ? library.name[kind] ?? library.name.root : library.name) ?? []);
+  /** An assignment to `root.a.b`, each step made when it is not there. */
+  const set = (root, list) => {
+    let out = root;
+    for (const [i, name] of list.entries()) out = i === 0 ? `${out}${at([name])}` : `(${out} = ${out} || {})${at([name])}`;
+    return `${out} = `;
+  };
+  const commonjs = names('commonjs');
+  if (format === 'cjs') {
+    const lines = [];
+    if (part) lines.push(`module.exports = module.exports${part};`);
+    if (commonjs.length > 0 && library.type === 'commonjs') lines.push(`module.exports = { ${JSON.stringify(commonjs[0])}: ${commonjs.slice(1).reduceRight((value, name) => `{ ${JSON.stringify(name)}: ${value} }`, 'module.exports')} };`);
+    return lines.length > 0 ? { footer: lines.join('\n') } : null;
+  }
+  const whole = (before, after = ';') => ({ before: part ? `${before}(` : before, after: `${part ? `)${part}` : ''}${after}` });
+  const root = names('root');
+  const list = JSON.stringify([...outside.values()].map((one) => one.amd));
+  const amd = names('amd').length > 0 ? `${JSON.stringify(names('amd').join('/'))}, ` : '';
+  const given = [...outside.keys()].map((_, i) => outsideName(i)).join(', ');
+  switch (library.type) {
+    case 'var': case 'assign': case 'window': case 'self': case 'global': case 'this': {
+      const base = library.type === 'this' ? 'this' : library.type === 'window' || library.type === 'self' ? library.type : globalObject;
+      return root.length > 0 ? whole(set(base, root)) : library.type === 'var' ? null : whole(`Object.assign(${base}, `, ');');
+    }
+    case 'assign-properties': return whole(`Object.assign(${root.length > 0 ? `${set(globalObject, root)}${globalObject}${at(root)} || {}` : globalObject}, `, ');');
+    case 'commonjs': return whole(commonjs.length > 0 ? set('exports', commonjs) : 'Object.assign(exports, ', commonjs.length > 0 ? ';' : ');');
+    case 'commonjs2': case 'commonjs-module': case 'commonjs-static': return whole('module.exports = ');
+    case 'jsonp': return whole(`${root.join('.')}(`, ');');
+    case 'amd': return whole(`define(${amd}${list}, function (${given}) { return `, '; });');
+    case 'amd-require': return whole(`require(${list}, function (${given}) { return `, '; });');
+    case 'umd': case 'umd2': {
+      const need = [...outside.values()].map((one) => `require(${JSON.stringify(one.commonjs)})`).join(', ');
+      const globals = [...outside.values()].map((one) => `root${at(toArray(one.root))}`).join(', ');
+      const named = library.name?.amd !== undefined ? amd : '';
+      return whole(`(function (root, factory) {
+  if (typeof exports === "object" && typeof module === "object") module.exports = factory(${need});
+  else if (typeof define === "function" && define.amd) define(${named}${list}, factory);
+  else if (typeof exports === "object") ${commonjs.length > 0 ? `exports${at(commonjs.slice(-1))} = factory(${need})` : `Object.assign(exports, factory(${need}))`};
+  else ${root.length > 0 ? `${set('root', root)}factory(${globals})` : `Object.assign(root, factory(${globals}))`};
+})(${globalObject}, function (${given}) {
+return `, ';\n});');
+    }
+    default: throw new Error(`output.library.type "${library.type}" is not supported`);
+  }
+}
+/** How the external modules of a configuration are reached (see `webpackExternalsPlugin`). */
+function pageOf(config) {
+  const type = libraryOf(config)?.type;
+  const format = formatOf(config);
+  return {
+    type: config.externalsType ?? (format === 'esm' ? 'module' : format === 'cjs' || /^commonjs/.test(type) ? 'commonjs2' : 'var'),
+    loaded: new Set(/^(?:umd2?|amd|amd-require)$/.test(type) ? outsideOf(config.externals).keys() : []),
+  };
+}
+/** Whether entries share the modules of the files that they share: with webpack only when they have one runtime. */
+const sharesModules = ({ optimization, entry }) => {
+  const runtime = optimization?.runtimeChunk;
+  return runtime === 'single' || typeof (runtime?.name ?? undefined) === 'string' || (entry && typeof entry === 'object' && Object.values(entry).some((one) => one?.dependOn));
+};
+const outsideName = (i) => `outside_${i}`;
+
+/** The external modules that a library of AMD or UMD asks its loader for: those that the configuration names (functions and patterns are not known before the build). */
+function outsideOf(externals) {
+  const found = new Map();
+  for (const item of toArray(externals ?? []).flat()) {
+    if (typeof item === 'string') found.set(item, { root: item, commonjs: item, amd: item });
+    else if (item && typeof item === 'object' && !(item instanceof RegExp)) for (const [name, value] of Object.entries(item)) {
+      if (value === false) continue;
+      const names = value && typeof value === 'object' && !Array.isArray(value) ? value : { root: value === true ? name : value };
+      const plain = typeof names.root === 'string' ? names.root : name;
+      found.set(name, { root: names.root ?? name, commonjs: names.commonjs2 ?? names.commonjs ?? plain, amd: names.amd ?? plain });
+    }
+  }
+  return found;
+}
+
 /** A configuration of Rspack's as it is built here: the names of its files, and none of the parts that are this bundler's own work. */
-function rspackBuild(made, ofRsbuild) {
+function rspackBuild(made, ofRsbuild, format = 'esm') {
   const config = withoutNative({ ...made, module: { rules: [], ...made.module } }, ofRsbuild);
   const sheets = (made.plugins ?? []).find((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name) || plugin?.constructor?.name === 'MiniCssExtractPlugin')?.options ?? {};
-  // The files of a page are modules here.
-  for (const plugin of config.plugins) {
+  // Where files are modules, a page has to say so.
+  if (format === 'esm') for (const plugin of config.plugins) {
     if (plugin.constructor?.name !== 'HtmlRspackPlugin') continue;
     for (const options of [plugin.options, plugin.userOptions, plugin._args?.[0]]) if (options && typeof options === 'object' && options.scriptLoading !== 'blocking') options.scriptLoading = 'module';
   }
@@ -28,7 +133,7 @@ function rspackBuild(made, ofRsbuild) {
       entry: pattern(output.filename, '.js'), first: pattern(output.filename, '.js'), chunk: pattern(output.chunkFilename, '.js'), asset: pattern(output.assetModuleFilename, '[extname]'),
       css: pattern(sheets.filename ?? output.cssFilename, '.css'), cssChunk: pattern(sheets.chunkFilename ?? output.cssChunkFilename ?? (sheets.filename ?? output.cssFilename), '.css'), asks: false,
     },
-    platform: toArray(made.target).some((target) => /^(?:async-)?node/.test(target)) ? 'node' : 'browser',
+    platform: forNode(made) ? 'node' : 'browser',
   };
   return config;
 }
@@ -110,9 +215,23 @@ async function startBuild(front, again, built) {
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const args = ['bundle', '--config', 'rathkit:plugins', '--splitting', '--outdir', dir ?? front.outputPath, '--mode', options.mode === 'none' ? 'development' : options.mode, '--no-env-files'];
   if (own.config.rsbuild.platform === 'browser') args.push('--platform-browser');
+  const format = formatOf(own.config);
+  const library = libraryOf(own.config);
+  const globalObject = own.config.output?.globalObject ?? (/^umd/.test(library?.type) ? '(typeof self !== "undefined" ? self : this)' : 'self');
+  const loaded = /^(?:umd2?|amd|amd-require)$/.test(library?.type);
+  const outside = loaded ? outsideOf(own.config.externals) : new Map();
+  if (format !== 'esm') args.push('--format', format);
+  if (format === 'iife') {
+    // (As webpack's `output.uniqueName`: the name of the library, or of the package.)
+    let unique = own.config.output?.uniqueName ?? (typeof library?.name === 'string' ? library.name : undefined);
+    try { unique ??= JSON.parse(fs.readFileSync(path.join(front.context, 'package.json'), 'utf8')).name; } catch {}
+    args.push('--chunk-global', own.config.output?.chunkLoadingGlobal ?? `rkpChunks_${String(unique ?? '').replace(/[^\w$]+/g, '_')}`);
+    [...outside.keys()].forEach((name, i) => args.push(`--external:${name}`, `--global:${name}=${outsideName(i)}`));
+  }
+  const around = libraryAround(library, format, globalObject, outside);
   if (options.optimization.minimize) args.push('--minify');
   if (again) args.push('--watch');
-  const child = spawn(process.env.RATHKIT_EXE, args, { cwd: front.context, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_PUBLIC_PATH: '', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
+  const child = spawn(process.env.RATHKIT_EXE, args, { cwd: front.context, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_LIBRARY: JSON.stringify({ ...around, ...(sharesModules(own.config) ? {} : { apart: 1 }) }), RATHKIT_PUBLIC_PATH: '', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
   let said = '';
   // One after the other: a change may come while the hooks of the build before it run.
   let work = Promise.resolve();
@@ -312,7 +431,7 @@ function namedEntries(given, context, added) {
 
 /** Makes the compiler of one configuration. */
 function openCompiler(given, bundler) {
-  const made = { ...given, plugins: toArray(given.plugins ?? []).filter((plugin) => plugin && !HOT_PLUGINS.has(plugin.constructor?.name)) };
+  const made = { ...given, entry: given.entry ?? './src', plugins: toArray(given.plugins ?? []).filter((plugin) => plugin && !HOT_PLUGINS.has(plugin.constructor?.name)) };
   root = path.resolve(made.context ?? process.cwd());
   const mode = made.mode ?? 'production';
   const minimize = made.optimization?.minimize ?? mode === 'production';
@@ -324,7 +443,7 @@ function openCompiler(given, bundler) {
   compiler.options.optimization.minimize = minimize;
   compiler.outputPath = cli.outdir;
   compiler.rspack = bundler;
-  compiler[FRONT] = { config: { ...rspackBuild(made, ofRsbuild), mode }, entries: [], added: [], building: false, closing: false, taps: null };
+  compiler[FRONT] = { config: { ...rspackBuild(made, ofRsbuild, formatOf(made)), mode }, entries: [], added: [], building: false, closing: false, taps: null };
   return compiler;
 }
 

@@ -11,6 +11,10 @@ pub struct Scripts {
     pub name: String,
     /// What the addresses of the files start with. Without it they are where the entry is.
     pub base: Option<String>,
+    /// Each entry has its own modules, also those in a file that it shares with others (webpack without `runtimeChunk: "single"`).
+    pub apart: bool,
+    /// What stands around an entry's exports, `self.Lib = ` and `;`: how a library gives them out.
+    pub around: Option<(String, String)>,
 }
 
 /// What is known of a file when it is put into its function.
@@ -25,8 +29,8 @@ pub(super) struct ScriptFile<'t> {
     pub waits: bool,
     /// The external modules it reads, with the global each one is.
     pub outside: Vec<(&'t str, &'t str)>,
-    /// The global that gets the exports.
-    pub global: Option<&'t str>,
+    /// The text around the exports of an entry.
+    pub given: Option<(String, String)>,
 }
 
 /// The table's code, without the comments before it.
@@ -49,24 +53,25 @@ fn small_table(old: bool) -> &'static str {
     })
 }
 
-/// `Name = ` or `(a = a || {}).b = `, so that a script after this one finds the exports.
-fn global(name: &str) -> String {
+/// `self.Name = ` or `(self.a = self.a || {}).b = `, so that a script after this one finds the exports.
+pub(super) fn global(name: &str) -> (String, String) {
     let mut parts = name.split('.');
     let mut out = format!("self.{}", parts.next().unwrap_or_default());
     for part in parts {
         out = format!("({out} = {out} || {{}}).{part}");
     }
-    out + " = "
+    (out + " = ", ";".to_string())
 }
 
 /// What is written before a file's text and after it.
 pub(super) fn around(scripts: &Scripts, file: &ScriptFile, small: bool, old: bool) -> (String, String) {
     let code = if file.waits { "async function" } else { "function" };
-    let given = file.global.map(global).unwrap_or_default();
+    let exported = file.given.is_some();
+    let (given, end) = file.given.clone().unwrap_or_else(|| (String::new(), ";".to_string()));
     if file.entry && !file.linked && file.outside.is_empty() && !file.waits {
         // `module.exports` is set by a file whose entry is CommonJS.
-        let exports = if given.is_empty() { "" } else { "return \"exports\" in module ? module.exports : exports;\n" };
-        return (format!("{given}(function (exports, module) {{"), format!("{}}})({{}}, {{}});", exports));
+        let exports = if !exported { "" } else { "return \"exports\" in module ? module.exports : exports;\n" };
+        return (format!("{given}(function (exports, module) {{"), format!("{exports}}})({{}}, {{}}){end}"));
     }
     let needs: Vec<String> = file.needs.iter().map(|need| json_string(need)).collect();
     let mut outside = String::new();
@@ -81,7 +86,9 @@ pub(super) fn around(scripts: &Scripts, file: &ScriptFile, small: bool, old: boo
     if file.entry {
         let base = scripts.base.as_deref().map_or("null".to_string(), json_string);
         let table = if small { small_table(old).to_string() } else { format!("({})", table_for(old)) };
-        return (format!("{given}{table}(self, {name}, {base}, {item}"), format!("}}{outside}]);"));
+        // (A library may run in Node.js too.)
+        let own = if exported { "typeof self != \"undefined\" ? self : globalThis" } else { "self" };
+        return (format!("{given}{table}({own}, {name}, {base}, {}, {item}", u8::from(scripts.apart)), format!("}}{outside}]){end}"));
     }
     (format!("(self[{name}] = self[{name}] || []).push({item}"), format!("}}{outside}]);"))
 }
