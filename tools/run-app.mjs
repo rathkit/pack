@@ -720,6 +720,26 @@ export default { output: { banner: '/* config banner */' }, plugins: [
   check('banner, intro, outro and footer of plugins are around the code', order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), text);
 }
 
+// The files that tell of a build tell of all its environments, and of what is copied from `public/`.
+{
+  const config = (order) => `export default { environments: { ssr: { build: { outDir: 'dist/server', rolldownOptions: { input: 'only.js' } } }, client: { build: { outDir: 'dist/client' } } },
+  builder: { async buildApp(b) { for (const name of ${JSON.stringify(order)}) await b.build(b.environments[name]); } } };\n`;
+  const files = { 'index.html': '<!doctype html><script type="module" src="/page.js"></script>', 'page.js': "console.log('page');\n", 'only.js': "export const only = 'server';\n", 'public/robots.txt': 'x\n', 'public/deep/a.txt': 'y\n' };
+  for (const order of [['ssr', 'client'], ['client', 'ssr']]) {
+    const told = app(`told-${order[0]}`, { ...files, 'vite.config.js': config(order) }, '--list-files=list.txt', '--metafile', 'told/meta.json', '--depfile=deps.json');
+    const read = (file) => (existsSync(join(told.dir, file)) ? readFileSync(join(told.dir, file), 'utf8') : '{}');
+    const slashes = (file) => file.replaceAll('\\', '/');
+    const disk = told.files.map((file) => `dist/${slashes(file).replace(/^.*?\bdist\//, '')}`).sort();
+    const listed = read('list.txt').split('\n').filter(Boolean).map((file) => slashes(file).slice(slashes(file).lastIndexOf(`told-${order[0]}/`) + `told-${order[0]}/`.length)).sort();
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    check(`--list-files names the files of every environment, ${order[0]} first`, told.status === 0 && disk.length === 5 && same(listed, [...disk, 'deps.json', 'told/meta.json'].sort()), `${listed} | ${disk} ${told.stderr}`);
+    const meta = JSON.parse(read('told/meta.json'));
+    check(`--metafile has every environment, ${order[0]} first`, same(Object.keys(meta.outputs ?? {}).sort(), disk) && same(Object.keys(meta.inputs ?? {}).sort(), ['only.js', 'page.js']) && meta.outputs['dist/client/robots.txt'].kind === 'public', JSON.stringify(meta));
+    const deps = JSON.parse(read('deps.json'));
+    check(`--depfile has every environment, ${order[0]} first`, ['only.js', 'page.js', 'index.html', 'public/robots.txt', 'public/deep/a.txt'].every((file) => deps.read?.includes(file)), JSON.stringify(deps.read));
+  }
+}
+
 // What goes wrong is said, and the command fails.
 {
   const broken = app('broken', { ...sources, 'server.js': "import './nowhere.js';\n", 'framework.js': plugin.replace('BUILD', ''), 'vite.config.js': "import { framework } from './framework.js';\nexport default { plugins: [framework()] };\n" });
