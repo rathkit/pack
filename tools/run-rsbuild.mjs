@@ -116,8 +116,9 @@ const plugin = { name: 'trial', setup(api) {
   for (const name of ['onBeforeCreateCompiler', 'onAfterCreateCompiler', 'onBeforeBuild', 'onBeforeEnvironmentCompile', 'onAfterEnvironmentCompile']) api[name](note(name));
   api.onAfterBuild(({ stats, environments }) => fs.writeFileSync('order-' + process.env.WHO + '.txt', [...order, 'onAfterBuild', !!stats, Object.keys(environments)].join('\\n')));
 } };
-export default { plugins: [plugin], source: { define: { NAMED: '"defined"' } } };`,
-    'src/index.js': `import word from './word.up';\nimport which from './a.js';\nconst added = await (await fetch('/new.txt')).text();\ndocument.getElementById('root').textContent = [word, which, NAMED, ADDED, added, document.querySelector('meta[name=trial]').content, document.querySelector('i').textContent].join(' ');\nglobalThis.ready = true;`,
+export default { plugins: [plugin], source: { define: { NAMED: '"defined"' } }, output: { copy: [{ from: './copied', to: 'copies' }] } };`,
+    'copied/one.txt': 'a copy',
+    'src/index.js': `import word from './word.up';\nimport which from './a.js';\nconst added = await (await fetch('/new.txt')).text() + ' and ' + await (await fetch('/copies/one.txt')).text();\ndocument.getElementById('root').textContent = [word, which, NAMED, ADDED, added, document.querySelector('meta[name=trial]').content, document.querySelector('i').textContent].join(' ');\nglobalThis.ready = true;`,
     'src/word.up': 'shout', 'src/a.js': 'export default "a";', 'src/b.js': 'export default "b";',
   },
   // Two environments, one of them for Node.
@@ -155,8 +156,71 @@ const build = async (name) => {
   if (wanted) check('the hooks around a build', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
   check(`${name}: nothing is deleted`, existsSync(join(root, 'dist/kept.txt')));
 };
+
+// Rspack's own configuration: its native loaders alone and between others, and the plugins it has in Rust.
+const nativeFiles = {
+  'package.json': '{ "type": "module" }',
+  'rspack.mjs': `import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+const core = createRequire(import.meta.url).resolve('@rsbuild/core/package.json');
+export const { rspack } = await import(pathToFileURL(createRequire(core).resolve('@rspack/core')).href);`,
+  'rspack.config.mjs': `import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { rspack } from './rspack.mjs';
+const here = (file) => fileURLToPath(new URL(file, import.meta.url));
+const swc = () => ({ loader: 'builtin:swc-loader', options: { jsc: { parser: { syntax: 'typescript', tsx: true }, transform: { react: { runtime: 'classic', pragma: 'h' } } } } });
+export default {
+  mode: 'production', entry: './src/main.tsx', target: 'node', resolve: { extensions: ['...', '.ts', '.tsx'] },
+  output: { filename: 'main.js', module: true, chunkFormat: 'module' }, experiments: { outputModule: true },
+  module: { rules: [
+    { test: /\\.tsx?$/, exclude: /marked/, use: [swc()] },
+    { test: /marked\\.tsx$/, use: [here('./after.cjs'), swc(), here('./before.cjs')] },
+    { test: /\\.shape$/, use: [swc(), here('./shape.cjs')] },
+  ] },
+  plugins: [
+    new rspack.DefinePlugin({ NAMED: '"named"' }),
+    new rspack.CopyRspackPlugin({ patterns: [
+      'static', { from: 'static/*.txt', to: 'texts/' }, { from: 'static/a.txt', to: 'renamed.txt', transform: (data) => data.toString().toUpperCase() },
+      { from: '**/*.json', context: 'static', to: '[path][name].copy[ext]' }, { from: 'static', to: 'some', globOptions: { ignore: ['**/deep/**'], dot: false } },
+      { from: 'nowhere', noErrorOnMissing: true }, { from: 'static/b.txt', to: 'a.txt', force: true }, { from: 'static/a.txt', to: ({ absoluteFilename }) => 'made-' + path.basename(absoluteFilename) },
+    ] }),
+  ],
+};`,
+  'own.mjs': `import config from './rspack.config.mjs';
+import { rspack } from './rspack.mjs';
+rspack({ ...config, context: import.meta.dirname, output: { ...config.output, path: import.meta.dirname + '/own' } }, (error, stats) => {
+  if (error || stats.hasErrors()) { console.error(error ?? stats.toString()); process.exitCode = 1; }
+});`,
+  'after.cjs': `module.exports = (code) => code.replace('MARK', /<b>|: string/.test(code) ? 'still a script' : 'compiled');`,
+  'before.cjs': `module.exports = (code) => code + '\\nexport const added: string = "added";';`,
+  'shape.cjs': `module.exports = (code) => 'export default (p: { n: number }) => <i>{p.n}' + code.trim() + '</i>;';`,
+  'src/main.tsx': `import { m, added } from './marked';
+import Shape from './a.shape';
+declare const NAMED: string;
+const h = (t: any, p: any, ...c: any[]): string => (typeof t === 'function' ? t(p) : '<' + t + '>' + c.join('') + '</' + t + '>');
+(globalThis as any).h = h;
+console.log(<b>{NAMED}</b>, m(), added, <Shape n={3} />);`,
+  'src/marked.tsx': `declare const h: any;\nexport const m = (): string => 'MARK' + <b>x</b>;`, 'src/a.shape': 'round',
+  'static/a.txt': 'a', 'static/b.txt': 'b', 'static/deep/c.json': '{}', 'static/.dot': 'dot',
+};
+const native = async () => {
+  const root = join(dir, 'native');
+  for (const [file, text] of Object.entries(nativeFiles)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+  const own = await run(root, process.execPath, ['own.mjs']);
+  check('Rspack builds with its native loaders', own.code === 0, own.output);
+  const pack = await run(root, bin, ['bundle', 'src/main.tsx', '--config', 'rspack.config.mjs', '--outdir', 'pack']);
+  check('Pack builds with them', pack.code === 0 && !/warning/.test(pack.output), pack.output);
+  const said = await Promise.all(['own/main.js', 'pack/main.js'].map((file) => run(root, process.execPath, [file])));
+  check('the programs say the same', said[0].code === 0 && said[0].output === said[1].output, said.map((s) => s.output).join('\n'));
+  const files = (who) => (existsSync(join(root, who)) ? readdirSync(join(root, who), { recursive: true, withFileTypes: true }) : []).filter((f) => f.isFile() && !f.name.startsWith('main.'))
+    .map((f) => join(f.parentPath, f.name)).map((f) => `${f.slice(join(root, who).length + 1).replaceAll('\\', '/')} ${readFileSync(f, 'utf8')}`).sort().join('\n');
+  check('the copied files are the same', files('own') !== '' && files('own') === files('pack'), `\n--- Rspack\n${files('own')}\n--- Pack\n${files('pack')}`);
+};
 const waiting = Object.keys(projects);
-await Promise.all([1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); }));
+await Promise.all([native(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
 
 // The names of the output: a folder for each kind of file, chunks that are loaded later apart from the others.
 {
