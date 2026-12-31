@@ -2053,6 +2053,7 @@ async function init(params) {
     await wpInit();
     compilerPlugins.push(wpAdapter());
     if (wp.provide) compilerPlugins.push(provideAdapter());
+    if (hosted?.compiler) compilerPlugins.push(resourceAdapter(), devClientAdapter());
   }
   // A project that lists its own plugin for these languages keeps it; otherwise Less, Sass and Stylus are compiled when installed.
   // (so does a webpack rule that names sass-loader, less-loader or stylus-loader.)

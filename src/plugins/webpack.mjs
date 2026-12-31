@@ -1222,6 +1222,7 @@ const outputFileSystem = Object.assign(Object.create(fs), {
  * `__internal__registerBuiltinPlugin`. The ones here are carried out in JavaScript; any other is named in a warning.
  */
 const builtinPlugins = {
+  ProvidePlugin: (_compiler, options) => new ProvidePlugin(options).apply(),
   /** The page for the entries: the template (or a default one) with a `<script>` for each initial chunk, as `HtmlRspackPlugin` writes it. */
   HtmlRspackPlugin(compiler, options) {
     const names = options.filename?.length ? options.filename : ['index.html'];
@@ -1343,7 +1344,7 @@ const builtinPlugins = {
 };
 
 /** What Pack does itself, with its own options (`--minify`). */
-const ownWork = new Set(['SwcJsMinimizerRspackPlugin', 'LightningCssMinimizerRspackPlugin']);
+const ownWork = new Set(['HotModuleReplacementPlugin', 'SwcJsMinimizerRspackPlugin', 'LightningCssMinimizerRspackPlugin']);
 
 class Compiler {
   __internal__registerBuiltinPlugin(plugin) {
@@ -1351,6 +1352,13 @@ class Compiler {
     if (make) make(this, plugin.options || {});
     else if (ownWork.has(plugin.name)) return;
     else log('warn', `Rspack's built-in plugin ${plugin.name} is not carried out`);
+  }
+  /** Checks options of a plugin or of the development server with the function that comes with them, as webpack 5.106 and later do. */
+  validate(_schema, value, options, check) {
+    if (this.options.validate === false || !check || check(value)) return;
+    const { name = 'The plugin', baseDataPath = 'options' } = options ?? {};
+    const what = (check.errors ?? []).map(({ instancePath = '', message, params }) => ` - ${baseDataPath}${instancePath.replaceAll('/', '.')} ${message}${params?.additionalProperty ? `: '${params.additionalProperty}'` : ''}`);
+    throw Object.assign(new Error(`Invalid ${baseDataPath} object. ${name} has been initialized using ${/^[aeiou]/.test(baseDataPath) ? 'an' : 'a'} ${baseDataPath} object that does not match the API schema.\n${[...new Set(what)].join('\n')}`), { name: 'ValidationError' });
   }
   constructor(context, options) {
     this.hooks = tolerant(compilerHookTable());
@@ -1573,7 +1581,8 @@ class ProvidePlugin {
   constructor(definitions) {
     this.definitions = definitions;
   }
-  apply() {
+  apply(compiler) {
+    if (compiler?.[FRONT] && !Object.hasOwn(compiler, '__internal__registerBuiltinPlugin')) return void compiler[FRONT].added.push({ name: 'ProvidePlugin', options: this.definitions });
     wp.provide = { ...(wp.provide ?? {}), ...this.definitions };
   }
 }
@@ -1662,6 +1671,18 @@ const noopPlugins = Object.fromEntries(
   }),
 );
 
+const isColorSupported = () => !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !!process.stdout.isTTY;
+/** `webpack.cli.createColors()`: functions that put a color around a text, or give it back as it is. */
+const createColors = ({ useColor = isColorSupported() } = {}) => {
+  const colors = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'];
+  const upper = (name) => name[0].toUpperCase() + name.slice(1);
+  const codes = {
+    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], gray: [90, 39], bgGray: [100, 49],
+    ...Object.fromEntries(colors.flatMap((name, i) => [[name, [30 + i, 39]], [`bg${upper(name)}`, [40 + i, 49]], [`${name}Bright`, [90 + i, 39]], [`bg${upper(name)}Bright`, [100 + i, 49]]])),
+  };
+  return { isColorSupported: useColor, ...Object.fromEntries(Object.entries(codes).map(([name, [on, off]]) => [name, (text) => (useColor && text !== '' ? `\x1b[${on}m${text}\x1b[${off}m` : String(text))])) };
+};
+
 class EntryPlugin {
   constructor(context, entry, options) {
     this.context = context;
@@ -1669,6 +1690,8 @@ class EntryPlugin {
     this.options = typeof options === 'string' ? { name: options } : options ?? {};
   }
   apply(compiler) {
+    // (Added to a compiler of a program before its first build, by a development server for example: it is an entry like those of the configuration.)
+    if (compiler[FRONT] && !Object.hasOwn(compiler, '__internal__registerBuiltinPlugin')) return void compiler[FRONT].entries.push({ entry: this.entry, options: this.options });
     compiler.hooks.make.tapAsync('EntryPlugin', (compilation, callback) => {
       if (compiler._entries) {
         compiler._entries.push({ context: this.context, request: this.entry, name: this.options.name });
@@ -1685,6 +1708,13 @@ class EntryPlugin {
   }
   static createDependency(entry, options) {
     return { request: entry, options };
+  }
+}
+
+/** An entry that is a part of every other one, before it. */
+class RuntimeEntryPlugin extends EntryPlugin {
+  constructor(context, entry) {
+    super(context, entry, { name: undefined });
   }
 }
 
@@ -1733,6 +1763,8 @@ const webpackNamespace = {
   RuntimeModule: class RuntimeModule { constructor(name) { this.name = name; } },
   DefinePlugin,
   EnvironmentPlugin,
+  cli: { createColors, isColorSupported },
+  RuntimeEntryPlugin,
   ProvidePlugin,
   BannerPlugin,
   IgnorePlugin,
@@ -2211,6 +2243,31 @@ const wpAdapter = () => ({
     wp.compiler.hooks.invalid.call(id, Date.now());
     wp.compiler.modifiedFiles = new Set(event === 'delete' ? [] : [id]);
     wp.compiler.removedFiles = new Set(event === 'delete' ? [id] : []);
+  },
+});
+
+/** `__resourceQuery` and `__resourceFragment` in a module: what its request had after the file (`./client.js?port=80#now`). */
+const resourceAdapter = () => ({
+  name: 'webpack-resource',
+  transform(code, id) {
+    if (!code.includes('__resource') || id.startsWith('\0')) return null;
+    const [, query, fragment] = /^[^?#]*(\?[^#]*)?(#.*)?$/s.exec(id) ?? [];
+    const own = code.replace(/(?<![\w$.])__resource(Query|Fragment)(?![\w$])/g, (_, which) => JSON.stringify((which === 'Query' ? query : fragment) ?? ''));
+    return own === code ? null : { code: own, map: null };
+  },
+});
+
+/**
+ * The parts of the development servers of webpack and Rspack that run in the page ask the runtime for an update when a file has changed. Here there is none to
+ * find, which each of them answers as it does with webpack: it loads the page again.
+ */
+const devClientAdapter = () => ({
+  name: 'webpack-dev-client',
+  transform(code, id) {
+    if (!/[\\/](?:webpack[\\/]hot|@rspack[\\/]core[\\/]hot|webpack-dev-middleware[\\/]client)[\\/]/.test(id)) return null;
+    const own = code.replace(/\b(?:module\.hot|import\.meta\.webpackHot)\b/g, '__hot');
+    if (own === code) return null;
+    return { code: `const __hot = { check: () => Promise.resolve(null), apply: () => Promise.resolve(null), status: () => 'idle', addStatusHandler() {}, removeStatusHandler() {}, accept() {}, decline() {}, dispose() {} }; ${own}`, map: null };
   },
 });
 

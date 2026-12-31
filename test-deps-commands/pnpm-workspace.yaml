@@ -1,0 +1,4 @@
+# Nothing runs when packages are installed.
+ignoreScripts: true
+packages:
+  - rspack-1

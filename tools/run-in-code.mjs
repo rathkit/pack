@@ -96,6 +96,7 @@ const cases = {
     options: { output: { chunkFilename: 'lazy/[name].js' } }, page: '<script src="main.js"></script>', lists: true,
   },
   'an import() that is left alone': { files: { 'src/index.js': "import(/* webpackIgnore: true */ './own.js').then((m) => log.push(m.default));\n", 'out/own.js': "export default 'own';\n" }, page: '<script src="main.js"></script>', lists: true },
+  'the query of a module': { files: { 'src/index.js': "import a from './x.js?a=1';\nimport b from './x.js';\nlog.push(a, '|' + b + '|');\n", 'src/x.js': 'export default __resourceQuery;\n' }, page: '<script src="main.js"></script>' },
   'license comments': {
     files: { 'src/index.js': "/*! a license */\nimport './x.js';\nconsole.log('ran');\n", 'src/x.js': "/** @license MIT x */\nmodule.exports = 1;\n" }, options: { target: 'node' },
     node: "const all = fs.readdirSync('.').filter((name) => /^main/.test(name)).map((name) => fs.readFileSync(name, 'utf8')); console.log(['! a license', '@license MIT x', 'For license information'].map((text) => all.some((one) => one.includes(text))).join())",

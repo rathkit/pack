@@ -153,9 +153,37 @@ function takeOver(front) {
   return front;
 }
 const addAgain = (front) => {
-  for (const plugin of front[FRONT].added) front.__internal__registerBuiltinPlugin(plugin);
-  for (const [hook, taps] of front[FRONT].taps) for (const tap of taps) hook._insert(tap);
+  const { added, taps, begun } = front[FRONT];
+  for (const plugin of added) front.__internal__registerBuiltinPlugin(plugin);
+  for (const [hook, list] of taps) for (const tap of list) hook._insert(begun.has(tap) ? { ...tap, fn: laterOnly(tap) } : tap);
 };
+/** The function of a tap that has been called for the first build already (`begin`). */
+const laterOnly = ({ type, fn }) => {
+  let first = true;
+  return (...args) => {
+    if (!first) return fn(...args);
+    first = false;
+    if (type === 'async') args.at(-1)();
+    else if (type === 'promise') return Promise.resolve();
+  };
+};
+/**
+ * Calls what the program added to the hooks that start a build. A development server sets itself up there: it adds entries, and has the files written to
+ * memory. Both have to be known before the build starts.
+ */
+async function begin(front, again) {
+  const own = front[FRONT];
+  const first = !own.taps;
+  own.taps ??= tapsOf(front);
+  own.begun = new Set();
+  for (const name of again ? ['watchRun'] : ['beforeRun', 'run']) for (const tap of [...(own.taps.get(front.hooks[name]) ?? [])]) {
+    own.begun.add(tap);
+    if (tap.type === 'async') await new Promise((done, fail) => tap.fn(front, (error) => (error ? fail(error) : done())));
+    else await tap.fn(front);
+  }
+  // (Those may have added to the hooks as well.)
+  if (first) own.taps = tapsOf(front);
+}
 
 /** The errors or warnings in what the program printed, as those of a compilation. */
 const messagesIn = (text, kind) => {
@@ -194,6 +222,7 @@ async function handOver(dir, compiler, written) {
 async function startBuild(front, again, built) {
   const own = front[FRONT];
   const { options } = front;
+  await begin(front, again);
   const inMemory = front.outputFileSystem !== outputFileSystem && front.outputFileSystem !== fs;
   const dir = inMemory ? fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')) : null;
   const written = new Map();
@@ -472,10 +501,15 @@ const compilerFor = (bundler, Multi, tool) => (options, callback) => {
 };
 
 /** `rspack` of the project's own `@rspack/core`, with compilers that Pack builds for. Everything else of it (its plugins, `sources`, `config`) is as it was. */
-export function packOf(real) {
-  const open = compilerFor(() => bundler, real.MultiStats ?? MultiStats);
+export function packOf(real, tool) {
+  const open = compilerFor(() => bundler, real.MultiStats ?? MultiStats, tool);
   const bundler = new Proxy(real, {
-    get: (target, name) => (name === 'rspack' || name === 'default' || name === 'webpack' ? bundler : Reflect.get(target, name)),
+    get: (target, name) => {
+      if (name === 'rspack' || name === 'default' || name === 'webpack') return bundler;
+      // (Every file is built before it is asked for.)
+      if (name === 'lazyCompilationMiddleware') return () => (_request, _response, next) => next?.();
+      return Reflect.get(target, name);
+    },
     apply: (_target, _self, args) => open(...args),
   });
   return bundler;
