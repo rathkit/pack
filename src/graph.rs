@@ -945,6 +945,19 @@ pub enum Target {
     Unresolved,
 }
 
+/// A plugin's answer to `resolveId`, if one of them had any.
+type Told = Result<Option<crate::plugins::Resolved>, String>;
+
+/// What a request is for the plugins (the kinds of esbuild).
+fn plugin_kind(kind: RequestKind) -> &'static str {
+    match kind {
+        RequestKind::Static | RequestKind::AssetUrl | RequestKind::WorkerUrl => "import-statement",
+        RequestKind::Dynamic => "dynamic-import",
+        RequestKind::Require => "require-call",
+        RequestKind::Resolve => "require-resolve",
+    }
+}
+
 impl<'a> Context<'a> {
     /// Reads files for as long as there are any. The one that asked for the graph (`stays`) waits for the last; another goes back to the threads that
     /// wait for any work, or it could not be called to a part of a big file (see `parser::ahead`), and is asked for again when there are more files.
@@ -1489,7 +1502,16 @@ impl<'a> Context<'a> {
         let virtual_dir = if resolve_dir.is_none() && (path.is_absolute() || path.has_root()) && !id.starts_with('\0') { None } else { Some(resolve_dir.clone().unwrap_or_else(|| self.cwd.to_path_buf())) };
         let dir = virtual_dir.as_deref().unwrap_or_else(|| path.parent().unwrap_or(Path::new("/")));
         if let Some(mut module) = read_as.and_then(|read_as| self.options.cache.as_ref()?.take_text(module_path, &source, read_as)) {
-            let targets: Vec<Target> = module.record.requests.iter().map(|request| if self.options.server && worker.is_none() && request.kind == RequestKind::WorkerUrl { Target::Unresolved } else { self.resolve_request(dir, path, request, false, &mut diagnostics) }).collect();
+            let mut told = self.ask_together(path, &module.record.requests).into_iter();
+            let targets: Vec<Target> = module
+                .record
+                .requests
+                .iter()
+                .map(|request| {
+                    let told = told.next().flatten();
+                    if self.options.server && worker.is_none() && request.kind == RequestKind::WorkerUrl { Target::Unresolved } else { self.resolve_told(dir, path, request, false, told, &mut diagnostics) }
+                })
+                .collect();
             module.id = ModuleId(slot as u32);
             module.edges = Vec::new();
             module.side_effects = plugin_side_effects.unwrap_or_else(|| package.as_ref().is_none_or(|p| p.file_has_side_effects(path)));
@@ -1585,13 +1607,15 @@ impl<'a> Context<'a> {
         };
         let mut targets = Vec::with_capacity(record.requests.len());
         let mut given = 0;
+        let mut told = self.ask_together(path, &record.requests).into_iter();
         for request in &record.requests {
+            let told = told.next().flatten();
             // A server starts no `Worker`: the build for the browser has the script (as in Vite). `./w.js?worker` is asked for by name, and is there.
             if self.options.server && worker.is_none() && request.kind == RequestKind::WorkerUrl {
                 targets.push(Target::Unresolved);
                 continue;
             }
-            targets.push(self.resolve_request(dir, path, request, css.is_some() || false, &mut diagnostics));
+            targets.push(self.resolve_told(dir, path, request, css.is_some(), told, &mut diagnostics));
             if targets.len() == FIRST_AHEAD || targets.len() % AHEAD == 0 {
                 if let Some(ahead) = ahead.filter(|_| record.requests.len() >= 2 * AHEAD) {
                     ahead(&targets[given..]);
@@ -1686,18 +1710,41 @@ impl<'a> Context<'a> {
         }
         let mut beside = request.clone();
         beside.specifier = format!("./{}", request.specifier).into();
-        match self.resolve_request_inner(dir, file, &beside, false, &mut Vec::new()) {
+        match self.resolve_request_inner(dir, file, &beside, false, None, &mut Vec::new()) {
             Target::Path(p) if self.resolver.file_system().is_file(&split_query(&p).0) => Target::Path(p),
             _ => Target::Unresolved,
         }
     }
 
+    /// What the plugins say to the imports of a module, by their place in `requests`, when they are asked for all of them at once: one after another
+    /// each would wait for the answer to the one before. Nothing where a request is not theirs, or is one with rules of its own.
+    fn ask_together(&self, file: &Path, requests: &[Request]) -> Vec<Option<Told>> {
+        let Some(host) = self.options.plugins.as_ref().filter(|_| requests.len() > 1) else { return Vec::new() };
+        let theirs = |request: &Request| {
+            !matches!(request.kind, RequestKind::AssetUrl | RequestKind::WorkerUrl)
+                && self.options.federation.as_ref().is_none_or(|f| f.intercept(&request.specifier, request.kind).is_none())
+                && !self.is_external(&request.specifier)
+        };
+        let asked: Vec<usize> = (0..requests.len()).filter(|&at| theirs(&requests[at])).collect();
+        let sources: Vec<(&str, &str)> = asked.iter().map(|&at| (requests[at].specifier.as_str(), plugin_kind(requests[at].kind))).collect();
+        let mut told: Vec<Option<Told>> = requests.iter().map(|_| None).collect();
+        for (at, answer) in asked.into_iter().zip(host.resolve_ids(&sources, Some(&file.to_string_lossy()), false)) {
+            told[at] = Some(answer);
+        }
+        told
+    }
+
     fn resolve_request(&self, dir: &Path, file: &Path, request: &Request, relative_first: bool, diagnostics: &mut Vec<Diagnostic>) -> Target {
+        self.resolve_told(dir, file, request, relative_first, None, diagnostics)
+    }
+
+    /// `told`: what the plugins said already (see `ask_together`).
+    fn resolve_told(&self, dir: &Path, file: &Path, request: &Request, relative_first: bool, told: Option<Told>, diagnostics: &mut Vec<Diagnostic>) -> Target {
         if request.kind == RequestKind::WorkerUrl {
             // The script is built on its own: the module is the file with a mark that says so.
             let mut plain = request.clone();
             plain.specifier = request.specifier.trim_end_matches("?rk-worker").to_string();
-            let found = if plain.specifier.starts_with(['.', '/']) { self.resolve_request_inner(dir, file, &plain, relative_first, diagnostics) } else { self.resolve_beside(dir, file, &plain) };
+            let found = if plain.specifier.starts_with(['.', '/']) { self.resolve_request_inner(dir, file, &plain, relative_first, None, diagnostics) } else { self.resolve_beside(dir, file, &plain) };
             return match found {
                 Target::Path(p) => Target::Asset(PathBuf::from(format!("{}?rk-worker", p.display()))),
                 Target::External(_) => Target::Unresolved,
@@ -1706,7 +1753,7 @@ impl<'a> Context<'a> {
         }
         // (What a style sheet names has its own rules.)
         let beside = request.kind == RequestKind::AssetUrl && !relative_first && !request.specifier.starts_with(['.', '/']);
-        let target = if beside { self.resolve_beside(dir, file, request) } else { self.resolve_request_inner(dir, file, request, relative_first, diagnostics) };
+        let target = if beside { self.resolve_beside(dir, file, request) } else { self.resolve_request_inner(dir, file, request, relative_first, told, diagnostics) };
         if request.kind != RequestKind::AssetUrl {
             return target;
         }
@@ -1719,7 +1766,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn resolve_request_inner(&self, dir: &Path, file: &Path, request: &Request, relative_first: bool, diagnostics: &mut Vec<Diagnostic>) -> Target {
+    fn resolve_request_inner(&self, dir: &Path, file: &Path, request: &Request, relative_first: bool, told: Option<Told>, diagnostics: &mut Vec<Diagnostic>) -> Target {
         let specifier = request.specifier.as_str();
         if let Some(federation) = &self.options.federation {
             match federation.intercept(specifier, request.kind) {
@@ -1733,14 +1780,7 @@ impl<'a> Context<'a> {
         }
         let kind = if matches!(request.kind, RequestKind::Require | RequestKind::Resolve) { ResolveKind::Require } else { ResolveKind::Import };
         if let Some(host) = &self.options.plugins {
-            let plugin_kind = match request.kind {
-                RequestKind::Static => "import-statement",
-                RequestKind::Dynamic => "dynamic-import",
-                RequestKind::Require => "require-call",
-                RequestKind::Resolve => "require-resolve",
-                RequestKind::AssetUrl | RequestKind::WorkerUrl => "import-statement",
-            };
-            match host.resolve_id(specifier, Some(&file.to_string_lossy()), false, plugin_kind) {
+            match told.unwrap_or_else(|| host.resolve_id(specifier, Some(&file.to_string_lossy()), false, plugin_kind(request.kind))) {
                 Ok(Some(found)) if found.external => return Target::External(found.id),
                 Ok(Some(found)) => return Target::Path(PathBuf::from(found.id)),
                 Ok(None) => {}

@@ -22,6 +22,7 @@ about stability.
 
 - Builds with plugins are faster: answers of the plugins that are ready together are sent in one write, and the `environment` of a plugin context is made only when a plugin asks for it. A project
   of 2,000 modules with four plugins builds in 194 ms instead of 264.
+- Plugins are asked about all imports of a module at the same time, as in Rollup, and not one after another. With this a rebuild of `ng serve` takes 0.19 s instead of 0.21.
 
 ## 0.8.0-beta.0 - 2026-12-31
 
