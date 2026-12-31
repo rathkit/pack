@@ -7,13 +7,13 @@ overrides:
   follow-redirects: ">=1.16.2 <2"
   # Advisories (GitHub Dependabot, 2026-11-18) of copies that fixture plugins pull in. Each override lifts only the vulnerable range, so the pinned
   # workload packages (react, lodash-es, three, rxjs, typescript 5, acorn) and the direct pins are not touched.
-  "glob@>=9 <14.0.6": ">=14.0.6"
-  "minimatch@>=7 <11.0.10": ">=11.0.10"
+  "glob@>=9 <15.0.14": ">=15.0.14"
+  "minimatch@>=7 <11.0.25": ">=11.0.25"
   "braces@<3.0.3": ">=3.0.3"
   "micromatch@<4.0.8": ">=4.0.8"
   "decode-uri-component@<0.5.1": ">=0.5.1"
   "serialize-javascript@<7.1.3": ">=7.1.3"
-  "tar@<8.0.2": ">=8.0.2"
+  "tar@<8.2.1": ">=8.2.1"
   "semver@>=6 <6.3.2": ">=6.3.2"
   "semver@>=7 <7.8.6": ">=7.8.6"
   "pacote@<21.5.1": ">=21.5.1"
@@ -23,11 +23,14 @@ overrides:
   "cross-spawn@<7.1.1": ">=7.1.1"
   "css-what@<8.1.0": ">=8.1.0"
   "terser@<5.51.3": ">=5.51.3"
-  "ws@<8.23.0": ">=8.23.0"
+  "ws@<8.23.4": ">=8.23.4"
   # Advisory (GitHub Dependabot, 2026-12-22), same rule.
   "parse5@>=7 <8.1.1": ">=8.1.1"
   # Advisories (GitHub Dependabot, 2026-12-24), same rule.
   "axios@<1.22.0": ">=1.22.0 <2"
+  # Advisories (GitHub Dependabot, 2026-12-30), same rule; those of glob, minimatch, tar and ws above were raised too.
+  "js-yaml@>=4 <4.3.3": ">=4.3.3 <5"
+  "@isaacs/nonrecursive-glob-match@<1.1.11": ">=1.1.11"
 
 # Our own packages skip the release-age wait, so we can move to a release of ours the day it is made. Everything else still waits.
 minimumReleaseAgeExclude:
