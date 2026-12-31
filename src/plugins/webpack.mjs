@@ -1931,13 +1931,20 @@ async function wpSeal(bundle) {
     compilation.assets[fileName] = new RawSource(item.code);
     compilation.assetsInfo.set(fileName, { javascriptModule: false, minimized: !!cli.minify });
   }
+  // A style sheet belongs to the chunk it was made for; one that is not said of any, to the chunk it is named after.
+  const owned = new Set();
+  for (const [fileName, item] of Object.entries(bundle)) {
+    for (const sheet of (item.type === 'chunk' && item.viteMetadata?.importedCss) || []) {
+      owned.add(sheet);
+      chunksByFile.get(fileName).files.add(sheet);
+    }
+  }
   for (const [fileName, item] of Object.entries(bundle)) {
     if (item.type === 'chunk') continue;
     if (!compilation.assets[fileName]) compilation.assets[fileName] = new RawSource(item.source);
     if (!compilation.assetsInfo.has(fileName)) compilation.assetsInfo.set(fileName, {});
-    // A style sheet belongs to the chunk it is named after.
     const owner = chunksByFile.get(`${fileName.replace(/\.css$/, '')}.js`) ?? chunksByFile.get(`${fileName.replace(/\.css$/, '')}.mjs`);
-    if (owner && fileName.endsWith('.css')) owner.files.add(fileName);
+    if (owner && fileName.endsWith('.css') && !owned.has(fileName)) owner.files.add(fileName);
   }
   for (const [fileName, item] of Object.entries(bundle)) {
     if (item.type !== 'chunk' || !item.isEntry) continue;

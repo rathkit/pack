@@ -1089,6 +1089,8 @@ const matchRules = (list, resource, query, attributes) => {
   const visit = (rule, nested) => {
     if (!ruleMatches(rule, resource, query, nested, attributes)) return;
     out.push(rule);
+    // (Rspack: the rules after this one match another name.)
+    if (typeof rule.as === 'string') resource = rule.as.replaceAll('[resource-path]', () => resource);
     for (const child of flatten(rule.rules ?? [])) visit(child, true);
     if (rule.oneOf) {
       const first = flatten(rule.oneOf).find((child) => ruleMatches(child, resource, query, true, attributes));
@@ -1258,7 +1260,10 @@ const adaptWebpackRules = (rules) => {
         const { code } = await runLoaders(resource, query, rest);
         return extractStyleSheet(code, resource);
       }
-      const { code } = await runLoaders(resource, query, uses);
+      let { code } = await runLoaders(resource, query, uses);
+      // What a loader asks for with `!!` is mostly run in the build (`importModule`), where `new URL()` would be about a file of this disk: the
+      // files that css-loader refers to are imported, which gives the address they have in the output.
+      if (inline?.prefix === '!!') code = code.replace(/^(?:var|const) (___CSS_LOADER_URL_IMPORT_\d+___) = new URL\(("(?!data:)(?:[^"\\]|\\.)*"), import\.meta\.url\);$/gm, 'import $1 from $2;');
       // What the loaders of a request with a name made is a file of that name (`App.vue.ts`).
       return { code, moduleType: inline?.as ? scriptKind(asFile) : 'js' };
     },
@@ -1803,6 +1808,13 @@ async function init(params) {
     if (typeof nodeEnv === 'string' && !('process.env.NODE_ENV' in configOptions.define)) configOptions.define['process.env.NODE_ENV'] = JSON.stringify(nodeEnv);
   }
   wp.config = config;
+  // webpack's `output.publicPath` is what its loaders write addresses with, unless the command line says another; Rspack has a second name for it.
+  if (configPath && /^(?:webpack|rspack|rsbuild)\./.test(path.basename(configPath))) {
+    const { publicPath } = config.output ?? {};
+    // (`./` is what the program has when nothing is said.)
+    if (typeof publicPath === 'string' && publicPath !== 'auto' && ['', './', undefined].includes(process.env.RATHKIT_PUBLIC_PATH)) process.env.RATHKIT_PUBLIC_PATH = publicPath;
+    if (!/^webpack\./.test(path.basename(configPath))) configOptions.define['import.meta.rspackPublicPath'] ??= JSON.stringify(process.env.RATHKIT_PUBLIC_PATH ?? '');
+  }
   if (config.oxc === false || config.esbuild === false) compilesFirst = false;
   let list = hosted?.shared ? [...hosted.shared.list] : [];
   if (!hosted?.shared) for (const raw of flatten(await Promise.all(flatten(config.plugins ?? [])))) list.push(...(await normalizePlugin(raw)));
@@ -2048,6 +2060,8 @@ async function init(params) {
     names: named ? namePatterns(ownOutput) : config.rsbuild?.names ?? null,
     forBrowser: config.rsbuild?.platform === 'browser',
     buildsUrls: named,
+    // (What makes the page puts the sheets of its first scripts in it. The others are loaded with their chunks.)
+    loadsSheets: named || config.rsbuild?.platform === 'browser' || wp.plugins.some((plugin) => /^Html(?:Rspack|Webpack|Bundler)Plugin$/.test(plugin?.constructor?.name ?? '')),
     // (All of them in a library, which has no pages to serve files to.)
     inlineLimit: !named ? 0 : own.build?.lib ? 1e9 : typeof inlineLimit() === 'function' ? 4096 : Number(inlineLimit()) || 0,
     asksInline: named && !own.build?.lib && typeof inlineLimit() === 'function',

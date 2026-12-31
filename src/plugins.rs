@@ -63,6 +63,8 @@ pub struct HostInfo {
     pub asks_names: bool,
     /// The config says how copied files are referred to (`asset_url`).
     pub builds_urls: bool,
+    /// A chunk that is loaded later brings its style sheets with it: something other than this program makes the page.
+    pub loads_sheets: bool,
     /// Files smaller than this are data URLs in what refers to them (Vite's `build.assetsInlineLimit`), and whether a function decides first (`inline_asset`).
     pub inline_limit: usize,
     pub asks_inline: bool,
@@ -552,6 +554,7 @@ impl PluginHost {
         (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
         host.info.builds_urls = flag("buildsUrls");
         host.info.for_browser = flag("forBrowser");
+        host.info.loads_sheets = flag("loadsSheets");
         host.info.asks_inline = flag("asksInline");
         host.info.inline_limit = result.get("inlineLimit").and_then(Json::as_f64).map_or(0, |n| n.max(0.0) as usize);
         host.info.conditions = strings("conditions");

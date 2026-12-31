@@ -1382,7 +1382,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
         options.public_path_given = public_path_given;
         // (Only a page's build: a server has no document to put a link in.)
-        bundle_options.load_sheets = host.info.builds_urls && !host.info.server;
+        bundle_options.load_sheets = host.info.loads_sheets && !host.info.server;
         if entries.is_empty() {
             entries = host.info.input.clone();
             if !host.info.input_names.is_empty() {

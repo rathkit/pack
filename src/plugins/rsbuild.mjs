@@ -17,8 +17,8 @@ async function rsbuildCore(file) {
 
 /** Loaders for what is done here without them. */
 const RSBUILD_NATIVE = /^builtin:(?:swc|lightningcss)-loader$|[\\/]compiled[\\/]style-loader[\\/]/;
-/** Loaders of Rsbuild that make something of the whole file, which is done here by the query (`?url`, `?worker`). */
-const RSBUILD_WHOLE = /[\\/]@rsbuild[\\/]core[\\/]dist[\\/](?:cssUrlLoader|workerLoader)\.m?js$/;
+/** Rsbuild's loader for `?worker`, which is done here by the query. */
+const RSBUILD_WHOLE = /[\\/]@rsbuild[\\/]core[\\/]dist[\\/]workerLoader\.m?js$/;
 const RSBUILD_PLUGINS = new Set(['CssExtractRspackPlugin', 'LibCssExtractPlugin']);
 
 /** Plugins of Rsbuild's own that are about its build and not about the result. (The first empties the output folder, which is never done here.) */
