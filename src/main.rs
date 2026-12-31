@@ -1320,6 +1320,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         (None, false) => None,
     };
     if let Some(host) = &plugin_host {
+        if host.info.for_browser {
+            options.node_builtins = false;
+        }
         // The config's aliases are looked up by the plugin that resolves them; here they are for the patterns of `import.meta.glob`.
         for (name, target) in &host.info.aliases {
             options.resolve.alias.push(rathkit_pack::resolve::Alias { pattern: name.clone(), replacements: vec![target.clone()], exact_only: false });
@@ -1419,6 +1422,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 options.asset_names = asset.clone();
                 bundle_options.css_template = Some(asset);
             }
+            let [first, css, css_later] = host.info.more_names.clone();
+            bundle_options.first_template = first;
+            bundle_options.css_template = css.or(bundle_options.css_template);
+            bundle_options.css_later_template = css_later;
             if host.info.asks_names {
                 let (chunks, sheets) = (host.clone(), host.clone());
                 bundle_options.namer = Some(std::sync::Arc::new(move |info| chunks.chunk_file_name(info)));
@@ -2436,7 +2443,7 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
         // The script is a file of the folder its name says, and names the files it copies from there.
         let names = options.worker_names.as_deref().unwrap_or(&options.asset_names);
         o.file_name = names.rsplit_once('/').map(|(folder, _)| format!("{folder}/worker.js"));
-        (o.entry_template, o.chunk_template, o.namer) = (None, None, None);
+        (o.entry_template, o.chunk_template, o.first_template, o.namer) = (None, None, None, None);
         o.globals = Vec::new();
         o.federation = None;
         o.hot = false;
@@ -2517,7 +2524,7 @@ fn child_build(job: &Job, entry: &str, _global: &str) -> Result<(String, Vec<(St
     (options.preserve_modules, options.preserve_root, options.preserve_entries) = (false, None, 0);
     options.file_name = None;
     // (The entry can have a made-up name, which is not one for a template.)
-    (options.entry_template, options.chunk_template, options.namer) = (None, None, None);
+    (options.entry_template, options.chunk_template, options.first_template, options.namer) = (None, None, None, None);
     options.globals = Vec::new();
     match rathkit_pack::bundle::bundle(&graph, &linked, &shaken, &options) {
         Ok(output) => {

@@ -2074,9 +2074,9 @@ const wpAdapter = () => ({
   },
   async resolveId(source, importer, options) {
     const nmf = wp.nmf;
-    if (!nmf || (!nmf.hooks.beforeResolve.isUsed() && !nmf.hooks.afterResolve.isUsed())) return null;
+    if (!nmf || !['beforeResolve', 'resolve', 'afterResolve'].some((name) => nmf.hooks[name].isUsed())) return null;
     const data = { contextInfo: { issuer: importer ?? '', issuerLayer: undefined, compiler: undefined }, resolveOptions: {}, context: importer ? path.dirname(importer) : root, request: source, assertions: undefined, dependencies: [{ request: source, category: 'esm', type: 'import' }], dependencyType: options.kind === 'require-call' ? 'commonjs' : 'esm', fileDependencies: new LazySet(), missingDependencies: new LazySet(), contextDependencies: new LazySet(), createData: {}, cacheable: true };
-    if ((await nmf.hooks.beforeResolve.promise(data)) === false) return { id: `\0rathkit:ignored:${source}`, moduleSideEffects: false };
+    if ((await nmf.hooks.beforeResolve.promise(data)) === false || (await nmf.hooks.resolve.promise(data)) === false) return { id: `\0rathkit:ignored:${source}`, moduleSideEffects: false };
     const resolved = await this.resolve(data.request, importer, { skipSelf: true, kind: options.kind, isEntry: options.isEntry });
     if (!resolved) return data.request !== source ? { id: data.request } : null;
     if (nmf.hooks.afterResolve.isUsed()) {

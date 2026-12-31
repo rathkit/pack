@@ -315,8 +315,12 @@ pub struct Options {
     /// other chunks have a template each; none means the names the build chooses (`name`, and `name-hash` or `chunk-hash` for the rest).
     pub entry_template: Option<String>,
     pub chunk_template: Option<String>,
+    /// The template of the chunks an entry starts with, when they have one of their own (webpack's `output.filename` is also theirs).
+    pub first_template: Option<String>,
     /// How style sheets are named, in the same way (`[extname]` is `.css`); none: after their script.
     pub css_template: Option<String>,
+    /// The template of the sheets of chunks that are loaded later, when they have one of their own.
+    pub css_later_template: Option<String>,
     /// Asked for that template, with the sheet's name (`home.css`), when the config has a function for it.
     pub css_namer: Option<CssNamer>,
     /// An `import()` of a chunk with style sheets loads them first (there is no page here whose links would).
@@ -419,7 +423,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -1793,7 +1797,8 @@ impl<'a> Bundler<'a> {
                 }
             }
             let infos = if options.namer.is_some() { self.chunk_infos(&roots, &root_exports, &links) } else { Vec::new() };
-            self.rename_chunks(options, &infos)
+            let starts = if options.first_template.is_some() { self.starting_chunks(&links.deps) } else { Vec::new() };
+            self.rename_chunks(options, &infos, &starts)
         } } {
             return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
         }
@@ -1977,7 +1982,7 @@ impl<'a> Bundler<'a> {
 
     /// Names the chunks by the templates. Where a `[hash]` goes the name has a mark of the chunk: the hash is one of the finished text, which has
     /// the names of other files in it, so the marks are replaced when all of it is there (see `fill_in_hashes`).
-    fn rename_chunks(&mut self, options: &Options, infos: &[ChunkInfo]) -> Result<(), String> {
+    fn rename_chunks(&mut self, options: &Options, infos: &[ChunkInfo], starts: &[bool]) -> Result<(), String> {
         let (entry_template, chunk_template) = (options.entry_template.as_deref(), options.chunk_template.as_deref());
         if entry_template.is_none() && chunk_template.is_none() && options.namer.is_none() && self.out_extensions.is_empty() {
             return Ok(());
@@ -1993,7 +1998,14 @@ impl<'a> Bundler<'a> {
                 (Some(namer), false) => namer(&infos[c])?,
                 _ => None,
             };
-            let template = if chunk.given { None } else { asked.as_deref().or(if chunk.is_entry { entry_template } else { chunk_template }) };
+            let own = if chunk.is_entry {
+                entry_template
+            } else if starts.get(c) == Some(&true) {
+                options.first_template.as_deref()
+            } else {
+                chunk_template
+            };
+            let template = if chunk.given { None } else { asked.as_deref().or(own) };
             // A template of a whole name has the extension in it.
             let (template, own_ext) = match template {
                 Some(t) if options.whole_names => match t.rfind('.').filter(|&at| matches!(&t[at..], ".js" | ".mjs" | ".cjs")) {
@@ -2020,6 +2032,20 @@ impl<'a> Bundler<'a> {
             self.plan.chunks[c].file = name;
         }
         Ok(())
+    }
+
+    /// Which chunks an entry starts with: its own, and those that these import. The others are loaded later.
+    fn starting_chunks(&self, deps: &[Vec<usize>]) -> Vec<bool> {
+        let mut starts: Vec<bool> = self.plan.chunks.iter().map(|chunk| chunk.is_entry).collect();
+        let mut work: Vec<usize> = (0..starts.len()).filter(|&c| starts[c]).collect();
+        while let Some(c) = work.pop() {
+            for &dep in &deps[c] {
+                if !std::mem::replace(&mut starts[dep], true) {
+                    work.push(dep);
+                }
+            }
+        }
+        starts
     }
 
     /// The name a map has for its file. (A map inside the file is not text that a hash can be put in later.)
@@ -2152,6 +2178,12 @@ impl<'a> Bundler<'a> {
                 }
             }
             let mut named: HashSet<String> = HashSet::default();
+            let starts = if options.css_later_template.is_some() {
+                let place: HashMap<&str, usize> = infos.iter().enumerate().map(|(c, info)| (info.file.as_str(), c)).collect();
+                self.starting_chunks(&infos.iter().map(|info| info.imports.iter().filter_map(|file| place.get(file.as_str()).copied()).collect()).collect::<Vec<_>>())
+            } else {
+                Vec::new()
+            };
             for (c, chunk) in self.plan.chunks.iter().enumerate() {
                 if options.one_sheet && c > 0 {
                     break;
@@ -2197,7 +2229,8 @@ impl<'a> Bundler<'a> {
                     Some(namer) => namer(&format!("{own_base}{extension}")).map_err(|message| vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }])?,
                     None => None,
                 };
-                let unhashed = match asked.as_ref().or(options.css_template.as_ref()) {
+                let own = if starts.get(c) == Some(&false) { options.css_later_template.as_ref() } else { options.css_template.as_ref() };
+                let unhashed = match asked.as_ref().or(own) {
                     Some(template) => template.replace("[name]", own_base).replace("[extname]", &extension).replace("[ext]", extension.trim_start_matches('.')),
                     None if options.one_sheet => format!("style{extension}"),
                     None => format!("{}{extension}", chunk.file.rsplit_once('.').map_or(chunk.file.as_str(), |(s, _)| s)),

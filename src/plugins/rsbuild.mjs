@@ -1,0 +1,158 @@
+// ---- Rsbuild ---------------------------------------------------------------------------
+// Rsbuild's plugins and settings end up in a configuration for Rspack, which Rsbuild itself makes (`initConfigs`). It is read as any other
+// webpack configuration is, without the parts that are this bundler's own work: compiling scripts, taking style sheets out, minifying.
+
+/** Rsbuild's core, from the project. */
+async function rsbuildCore(file) {
+  for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+    const home = path.join(dir, 'node_modules', '@rsbuild', 'core');
+    if (fs.existsSync(path.join(home, 'package.json'))) {
+      const { exports: given, main } = JSON.parse(fs.readFileSync(path.join(home, 'package.json'), 'utf8'));
+      const pick = (value) => (typeof value === 'string' ? value : value && typeof value === 'object' ? pick(value.import ?? value.node ?? value.default) : undefined);
+      return import(pathToFileURL(path.join(home, pick(given?.['.'] ?? given) ?? main ?? 'dist/index.js')).href);
+    }
+    if (dir === path.dirname(dir)) throw new Error(`@rsbuild/core is not installed: ${path.basename(file)} needs it`);
+  }
+}
+
+/** Loaders for what is done here without them. */
+const RSBUILD_NATIVE = /^builtin:(?:swc|lightningcss)-loader$|[\\/]compiled[\\/]style-loader[\\/]/;
+/** Loaders of Rsbuild that make something of the whole file, which is done here by the query (`?url`, `?worker`). */
+const RSBUILD_WHOLE = /[\\/]@rsbuild[\\/]core[\\/]dist[\\/](?:cssUrlLoader|workerLoader)\.m?js$/;
+const RSBUILD_PLUGINS = new Set(['CssExtractRspackPlugin', 'LibCssExtractPlugin']);
+
+/** Plugins of Rsbuild's own that are about its build and not about the result. (The first empties the output folder, which is never done here.) */
+const RSBUILD_LEFT_OUT = ['rsbuild:clean-output', 'rsbuild:file-size', 'rsbuild:progress', 'rsbuild:cache', 'rsbuild:lazy-compilation', 'rsbuild:rspack-profile', 'rsbuild:rsdoctor'];
+
+/** A rule without the loaders that are not needed, or null when nothing is left of it. `seen` is given the options of the script compiler. */
+function rsbuildRule(rule, seen) {
+  if (!rule || typeof rule !== 'object') return rule;
+  const loaderOf = (use) => String((typeof use === 'string' ? use : use?.loader) ?? '');
+  const out = { ...rule };
+  let took = false;
+  const uses = typeof rule.use === 'function' ? null : rule.use !== undefined ? toArray(rule.use) : rule.loader ? [{ loader: rule.loader, options: rule.options }] : null;
+  if (uses) {
+    for (const use of uses) if (/^builtin:swc-loader$/.test(loaderOf(use))) seen(use.options ?? {});
+    const kept = uses.some((use) => RSBUILD_WHOLE.test(loaderOf(use))) ? [] : uses.filter((use) => !RSBUILD_NATIVE.test(loaderOf(use)));
+    took = kept.length < uses.length;
+    delete out.loader;
+    delete out.options;
+    out.use = kept;
+    // (A style sheet with nothing left to do is one of this bundler's.)
+    if (took && kept.length === 0 && uses.some((use) => /lightningcss-loader$/.test(loaderOf(use))) && !uses.some((use) => RSBUILD_WHOLE.test(loaderOf(use)))) out.type ??= 'css/auto';
+  }
+  const empty = (r) => r === null || (r.use?.length === 0 && !/^(?:asset|css)/.test(r.type ?? '') && !r.oneOf && !r.rules);
+  if (rule.oneOf) {
+    // (A branch with nothing to do still keeps the ones after it from being used.)
+    out.oneOf = rule.oneOf.map((r) => rsbuildRule(r, seen) ?? { ...r, use: [], oneOf: undefined, rules: undefined, loader: undefined });
+    if (out.oneOf.every(empty)) delete out.oneOf;
+  }
+  if (rule.rules) {
+    out.rules = rule.rules.map((r) => rsbuildRule(r, seen)).filter((r) => r !== null);
+    if (out.rules.length === 0) delete out.rules;
+  }
+  const worked = took || rule.oneOf || rule.rules;
+  return worked && !out.oneOf && !out.rules && empty({ ...out, use: out.use ?? [] }) ? null : out;
+}
+
+/** The hooks around a build. Rsbuild's own build calls them, and its configuration has none of them: they are noted when a plugin registers them. */
+const RSBUILD_AROUND = ['onBeforeCreateCompiler', 'onAfterCreateCompiler', 'onBeforeBuild', 'onBeforeEnvironmentCompile', 'onAfterEnvironmentCompile', 'onAfterBuild', 'onCloseBuild'];
+
+/** Notes what the plugins of `rsbuild` register for those hooks; the result calls one of them. */
+function rsbuildHooks(rsbuild) {
+  const noted = new Map(RSBUILD_AROUND.map((name) => [name, { pre: [], normal: [], post: [] }]));
+  for (const plugin of rsbuild.getPlugins()) {
+    const { setup } = plugin;
+    if (typeof setup !== 'function') continue;
+    plugin.setup = function (api) {
+      const own = Object.fromEntries(RSBUILD_AROUND.filter((name) => typeof api[name] === 'function').map((name) => [name, (given) => {
+        const { order, handler } = typeof given === 'function' ? { handler: given } : given;
+        (noted.get(name)[order] ?? noted.get(name).normal).push(handler);
+      }]));
+      return setup.call(this, { ...api, ...own });
+    };
+  }
+  return async (name, params) => {
+    const { pre, normal, post } = noted.get(name);
+    for (const handler of [...pre, ...normal, ...post]) await handler(params);
+  };
+}
+
+/** Calls those hooks at their time. */
+const rsbuildAround = (call, environments, bundlerConfigs, name) => {
+  let isFirstCompile = true;
+  return {
+    apply(compiler) {
+      const before = async () => {
+        const isWatch = !!watchMode;
+        if (isFirstCompile) await call('onAfterCreateCompiler', { compiler, environments });
+        await call('onBeforeBuild', { bundlerConfigs, environments, isWatch, isFirstCompile });
+        await call('onBeforeEnvironmentCompile', { bundlerConfig: bundlerConfigs[0], environment: environments[name], isWatch, isFirstCompile });
+      };
+      compiler.hooks.run.tapPromise('rathkit:rsbuild', before);
+      compiler.hooks.watchRun.tapPromise('rathkit:rsbuild', before);
+      compiler.hooks.done.tapPromise('rathkit:rsbuild', async (stats) => {
+        const about = { isFirstCompile, stats, isWatch: !!watchMode };
+        isFirstCompile = false;
+        await call('onAfterEnvironmentCompile', { ...about, environment: environments[name], time: 0 });
+        await call('onAfterBuild', { ...about, environments });
+      });
+      compiler.hooks.shutdown.tapPromise('rathkit:rsbuild', () => call('onCloseBuild'));
+    },
+  };
+};
+
+/** The configuration that Rsbuild makes of an `rsbuild.config.*`, as one for webpack; what else is taken from it is in `rsbuild`. */
+async function rsbuildConfig(file) {
+  const core = await rsbuildCore(file);
+  const mode = cli.mode || (cli.serve ? 'development' : 'production');
+  const loaded = await core.loadConfig({ cwd: root, path: file, command: cli.serve ? 'dev' : 'build', envMode: mode });
+  const content = { ...loaded.content };
+  // (Rsbuild copies the public folder, and tells plugins where the output is.)
+  if (cli.outdir) {
+    const { distPath } = content.output ?? {};
+    content.output = { ...content.output, distPath: { ...(typeof distPath === 'string' ? {} : distPath), root: path.resolve(root, cli.outdir) } };
+  }
+  content.mode ??= mode === 'development' ? 'development' : 'production';
+  const rsbuild = await core.createRsbuild({ cwd: root, config: content, loadEnv: { mode }, ...(cli.environment ? { environment: [cli.environment] } : {}) });
+  rsbuild.removePlugins(RSBUILD_LEFT_OUT);
+  const environments = {};
+  rsbuild.addPlugins([{
+    name: 'rathkit:environments',
+    setup(api) {
+      api.modifyRspackConfig((_config, { environment }) => {
+        environments[environment.name] = environment;
+      });
+    },
+  }]);
+  const call = rsbuildHooks(rsbuild);
+  const configs = await rsbuild.initConfigs({ action: cli.serve ? 'dev' : 'build' });
+  if (configs.length > 1) throw new Error(`The config has several environments (${configs.map((c) => c.name).join(', ')}): name one with --environment`);
+  const [made] = configs;
+  await call('onBeforeCreateCompiler', { bundlerConfigs: configs, environments });
+  const config = { ...made };
+  let compile = null;
+  config.module = { ...made.module, rules: (made.module?.rules ?? []).map((rule) => rsbuildRule(rule, (options) => { compile ??= options; })).filter((rule) => rule !== null) };
+  const sheets = (made.plugins ?? []).find((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name))?.options ?? {};
+  config.plugins = (made.plugins ?? []).filter((plugin) => plugin && !RSBUILD_PLUGINS.has(plugin.constructor?.name));
+  // The files of a page are modules here.
+  for (const plugin of config.plugins) {
+    if (plugin.constructor?.name !== 'HtmlRspackPlugin') continue;
+    for (const options of [plugin.options, plugin.userOptions, plugin._args?.[0]]) if (options && typeof options === 'object' && options.scriptLoading !== 'blocking') options.scriptLoading = 'module';
+  }
+  config.plugins.push(rsbuildAround(call, environments, configs, made.name));
+  const pattern = (value, extension) => (typeof value === 'string' ? value.replace(/\[(?:contenthash|chunkhash|fullhash|hash)(:\d+)?\]/g, '[hash$1]').replaceAll('[ext]', extension) : null);
+  const output = made.output ?? {};
+  const react = compile?.jsc?.transform?.react ?? {};
+  config.rsbuild = {
+    names: {
+      entry: pattern(output.filename, '.js'), first: pattern(output.filename, '.js'), chunk: pattern(output.chunkFilename, '.js'), asset: pattern(output.assetModuleFilename, '[extname]'),
+      css: pattern(sheets.filename, '.css'), cssChunk: pattern(sheets.chunkFilename, '.css'), asks: false,
+    },
+    platform: toArray(made.target).some((target) => /^(?:async-)?node/.test(target)) ? 'node' : 'browser',
+    jsx: { mode: react.runtime ?? null, importSource: react.importSource ?? null, factory: react.pragma ?? null, fragment: react.pragmaFrag ?? null },
+  };
+  // (It has been chosen.)
+  cli.environment = undefined;
+  return config;
+}

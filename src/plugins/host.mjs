@@ -1627,6 +1627,10 @@ const webpackEntries = (entry, context) => {
   return paths(entry).map((p) => (p.startsWith('.') ? path.resolve(base, p) : p));
 };
 
+/** The name of each of those files: that of its entry (an entry of several files has it for the last one, which is its own). */
+const webpackEntryNames = (entry) => (entry && typeof entry === 'object' && !Array.isArray(entry)
+  ? Object.entries(entry).flatMap(([name, value]) => webpackEntries({ [name]: value }).map((_, i, all) => (i === all.length - 1 ? name : `${name}-${i + 1}`))) : []);
+
 const aliasPlugin = (alias) => {
   const entries = Array.isArray(alias) ? alias : Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement }));
   return {
@@ -1767,7 +1771,10 @@ async function init(params) {
   for (const entry of cli.entries ?? []) usedChunkNames.add(`${path.basename(entry, path.extname(entry))}.js`);
   let config = hosted?.shared?.config ?? hosted?.object ?? params.object ?? {};
   const parcelrcOnly = params.config && /\.parcelrc$/.test(params.config);
-  if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
+  if (/^rsbuild\.config\./.test(path.basename(configPath ?? '')) && !params.object && !hosted) {
+    process.env.NODE_ENV ||= cli.serve || cli.mode === 'development' ? 'development' : 'production';
+    config = await rsbuildConfig(configPath);
+  } else if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
     // (A build of an app that shares nothing has a config, and plugins, of its own.)
     const url = pathToFileURL(path.resolve(root, params.config)).href + (hosted ? `?build=${hosted.key}` : '');
     let mod;
@@ -2028,7 +2035,7 @@ async function init(params) {
       .filter((a) => typeof a?.find === 'string' && typeof a.replacement === 'string' && path.isAbsolute(a.replacement)).map((a) => [a.find, a.replacement]),
     conditions: resolveExtras.conditions,
     mainFields: resolveExtras.mainFields,
-    jsx: jsxSettings(config),
+    jsx: config.rsbuild?.jsx ?? jsxSettings(config),
     extensions: Array.isArray(config.resolve?.extensions) ? config.resolve.extensions.filter((e) => typeof e === 'string') : [],
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
@@ -2037,8 +2044,9 @@ async function init(params) {
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
     // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.
-    inputNames: named && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input).map((name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_')) : [],
-    names: named ? namePatterns(ownOutput) : null,
+    inputNames: config.rsbuild ? webpackEntryNames(config.entry) : named && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input).map((name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_')) : [],
+    names: named ? namePatterns(ownOutput) : config.rsbuild?.names ?? null,
+    forBrowser: config.rsbuild?.platform === 'browser',
     buildsUrls: named,
     // (All of them in a library, which has no pages to serve files to.)
     inlineLimit: !named ? 0 : own.build?.lib ? 1e9 : typeof inlineLimit() === 'function' ? 4096 : Number(inlineLimit()) || 0,
