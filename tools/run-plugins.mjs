@@ -47,6 +47,19 @@ for (const name of names) {
     }
   }
 }
+// The names of the output are templates: the small builds that a loader's result is run in have a made-up name, which must not go into one.
+if (!only.length || only.includes('webpack-extract-css')) {
+  const out = join(tmp, 'extract-names');
+  const b = spawnSync(bin, ['bundle', 'main.js', '--outdir', out, '--splitting', '--entry-names=static/[name].[hash]', '--chunk-names=static/[name].[hash]'], { cwd: join(base, 'webpack-extract-css'), encoding: 'utf8' });
+  builds++;
+  const written = existsSync(join(out, 'static')) ? readdirSync(join(out, 'static')) : [];
+  const sheet = written.find((f) => /^main\..+\.css$/.test(f));
+  if (b.status !== 0 || !sheet || !readFileSync(join(out, 'static', sheet), 'utf8').includes('.card_x1')) {
+    failed++;
+    console.log(`FAIL webpack-extract-css with name templates (exit ${b.status}, wrote ${written.join(', ') || 'nothing'}): ${b.stderr}`);
+  }
+}
+
 console.log(failed ? `${failed} failure(s)` : `all ${builds} plugin builds agree`);
 if (!failed) try { rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} // Windows may still hold a file of a process that just ended
 process.exit(failed ? 1 : 0);

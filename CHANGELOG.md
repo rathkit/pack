@@ -30,6 +30,7 @@ about stability.
 ### Fixed
 
 - `rkp bundle --app` with `--list-files`, `--metafile` or `--depfile`: the file tells of all environments. It had only the one built last, and not the files copied from `public/`.
+- A webpack configuration with `mini-css-extract-plugin` and a template for the names of the output (`--entry-names=[name]-[hash]`): the build failed at the first style sheet.
 
 ## 0.8.0-beta.0 - 2026-12-31
 
