@@ -42,7 +42,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--platform=browser\|node` | partly | `node` (the default here) leaves Node's built-in modules as imports; `browser` does not, so an import of `fs` is an error, as in esbuild. With `browser`, `process.env.NODE_ENV` is `"production"` whatever `--minify` says (esbuild: `"development"` unless minifying) (gap 11) | `platform-node`, `platform-browser`, `gap-node-env-development` |
 | `--platform=neutral` | partly | treated as `browser`; the default main fields and conditions of esbuild's `neutral` are not applied (gap 11) | `platform-neutral` |
 | `--target=` | supported | years and engines, as a list: `es2015,chrome58`; syntax newer than the target is rewritten | `target-list`, `target-esnext` |
-| `--supported:feature=` | gap | gap 5 | `gap-supported` |
+| `--supported:feature=` | partly | the syntax after es2015 that Pack rewrites; for older syntax the target is `es5` | `supported` |
 | `--minify`, `--minify-whitespace`, `--minify-identifiers`, `--minify-syntax` | supported | output size is compared with esbuild in the benchmark | `minify`, `minify-whitespace`, `minify-identifiers`, `minify-syntax` |
 | `--keep-names` | supported | | `keep-names` |
 | `--mangle-props=`, `--reserve-props=`, `--mangle-quoted`, `--mangle-cache=` | gap | gap 4 | `gap-mangle-props`, `gap-reserve-props`, `gap-mangle-quoted`, `gap-mangle-cache` |
@@ -108,7 +108,8 @@ differ are listed. An option the API does not have is a `TypeError` (a typo is n
 | `metafile` | partly | a file name, not `true`; the result has the metafile too (esbuild: `true`, and the result has it) (gap 7) | `gap-api-metafile-boolean` |
 | `write` | gap | `write: false` and `outputFiles` (gap 7) | `gap-api-write-false` |
 | `stdin` | gap | gap 6 | `gap-api-stdin` |
-| `supported`, `dropLabels`, `ignoreAnnotations`, `jsxSideEffects` | gap | gap 5 | `gap-api-supported` |
+| `supported` | partly | as `--supported:` | `api-supported` |
+| `dropLabels`, `ignoreAnnotations`, `jsxSideEffects` | gap | gap 5 | none (an unknown option is a `TypeError`) |
 | `mangleProps`, `reserveProps`, `mangleQuoted`, `mangleCache` | gap | gap 4 | `gap-api-mangleProps` |
 | `outbase`, `sourceRoot`, `lineLimit`, `logOverride`, `nodePaths` | gap | gaps 3, 8, 10 | none (an unknown option is a `TypeError`) |
 | `plugins` | partly | plugin objects (esbuild's `{ name, setup(build) }` among them, and Rollup and Vite hooks), `{ module }` descriptors, or a config file; see the plugin table | `tools/run-plugins.mjs` |
@@ -155,7 +156,7 @@ Each is a candidate for an issue. They are numbered as the rows above name them.
 2. Output naming: one file per entry without `--splitting`, a single entry's file named after it, `--outbase`.
 3. `[dir]` in `--entry-names` and `--chunk-names`.
 4. Property mangling: `--mangle-props`, `--reserve-props`, `--mangle-quoted`, `--mangle-cache`.
-5. Feature switches: `--supported:`, `--drop-labels`, `--ignore-annotations`, `--jsx-side-effects`, `--jsx=preserve`.
+5. Feature switches: `--drop-labels`, `--ignore-annotations`, `--jsx-side-effects`, `--jsx=preserve`.
 6. A transform API and standard input as the entry.
 7. A context API (`rebuild`, `watch`, `serve`, `cancel`, `dispose`), `write: false` with `outputFiles`, `metafile: true`.
 8. Source map extras: `--sourcemap=both`, `--source-root`, `--sourcefile`.

@@ -109,6 +109,9 @@ jobs:
       - run: node tools/run-app.mjs
       - run: node tools/run-vitest.mjs
       - run: node tools/run-storybook.mjs
+      # (Apart from test-deps: Angular needs another TypeScript.)
+      - run: pnpm install --dir test-deps-angular --frozen-lockfile --ignore-scripts
+      - run: node tools/run-angular.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
@@ -279,6 +282,9 @@ jobs:
       - run: node tools/run-app.mjs
       - run: node tools/run-vitest.mjs
       - run: node tools/run-storybook.mjs
+      # (Apart from test-deps: Angular needs another TypeScript.)
+      - run: pnpm install --dir test-deps-angular --frozen-lockfile --ignore-scripts
+      - run: node tools/run-angular.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs

@@ -94,6 +94,8 @@ export interface Options {
   loader?: Record<string, 'text' | 'base64' | 'dataurl' | 'binary' | 'file' | 'empty' | 'css' | 'local-css'>;
   /** What becomes of the comments that say who wrote code and under what terms (`/*! ... *\/`, `@license`, `@preserve`). Many licenses ask for the notice to go with copies of the code, so choose other than the default for a build you give to others: left out (`none`, the default), put after the code of the file that has it (`eof`), put in `NAME.LEGAL.txt` and named at the end of the file (`linked`), or put in that file without a mention (`external`). */
   legalComments?: 'eof' | 'none' | 'linked' | 'external';
+  /** Features the output may use or not, whatever `target` says, by esbuild's names: `{ 'async-await': false }`. */
+  supported?: Record<string, boolean>;
   /** Files whose named exports stand in for the globals of the same names (`Buffer`, `process`) in every module that uses one; a file no module needs is not bundled. */
   inject?: string[];
   /** The names of entry files, with `[name]` and `[hash]` filled in (a hash of what is in the file and in the files it loads, so a name changes when anything the file runs does), and folders: `js/[name].[hash]`. Default `[name]`. */

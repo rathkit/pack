@@ -22,12 +22,17 @@ about stability.
 
 - `rkp exec vitest` runs Vitest with the project's modules made ready by Pack, all that the tests need in one go. Vitest, its configuration and the plugins stay as they are
   ([#44](https://github.com/rathkit/pack/issues/44)).
+- `--supported:NAME=true|false` (`supported` in the API) says of one feature whether the output may use it, whatever the target says: `--supported:async-await=false` rewrites `await` for `zone.js`.
 - `rkp exec storybook build` builds a Storybook that uses its Vite builder ([#43](https://github.com/rathkit/pack/issues/43)).
+- `rkp exec ng build` and `rkp exec ng serve` build Angular applications (the `application` builder) with Pack in place of esbuild ([#45](https://github.com/rathkit/pack/issues/45)).
+  Angular still compiles the templates, and the style sheets of components stay with esbuild.
 - Pages of a Vite config may come from plugins: `resolveId` and `load` are asked for a page, `transformIndexHtml` hooks with the order `pre` run before its scripts are looked for,
   and a script of a page may be a module of a plugin.
 
 ### Changed
 
+- `--watch` with plugins reads a module again only when a plugin gives another text for it, and a build whose plugins do not look at the finished files no longer hands them over.
+- In the metafile, the file of an `import()` has an `entryPoint`, as in esbuild.
 - A build with `--splitting` and `--sourcemap` that writes many chunks is faster: for the map of each chunk, Pack looked at the modules of all chunks. Of 1,500 small chunks it takes 0.29 s
   instead of 0.61 s.
 - The first build after `--watch` starts is nearly as fast as a build without it. What it keeps for the next build was worked out on one core; now it is shared out, as in a build

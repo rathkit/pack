@@ -345,7 +345,7 @@ pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs"))] {
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs"))] {
             std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
         }
     }
@@ -746,6 +746,11 @@ impl PluginHost {
         self.call("watchChange", &format!("{{\"changes\":[{}]}}", items.join(","))).map(|_| ())
     }
 
+    /// What the plugins said of modules is dropped: the next build asks again.
+    pub fn forget(&self) -> Result<(), String> {
+        self.call("forget", "{}").map(|_| ())
+    }
+
     pub fn close_watcher(&self) -> Result<(), String> {
         self.call("closeWatcher", "{}").map(|_| ())
     }
@@ -982,7 +987,16 @@ impl PluginHost {
             })
             .collect();
         let params = format!("{{\"files\":[{}],\"options\":{{\"format\":{},\"dir\":{}}}}}", list.join(","), quote(format), opt_str(dir));
-        let result = self.call("generateBundle", &params)?;
+        Ok(Self::files_of(&self.call("generateBundle", &params)?))
+    }
+
+    /// The files plugins emitted that are not among `names`.
+    fn emitted_files(&self, names: &[String]) -> Result<Vec<BundleFile>, String> {
+        Ok(Self::files_of(&self.call("emittedFiles", &format!("{{\"names\":{}}}", string_list(names)))?).0)
+    }
+
+    /// The files in an answer of the host, and the names of those it took away.
+    fn files_of(result: &Json) -> (Vec<BundleFile>, Vec<String>) {
         let mut changed = Vec::new();
         for item in result.get("files").and_then(Json::as_array).unwrap_or(&[]) {
             let text = |key: &str| item.get(key).and_then(Json::as_str).map(str::to_string);
@@ -998,7 +1012,7 @@ impl PluginHost {
             changed.push(BundleFile { file_name, is_chunk, name: text("name"), is_entry: false, code, bytes, map: text("map"), original: text("originalFileName"), info: None });
         }
         let deleted = result.get("deleted").and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-        Ok((changed, deleted))
+        (changed, deleted)
     }
 
     pub fn write_bundle(&self, names: &[String], format: &str, dir: Option<&str>) -> Result<(), String> {
@@ -1152,6 +1166,13 @@ pub fn post_process(host: &PluginHost, output: &mut Output, format: &str, dir: O
     render_chunks(host, &mut output.files, &output.chunks, format)?;
     output.fill_in_hashes();
     let (files, chunks) = (&mut output.files, &output.chunks);
+    // With no plugin that looks at the finished files they stay here: the text and maps of a large program take longer to hand over than to make.
+    if !host.has("wholeBundle") {
+        let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+        let emitted = host.emitted_files(&names)?;
+        files.extend(emitted.into_iter().map(|item| OutputFile { name: item.file_name, code: item.code, map: item.map, data: item.bytes, original: item.original, title: None }));
+        return Ok(());
+    }
     let info_of = |name: &str| chunks.iter().find(|c| c.file == name);
     let view: Vec<BundleFile> = files
         .iter()

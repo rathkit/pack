@@ -784,6 +784,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut inject_files: Vec<String> = Vec::new();
     let mut tsconfig_raw: Option<String> = None;
     let mut target_given = false;
+    let mut supported: Vec<(String, bool)> = Vec::new();
     let mut browserslist_queries: Option<String> = None;
     let mut bundle_options = rathkit_pack::bundle::Options::default();
     let mut it = args.iter();
@@ -964,6 +965,17 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     }
                     Err(message) => {
                         eprintln!("error: --target: {message}");
+                        return Done::Exit(ExitCode::from(2));
+                    }
+                }
+            }
+            // --supported:async-await=false: one feature the output may use, or not, whatever the target says.
+            arg if arg == "--supported" || arg.starts_with("--supported:") => {
+                let spec = if arg == "--supported" { it.next().cloned().unwrap_or_default() } else { arg["--supported:".len()..].to_string() };
+                match spec.split_once('=') {
+                    Some((name, value @ ("true" | "false"))) => supported.push((name.to_string(), value == "true")),
+                    _ => {
+                        eprintln!("error: --supported takes a feature and true or false, such as --supported:async-await=false");
                         return Done::Exit(ExitCode::from(2));
                     }
                 }
@@ -1182,6 +1194,12 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: browserslist: {message}");
                 return Done::Exit(ExitCode::from(2));
             }
+        }
+    }
+    for (name, value) in &supported {
+        if let Err(message) = bundle_options.target.set_supported(name, *value) {
+            eprintln!("error: --supported: {message}");
+            return Done::Exit(ExitCode::from(2));
         }
     }
     // Entries with names are files of their own, named so.
@@ -1809,6 +1827,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         host.set_child_builder(Some(std::sync::Arc::new(move |entry: &str, global: &str| child_build(&for_children, entry, global))));
     }
     if job.watch {
+        if std::env::var_os("RATHKIT_BUILD_WHEN_ASKED").is_some() {
+            return build_when_asked(&job);
+        }
         return watch_loop(job);
     }
     rathkit_pack::written::reset();
@@ -3076,6 +3097,31 @@ fn open_in_browser(server: &str, page: &str) {
 
 /// The port of the server that is starting again, and with `--https` the one behind the proxy. Zero when there was none.
 static LAST_PORTS: std::sync::Mutex<(u16, u16)> = std::sync::Mutex::new((0, 0));
+
+/// Builds, then builds again for each line on the standard input, until that ends. For a program that has its own watcher, and plugins in it that know what changed
+/// (`rkp exec ng serve`, src/plugins/angular.mjs). A line on the standard error says that a build is over and how.
+fn build_when_asked(job: &Job) -> Done {
+    rathkit_pack::watch::keep_freed_memory();
+    if let Some(host) = &job.host {
+        host.set_watch_mode(true);
+    }
+    let mut lines = std::io::stdin().lines();
+    loop {
+        rathkit_pack::reads::reset();
+        let outcome = run_tracked(job);
+        eprintln!("rkp:built {}", if outcome.ok { "well" } else { "with errors" });
+        rathkit_pack::watch::after_build();
+        if !matches!(lines.next(), Some(Ok(_))) || job.host.as_ref().is_some_and(|host| host.forget().is_err()) {
+            break;
+        }
+    }
+    if let Some(host) = &job.host {
+        let _ = host.close_watcher();
+        let _ = host.close_bundle();
+        host.shutdown();
+    }
+    Done::Exit(ExitCode::SUCCESS)
+}
 
 /// Builds, then builds again whenever a file the build read changes, until interrupted. A change to
 /// the config file starts the whole command again, since the plugins come from there.

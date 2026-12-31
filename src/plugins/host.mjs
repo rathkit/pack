@@ -1673,9 +1673,9 @@ async function init(params) {
   if (compilesFirst) process.env.NODE_ENV ||= cli.serve ? 'development' : 'production';
   if (!hosted && !guest) installWebpackShims();
   for (const entry of cli.entries ?? []) usedChunkNames.add(`${path.basename(entry, path.extname(entry))}.js`);
-  let config = hosted?.shared?.config ?? params.object ?? {};
+  let config = hosted?.shared?.config ?? hosted?.object ?? params.object ?? {};
   const parcelrcOnly = params.config && /\.parcelrc$/.test(params.config);
-  if (params.config && !params.object && !parcelrcOnly && !hosted?.shared) {
+  if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
     // (A build of an app that shares nothing has a config, and plugins, of its own.)
     const url = pathToFileURL(path.resolve(root, params.config)).href + (hosted ? `?build=${hosted.key}` : '');
     let mod;
@@ -1886,9 +1886,10 @@ async function init(params) {
   // (so does a webpack rule that names sass-loader, less-loader or stylus-loader.)
   const ruleLoaders = flatten(rules ?? []).flatMap(function expand(r) { return [r, ...flatten(r.rules ?? []).flatMap(expand), ...flatten(r.oneOf ?? []).flatMap(expand)]; }).flatMap((r) => normalizeUse(r).map((u) => String(u.loader ?? '')));
   const ownPreprocessor = [...pre, ...list, ...post].some((plugin) => /less|sass|scss|stylus/i.test(plugin?.name ?? '')) || ruleLoaders.some((l) => /(?:^|[\\/])(?:sass|less|stylus)-loader(?:[\\/]|$)/.test(l));
-  const preprocessors = await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
+  // (Plugins of esbuild's do that themselves.)
+  const preprocessors = hosted?.object ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
-  if (hosted) plugins.push(hosted.collector);
+  if (hosted?.collector) plugins.push(hosted.collector);
   const { manifest } = environment.options.build ?? {};
   // An environment of a Vite config is built (`--environment NAME`, or `--ssr`, which is `ssr`): its files are named and referred to as the config says.
   const named = !!(cli.environment || cli.ssr);
@@ -1915,6 +1916,8 @@ async function init(params) {
     : typeof workerOutput?.chunkFileNames === 'string' ? workerOutput.chunkFileNames : inAssets('.js') ?? 'assets/[name]-[hash].js');
   const oneFile = named && (ownOutput.codeSplitting === false || ownOutput.inlineDynamicImports === true);
   if (named && !oneFile) readCodeGroups(ownOutput);
+  // (who is given the finished files; the hooks of a page are given them beside the page)
+  hooks.wholeBundle = hooks.generateBundle || hooks.writeBundle || plugins.some((p) => p.transformIndexHtml);
   hooks.moduleGraph ||= codeGroups.some((g) => g.tags?.length > 0);
   federationOptions ??= config.federation ?? config.moduleFederation ?? null;
   return {
@@ -2278,6 +2281,13 @@ const handlers = {
     return null;
   },
 
+  /** Every plugin is asked about every module again, as esbuild does for each build: they know what changed. */
+  forget() {
+    for (const kept of [loadCache, transformCache, emitted, moduleInfo]) kept.clear();
+    emittedChunks.length = 0;
+    return null;
+  },
+
   async closeWatcher() {
     for (const plugin of hooksOf('closeWatcher')) await callHook(plugin, 'closeWatcher', []);
     return null;
@@ -2433,6 +2443,19 @@ const handlers = {
       }
     }
     return { files: result, deleted: files.map((f) => f.fileName).filter((n) => !(n in bundle)) };
+  },
+
+  /** The files plugins emitted that are not among `names`: all there is to ask when no plugin looks at the finished files. */
+  emittedFiles({ names }) {
+    const there = new Set(names);
+    const files = [];
+    for (const { fileName, name, source } of emitted.values()) {
+      if (source === undefined || there.has(fileName)) continue;
+      there.add(fileName);
+      const binary = typeof source !== 'string';
+      files.push({ fileName, name, type: 'asset', source: binary ? Buffer.from(source).toString('base64') : source, encoding: binary ? 'base64' : 'utf8' });
+    }
+    return { files, deleted: [] };
   },
 
   async writeBundle({ options, names }) {

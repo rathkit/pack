@@ -75,6 +75,8 @@ pub struct Module {
     pub css: Option<CssSheet>,
     /// Modification time and size of the file when it was read, for builds that reuse modules (watching).
     pub stamp: Option<Stamp>,
+    /// In a build with plugins, where the text of a module is theirs to say: how the text was read, if a module with the same text may stand in for it.
+    read_as: Option<ReadAs>,
     /// Where each request of the module was found, for builds that reuse modules and the places they found (watching with file events).
     pub targets: Option<Vec<Target>>,
     /// What the bundler works out from this module alone and keeps for the next build while the module itself is kept.
@@ -203,6 +205,9 @@ pub fn file_stamp(path: &Path) -> Option<Stamp> {
     std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))
 }
 
+/// What the text of a module is read as: by which rules, and in which language if that is not told by its name.
+type ReadAs = (Mode, Option<&'static str>);
+
 /// Modules from the last build, kept for the next: one whose file has not changed is not read, parsed or
 /// scanned again; only its imports are resolved again.
 #[derive(Default)]
@@ -226,6 +231,15 @@ impl ModuleCache {
         let mut modules = self.modules.lock().unwrap();
         match modules.get(path) {
             Some(m) if m.stamp == Some(stamp) => modules.remove(path),
+            _ => None,
+        }
+    }
+
+    /// The module kept under this name, if its text is this one and was read in the same way.
+    fn take_text(&self, name: &Path, text: &str, read_as: ReadAs) -> Option<Module> {
+        let mut modules = self.modules.lock().unwrap();
+        match modules.get(name) {
+            Some(m) if m.read_as == Some(read_as) && m.cut_off == 0 && *m.source == text => modules.remove(name),
             _ => None,
         }
     }
@@ -254,7 +268,7 @@ impl ModuleCache {
         self.modules.lock().unwrap().get(path)?.stamp
     }
 
-    /// Keeps the modules of a finished build (those read from disk without plugins).
+    /// Keeps the modules of a finished build.
     pub fn store(&self, graph: Graph) {
         self.modules.lock().unwrap().clear();
         *self.kept.lock().unwrap() = Some(graph);
@@ -267,7 +281,7 @@ impl ModuleCache {
         let mut modules = self.modules.lock().unwrap();
         modules.clear();
         for module in graph.modules {
-            if module.stamp.is_some() {
+            if module.stamp.is_some() || module.read_as.is_some() {
                 modules.insert(module.path.clone(), module);
             }
         }
@@ -595,7 +609,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: Default::default(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: Default::default(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, read_as: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
@@ -1469,6 +1483,20 @@ impl<'a> Context<'a> {
                 }),
             }
         };
+        // With plugins the text is asked for again each time. Reading it is not, when it is the text of the last build. (What `--inject` adds to it depends on what is in it.)
+        let read_as = mode.filter(|_| self.options.plugins.is_some() && self.options.cache.is_some() && loader.is_none() && !used_glob && self.options.inject.is_empty() && diagnostics.is_empty()).map(|mode| (mode, syntax_hint));
+        // Imports in a module a plugin made up are relative to where the plugin says, else to the project.
+        let virtual_dir = if resolve_dir.is_none() && (path.is_absolute() || path.has_root()) && !id.starts_with('\0') { None } else { Some(resolve_dir.clone().unwrap_or_else(|| self.cwd.to_path_buf())) };
+        let dir = virtual_dir.as_deref().unwrap_or_else(|| path.parent().unwrap_or(Path::new("/")));
+        if let Some(mut module) = read_as.and_then(|read_as| self.options.cache.as_ref()?.take_text(module_path, &source, read_as)) {
+            let targets: Vec<Target> = module.record.requests.iter().map(|request| if self.options.server && worker.is_none() && request.kind == RequestKind::WorkerUrl { Target::Unresolved } else { self.resolve_request(dir, path, request, false, &mut diagnostics) }).collect();
+            module.id = ModuleId(slot as u32);
+            module.edges = Vec::new();
+            module.side_effects = plugin_side_effects.unwrap_or_else(|| package.as_ref().is_none_or(|p| p.file_has_side_effects(path)));
+            module.package = package;
+            module.passes = self.unasked(&module, &targets);
+            return Ok(Processed { module, targets, diagnostics });
+        }
         let (kind, parsed, record) = match mode {
             None => (ModuleKind::Json, None, ModuleRecord::default()),
             Some(mode) => {
@@ -1555,9 +1583,6 @@ impl<'a> Context<'a> {
                 (kind, Some(Tree::from(parsed)), record)
             }
         };
-        // Imports in a module a plugin made up are relative to where the plugin says, else to the project.
-        let virtual_dir = if resolve_dir.is_none() && (path.is_absolute() || path.has_root()) && !id.starts_with('\0') { None } else { Some(resolve_dir.clone().unwrap_or_else(|| self.cwd.to_path_buf())) };
-        let dir = virtual_dir.as_deref().unwrap_or_else(|| path.parent().unwrap_or(Path::new("/")));
         let mut targets = Vec::with_capacity(record.requests.len());
         let mut given = 0;
         for request in &record.requests {
@@ -1580,7 +1605,9 @@ impl<'a> Context<'a> {
             None => package.as_ref().is_none_or(|p| p.file_has_side_effects(path)),
         });
         let stamp = if used_glob { None } else { stamp };
-        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, targets: None, memo: Memo::default() };
+        // (An import of names that are not told is the files that fit, which may be others next time.)
+        let read_as = read_as.filter(|_| !used_glob && diagnostics.is_empty() && !parsed.as_ref().is_some_and(|p| p.ast.variable_import));
+        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, read_as, targets: None, memo: Memo::default() };
         module.passes = self.unasked(&module, &targets);
         Ok(Processed { module, targets, diagnostics })
     }
@@ -1883,7 +1910,7 @@ mod external_tests {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Module,
     Script,

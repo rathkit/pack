@@ -443,6 +443,7 @@ fn the_metafile_lists_inputs_outputs_and_what_connects_them() {
         _ => None,
     };
     assert!(lazy.is_some_and(|l| l.get("inputs").unwrap().get("lazy.js").is_some()), "the lazy file holds lazy.js");
+    assert_eq!(lazy.and_then(|l| l.get("entryPoint")).and_then(Json::as_str), Some("lazy.js"), "the file of an import() says which module it starts from");
     assert!(main.get("imports").and_then(Json::as_array).unwrap().iter().any(|i| i.get("kind").and_then(Json::as_str) == Some("dynamic-import")));
     assert!(outputs.get("out/main.css").unwrap().get("inputs").unwrap().get("s.css").is_some());
     let _ = std::fs::remove_dir_all(&dir);

@@ -624,6 +624,12 @@ fn file_stem(graph: &Graph, id: ModuleId) -> String {
     name.chars().map(|c| if c.is_control() || "\"#$%&*+,:;<=>?[]^`{|}\\/".contains(c) { '_' } else { c }).collect()
 }
 
+/// The digits of a hash in a file name. A build that answers for esbuild has capitals (`RATHKIT_HASHES`): what is built on esbuild tells its names by them.
+fn hash_digits() -> &'static [u8; 36] {
+    static CAPITALS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *CAPITALS.get_or_init(|| std::env::var_os("RATHKIT_HASHES").is_some_and(|v| v == "capitals")) { b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" } else { b"0123456789abcdefghijklmnopqrstuvwxyz" }
+}
+
 /// `length` letters and digits for a hash.
 fn digits(mut hash: u64, length: usize) -> String {
     let mut text = String::new();
@@ -633,7 +639,7 @@ fn digits(mut hash: u64, length: usize) -> String {
             hash = (hash ^ i as u64).wrapping_mul(0x100000001b3).rotate_left(23);
             left = hash;
         }
-        text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(left % 36) as usize] as char);
+        text.push(hash_digits()[(left % 36) as usize] as char);
         left /= 36;
     }
     text
@@ -3348,15 +3354,7 @@ impl<'a> Bundler<'a> {
                     hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
                 }
             }
-            let digest = {
-                let mut n = hash;
-                let mut text = String::new();
-                for _ in 0..8 {
-                    text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize] as char);
-                    n /= 36;
-                }
-                text
-            };
+            let digest = digits(hash, 8);
             let mut ext = ".js";
             let group_stem = chunk.group.filter(|_| chunk.roots.is_empty()).map(|g| {
                 let group = &self.module_groups.groups[g];

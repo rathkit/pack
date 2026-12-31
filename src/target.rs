@@ -200,6 +200,8 @@ pub struct Target {
     year: u16,
     /// The features some engine of the target lacks, one bit each.
     lacks: u64,
+    /// The features it has whatever the year and the engines say (`--supported:NAME=true`).
+    has: u64,
     /// An engine was named, so the browsers the style sheets must work in are known.
     engines: bool,
     /// The target as it was written, for messages.
@@ -208,7 +210,7 @@ pub struct Target {
 
 impl Target {
     /// Nothing is rewritten.
-    pub const ESNEXT: Target = Target { year: u16::MAX, lacks: 0, engines: false, label: "esnext" };
+    pub const ESNEXT: Target = Target { year: u16::MAX, lacks: 0, has: 0, engines: false, label: "esnext" };
 
     /// A list of `es2015` to `es2025` (`es6` is `es2015`), `esnext`, and engines with a version (`chrome80`, `safari13.1`, `node18`,
     /// `firefox78`, `ios14.5`, `edge90`, `opera70`), separated by commas. The output uses only what all of them have.
@@ -269,12 +271,40 @@ impl Target {
             return Err("an empty target: use es5, es2015 to es2025, esnext, or an engine with a version such as chrome80".to_string());
         }
         let label: &'static str = Box::leak(text.trim().to_ascii_lowercase().into_boxed_str());
-        Ok(Target { year, lacks, engines, label })
+        Ok(Target { year, lacks, has: 0, engines, label })
     }
 
     /// Whether the target has the feature as it is: its language year does, and so does every engine in it.
     pub fn supports(self, feature: Feature) -> bool {
-        self.year >= feature.since() && self.lacks & (1 << (feature as u32)) == 0
+        let bit = 1 << (feature as u32);
+        self.has & bit != 0 || (self.year >= feature.since() && self.lacks & bit == 0)
+    }
+
+    /// `--supported:NAME=true|false`: says of one feature, by esbuild's name for it, whether the output may use it, whatever the target says.
+    pub fn set_supported(&mut self, name: &str, supported: bool) -> Result<(), String> {
+        let features: &[Feature] = match name {
+            "exponent-operator" => &[Feature::Exponent],
+            // Whoever cannot have `await` cannot have it in a loop or a generator.
+            "async-await" if !supported => &[Feature::AsyncFunction, Feature::AsyncIteration],
+            "async-await" => &[Feature::AsyncFunction],
+            "async-generator" | "for-await" => &[Feature::AsyncIteration],
+            "object-rest-spread" => &[Feature::ObjectSpread, Feature::ObjectRest],
+            "optional-catch-binding" => &[Feature::OptionalCatch],
+            "optional-chain" => &[Feature::OptionalChain],
+            "nullish-coalescing" => &[Feature::NullishCoalescing],
+            "bigint" => &[Feature::BigInt],
+            "logical-assignment" => &[Feature::LogicalAssignment],
+            "class-field" | "class-static-field" => &[Feature::ClassField],
+            "class-static-blocks" => &[Feature::ClassStaticBlock],
+            "top-level-await" => &[Feature::TopLevelAwait],
+            _ if name.starts_with("class-private-") => &[Feature::ClassPrivate],
+            _ => return Err(format!("'{name}' is not a feature that is rewritten on its own: async-await, async-generator, bigint, class-field, class-private-field, class-static-blocks, exponent-operator, for-await, logical-assignment, nullish-coalescing, object-rest-spread, optional-catch-binding, optional-chain or top-level-await")),
+        };
+        for &feature in features {
+            let bit = 1 << (feature as u32);
+            (self.has, self.lacks) = if supported { (self.has | bit, self.lacks & !bit) } else { (self.has & !bit, self.lacks | bit) };
+        }
+        Ok(())
     }
 
     /// Whether a style sheet may use a CSS feature: an engine is named and every engine named has it. With no engine (`esnext`, `es2020`)
@@ -329,6 +359,17 @@ mod tests {
         assert!(Target::ESNEXT.supports(Feature::ClassStaticBlock));
         assert!(!Target::parse("es2015").unwrap().supports(Feature::Exponent));
         assert!(Target::parse("es2015").unwrap().supports(Feature::Class));
+    }
+
+    #[test]
+    fn one_feature_is_set_apart() {
+        let mut modern = Target::parse("chrome120").unwrap();
+        modern.set_supported("async-await", false).unwrap();
+        assert!(!modern.supports(Feature::AsyncFunction) && !modern.supports(Feature::AsyncIteration) && modern.supports(Feature::OptionalChain) && !modern.is_esnext());
+        let mut old = Target::parse("es2015").unwrap();
+        old.set_supported("optional-chain", true).unwrap();
+        assert!(old.supports(Feature::OptionalChain) && !old.supports(Feature::NullishCoalescing) && !old.lacks_es2015());
+        assert!(old.set_supported("arrow", false).unwrap_err().contains("async-await"));
     }
 
     #[test]

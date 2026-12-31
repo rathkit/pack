@@ -22,6 +22,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--global SPEC=NAME...` | `globals` | `iife`: the global an external module is read from, `react=React`. |
 | `--platform-browser` | `platform` | The program is for browsers: Node's own modules are not left outside. In the API: `platform: 'browser'`. |
 | `--target VERSION` | `target` | The oldest JavaScript the output may need: `es2015` to `es2025`, `esnext` (the default: nothing is rewritten), `es5`, or engines as `chrome80,safari14,node18`. |
+| `--supported NAME=true\|false...` | `supported` | One feature the output may use or not, whatever the target says, by esbuild's name for it: `async-await=false` rewrites `await` for `zone.js`. |
 | `--browserslist QUERIES` |  | The browsers when there is no `--target`, `'chrome >= 80, ie 11'`. Without it, the browserslist of the project is read. |
 | `--splitting` | `splitting` | Code that entries share, and code loaded with `import()`, goes to files of its own (`esm` only). |
 | `--watch` |  | Build again when a file changes, until stopped. |
@@ -158,6 +159,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
   is left to it. It ends with the exit code of the command.
 - `rkp exec vite build` is `rkp bundle --app` with the options of Vite's command line. (`--watch` is left to Vite.)
 - `rkp exec storybook build` builds a Storybook that uses its Vite builder. (`rkp exec storybook dev` runs too, with Vite's server; the webpack builder is left as it is.)
+- `rkp exec ng build` and `rkp exec ng serve` build Angular applications (the `application` builder) with rkp in place of esbuild. Angular compiles the templates; the style sheets of components stay with esbuild.
 - `rkp exec vitest` runs Vitest with the project's modules and test files made ready by Pack, together, where Vite does them one by one. The configuration, the plugins, mocks and
   reports stay Vitest's. Vite still makes a module that a plugin of the project changes, that uses `import.meta.glob`, or that mocks (`vi.mock` and the like), and all of them
   with coverage, in browser mode, or where Vite's dependency optimizer is on for tests. A test on the text of a function (`fn.toString()`) sees it as it was written, not as

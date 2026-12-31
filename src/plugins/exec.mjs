@@ -9,6 +9,8 @@ if (typeof nodeModule.registerHooks !== 'function') {
 }
 const host = new URL('./host.mjs', import.meta.url).href;
 const runner = new URL('./runner.mjs', import.meta.url).href;
+const angular = new URL('./angular.mjs', import.meta.url).href;
+
 /** What Node loads. Where a command has hooks of `module.register` too, as Storybook does, Node 22.15 gives a CommonJS file without its text, and then refuses that. */
 function loaded(url, context, next) {
   try {
@@ -18,7 +20,6 @@ function loaded(url, context, next) {
     return { format: 'commonjs', shortCircuit: true, source: fs.readFileSync(new URL(url)) };
   }
 }
-
 
 /** Vite's own command line. It takes `createBuilder` from a file inside Vite: here it gets the one that Pack answers. (`--watch` stays Vite's.) */
 function commandLine(file) {
@@ -44,6 +45,10 @@ nodeModule.registerHooks({
   load(url, context, next) {
     const [file, query] = url.split('?');
     if (/\/vite\/dist\/node\/cli\.js$/.test(file)) return { format: 'module', shortCircuit: true, source: commandLine(file) };
+    if (/\/@angular\/build\/src\/tools\/esbuild\/bundler-context\.js$/.test(file)) {
+      const source = fs.readFileSync(new URL(file), 'utf8').replace(/require\("esbuild"\)/, `((real) => ({ ...real, build: async (options) => (await import(${JSON.stringify(angular)})).build(real, options), context: async (options) => (await import(${JSON.stringify(angular)})).context(real, options) }))(require("esbuild"))`);
+      return { format: 'commonjs', shortCircuit: true, source };
+    }
     if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return loaded(url, context, next);
     const real = JSON.stringify(`${file}?rathkit-real`);
     return {

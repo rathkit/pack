@@ -1,0 +1,2 @@
+# Nothing runs when packages are installed.
+ignoreScripts: true
