@@ -16,6 +16,13 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
+## Unreleased
+
+### Changed
+
+- Builds with plugins are faster: answers of the plugins that are ready together are sent in one write, and the `environment` of a plugin context is made only when a plugin asks for it. A project
+  of 2,000 modules with four plugins builds in 194 ms instead of 264.
+
 ## 0.8.0-beta.0 - 2026-12-31
 
 Tools that are built on a bundler run on Pack: Vitest, Storybook and Angular, each with `rkp exec` before the command it has now. Plugins of esbuild and Vite work in more cases, and

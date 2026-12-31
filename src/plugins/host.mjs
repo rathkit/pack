@@ -46,8 +46,20 @@ if (!hosted && !guest) {
   for (const name of ['log', 'info', 'debug']) console[name] = (...args) => console.error(...args);
 }
 
+/** What is to be sent. Answers that are ready together go in one write: a write costs more than most answers. */
+let unsent = '';
+const sendUnsent = () => {
+  const text = unsent;
+  unsent = '';
+  if (text) realWrite(text);
+};
+if (!hosted && !guest) process.on('exit', sendUnsent);
 const send = (message) => {
-  if (!guest) return realWrite(JSON.stringify(message) + '\n');
+  if (!guest) {
+    if (!unsent) process.nextTick(sendUnsent);
+    unsent += JSON.stringify(message) + '\n';
+    return true;
+  }
   // Nobody is at the other end: what would be printed there is printed here.
   if (message.log && message.log !== 'debug') console[message.log === 'error' ? 'error' : message.log === 'warn' ? 'warn' : 'log'](message.message);
   else if (message.method) waiting.get(message.id)?.reject(new Error(`${message.method} is not there outside a build`));
@@ -157,6 +169,7 @@ const fileNameOf = (name, source, pattern = 'assets/[name]-[hash][extname]') => 
 
 /** `skips`: the `this.resolve` calls that led here, each with the plugin that made it (see `resolveId`). */
 const createContext = (plugin, owner = 'build', skips = []) => {
+  let surroundings;
   const context = {
     get meta() {
       return { rollupVersion: '4.40.0', watchMode, rathkit: true };
@@ -237,7 +250,13 @@ const createContext = (plugin, owner = 'build', skips = []) => {
     getWatchFiles: () => [...watchFiles],
     parse: (code, options) => parseModule(code, options),
     cache: { get: () => undefined, set: () => {}, has: () => false, delete: () => false },
-    environment: environmentOf(),
+    // Made when it is asked for: few plugins do, and it holds the whole config.
+    get environment() {
+      return (surroundings ??= environmentOf());
+    },
+    set environment(value) {
+      surroundings = value;
+    },
   };
   return context;
 };
