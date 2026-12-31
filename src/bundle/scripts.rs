@@ -1,0 +1,87 @@
+//! `--format iife --splitting`: a program of several files as plain scripts. Each file is written as CommonJS, and then put into a function that a
+//! table on the page (`scripts.js`) runs when the files it needs are there.
+
+use super::json_string;
+use std::fmt::Write;
+
+/// How a program of several files finds its files on the page.
+#[derive(Clone, Debug, Hash)]
+pub struct Scripts {
+    /// The name of the table: a property of the global object, not the same for two programs of one page.
+    pub name: String,
+    /// What the addresses of the files start with. Without it they are where the entry is.
+    pub base: Option<String>,
+}
+
+/// What is known of a file when it is put into its function.
+pub(super) struct ScriptFile<'t> {
+    pub file: &'t str,
+    /// The files it needs before it runs.
+    pub needs: Vec<&'t str>,
+    pub entry: bool,
+    /// Something in another file needs this one, or it loads one.
+    pub linked: bool,
+    /// It has an `await` at the top.
+    pub waits: bool,
+    /// The external modules it reads, with the global each one is.
+    pub outside: Vec<(&'t str, &'t str)>,
+    /// The global that gets the exports.
+    pub global: Option<&'t str>,
+}
+
+/// The table's code, without the comments before it.
+fn table() -> &'static str {
+    let text = include_str!("scripts.js");
+    &text[text.find("function (self").expect("the table is a function")..]
+}
+
+/// The table as it is written: `import()` is a syntax error to an engine from before it.
+fn table_for(old: bool) -> String {
+    if old { table().replace("import(address(file)).then(end, end);", "end();") } else { table().to_string() }
+}
+
+fn small_table(old: bool) -> &'static str {
+    static TEXT: [std::sync::OnceLock<String>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    TEXT[usize::from(old)].get_or_init(|| {
+        let settings = crate::minify::Options { whitespace: true, identifiers: true, syntax: true, legacy: true, ..Default::default() };
+        let text = crate::minify::minify(&format!("({})", table_for(old)), &settings).expect("the table is JavaScript");
+        text.trim_end_matches(';').to_string()
+    })
+}
+
+/// `Name = ` or `(a = a || {}).b = `, so that a script after this one finds the exports.
+fn global(name: &str) -> String {
+    let mut parts = name.split('.');
+    let mut out = format!("self.{}", parts.next().unwrap_or_default());
+    for part in parts {
+        out = format!("({out} = {out} || {{}}).{part}");
+    }
+    out + " = "
+}
+
+/// What is written before a file's text and after it.
+pub(super) fn around(scripts: &Scripts, file: &ScriptFile, small: bool, old: bool) -> (String, String) {
+    let code = if file.waits { "async function" } else { "function" };
+    let given = file.global.map(global).unwrap_or_default();
+    if file.entry && !file.linked && file.outside.is_empty() && !file.waits {
+        // `module.exports` is set by a file whose entry is CommonJS.
+        let exports = if given.is_empty() { "" } else { "return \"exports\" in module ? module.exports : exports;\n" };
+        return (format!("{given}(function (exports, module) {{"), format!("{}}})({{}}, {{}});", exports));
+    }
+    let needs: Vec<String> = file.needs.iter().map(|need| json_string(need)).collect();
+    let mut outside = String::new();
+    for (spec, name) in &file.outside {
+        let _ = write!(outside, "{}{}: function () {{ return {name}; }}", if outside.is_empty() { ", { " } else { ", " }, json_string(spec));
+    }
+    if !outside.is_empty() {
+        outside.push_str(" }");
+    }
+    let item = format!("[{}, [{}], {code} (exports, require, module) {{", json_string(file.file), needs.join(", "));
+    let name = json_string(&scripts.name);
+    if file.entry {
+        let base = scripts.base.as_deref().map_or("null".to_string(), json_string);
+        let table = if small { small_table(old).to_string() } else { format!("({})", table_for(old)) };
+        return (format!("{given}{table}(self, {name}, {base}, {item}"), format!("}}{outside}]);"));
+    }
+    (format!("(self[{name}] = self[{name}] || []).push({item}"), format!("}}{outside}]);"))
+}

@@ -774,6 +774,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut env_prefixes: Vec<String> = Vec::new();
     let mut env_files = true;
     let mut public_path_given = false;
+    let mut chunk_global: Option<String> = None;
     let mut metafile: Option<String> = None;
     let mut list_files: Option<String> = None;
     let mut dts = false;
@@ -840,6 +841,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--tsconfig" => tsconfig_path = it.next().cloned(),
             "--no-tsconfig" => use_tsconfig = false,
             "--splitting" => bundle_options.splitting = true,
+            "--chunk-global" => chunk_global = it.next().cloned(),
             "--federation" => federation_file = it.next().cloned(),
             "--cors-origin" => cors_origins.extend(it.next().cloned()),
             "--real-federation-plugin" => real_federation_plugin = true,
@@ -1810,6 +1812,12 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         state.allow_origins(origins);
     }
     // Workers are scripts built on their own; the files they read and the files they copy are noted for the build that asked.
+    if bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.splitting {
+        bundle_options.scripts = Some(rathkit_pack::bundle::Scripts {
+            name: chunk_global.unwrap_or_else(|| "rkpChunks".to_string()),
+            base: Some(options.public_path.clone()).filter(|path| path.starts_with('/') || path.contains("://")),
+        });
+    }
     let workers = std::sync::Arc::new(WorkerLog::default());
     let (mut for_workers, mut worker_bundle) = (options.clone(), bundle_options.clone());
     if let Some((defines, mut conditions)) = worker_options {

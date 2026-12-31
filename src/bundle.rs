@@ -29,6 +29,7 @@ mod es5_helpers;
 mod refresh;
 mod registry;
 mod runner;
+mod scripts;
 mod std_decorators;
 
 use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
@@ -248,11 +249,15 @@ pub enum Format {
     Iife,
 }
 
+pub use scripts::Scripts;
+
 #[derive(Clone)]
 pub struct Options {
     /// Split into several files: one per entry, one per module loaded with `import()`, and
     /// shared chunks for what several of those use. Needs the esm format.
     pub splitting: bool,
+    /// With `splitting` and `Format::Iife`: how the scripts find one another on the page.
+    pub scripts: Option<Scripts>,
     pub format: Format,
     /// For `Iife`: the global variable the entry's exports are assigned to.
     pub global_name: Option<String>,
@@ -427,7 +432,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -438,7 +443,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, wrapped, splitting,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -1050,6 +1055,10 @@ struct Bundler<'a> {
     /// ES modules that run when first loaded, not at startup.
     wrapped: HashSet<ModuleId>,
     splitting: bool,
+    /// The files are plain scripts: CommonJS (`format`), put into functions when they are finished.
+    scripts: Option<Scripts>,
+    /// For those: the files each one needs, and whether it has an `await` at the top.
+    script_links: Vec<(Vec<usize>, bool)>,
     module_groups: ModuleGroups,
     plan: ChunkPlan,
     /// Whether output text is tagged with where it came from (see `mark_copy`).
@@ -1572,6 +1581,8 @@ impl<'a> Bundler<'a> {
             globals: Vec::new(),
             wrapped: HashSet::default(),
             splitting: false,
+            scripts: None,
+            script_links: Vec::new(),
             module_groups: ModuleGroups::default(),
             plan: ChunkPlan::default(),
             single_name: "bundle.js".to_string(),
@@ -1617,8 +1628,9 @@ impl<'a> Bundler<'a> {
         self.preserve_root = options.preserve_root.clone();
         self.preserve_entries = options.preserve_entries;
         self.federation = options.federation.clone();
-        self.format = options.format;
-        self.splitting = (self.preserve || options.splitting) && options.format != Format::Iife && !options.hmr;
+        self.scripts = (options.format == Format::Iife && options.splitting && !options.preserve_modules && !options.hmr).then(|| options.scripts.clone().unwrap_or_else(|| Scripts { name: "rkpChunks".into(), base: None }));
+        self.format = if self.scripts.is_some() { Format::Cjs } else { options.format };
+        self.splitting = (self.preserve || options.splitting) && self.format != Format::Iife && !options.hmr;
         self.global_name = options.global_name.clone();
         self.module_groups = options.module_groups.clone();
         self.globals = options.globals.clone();
@@ -1746,7 +1758,7 @@ impl<'a> Bundler<'a> {
         if !self.errors.is_empty() {
             return Err(std::mem::take(&mut self.errors));
         }
-        if self.format == Format::Iife {
+        if self.format == Format::Iife || self.scripts.is_some() {
             let missing: Vec<String> = self
                 .keys
                 .iter()
@@ -1769,7 +1781,7 @@ impl<'a> Bundler<'a> {
             }
         }
         let forced = self.compute_wrapped();
-        if self.format != Format::Esm && !self.tla_wrap {
+        if self.format != Format::Esm && !self.tla_wrap && self.scripts.is_none() {
             for module in &graph.modules {
                 if let Some(Code::Esm(code)) = self.code.get(&module.id) {
                     if code.has_tla && !self.wrapped.contains(&module.id) && self.included(module.id) {
@@ -1833,7 +1845,7 @@ impl<'a> Bundler<'a> {
             let settings = crate::minify::Options { ..options.minify };
             self.sheets_made = Some(self.style_and_asset_files(&settings, options, &mut chunk_infos)?);
             self.sheet_files = self.sheet_files_of(&links, &chunk_infos);
-        } else if options.load_sheets && self.format == Format::Esm && options.emit_assets {
+        } else if options.load_sheets && (self.format == Format::Esm || self.scripts.is_some()) && options.emit_assets {
             let settings = crate::minify::Options { ..options.minify };
             self.sheets_made = Some(self.style_and_asset_files(&settings, options, &mut chunk_infos)?);
             let count = self.plan.chunks.len();
@@ -1853,6 +1865,14 @@ impl<'a> Bundler<'a> {
                         }
                     }
                     list
+                })
+                .collect();
+        }
+        if self.scripts.is_some() {
+            self.script_links = (0..self.plan.chunks.len())
+                .map(|c| {
+                    let waits = self.ready_calls.contains_key(&c) || self.plan.chunks[c].modules.iter().any(|m| matches!(self.code.get(m), Some(Code::Esm(code)) if code.has_tla));
+                    (links.deps[c].clone(), waits)
                 })
                 .collect();
         }
@@ -2555,11 +2575,39 @@ impl<'a> Bundler<'a> {
         }
     }
 
+    /// What stands before and after the text of a file that is a plain script.
+    fn script_around(&self, c: usize, raw: &str, options: &Options) -> Option<(String, String)> {
+        let scripts = self.scripts.as_ref()?;
+        let chunk = &self.plan.chunks[c];
+        let (needs, waits) = &self.script_links[c];
+        let file = scripts::ScriptFile {
+            file: &chunk.file,
+            needs: needs.iter().map(|&dep| self.plan.chunks[dep].file.as_str()).collect(),
+            entry: chunk.is_entry,
+            linked: !needs.is_empty() || raw.contains("require") || self.script_links.iter().any(|(needs, _)| needs.contains(&c)),
+            waits: *waits,
+            outside: self.globals.iter().filter(|(spec, _)| raw.contains(&format!("require({})", json_string(spec)))).map(|(spec, name)| (spec.as_str(), name.as_str())).collect(),
+            global: self.global_name.as_deref().filter(|_| chunk.is_entry),
+        };
+        Some(scripts::around(scripts, &file, options.minify.whitespace, self.legacy))
+    }
+
     /// Minifies one chunk's text and builds its map, as asked for.
     fn finish_chunk(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark]) -> Result<OutputFile, Vec<Diagnostic>> {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
+        let wrapped;
+        let options = match self.script_around(c, &raw, options) {
+            Some((before, after)) => {
+                let mut changed = options.clone();
+                changed.banner_js = Some(options.banner_js.iter().cloned().chain([before]).collect::<Vec<_>>().join("\n"));
+                changed.footer_js = Some([after].into_iter().chain(options.footer_js.clone()).collect::<Vec<_>>().join("\n"));
+                wrapped = changed;
+                &wrapped
+            }
+            None => options,
+        };
         if !self.mapping {
             let code = if settings.any() { self.minify_text(&raw, &layout, settings, None).map_err(fail)? } else { raw };
             let code = self.with_legal_comments(code, c, &file, options, settings);
@@ -4159,6 +4207,7 @@ impl<'a> Bundler<'a> {
         fork.global_name = self.global_name.clone();
         fork.globals = self.globals.clone();
         fork.splitting = self.splitting;
+        fork.scripts = self.scripts.clone();
         fork.apart = self.apart.clone();
         fork.single_name = self.single_name.clone();
         fork.single_given = self.single_given;
@@ -4360,7 +4409,7 @@ impl<'a> Bundler<'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let graph = self.graph;
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
-        (self.preserve, self.preserve_entries, self.splitting, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
+        (self.preserve, self.preserve_entries, self.splitting, &self.scripts, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
         format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
         // (Which modules have a chunk of their own decides how `import()` of them is written.)
@@ -5410,8 +5459,12 @@ impl<'a> Scanner<'_, 'a> {
                 return;
             }
             NodeKind::Member { object, prop }
-                if !wrapped && self.bundler.format == Format::Iife && !self.bundler.original_paths && !ast[node].has(flags::COMPUTED) && matches!(ast[object].kind, NodeKind::ImportMeta) && matches!(ast[prop].kind, NodeKind::PropName(p) if ast.atom(p) == "url") =>
+                if !wrapped && (self.bundler.format == Format::Iife || self.bundler.scripts.is_some()) && !self.bundler.original_paths && !ast[node].has(flags::COMPUTED) && matches!(ast[object].kind, NodeKind::ImportMeta) && matches!(ast[prop].kind, NodeKind::PropName(p) if ast.atom(p) == "url") =>
             {
+                if self.bundler.scripts.is_some() {
+                    self.push(node, vec![Piece::Text("require.url".into())]);
+                    return;
+                }
                 self.bundler.helpers.script_url = true;
                 self.push(node, vec![Piece::Text("__scriptUrl".into())]);
                 return;
@@ -5567,7 +5620,7 @@ impl<'a> Scanner<'_, 'a> {
             }
             NodeKind::JsxElement(_) | NodeKind::JsxFragment { .. } => self.jsx_edit(node),
             NodeKind::ImportMeta if !wrapped && self.bundler.format != Format::Esm => {
-                let text = if self.bundler.format == Format::Cjs { "({ url: require(\"url\").pathToFileURL(__filename).href })" } else { "({})" };
+                let text = if self.bundler.scripts.is_some() { "({ url: require.url })" } else if self.bundler.format == Format::Cjs { "({ url: require(\"url\").pathToFileURL(__filename).href })" } else { "({})" };
                 self.push(node, vec![Piece::Text(text.to_string())]);
                 return;
             }
@@ -6125,17 +6178,20 @@ impl Bundler<'_> {
                 Piece::DynamicChunk(id) => {
                     let file = self.plan.root_chunk.get(id).map(|&c| self.plan.chunks[c].file.as_str()).unwrap_or("");
                     let from = &self.plan.chunks[self.emitting].file;
-                    let script = json_string(&relative_specifier(from, file));
+                    let script = json_string(&if self.scripts.is_some() { file.to_string() } else { relative_specifier(from, file) });
                     // The other file is CommonJS as well, and is loaded as this one loads the files it shares.
                     let load = match self.format {
+                        _ if self.scripts.is_some() => format!("require.load({script})"),
                         Format::Cjs if self.legacy => format!("Promise.resolve().then(function () {{ return require({script}); }})"),
                         Format::Cjs => format!("Promise.resolve().then(() => require({script}))"),
                         _ => format!("import({script})"),
                     };
                     match self.plan.root_chunk.get(id).and_then(|&c| self.sheets_of.get(c)).filter(|list| !list.is_empty()) {
                         Some(list) => {
+                            let base = if self.scripts.is_some() { "require.url" } else { "import.meta.url" };
+                            let call = if self.legacy { format!("function () {{ return {load}; }}") } else { format!("() => {load}") };
                             let list: Vec<String> = list.iter().map(|sheet| json_string(&relative_specifier(from, sheet))).collect();
-                            out.push_str(&format!("__withSheets({script}, [{}], import.meta.url, () => {load})", list.join(", ")));
+                            out.push_str(&format!("__withSheets({script}, [{}], {base}, {call})", list.join(", ")));
                         }
                         None => out.push_str(&load),
                     }
@@ -6911,7 +6967,12 @@ impl Bundler<'_> {
             out.push_str(if self.legacy { es5_helpers::NS } else { HELPER_NS });
         }
         if self.sheets_of.iter().any(|list| !list.is_empty()) {
-            out.push_str(HELPER_SHEETS);
+            if self.scripts.is_some() {
+                // The file is no module, and `modulepreload` would get it as one.
+                out.push_str(&HELPER_SHEETS.replace("if (!has(\"modulepreload\", at(script))) add(\"modulepreload\", at(script)); ", ""));
+            } else {
+                out.push_str(HELPER_SHEETS);
+            }
         }
         let helper_end = out.len();
         // The temporaries of rewritten syntax (`--target`) that the modules of this chunk use.
@@ -7254,7 +7315,8 @@ impl Bundler<'_> {
                 if self.sheet_files.get(dep).is_some_and(|file| file.dropped) {
                     continue;
                 }
-                let file = json_string(&relative_specifier(&self.plan.chunks[chunk].file, &self.plan.chunks[dep].file));
+                let to = &self.plan.chunks[dep].file;
+                let file = json_string(&if self.scripts.is_some() { to.clone() } else { relative_specifier(&self.plan.chunks[chunk].file, to) });
                 match links.imports[chunk].get(&dep) {
                     Some(_) if in_circle(dep) => {
                         let _ = writeln!(out, "var __d{dep} = () => require({file});");
