@@ -406,7 +406,7 @@ for (const name of show ? Object.keys(projects) : []) {
 {
   const root = join(dir, 'server');
   const [target, given] = [ports.pop(), ports.pop()];
-  const behind = createServer((request, response) => response.end(`${request.url} ${request.headers['x-added']}`)).listen(target, '127.0.0.1');
+  const behind = createServer((request, response) => response.writeHead(200, { 'content-type': 'text/plain' }).end(`${request.url} ${request.headers['x-added']}`)).listen(target, '127.0.0.1');
   const files = {
     'package.json': '{ "type": "module" }', 'src/index.js': 'globalThis.ready = true;', 'static/one.txt': 'one', 'public/two.txt': 'two',
     'rsbuild.config.mjs': `const plugin = { name: 'trial', setup(api) {
