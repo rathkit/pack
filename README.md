@@ -12,13 +12,14 @@ Site: <https://rathkit.com>
 
 Measured on 15 workloads in three modes (45 cases: the TypeScript compiler, three.js, lodash-es, React, rxjs, date-fns, Zod, D3,
 Preact, Vue, Solid and Svelte apps, a monorepo-style TypeScript app, two generated apps; plain, minified, minified with a source map),
-with Pack 0.7.0-beta.0 against Bun, esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha). Cases where the
+with Pack 0.8.0-beta.0 against Bun, esbuild, rolldown, rspack, Vite, webpack, Rollup, Parcel 2 and Parcel 3 (an alpha). Cases where the
 other tool's output did not do what the others do are not compared:
 
 - **Build:** the whole command took less time and less peak memory than each other tool, in every case.
 - **Size:** Pack's minified output is the smallest on all 15 workloads, in bytes, with gzip and with brotli, often by less than 2%, and so is its
   output without minifying.
-- **Rebuild in watch mode:** faster than every other tool on all 15 workloads, plain and minified (0.7 to 21.5 ms), and with less memory.
+- **Watch mode:** the first build and every rebuild were faster than with every other tool on all 15 workloads, plain and minified (rebuilds 0.9 to 21 ms), and
+  with less memory.
 - **Development server:** it started fastest and sent its hot update first on all 14 workloads that have a page (updates in 0.8 to
   1.7 ms), and it takes the least memory.
 
