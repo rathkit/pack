@@ -815,7 +815,16 @@ const normalizeUse = (rule) => {
 };
 
 const loaderModules = new Map();
+/** Loaders that Rspack has in Rust, by their request. */
+const builtinLoaders = {
+  'builtin:lightningcss-loader'(source) {
+    if (!this.getOptions()?.minify) return source;
+    return ask('minifySheet', { code: String(source) });
+  },
+};
+
 const loadLoader = async (request, context) => {
+  if (Object.hasOwn(builtinLoaders, request)) return { fn: builtinLoaders[request], file: request };
   const key = `${context}\0${request}`;
   if (!loaderModules.has(key)) {
     const req = createRequire(path.join(context, 'noop.js'));
@@ -985,13 +994,16 @@ const runLoaders = async (resource, query, uses) => {
     }
   }
   if (content === undefined) content = await fs.promises.readFile(resource);
+  // (A loader is given the source map and what else the one before it had to say.)
+  let map = null, meta;
   for (let i = start; i >= 0; i--) {
     const loader = loaders[i];
     loaderObjects[i].normalExecuted = true;
     const asBuffer = Buffer.isBuffer(content) ? content : Buffer.from(content);
     const input = loader.raw ? asBuffer : asBuffer.toString('utf8');
     if (typeof loader.fn !== 'function') continue;
-    const [out] = await call(i, loader.fn, [input, null, undefined]);
+    const [out, ...more] = await call(i, loader.fn, [input, map, meta]);
+    [map = null, meta] = more;
     content = out === undefined ? input : out;
   }
   for (const file of dependencies) watchFiles.add(file);
@@ -1055,7 +1067,7 @@ const resolveInlineRequest = async (request, importer) => {
     const [spec, ...q] = part.split('?');
     const req = createRequire(path.join(dir, 'noop.js'));
     const alias = wp.config?.resolveLoader?.alias?.[spec];
-    const file = typeof alias === 'string' ? alias : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
+    const file = typeof alias === 'string' ? alias : Object.hasOwn(builtinLoaders, spec) ? spec : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
     loaders.push({ loader: file, options: q.length ? '?' + q.join('?') : undefined });
   }
   const resolved = await resolveId(resourceSpec, importer, { kind: 'import-statement', onlyPlugins: false }, null);
@@ -1089,6 +1101,8 @@ const matchRules = (list, resource, query, attributes) => {
   const visit = (rule, nested) => {
     if (!ruleMatches(rule, resource, query, nested, attributes)) return;
     out.push(rule);
+    // (Rspack: the rules after this one match another name.)
+    if (typeof rule.as === 'string') resource = rule.as.replaceAll('[resource-path]', () => resource);
     for (const child of flatten(rule.rules ?? [])) visit(child, true);
     if (rule.oneOf) {
       const first = flatten(rule.oneOf).find((child) => ruleMatches(child, resource, query, true, attributes));
@@ -1258,7 +1272,10 @@ const adaptWebpackRules = (rules) => {
         const { code } = await runLoaders(resource, query, rest);
         return extractStyleSheet(code, resource);
       }
-      const { code } = await runLoaders(resource, query, uses);
+      let { code } = await runLoaders(resource, query, uses);
+      // The files that css-loader refers to with `new URL()` are imported, which gives the address the rules say they have. (Such a module is
+      // often run in the build, with `importModule`: there it would be about a file of this disk.)
+      if (code.includes('___CSS_LOADER_URL_IMPORT_')) code = code.replace(/^(?:var|const) (___CSS_LOADER_URL_IMPORT_\d+___) = new URL\(("(?!data:)(?:[^"\\]|\\.)*"), import\.meta\.url\);$/gm, 'import $1 from $2;');
       // What the loaders of a request with a name made is a file of that name (`App.vue.ts`).
       return { code, moduleType: inline?.as ? scriptKind(asFile) : 'js' };
     },
@@ -1627,6 +1644,10 @@ const webpackEntries = (entry, context) => {
   return paths(entry).map((p) => (p.startsWith('.') ? path.resolve(base, p) : p));
 };
 
+/** The name of each of those files: that of its entry (an entry of several files has it for the last one, which is its own). */
+const webpackEntryNames = (entry) => (entry && typeof entry === 'object' && !Array.isArray(entry)
+  ? Object.entries(entry).flatMap(([name, value]) => webpackEntries({ [name]: value }).map((_, i, all) => (i === all.length - 1 ? name : `${name}-${i + 1}`))) : []);
+
 const aliasPlugin = (alias) => {
   const entries = Array.isArray(alias) ? alias : Object.entries(alias ?? {}).map(([find, replacement]) => ({ find, replacement }));
   return {
@@ -1767,7 +1788,10 @@ async function init(params) {
   for (const entry of cli.entries ?? []) usedChunkNames.add(`${path.basename(entry, path.extname(entry))}.js`);
   let config = hosted?.shared?.config ?? hosted?.object ?? params.object ?? {};
   const parcelrcOnly = params.config && /\.parcelrc$/.test(params.config);
-  if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
+  if (/^rsbuild\.config\./.test(path.basename(configPath ?? '')) && !params.object && !hosted) {
+    process.env.NODE_ENV ||= cli.serve || cli.mode === 'development' ? 'development' : 'production';
+    config = await rsbuildConfig(configPath);
+  } else if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
     // (A build of an app that shares nothing has a config, and plugins, of its own.)
     const url = pathToFileURL(path.resolve(root, params.config)).href + (hosted ? `?build=${hosted.key}` : '');
     let mod;
@@ -1796,6 +1820,13 @@ async function init(params) {
     if (typeof nodeEnv === 'string' && !('process.env.NODE_ENV' in configOptions.define)) configOptions.define['process.env.NODE_ENV'] = JSON.stringify(nodeEnv);
   }
   wp.config = config;
+  // webpack's `output.publicPath` is what its loaders write addresses with, unless the command line says another; Rspack has a second name for it.
+  if (configPath && /^(?:webpack|rspack|rsbuild)\./.test(path.basename(configPath))) {
+    const { publicPath } = config.output ?? {};
+    // (`./` is what the program has when nothing is said.)
+    if (typeof publicPath === 'string' && publicPath !== 'auto' && ['', './', undefined].includes(process.env.RATHKIT_PUBLIC_PATH)) process.env.RATHKIT_PUBLIC_PATH = publicPath;
+    if (!/^webpack\./.test(path.basename(configPath))) configOptions.define['import.meta.rspackPublicPath'] ??= JSON.stringify(process.env.RATHKIT_PUBLIC_PATH ?? '');
+  }
   if (config.oxc === false || config.esbuild === false) compilesFirst = false;
   let list = hosted?.shared ? [...hosted.shared.list] : [];
   if (!hosted?.shared) for (const raw of flatten(await Promise.all(flatten(config.plugins ?? [])))) list.push(...(await normalizePlugin(raw)));
@@ -2028,7 +2059,7 @@ async function init(params) {
       .filter((a) => typeof a?.find === 'string' && typeof a.replacement === 'string' && path.isAbsolute(a.replacement)).map((a) => [a.find, a.replacement]),
     conditions: resolveExtras.conditions,
     mainFields: resolveExtras.mainFields,
-    jsx: jsxSettings(config),
+    jsx: config.rsbuild?.jsx ?? jsxSettings(config),
     extensions: Array.isArray(config.resolve?.extensions) ? config.resolve.extensions.filter((e) => typeof e === 'string') : [],
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
@@ -2037,9 +2068,12 @@ async function init(params) {
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
     // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.
-    inputNames: named && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input).map((name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_')) : [],
-    names: named ? namePatterns(ownOutput) : null,
+    inputNames: config.rsbuild ? webpackEntryNames(config.entry) : named && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input).map((name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_')) : [],
+    names: named ? namePatterns(ownOutput) : config.rsbuild?.names ?? null,
+    forBrowser: config.rsbuild?.platform === 'browser',
     buildsUrls: named,
+    // (What makes the page puts the sheets of its first scripts in it. The others are loaded with their chunks.)
+    loadsSheets: named || config.rsbuild?.platform === 'browser' || wp.plugins.some((plugin) => /^Html(?:Rspack|Webpack|Bundler)Plugin$/.test(plugin?.constructor?.name ?? '')),
     // (All of them in a library, which has no pages to serve files to.)
     inlineLimit: !named ? 0 : own.build?.lib ? 1e9 : typeof inlineLimit() === 'function' ? 4096 : Number(inlineLimit()) || 0,
     asksInline: named && !own.build?.lib && typeof inlineLimit() === 'function',

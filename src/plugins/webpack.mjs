@@ -1931,13 +1931,20 @@ async function wpSeal(bundle) {
     compilation.assets[fileName] = new RawSource(item.code);
     compilation.assetsInfo.set(fileName, { javascriptModule: false, minimized: !!cli.minify });
   }
+  // A style sheet belongs to the chunk it was made for; one that is not said of any, to the chunk it is named after.
+  const owned = new Set();
+  for (const [fileName, item] of Object.entries(bundle)) {
+    for (const sheet of (item.type === 'chunk' && item.viteMetadata?.importedCss) || []) {
+      owned.add(sheet);
+      chunksByFile.get(fileName).files.add(sheet);
+    }
+  }
   for (const [fileName, item] of Object.entries(bundle)) {
     if (item.type === 'chunk') continue;
     if (!compilation.assets[fileName]) compilation.assets[fileName] = new RawSource(item.source);
     if (!compilation.assetsInfo.has(fileName)) compilation.assetsInfo.set(fileName, {});
-    // A style sheet belongs to the chunk it is named after.
     const owner = chunksByFile.get(`${fileName.replace(/\.css$/, '')}.js`) ?? chunksByFile.get(`${fileName.replace(/\.css$/, '')}.mjs`);
-    if (owner && fileName.endsWith('.css')) owner.files.add(fileName);
+    if (owner && fileName.endsWith('.css') && !owned.has(fileName)) owner.files.add(fileName);
   }
   for (const [fileName, item] of Object.entries(bundle)) {
     if (item.type !== 'chunk' || !item.isEntry) continue;
@@ -2074,9 +2081,9 @@ const wpAdapter = () => ({
   },
   async resolveId(source, importer, options) {
     const nmf = wp.nmf;
-    if (!nmf || (!nmf.hooks.beforeResolve.isUsed() && !nmf.hooks.afterResolve.isUsed())) return null;
+    if (!nmf || !['beforeResolve', 'resolve', 'afterResolve'].some((name) => nmf.hooks[name].isUsed())) return null;
     const data = { contextInfo: { issuer: importer ?? '', issuerLayer: undefined, compiler: undefined }, resolveOptions: {}, context: importer ? path.dirname(importer) : root, request: source, assertions: undefined, dependencies: [{ request: source, category: 'esm', type: 'import' }], dependencyType: options.kind === 'require-call' ? 'commonjs' : 'esm', fileDependencies: new LazySet(), missingDependencies: new LazySet(), contextDependencies: new LazySet(), createData: {}, cacheable: true };
-    if ((await nmf.hooks.beforeResolve.promise(data)) === false) return { id: `\0rathkit:ignored:${source}`, moduleSideEffects: false };
+    if ((await nmf.hooks.beforeResolve.promise(data)) === false || (await nmf.hooks.resolve.promise(data)) === false) return { id: `\0rathkit:ignored:${source}`, moduleSideEffects: false };
     const resolved = await this.resolve(data.request, importer, { skipSelf: true, kind: options.kind, isEntry: options.isEntry });
     if (!resolved) return data.request !== source ? { id: data.request } : null;
     if (nmf.hooks.afterResolve.isUsed()) {

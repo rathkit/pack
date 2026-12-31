@@ -64,6 +64,19 @@ for (const [what, flags, sheetName] of [
   }
 }
 
+// A page that a plugin makes has the sheets of the scripts it starts with. A chunk that is loaded later brings its own.
+if (!only.length || only.includes('webpack-lazy-sheet')) {
+  const out = join(tmp, 'lazy-sheet');
+  const b = spawnSync(bin, ['bundle', 'main.js', '--outdir', out, '--splitting', '--platform-browser'], { cwd: join(base, 'webpack-lazy-sheet'), encoding: 'utf8' });
+  builds++;
+  const main = b.status === 0 ? readFileSync(join(out, 'main.js'), 'utf8') : '';
+  const lazy = b.status === 0 && readdirSync(out).find((f) => /^lazy.*\.css$/.test(f));
+  if (!lazy || !main.includes(lazy)) {
+    failed++;
+    console.log(`FAIL webpack-lazy-sheet (exit ${b.status}): main.js does not load ${lazy || 'a sheet'}\n${b.stderr}`);
+  }
+}
+
 console.log(failed ? `${failed} failure(s)` : `all ${builds} plugin builds agree`);
 if (!failed) try { rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} // Windows may still hold a file of a process that just ended
 process.exit(failed ? 1 : 0);

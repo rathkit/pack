@@ -21,7 +21,7 @@ use crate::graph::{Edge, Graph};
 use crate::json::Json;
 use crate::loader::quote;
 
-const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"));
+const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"), "\n", include_str!("plugins/rsbuild.mjs"));
 
 /// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
 #[derive(Debug, Default, Clone)]
@@ -56,9 +56,15 @@ pub struct HostInfo {
     pub input_names: Vec<String>,
     /// The patterns that config has for file names: entries, other chunks, assets; and whether some are functions (`file_name`).
     pub names: [Option<String>; 3],
+    /// Patterns of an Rsbuild config: chunks that an entry starts with, their style sheets, and those of chunks that are loaded later.
+    pub more_names: [Option<String>; 3],
+    /// What an Rsbuild config builds for: a browser, or Node.
+    pub for_browser: bool,
     pub asks_names: bool,
     /// The config says how copied files are referred to (`asset_url`).
     pub builds_urls: bool,
+    /// A chunk that is loaded later brings its style sheets with it: something other than this program makes the page.
+    pub loads_sheets: bool,
     /// Files smaller than this are data URLs in what refers to them (Vite's `build.assetsInlineLimit`), and whether a function decides first (`inline_asset`).
     pub inline_limit: usize,
     pub asks_inline: bool,
@@ -541,11 +547,14 @@ impl PluginHost {
         host.info.input_names = strings("inputNames");
         if let Some(names) = result.get("names") {
             host.info.names = ["entry", "chunk", "asset"].map(|kind| names.get(kind).and_then(Json::as_str).map(str::to_string));
+            host.info.more_names = ["first", "css", "cssChunk"].map(|kind| names.get(kind).and_then(Json::as_str).map(str::to_string));
             host.info.asks_names = names.get("asks").and_then(Json::as_bool).unwrap_or(false);
         }
         let flag = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
         (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
         host.info.builds_urls = flag("buildsUrls");
+        host.info.for_browser = flag("forBrowser");
+        host.info.loads_sheets = flag("loadsSheets");
         host.info.asks_inline = flag("asksInline");
         host.info.inline_limit = result.get("inlineLimit").and_then(Json::as_f64).map_or(0, |n| n.max(0.0) as usize);
         host.info.conditions = strings("conditions");
@@ -1214,6 +1223,10 @@ fn answer(shared: &Shared, method: &str, params: Option<&Json>) -> Result<String
                 Some((code, map)) => format!("{{\"code\":{},\"map\":{}}}", quote(&code), quote(&map)),
                 None => "null".to_string(),
             })
+        }
+        "minifySheet" => {
+            let text = params.and_then(|p| p.get("code")).and_then(Json::as_str).unwrap_or("");
+            Ok(quote(&crate::css::minify_text(text)))
         }
         "bundleEntry" => {
             let get = |key: &str| params.and_then(|p| p.get(key)).and_then(Json::as_str);

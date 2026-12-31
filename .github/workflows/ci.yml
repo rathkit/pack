@@ -112,6 +112,8 @@ jobs:
       # (Apart from test-deps: Angular needs another TypeScript.)
       - run: pnpm install --dir test-deps-angular --frozen-lockfile --ignore-scripts
       - run: node tools/run-angular.mjs
+      - run: pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts
+      - run: node tools/run-rsbuild.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
@@ -285,6 +287,8 @@ jobs:
       # (Apart from test-deps: Angular needs another TypeScript.)
       - run: pnpm install --dir test-deps-angular --frozen-lockfile --ignore-scripts
       - run: node tools/run-angular.mjs
+      - run: pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts
+      - run: node tools/run-rsbuild.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs

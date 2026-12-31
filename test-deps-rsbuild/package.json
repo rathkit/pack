@@ -1,0 +1,21 @@
+{
+  "name": "rathkit-pack-test-deps-rsbuild",
+  "private": true,
+  "description": "Rsbuild and its framework plugins, for tools/run-rsbuild.mjs; apart from the rest because it brings an Rspack of its own",
+  "dependencies": {
+    "@rsbuild/core": "2.4.0",
+    "@rsbuild/plugin-react": "2.1.2",
+    "@rsbuild/plugin-sass": "2.1.1",
+    "@rsbuild/plugin-solid": "2.1.1",
+    "@rsbuild/plugin-svelte": "2.0.1",
+    "@rsbuild/plugin-vue": "2.0.1",
+    "@solidjs/web": "2.0.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "solid-js": "2.0.6",
+    "svelte": "5.64.0",
+    "typescript": "6.0.3",
+    "vue": "3.5.48"
+  },
+  "packageManager": "pnpm@12.14.0"
+}

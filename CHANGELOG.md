@@ -18,6 +18,10 @@ about stability.
 
 ## Unreleased
 
+### Added
+
+- `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
+
 ### Changed
 
 - Builds with plugins are faster: answers of the plugins that are ready together are sent in one write, and the `environment` of a plugin context is made only when a plugin asks for it. A project
@@ -29,6 +33,9 @@ about stability.
 
 ### Fixed
 
+- With a webpack or Rspack configuration that makes its page (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), a chunk that is loaded later brings its style sheets with it. They were written, and nothing loaded them.
+- The page gets the style sheets of its scripts also when sheets and scripts are named by different patterns.
+- Loaders get the source map of the loader before them (`resolve-url-loader` after `sass-loader` needs it), and `output.publicPath` of the configuration when `--public-path` is not given.
 - `rkp bundle --app` with `--list-files`, `--metafile` or `--depfile`: the file tells of all environments. It had only the one built last, and not the files copied from `public/`.
 - A webpack configuration with `mini-css-extract-plugin` and a template for the names of the output (`--entry-names=[name]-[hash]`), or with `--preserve-modules`: the build failed at the first style sheet.
 - webpack loaders and rules:
