@@ -676,15 +676,29 @@ impl PluginHost {
     }
 
     fn call(&self, method: &str, params: &str) -> Result<Json, String> {
-        let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = channel();
-        self.shared.pending.lock().expect("pending").as_mut().ok_or("the plugin host stopped")?.insert(id.clone(), tx);
+        self.call_together(method, &[params.to_string()]).pop().expect("an answer for each question")
+    }
+
+    /// Asks everything in one write, and waits for all the answers: the host works on them side by side.
+    fn call_together(&self, method: &str, params: &[String]) -> Vec<Result<Json, String>> {
+        let mut lines = String::new();
+        let mut answers = Vec::with_capacity(params.len());
         {
-            let mut stdin = self.shared.stdin.lock().expect("stdin");
-            writeln!(stdin, "{{\"id\":{},\"method\":{},\"params\":{params}}}", quote(&id), quote(method)).map_err(|e| format!("the plugin host is gone: {e}"))?;
-            stdin.flush().map_err(|e| format!("the plugin host is gone: {e}"))?;
+            let mut pending = self.shared.pending.lock().expect("pending");
+            let Some(pending) = pending.as_mut() else { return params.iter().map(|_| Err("the plugin host stopped".to_string())).collect() };
+            for params in params {
+                let id = format!("r{}", self.next.fetch_add(1, Ordering::Relaxed));
+                lines.push_str(&format!("{{\"id\":{},\"method\":{},\"params\":{params}}}\n", quote(&id), quote(method)));
+                let (tx, rx) = channel();
+                pending.insert(id, tx);
+                answers.push(rx);
+            }
         }
-        rx.recv().map_err(|_| "the plugin host stopped".to_string())?
+        let sent = {
+            let mut stdin = self.shared.stdin.lock().expect("stdin");
+            stdin.write_all(lines.as_bytes()).and_then(|()| stdin.flush()).map_err(|e| format!("the plugin host is gone: {e}"))
+        };
+        answers.into_iter().map(|rx| sent.clone().and_then(|()| rx.recv().map_err(|_| "the plugin host stopped".to_string())?)).collect()
     }
 
     /// `--app`: runs the plugins' `buildApp` hooks, which build the environments; done when they are.
@@ -774,18 +788,25 @@ impl PluginHost {
 
     /// The first plugin's answer to `resolveId`, if any claims the request.
     pub fn resolve_id(&self, source: &str, importer: Option<&str>, is_entry: bool, kind: &str) -> Result<Option<Resolved>, String> {
+        self.resolve_ids(&[(source, kind)], importer, is_entry).pop().expect("an answer for each question")
+    }
+
+    /// `resolve_id` for several imports of one module, asked at the same time as Rollup does. The answers are in the order of `sources`.
+    pub fn resolve_ids(&self, sources: &[(&str, &str)], importer: Option<&str>, is_entry: bool) -> Vec<Result<Option<Resolved>, String>> {
         if !self.has("resolveId") {
-            return Ok(None);
+            return sources.iter().map(|_| Ok(None)).collect();
         }
-        let result = self.call("resolveId", &format!("{{\"source\":{},\"importer\":{},\"isEntry\":{is_entry},\"kind\":{},\"onlyPlugins\":true}}", quote(source), opt_str(importer), quote(kind)))?;
-        if matches!(result, Json::Null) {
-            return Ok(None);
-        }
-        Ok(Some(Resolved {
-            id: result.get("id").and_then(Json::as_str).unwrap_or(source).to_string(),
-            external: result.get("external").and_then(Json::as_bool).unwrap_or(false),
-            side_effects: result.get("sideEffects").and_then(Json::as_bool),
-        }))
+        let importer = opt_str(importer);
+        let questions: Vec<String> =
+            sources.iter().map(|(source, kind)| format!("{{\"source\":{},\"importer\":{importer},\"isEntry\":{is_entry},\"kind\":{},\"onlyPlugins\":true}}", quote(source), quote(kind))).collect();
+        let resolved = |source: &str, result: Json| {
+            (!matches!(result, Json::Null)).then(|| Resolved {
+                id: result.get("id").and_then(Json::as_str).unwrap_or(source).to_string(),
+                external: result.get("external").and_then(Json::as_bool).unwrap_or(false),
+                side_effects: result.get("sideEffects").and_then(Json::as_bool),
+            })
+        };
+        self.call_together("resolveId", &questions).into_iter().zip(sources).map(|(answer, (source, _))| answer.map(|result| resolved(source, result))).collect()
     }
 
     /// `moduleParsed`, as soon as one module is read and its imports are known (not when the whole graph is). Plugins
