@@ -815,7 +815,16 @@ const normalizeUse = (rule) => {
 };
 
 const loaderModules = new Map();
+/** Loaders that Rspack has in Rust, by their request. */
+const builtinLoaders = {
+  'builtin:lightningcss-loader'(source) {
+    if (!this.getOptions()?.minify) return source;
+    return ask('minifySheet', { code: String(source) });
+  },
+};
+
 const loadLoader = async (request, context) => {
+  if (Object.hasOwn(builtinLoaders, request)) return { fn: builtinLoaders[request], file: request };
   const key = `${context}\0${request}`;
   if (!loaderModules.has(key)) {
     const req = createRequire(path.join(context, 'noop.js'));
@@ -985,13 +994,16 @@ const runLoaders = async (resource, query, uses) => {
     }
   }
   if (content === undefined) content = await fs.promises.readFile(resource);
+  // (A loader is given the source map and what else the one before it had to say.)
+  let map = null, meta;
   for (let i = start; i >= 0; i--) {
     const loader = loaders[i];
     loaderObjects[i].normalExecuted = true;
     const asBuffer = Buffer.isBuffer(content) ? content : Buffer.from(content);
     const input = loader.raw ? asBuffer : asBuffer.toString('utf8');
     if (typeof loader.fn !== 'function') continue;
-    const [out] = await call(i, loader.fn, [input, null, undefined]);
+    const [out, ...more] = await call(i, loader.fn, [input, map, meta]);
+    [map = null, meta] = more;
     content = out === undefined ? input : out;
   }
   for (const file of dependencies) watchFiles.add(file);
@@ -1055,7 +1067,7 @@ const resolveInlineRequest = async (request, importer) => {
     const [spec, ...q] = part.split('?');
     const req = createRequire(path.join(dir, 'noop.js'));
     const alias = wp.config?.resolveLoader?.alias?.[spec];
-    const file = typeof alias === 'string' ? alias : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
+    const file = typeof alias === 'string' ? alias : Object.hasOwn(builtinLoaders, spec) ? spec : spec.startsWith('.') || path.isAbsolute(spec) ? path.resolve(dir, spec) : req.resolve(spec);
     loaders.push({ loader: file, options: q.length ? '?' + q.join('?') : undefined });
   }
   const resolved = await resolveId(resourceSpec, importer, { kind: 'import-statement', onlyPlugins: false }, null);
@@ -1261,9 +1273,9 @@ const adaptWebpackRules = (rules) => {
         return extractStyleSheet(code, resource);
       }
       let { code } = await runLoaders(resource, query, uses);
-      // What a loader asks for with `!!` is mostly run in the build (`importModule`), where `new URL()` would be about a file of this disk: the
-      // files that css-loader refers to are imported, which gives the address they have in the output.
-      if (inline?.prefix === '!!') code = code.replace(/^(?:var|const) (___CSS_LOADER_URL_IMPORT_\d+___) = new URL\(("(?!data:)(?:[^"\\]|\\.)*"), import\.meta\.url\);$/gm, 'import $1 from $2;');
+      // The files that css-loader refers to with `new URL()` are imported, which gives the address the rules say they have. (Such a module is
+      // often run in the build, with `importModule`: there it would be about a file of this disk.)
+      if (code.includes('___CSS_LOADER_URL_IMPORT_')) code = code.replace(/^(?:var|const) (___CSS_LOADER_URL_IMPORT_\d+___) = new URL\(("(?!data:)(?:[^"\\]|\\.)*"), import\.meta\.url\);$/gm, 'import $1 from $2;');
       // What the loaders of a request with a name made is a file of that name (`App.vue.ts`).
       return { code, moduleType: inline?.as ? scriptKind(asFile) : 'js' };
     },

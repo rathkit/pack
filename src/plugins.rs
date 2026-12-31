@@ -1224,6 +1224,10 @@ fn answer(shared: &Shared, method: &str, params: Option<&Json>) -> Result<String
                 None => "null".to_string(),
             })
         }
+        "minifySheet" => {
+            let text = params.and_then(|p| p.get("code")).and_then(Json::as_str).unwrap_or("");
+            Ok(quote(&crate::css::minify_text(text)))
+        }
         "bundleEntry" => {
             let get = |key: &str| params.and_then(|p| p.get(key)).and_then(Json::as_str);
             let builder = shared.child_builder.lock().expect("builder").clone();

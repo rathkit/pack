@@ -33,7 +33,8 @@ function rsbuildRule(rule, seen) {
   const uses = typeof rule.use === 'function' ? null : rule.use !== undefined ? toArray(rule.use) : rule.loader ? [{ loader: rule.loader, options: rule.options }] : null;
   if (uses) {
     for (const use of uses) if (/^builtin:swc-loader$/.test(loaderOf(use))) seen(use.options ?? {});
-    const kept = uses.some((use) => RSBUILD_WHOLE.test(loaderOf(use))) ? [] : uses.filter((use) => !RSBUILD_NATIVE.test(loaderOf(use)));
+    // (A sheet that a script gets as text is not one the output is made of, so it is minified by its loader.)
+    const kept = uses.some((use) => RSBUILD_WHOLE.test(loaderOf(use))) ? [] : uses.filter((use) => !RSBUILD_NATIVE.test(loaderOf(use)) || (/lightningcss/.test(loaderOf(use)) && use.options?.minify));
     took = kept.length < uses.length;
     delete out.loader;
     delete out.options;

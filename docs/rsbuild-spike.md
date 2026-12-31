@@ -44,7 +44,9 @@ Pack has that itself, so the adapter reads the libraries (`lib`) of Rslib's own 
 **Plugins.** With Rsbuild's internal plugin left in, a plugin's `api.transform`, `api.processAssets`, `api.modifyHTML` and
 `api.modifyHTMLTags` work as they are.
 
-## What does not work yet
+## What did not work in the trial
+
+What is marked #50 was done after it: `docs/plugins.md` says what works now.
 
 | | For |
 | --- | --- |

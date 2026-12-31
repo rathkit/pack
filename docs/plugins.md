@@ -44,6 +44,14 @@ Part of the [Rathkit Pack](../README.md) documentation.
       `@parcel/compressor-gzip`.
     - Everything else a plugin might do is untested: a plugin not listed may work, and a bug report with
       the plugin's name is welcome.
+  - **Rsbuild.** `rkp bundle --config rsbuild.config.ts --splitting --minify --outdir dist` builds an [Rsbuild](https://rsbuild.rs) project. `@rsbuild/core` of the project (2.x) makes its configuration
+    for Rspack, with all its plugins, and that is read as a webpack configuration is. Compiling scripts and minifying are done by Pack, so `builtin:swc-loader` and the settings of the minimizers are not used.
+    The names of files, folders for each kind of file, environment files, `html` settings and the public folder are Rsbuild's. Of the plugin API, `transform`, `resolve`, `processAssets`, `modifyHTML`,
+    `modifyHTMLTags`, the hooks that change the configuration, and `onBeforeCreateCompiler`, `onAfterCreateCompiler`, `onBeforeBuild`, `onBeforeEnvironmentCompile`, `onAfterEnvironmentCompile`,
+    `onAfterBuild` and `onCloseBuild` are called. `--environment NAME` chooses one of several environments, `--mode` is Rsbuild's `--env-mode`, and `--watch` works.
+    What is different: the output folder is that of `--outdir` and is not emptied first; the scripts of a page are modules; the minimizers' own options are not read; `output.copy` is not
+    carried out yet (a warning says so); `rkp serve` shows a plain page and not the configured one ([#455](https://github.com/rathkit/pack/issues/455)).
+    Checked by `tools/run-rsbuild.mjs`, which builds projects with React, Vue, Svelte, Solid and Sass, with file queries, hooks and two environments, with both tools, and compares the pages in a browser.
   - **Vite's environments.** `--ssr` builds the environment `ssr` and `--environment NAME` another one of the config, one for each command; without either it is `client`.
     Plugins get `this.environment` (`name`, `mode`, `config`), `options.ssr` in `resolveId`, `load` and `transform`, `isSsrBuild`, `configEnvironment` (for the environment that is built)
     and `applyToEnvironment`. Checked by `tools/run-ssr.mjs`. 

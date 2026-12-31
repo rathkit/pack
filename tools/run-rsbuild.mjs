@@ -1,0 +1,208 @@
+// Tests for `rkp bundle --config rsbuild.config.*`: each project is built by Rsbuild and by Pack, and the pages of both are shown in a browser and
+// must say the same, with as many style rules in force.
+//   node tools/run-rsbuild.mjs          BROWSER=firefox and the like as for the other tools
+// Rsbuild is installed apart from the other test packages, because it brings an Rspack of its own:
+//   pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts          (RATHKIT_RSBUILD_DEPS names another folder)
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { dirname, extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
+
+const repository = join(dirname(fileURLToPath(import.meta.url)), '..');
+const bin = process.env.RATHKIT_PACK_BIN ?? join(repository, 'target', 'release', 'rkp');
+const modules = join(process.env.RATHKIT_RSBUILD_DEPS ?? join(repository, 'test-deps-rsbuild'), 'node_modules');
+if (!existsSync(modules)) {
+  console.log('Rsbuild is not installed: pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts');
+  process.exit(1);
+}
+const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'rsbuild-')));
+symlinkSync(realpathSync(modules), join(dir, 'node_modules'), 'junction');
+let failed = 0;
+let checks = 0;
+const check = (name, ok, detail = '') => {
+  checks++;
+  if (ok) return;
+  failed++;
+  console.log(`FAIL ${name}${detail ? `: ${detail}` : ''}`);
+};
+const run = (cwd, command, args) => new Promise((done) => {
+  const { NODE_ENV: _, ...env } = process.env;
+  const child = spawn(command, args, { cwd, env: { ...env, NO_COLOR: '1' } });
+  let output = '';
+  child.stdout.setEncoding('utf8').on('data', (t) => (output += t));
+  child.stderr.setEncoding('utf8').on('data', (t) => (output += t));
+  child.on('error', (error) => done({ code: 1, output: String(error) }));
+  child.on('close', (code) => done({ code, output }));
+});
+
+const svg = (inside) => `<svg xmlns="http://www.w3.org/2000/svg">${inside}</svg>`;
+const framework = (name, call = '') => `import { plugin${name} } from '@rsbuild/plugin-${name.toLowerCase()}';\nexport default { plugins: [plugin${name}(${call})], html: { mountId: 'app' } };`;
+const base = 'body { color: rgb(1, 2, 3); }\nh1 { font-size: 20px; }\n';
+/** The files of each project, and which files its pages are. */
+const projects = {
+  react: {
+    'rsbuild.config.mjs': framework('React'),
+    'src/index.jsx': `import { useState, useEffect, lazy, Suspense } from 'react';\nimport { createRoot } from 'react-dom/client';\nimport './index.css';\nconst Later = lazy(() => import('./later'));\nfunction App() { const [n, set] = useState(0); useEffect(() => set(2), []); return <><h1>React {n}</h1><Suspense><Later /></Suspense></>; }\ncreateRoot(document.getElementById('app')).render(<App />);`,
+    'src/later.jsx': `import './later.css';\nimport { useEffect } from 'react';\nexport default () => { useEffect(() => { globalThis.ready = true; }); return <p className="later">later</p>; };`,
+    'src/later.css': '.later { color: green; }', 'src/index.css': base,
+  },
+  vue: {
+    'rsbuild.config.mjs': framework('Vue'),
+    'src/index.js': `import { createApp } from 'vue';\nimport App from './App.vue';\nimport './index.css';\ncreateApp(App).mount('#app');`,
+    'src/App.vue': `<script setup lang="ts">\nimport { ref, onMounted } from 'vue';\nconst n = ref<number>(1);\nonMounted(() => { n.value++; setTimeout(() => ((globalThis as any).ready = true)); });\n</script>\n<template><h1>Vue {{ n }}</h1></template>\n<style scoped>h1 { color: rgb(9, 8, 7); }</style>`,
+    'src/index.css': base,
+  },
+  svelte: {
+    'rsbuild.config.mjs': framework('Svelte'),
+    'src/index.js': `import { mount } from 'svelte';\nimport App from './App.svelte';\nimport './index.css';\nmount(App, { target: document.getElementById('app'), props: { name: 'Svelte' } });`,
+    'src/App.svelte': `<script>\nlet { name } = $props();\nlet n = $state(1);\n$effect(() => { n = 2; setTimeout(() => (globalThis.ready = true)); });\n</script>\n<h1>{name} {n}</h1>\n<style>h1 { color: rgb(9, 8, 7); }</style>`,
+    'src/index.css': base,
+  },
+  solid: {
+    'rsbuild.config.mjs': framework('Solid'),
+    'src/index.jsx': `import { render } from '@solidjs/web';\nimport './index.css';\nrender(() => <h1>Solid {1 + 1}</h1>, document.getElementById('app'));\nglobalThis.ready = true;`,
+    'src/index.css': base,
+  },
+  // What Rsbuild makes of a file by its kind and its query; two pages; Sass; an environment file; the public folder.
+  files: {
+    'rsbuild.config.mjs': `import { pluginSass } from '@rsbuild/plugin-sass';\nexport default ({ command, envMode }) => ({ plugins: [pluginSass()], source: { entry: { index: './src/index.ts', about: './src/about.ts' }, define: { ASKED: JSON.stringify([command, envMode]) } }, html: { title: ({ entryName }) => 'Page ' + entryName } });`,
+    '.env': 'PUBLIC_NAME=from-env', 'public/robots.txt': 'robots',
+    'src/index.ts': `import './main.scss';
+import styles from './box.module.css';
+import cssUrl from './side.css?url';
+import cssText from './side.css?inline';
+import cssRaw from './side.css?raw';
+import textRaw from './note.txt?raw';
+import svgUrl from './icon.svg?url';
+import svgInline from './icon.svg?inline';
+import icon from './icon.svg';
+import big from './big.svg';
+import { shared } from './shared';
+import Work from './work.ts?worker';
+declare const ASKED: string[];
+const kind = (url: string) => (url.startsWith('data:') ? 'data' : url.replace(/^\\/(static\\/\\w+\\/\\w+)\\.\\w{10}\\./, '$1.HASH.'));
+const plain = (css: string) => css.replaceAll(location.origin, '').replace(/\\/static\\S+?\\.svg/g, kind).replace(/\\s|["']|;(?=})/g, '');
+const lazy = (await import('./lazy')).default;
+const worker = await new Promise((ok) => { const w = new Work(); w.onmessage = (e: MessageEvent) => ok(e.data); w.onerror = () => ok('failed'); w.postMessage(4); });
+document.getElementById('root')!.textContent = JSON.stringify({
+  cssUrl: kind(cssUrl), sheet: plain(await (await fetch(cssUrl)).text()), cssText: plain(cssText), cssRaw, textRaw, svgUrl: kind(svgUrl), svgInline: kind(svgInline), icon: kind(icon), big: kind(big),
+  classes: Object.keys(styles), env: Object.entries(import.meta.env).sort(), asked: ASKED, shared, lazy, worker, robots: await (await fetch('/robots.txt')).text(),
+}, null, 1);
+(globalThis as any).ready = true;`,
+    'src/about.ts': `import { shared } from './shared';\ndocument.getElementById('root')!.textContent = 'about ' + shared + document.title;\n(globalThis as any).ready = true;`,
+    'src/shared.ts': `export const shared = 'shared';\nexport const more = '${'x'.repeat(30000)}';`,
+    'src/lazy.ts': `import './lazy.css';\nimport { more } from './shared';\nexport default 'lazy ' + more.length;`,
+    'src/work.ts': 'onmessage = (e) => postMessage(e.data * 2);',
+    'src/main.scss': '$c: rgb(1, 2, 3);\nbody { color: $c; }', 'src/lazy.css': '.lazy { color: red; }', 'src/box.module.css': '.box { color: blue; }',
+    'src/side.css': '.side { color: rgb(4, 5, 6); background: url(./big.svg); }', 'src/note.txt': 'a note',
+    'src/icon.svg': svg('<rect width="1" height="1"/>'), 'src/big.svg': svg(`<desc>${'y'.repeat(5000)}</desc>`),
+  },
+  // The hooks a plugin has, and what Rspack's plugins do that Rsbuild adds for its settings.
+  hooks: {
+    'rsbuild.config.mjs': `import fs from 'node:fs';
+const order = [];
+const note = (name) => () => { order.push(name); };
+const plugin = { name: 'trial', setup(api) {
+  api.modifyRsbuildConfig((config, { mergeRsbuildConfig }) => mergeRsbuildConfig(config, { source: { define: { ADDED: '"added"' } } }));
+  api.transform({ test: /\\.up$/ }, ({ code }) => 'export default ' + JSON.stringify(code.trim().toUpperCase()) + ';');
+  api.resolve(({ resolveData }) => { if (resolveData.request === './a.js') resolveData.request = './b.js'; });
+  api.processAssets({ stage: 'additional' }, ({ sources, compilation }) => compilation.emitAsset('new.txt', new sources.RawSource('an asset')));
+  api.modifyHTMLTags(({ headTags, bodyTags }) => ({ headTags: [...headTags, { tag: 'meta', attrs: { name: 'trial', content: 'tags' } }], bodyTags }));
+  api.modifyHTML((html) => html.replace('</body>', '<i>html</i></body>'));
+  api.onBeforeBuild({ order: 'post', handler: note('before, last') });
+  for (const name of ['onBeforeCreateCompiler', 'onAfterCreateCompiler', 'onBeforeBuild', 'onBeforeEnvironmentCompile', 'onAfterEnvironmentCompile']) api[name](note(name));
+  api.onAfterBuild(({ stats, environments }) => fs.writeFileSync('order-' + process.env.WHO + '.txt', [...order, 'onAfterBuild', !!stats, Object.keys(environments)].join('\\n')));
+} };
+export default { plugins: [plugin], source: { define: { NAMED: '"defined"' } } };`,
+    'src/index.js': `import word from './word.up';\nimport which from './a.js';\nconst added = await (await fetch('/new.txt')).text();\ndocument.getElementById('root').textContent = [word, which, NAMED, ADDED, added, document.querySelector('meta[name=trial]').content, document.querySelector('i').textContent].join(' ');\nglobalThis.ready = true;`,
+    'src/word.up': 'shout', 'src/a.js': 'export default "a";', 'src/b.js': 'export default "b";',
+  },
+  // Two environments, one of them for Node.
+  environments: {
+    'rsbuild.config.mjs': `export default { environments: { web: { source: { entry: { index: './src/web.js' }, define: { SIDE: '"web"' } } }, node: { source: { entry: { index: './src/node.js' }, define: { SIDE: '"node"' } }, output: { target: 'node' } } } };`,
+    'src/web.js': `document.getElementById('root').textContent = SIDE;\nglobalThis.ready = true;`,
+    'src/node.js': `import os from 'node:os';\nimport fs from 'fs';\nconsole.log(SIDE, typeof os.cpus, typeof fs.readFileSync, import.meta.env.MODE);`,
+  },
+};
+const pagesOf = { files: ['/', '/about.html'] };
+
+const rsbuild = join(realpathSync(modules), '@rsbuild', 'core', 'bin', 'rsbuild.js');
+const build = async (name) => {
+  const root = join(dir, name);
+  for (const [file, text] of Object.entries({ 'package.json': '{ "type": "module" }', 'dist/kept.txt': 'kept', ...projects[name] })) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+  process.env.WHO = 'any';
+  const pack = (...more) => run(root, bin, ['bundle', '--config', 'rsbuild.config.mjs', '--splitting', '--minify', '--outdir', 'pack', ...more]);
+  const own = await run(root, process.execPath, [rsbuild, 'build', '--dist-path', 'own']);
+  check(`${name}: Rsbuild builds it`, own.code === 0, own.output);
+  const order = join(root, 'order-any.txt');
+  const wanted = existsSync(order) ? readFileSync(order, 'utf8') : '';
+  if (wanted) rmSync(order);
+  if (name === 'environments') {
+    const all = await pack();
+    check('a config with several environments asks for one', all.code !== 0 && /several environments \(web, node\)/.test(all.output), all.output);
+    const node = await pack('--environment', 'node', '--outdir', 'pack-node');
+    const said = await Promise.all(['own/index.js', 'pack-node/index.js'].map((file) => run(root, process.execPath, [file])));
+    check('the environment for Node', node.code === 0 && said[0].code === 0 && said[0].output === said[1].output, `${node.output}\n${said.map((s) => s.output).join('\n')}`);
+  }
+  const packed = await (name === 'environments' ? pack('--environment', 'web') : pack());
+  check(`${name}: Pack builds it`, packed.code === 0 && !/warning/.test(packed.output), packed.output);
+  if (wanted) check('the hooks around a build', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
+  check(`${name}: nothing is deleted`, existsSync(join(root, 'dist/kept.txt')));
+};
+const waiting = Object.keys(projects);
+await Promise.all([1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); }));
+
+// The names of the output: a folder for each kind of file, chunks that are loaded later apart from the others.
+{
+  const names = (who) => (existsSync(join(dir, 'react', who)) ? readdirSync(join(dir, 'react', who), { recursive: true }) : []).map(String).map((f) => f.replaceAll('\\', '/')).filter((f) => /^static\/.*\.(js|css)$/.test(f));
+  const folders = (who) => [...new Set(names(who).map((f) => dirname(f)))].sort().join(' ');
+  check('files are in the same folders', folders('own') !== '' && folders('own') === folders('pack'), `${folders('own')} | ${folders('pack')}`);
+  check('and have a hash of the same length', names('pack').length > 0 && names('pack').every((f) => /\.\w{10}\.(js|css)$/.test(f)), names('pack').join(' '));
+}
+
+const kind = browserKind();
+const browser = findBrowser(kind);
+if (!browser) console.log(`rsbuild: no ${kind} browser found (see tools/lib/browsers.mjs); the pages are not compared`);
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+let served = '';
+const server = createServer((request, response) => {
+  const name = decodeURIComponent(request.url.split('?')[0]);
+  const file = join(served, name === '/' ? 'index.html' : name);
+  if (!file.startsWith(served) || !existsSync(file)) return response.writeHead(404).end();
+  response.writeHead(200, { 'content-type': types[extname(file)] ?? 'text/plain', 'cache-control': 'no-store' }).end(readFileSync(file));
+});
+await new Promise((done) => server.listen(0, '127.0.0.1', done));
+const show = browser ? await openBrowser(kind, browser) : null;
+const errors = [];
+show?.onEvent((e) => {
+  if (e.url?.endsWith('/favicon.ico')) return; // some browsers ask for one
+  if (e.type === 'exception' || (e.type === 'console' && e.level === 'error') || (e.type === 'response' && e.status >= 400)) errors.push(JSON.stringify(e).slice(0, 400));
+});
+const state = `(() => { if (!globalThis.ready) return null; const h = document.querySelector('h1');
+  return [document.title, document.body.innerText, getComputedStyle(document.body).color, h && getComputedStyle(h).color + getComputedStyle(h).fontSize, [...document.styleSheets].reduce((n, s) => n + s.cssRules.length, 0) + ' rules'].join('\\n'); })()`;
+for (const name of show ? Object.keys(projects) : []) {
+  for (const page of pagesOf[name] ?? ['/']) {
+    const said = [];
+    for (const who of ['own', 'pack']) {
+      served = join(dir, name, who);
+      errors.length = 0;
+      await show.navigate(`http://127.0.0.1:${server.address().port}${page}`);
+      let got = null;
+      for (const stop = Date.now() + 10000; Date.now() < stop && got === null; await new Promise((r) => setTimeout(r, 30))) got = await show.evaluate(state).catch(() => null);
+      said.push(got === null ? `nothing\n${errors.join('\n')}` : got);
+      check(`${name}${page}: the page of ${who} works`, got !== null && errors.length === 0, errors.join('\n'));
+    }
+    check(`${name}${page}: the pages are the same`, said[0] === said[1], `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
+  }
+}
+await show?.close();
+server.close();
+console.log(failed ? `${failed} of ${checks} checks failed (${dir})` : `all ${checks} Rsbuild checks pass`);
+if (!failed) try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} // Windows may still hold a file of a process that just ended
+process.exit(failed ? 1 : 0);
