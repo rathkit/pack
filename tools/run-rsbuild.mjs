@@ -4,7 +4,7 @@
 // Rsbuild is installed apart from the other test packages, because it brings an Rspack of its own:
 //   pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts          (RATHKIT_RSBUILD_DEPS names another folder)
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -219,8 +219,101 @@ const native = async () => {
     .map((f) => join(f.parentPath, f.name)).map((f) => `${f.slice(join(root, who).length + 1).replaceAll('\\', '/')} ${readFileSync(f, 'utf8')}`).sort().join('\n');
   check('the copied files are the same', files('own') !== '' && files('own') === files('pack'), `\n--- Rspack\n${files('own')}\n--- Pack\n${files('pack')}`);
 };
+// An Rslib config: libraries in all forms, compared by their files and by what a program that uses them says.
+const libraryFiles = {
+  'package.json': '{ "name": "a-library", "type": "module", "dependencies": { "outside": "1.0.0" }, "peerDependencies": { "react": "*" } }',
+  'tsconfig.json': '{ "compilerOptions": { "strict": true, "jsx": "react-jsx", "module": "esnext", "moduleResolution": "bundler", "target": "es2022", "rootDir": "src", "skipLibCheck": true, "types": [] }, "include": ["src"], "exclude": ["src/*.test.ts"] }',
+  'rslib.config.mjs': `import { defineConfig } from '@rslib/core';
+import { pluginReact } from '@rsbuild/plugin-react';
+import { pluginSass } from '@rsbuild/plugin-sass';
+const each = { bundle: false, source: { entry: { index: ['./src/**', '!./src/**/*.test.*'] } } };
+export default defineConfig({
+  output: { target: 'web' },
+  plugins: [pluginReact(), pluginSass()],
+  lib: [
+    { format: 'esm', dts: true, banner: { js: '/* said first */' }, output: { distPath: './own/esm' } },
+    { format: 'cjs', output: { distPath: './own/cjs' } },
+    { format: 'umd', umdName: 'A.Library', autoExternal: false, output: { distPath: './own/umd', externals: { react: { root: 'React', commonjs: 'react', commonjs2: 'react', amd: 'react' }, 'react/jsx-runtime': { root: ['React', 'runtime'], commonjs: 'react/jsx-runtime', commonjs2: 'react/jsx-runtime', amd: 'react/jsx-runtime' } } } },
+    { ...each, format: 'esm', output: { distPath: './own/each' } },
+    { ...each, format: 'cjs', output: { distPath: './own/each-cjs' } },
+    { ...each, format: 'esm', output: { distPath: './own/kept', filename: { js: '[name].jsx' } },
+      tools: { swc: { jsc: { transform: { react: { runtime: 'preserve' } } } }, rspack: { module: { parser: { javascript: { jsx: true } } } } } },
+  ],
+});`,
+  'src/types.d.ts': `declare module '*.scss' { const names: Record<string, string>; export default names; }
+declare module 'react' { export type ReactNode = unknown; }
+declare module 'react/jsx-runtime' { export namespace JSX { type Element = object; interface ElementChildrenAttribute { children: unknown } interface IntrinsicElements { [name: string]: any } } export const jsx: any, jsxs: any; }`,
+  'src/index.tsx': `import './look.scss';
+import Button, { small as Small } from './parts/button';
+import { twice } from './twice';
+export const Page = (p: { n: number }) => <section>don't <Button label="go">{twice(p.n)}</Button><Small /></section>;
+export { twice };`,
+  'src/parts/button.tsx': `import styles from './button.module.scss';
+import type { ReactNode } from 'react';
+export default ({ label, children }: { label: string; children: ReactNode }) => <button title={label} className={styles.go}>{children}</button>;
+export const small = () => <small className={styles.little}>small</small>;`,
+  'src/twice.ts': 'export const twice = (n: number): number => n * 2;', 'src/twice.test.ts': `throw new Error('a test is not part of the library');`,
+  'src/look.scss': '$c: rgb(1, 2, 3);\nsection { p { color: $c; } }', 'src/parts/button.module.scss': '.go { color: red; }\n.little { margin: 0; }',
+  'node_modules/outside/index.js': '',
+  'use.mjs': `import { createRequire } from 'node:module';
+import { readFileSync, existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import vm from 'node:vm';
+import { pathToFileURL } from 'node:url';
+import * as React from 'react';
+import * as Runtime from 'react/jsx-runtime';
+import { renderToStaticMarkup } from 'react-dom/server';
+// (A sheet that a file imports is noted, and nothing else.)
+const seen = [];
+registerHooks({ load(url, context, next) { if (!url.endsWith('.css')) return next(url, context); seen.push(url.split('/').pop()); return { format: context.format === 'commonjs' || !context.importAttributes ? 'commonjs' : 'module', source: '', shortCircuit: true }; } });
+const [kind, file] = process.argv.slice(2);
+const load = {
+  import: () => import(pathToFileURL(file).href), require: () => createRequire(import.meta.url)(file),
+  global: () => { const all = { React: { ...React, runtime: Runtime } }; all.globalThis = all; all.self = all; vm.runInNewContext(readFileSync(file, 'utf8'), all); return all['A.Library']; },
+  amd: () => { let made; const define = (names, make) => { made = make(...names.map((name) => ({ react: React, 'react/jsx-runtime': Runtime })[name])); }; define.amd = {}; const all = { define }; all.globalThis = all; all.self = all; vm.runInNewContext(readFileSync(file, 'utf8'), all); return made; },
+};
+const library = await load[kind]();
+const html = renderToStaticMarkup(React.createElement(library.Page, { n: 4 }));
+console.log(Object.keys(library).filter((name) => name !== 'default' && name !== 'module.exports' && name !== '__esModule').sort().join(), html.replace(/class="[\\w-]+"/g, 'class'), seen.join());`,
+};
+const library = async () => {
+  const root = join(dir, 'library');
+  for (const [file, text] of Object.entries(libraryFiles)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+  // Rslib 1.1.5 stops on Windows at a style sheet of a library with a file for each module: those are built with Pack alone there.
+  const alone = process.platform === 'win32' ? /^(each|each-cjs|kept)\// : /^$/;
+  if (process.platform === 'win32') writeFileSync(join(root, 'rslib.config.mjs'), libraryFiles['rslib.config.mjs'].replace(/\],\n\}\);$/, '].filter((library) => library.bundle !== false),\n});'));
+  const own = await run(root, process.execPath, [join(realpathSync(modules), '@rslib', 'core', 'bin', 'rslib.js'), 'build']);
+  check('Rslib builds the libraries', own.code === 0, own.output);
+  writeFileSync(join(root, 'rslib.config.mjs'), libraryFiles['rslib.config.mjs'].replaceAll('./own/', './pack/'));
+  const pack = await run(root, bin, ['bundle', '--config', 'rslib.config.mjs']);
+  check('Pack builds the libraries', pack.code === 0 && !/warning/.test(pack.output), pack.output);
+  const files = (who) => (existsSync(join(root, who)) ? readdirSync(join(root, who), { recursive: true, withFileTypes: true }) : []).filter((f) => f.isFile()).map((f) => join(f.parentPath, f.name).slice(join(root, who).length + 1).replaceAll('\\', '/')).sort();
+  const compared = files('pack').filter((f) => !alone.test(f));
+  check('the libraries have the same files', files('own').length > 5 && files('own').join() === compared.join() && files('pack').length > 20, `\n--- Rslib\n${files('own').join('\n')}\n--- Pack\n${files('pack').join('\n')}`);
+  const read = (file) => (existsSync(join(root, file)) ? readFileSync(join(root, file), 'utf8') : '');
+  const rules = (who) => files(who).filter((f) => f.endsWith('.css') && !alone.test(f)).map((f) => `${f} ${read(`${who}/${f}`).replace(/\.[\w-]+ ?\{/g, '.x{').replace(/\s|\/\*.*?\*\//g, '').replaceAll(';}', '}')}`).join('\n');
+  check('and the same style sheets', rules('own') === rules('pack'), `\n--- Rslib\n${rules('own')}\n--- Pack\n${rules('pack')}`);
+  await Promise.all([['import', 'esm/index.js'], ['require', 'cjs/index.cjs'], ['require', 'umd/index.js'], ['global', 'umd/index.js'], ['amd', 'umd/index.js'], ['import', 'each/index.js'], ['require', 'each-cjs/index.cjs']].map(async ([kind, file]) => {
+    // (A package of modules has no `require` for a `.js` file: the copy is one that Node reads as CommonJS.)
+    const said = await Promise.all(['own', 'pack'].map((who) => {
+      const from = join(root, who, file);
+      const to = kind === 'require' && file.endsWith('.js') ? from.replace(/\.js$/, '.copy.cjs') : from;
+      try { if (to !== from) copyFileSync(from, to); } catch {} // (A file that is missing is told by the program that uses it.)
+      return run(root, process.execPath, ['use.mjs', kind, to]);
+    }));
+    check(`the library ${file}, by ${kind}`, (alone.test(file) ? said[1].code === 0 && said[1].output !== '' : said[0].code === 0 && said[0].output === said[1].output), `\n--- Rslib\n${said[0].output}\n--- Pack\n${said[1].output}`);
+  }));
+  check('a banner is the first line', read('pack/esm/index.js').startsWith('/* said first */'), read('pack/esm/index.js').slice(0, 100));
+  check('JSX is kept when the library asks for it', /<section>don't <\w+ label="go">/.test(read('pack/kept/index.jsx')) && !/createElement|jsx-runtime/.test(read('pack/kept/index.jsx')), read('pack/kept/index.jsx'));
+  const again = await run(root, bin, ['bundle', 'pack/kept/index.jsx', '--outfile', 'again.mjs', '--packages=external']);
+  const said = await Promise.all(['own/esm/index.js', 'again.mjs'].map((file) => run(root, process.execPath, ['use.mjs', 'import', join(root, file)])));
+  check('and works once it is built', again.code === 0 && said[0].output === said[1].output, `${again.output}\n${said.map((s) => s.output).join('\n')}`);
+};
 const waiting = Object.keys(projects);
-await Promise.all([native(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
+await Promise.all([native(), library(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
 
 // The names of the output: a folder for each kind of file, chunks that are loaded later apart from the others.
 {

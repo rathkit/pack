@@ -61,7 +61,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 
 | Option | API | |
 |---|---|---|
-| `--jsx automatic\|classic` | `jsx` | How JSX is written: imports of `react/jsx-runtime` (the default), or calls of `React.createElement`. |
+| `--jsx automatic\|classic\|preserve` | `jsx` | How JSX is written: imports of `react/jsx-runtime` (the default), calls of `React.createElement`, or as it is, for a library whose users compile it (not with `--minify`). |
 | `--jsx-dev` | `jsxDev` | JSX for React's development builds, with the place of each element. |
 | `--jsx-import-source NAME` | `jsxImportSource` | The package of the JSX runtime, `preact`. Default `react`. |
 | `--jsx-factory NAME` | `jsxFactory` | `classic`: the function that is called, `h`. |
@@ -101,6 +101,8 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 |---|---|---|
 | `--preserve-modules` |  | One output file for each module. |
 | `--preserve-modules-root DIR` |  | The folder their paths start from. Turns `--preserve-modules` on. |
+| `--css-imports` |  | With `--preserve-modules`: a file imports the style sheet of its module, which is named after its source (`button.module.scss` is `button_module.css`). Without it nothing imports the sheets. |
+| `--module-names full\|short` |  | With `--preserve-modules`: `Counter.vue` is written as `Counter.vue.js` (the default) or as `Counter.js`. |
 | `--exports auto\|named` |  | `cjs`: with `auto` (the default) a single default export is `module.exports`, with `named` always an object. |
 | `--write-exports[=FILE]` |  | Set `main`, `module`, `types` and `exports` of package.json (or FILE) to what was written. |
 

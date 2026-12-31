@@ -184,6 +184,9 @@ importers:
       '@rsbuild/plugin-vue':
         specifier: 2.0.1
         version: 2.0.1(@rsbuild/core@2.4.0)(@rspack/core@2.4.0(@swc/helpers@0.5.24))(@vue/compiler-sfc@3.5.48)(vue@3.5.48(typescript@6.0.3))
+      '@rslib/core':
+        specifier: 1.1.5
+        version: 1.1.5(typescript@6.0.3)
       '@solidjs/web':
         specifier: 2.0.6
         version: 2.0.6(solid-js@2.0.6)
@@ -468,6 +471,19 @@ packages:
       '@rsbuild/core':
         optional: true
 
+  '@rslib/core@1.1.5':
+    resolution: {integrity: sha512-vmcfkY+S531ezX26tudXztzfszlnl4rV5VCfU7dlsZhasQCrZF7vLA4tkaMDuDm18WcX7wwmraFEvzV1SKIQFw==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    hasBin: true
+    peerDependencies:
+      '@microsoft/api-extractor': ^7
+      typescript: ^5 || ^6 || ^7 || ^7.1.0-0
+    peerDependenciesMeta:
+      '@microsoft/api-extractor':
+        optional: true
+      typescript:
+        optional: true
+
   '@rspack/binding-darwin-arm64@2.4.0':
     resolution: {integrity: sha512-pMGf1BenqC8cnyuobjOoqTAY68gC13sO16iFeawbRJQZo6g3By9AcZXN54LxWQHWD6gFkbeXyfGyoI4yq6N/bg==}
     cpu: [arm64]
@@ -629,6 +645,98 @@ packages:
     resolution: {integrity: sha512-wgKggnhZVL9Bfx1OaKKTrYY9BFRk6C8UAkQNUcIv1+llzYrIqy+RZm5HPKzn0NpEBvTVhTqB4kQyllZywsRBRQ==}
     peerDependencies:
       acorn: ^8.9.0
+
+  '@swc-next/parser-binding-darwin-arm64@0.12.0':
+    resolution: {integrity: sha512-rDqSLNVdoQY78R5gBFHkZCAs7769w1erkT5KD7foXgS6UpG4w1cl+QU/zOobWXbgT3B4BYxME8zdmIyxhhonWQ==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@swc-next/parser-binding-darwin-x64@0.12.0':
+    resolution: {integrity: sha512-Nyp6anq2hSt2QCui2tTqWz/SDNaXeMnFAwjXaCjLzTDowOLH7/M1xYhWEd7XR/vzY5XB/dyLIwYIe4tNVoIDDw==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@swc-next/parser-binding-linux-arm-gnueabihf@0.12.0':
+    resolution: {integrity: sha512-bEKLkap7PS+N10KUZsRcGatLf8oQ/4qcWlEGSQbvx0ZGsYWkJuoADust9ryyff48g6FnOFbBs7mMmHa7vShUXg==}
+    cpu: [arm]
+    os: [linux]
+
+  '@swc-next/parser-binding-linux-arm64-gnu@0.12.0':
+    resolution: {integrity: sha512-V/d62H9Vwi9io7VzzCpCWjjPidlM0ys6yg9LB+Irs+y5GL9+umJDKDJgNqSNUgikNlxEy0efg8l5KAxYYuOPIg==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@swc-next/parser-binding-linux-arm64-musl@0.12.0':
+    resolution: {integrity: sha512-RbzmEtZwFQHeFFbsZuai2dCR96MZw5+70RZTe/oPhFh/8kjm+u4AU0LonLvq/JEL69vIA45d++DcfOfqljKujA==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@swc-next/parser-binding-linux-ppc64-gnu@0.12.0':
+    resolution: {integrity: sha512-74jswxEyUGyPYpKjSnU24TnAluYhokICJhzUkvUFX32y6lCOTUX6wS0iBsOVmUc0cz1/SFmyG6yMa+PC9iA7lg==}
+    cpu: [ppc64]
+    os: [linux]
+    libc: [glibc]
+
+  '@swc-next/parser-binding-linux-riscv64-gnu@0.12.0':
+    resolution: {integrity: sha512-CtFZxDRqIgBgydD1kvYkEvM6Ot+OI2JS+3urYKfU3NvHcdwZoEs5iZkJ9Bh8h+Z6c8vbv9qPry5sX2BLz/nDOw==}
+    cpu: [riscv64]
+    os: [linux]
+    libc: [glibc]
+
+  '@swc-next/parser-binding-linux-riscv64-musl@0.12.0':
+    resolution: {integrity: sha512-phvrH89yOoMKVMVznaJp2duS8daZqOyy1HLKi4Sge/aSLzaGZCe8bAh9PwAvl5JD0bcxweR9WHUU1OstDNbsCw==}
+    cpu: [riscv64]
+    os: [linux]
+    libc: [musl]
+
+  '@swc-next/parser-binding-linux-s390x-gnu@0.12.0':
+    resolution: {integrity: sha512-mopUsapa1hXPiBY3wmRUS0B8Qq+vXigoChbCqU30ty0w6M8z53WJ5AyWP3snxYPTnNfuFgbO0sXm48VoRzkQ6g==}
+    cpu: [s390x]
+    os: [linux]
+    libc: [glibc]
+
+  '@swc-next/parser-binding-linux-x64-gnu@0.12.0':
+    resolution: {integrity: sha512-waGVJt+Y46wFgUEhzduynXuh/DkJ4ys0uJTAGaIDE3oZ46On9xO6j6NHfz9BAqLZ8Tu5th0MtLb0TNiWPc5KYA==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@swc-next/parser-binding-linux-x64-musl@0.12.0':
+    resolution: {integrity: sha512-t0Tawz/DWRFsdj6cYc9dcxqk7pEY7B+yR+NtIgfgIzePGoqDjbJEIAkWFFeQX9WMfItu1UrReFMDy2oWKoUdYg==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@swc-next/parser-binding-win32-arm64-msvc@0.12.0':
+    resolution: {integrity: sha512-2Eb1NJURn9/TESVdqO/j4iqobjY8FMimrZ3Rv8zz0/PxRrJcrSqon6wBdAKtD4n2dQrA/phIRwsYQ3vVGmqmWA==}
+    cpu: [arm64]
+    os: [win32]
+
+  '@swc-next/parser-binding-win32-ia32-msvc@0.12.0':
+    resolution: {integrity: sha512-fYig8DQlYRcuElSeBXg5uDUqVXHOAmJ2MvS3awHmnxilSUnxB0XuUMJ2oWvDX6xHSDeeEHvqY256z9Mr++Xyvg==}
+    cpu: [ia32]
+    os: [win32]
+
+  '@swc-next/parser-binding-win32-x64-msvc@0.12.0':
+    resolution: {integrity: sha512-p6z3PKFLrJAwQ5PZVmWoQnynY8bp9e5j3QLmnnppNGKQ1WjUdJWxB9BPQnWZulbcjpGJOk9yHfZZSUyUUUg8EQ==}
+    cpu: [x64]
+    os: [win32]
+
+  '@swc-next/parser@0.12.0':
+    resolution: {integrity: sha512-fq5+RmDbjIshFVczYgTXk52y5tYdUfSUU2BsKuxetNIXva89fAOJpcWooOTldVdEGaqLyou74HnaQ+SYcK6xQA==}
+    peerDependencies:
+      '@swc-next/parser-wasm': 0.12.0
+    peerDependenciesMeta:
+      '@swc-next/parser-wasm':
+        optional: true
+
+  '@swc-next/types@0.12.0':
+    resolution: {integrity: sha512-3B8HiVYjqwnu8cwGaB+S6CyhjpEsrMnxNsvzt8d15TUT+QJAzAqCb4S4kdRT/B5y3W8acVSPQH6RC1/IZQqDww==}
+
+  '@swc-next/walker@0.12.0':
+    resolution: {integrity: sha512-qOkOKm1Rm8nGr/GavggKIFNtg3TpHgZQgDgzcKBL5QYUOrAw71e3dKdFpskphzM1Jif5y1BOco4w+tOAp5FFzQ==}
 
   '@swc/helpers@0.5.24':
     resolution: {integrity: sha512-6tcXo4kA8HgGO7AVmawB57RYi/piBPYVHVcO6dXjX+SZw8GoHmi262sp4v2Ha2kNP9Cx84qei27yT+fjS1lxgg==}
@@ -868,6 +976,19 @@ packages:
 
   reduce-configs@2.0.1:
     resolution: {integrity: sha512-H9KTCWTEb1YM1OoOz0f6TeGZYlW82sIT1viNg3W8CjjY0pD3WI4MHs8GifKt5FKTVIfHh/DenfJqqY+FP9jF2A==}
+
+  rsbuild-plugin-dts@1.1.5:
+    resolution: {integrity: sha512-AagaL0bLqoKEil8mLy7XBXH8Yar4ewS/++4eAdIHthkUf5QIbjGD2fIFPFF+7upivqtYCc3adQXG6GB054B0dA==}
+    engines: {node: ^20.19.0 || >=22.12.0}
+    peerDependencies:
+      '@microsoft/api-extractor': ^7
+      '@rsbuild/core': ^2.0.0
+      typescript: ^5 || ^6 || ^7 || ^7.1.0-0
+    peerDependenciesMeta:
+      '@microsoft/api-extractor':
+        optional: true
+      typescript:
+        optional: true
 
   rspack-vue-loader@17.7.3:
     resolution: {integrity: sha512-7hN0aj0p45FTJG2r0zaOurWLtpxhkG299MmtQ3xxpW4Lw9TGnM89PJU2aADQPB/lNUfgF2Qatoon2+acSedQnA==}
@@ -1446,6 +1567,17 @@ snapshots:
       - '@vue/compiler-sfc'
       - vue
 
+  '@rslib/core@1.1.5(typescript@6.0.3)':
+    dependencies:
+      '@rsbuild/core': 2.4.0
+      rsbuild-plugin-dts: 1.1.5(@rsbuild/core@2.4.0)(typescript@6.0.3)
+    optionalDependencies:
+      typescript: 6.0.3
+    transitivePeerDependencies:
+      - '@module-federation/runtime-tools'
+      - '@swc-next/parser-wasm'
+      - core-js
+
   '@rspack/binding-darwin-arm64@2.4.0':
     optional: true
 
@@ -1575,6 +1707,71 @@ snapshots:
   '@sveltejs/acorn-typescript@1.0.13(acorn@8.19.2)':
     dependencies:
       acorn: 8.19.2
+
+  '@swc-next/parser-binding-darwin-arm64@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-darwin-x64@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-arm-gnueabihf@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-arm64-gnu@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-arm64-musl@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-ppc64-gnu@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-riscv64-gnu@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-riscv64-musl@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-s390x-gnu@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-x64-gnu@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-linux-x64-musl@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-win32-arm64-msvc@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-win32-ia32-msvc@0.12.0':
+    optional: true
+
+  '@swc-next/parser-binding-win32-x64-msvc@0.12.0':
+    optional: true
+
+  '@swc-next/parser@0.12.0':
+    dependencies:
+      '@swc-next/types': 0.12.0
+    optionalDependencies:
+      '@swc-next/parser-binding-darwin-arm64': 0.12.0
+      '@swc-next/parser-binding-darwin-x64': 0.12.0
+      '@swc-next/parser-binding-linux-arm-gnueabihf': 0.12.0
+      '@swc-next/parser-binding-linux-arm64-gnu': 0.12.0
+      '@swc-next/parser-binding-linux-arm64-musl': 0.12.0
+      '@swc-next/parser-binding-linux-ppc64-gnu': 0.12.0
+      '@swc-next/parser-binding-linux-riscv64-gnu': 0.12.0
+      '@swc-next/parser-binding-linux-riscv64-musl': 0.12.0
+      '@swc-next/parser-binding-linux-s390x-gnu': 0.12.0
+      '@swc-next/parser-binding-linux-x64-gnu': 0.12.0
+      '@swc-next/parser-binding-linux-x64-musl': 0.12.0
+      '@swc-next/parser-binding-win32-arm64-msvc': 0.12.0
+      '@swc-next/parser-binding-win32-ia32-msvc': 0.12.0
+      '@swc-next/parser-binding-win32-x64-msvc': 0.12.0
+
+  '@swc-next/types@0.12.0': {}
+
+  '@swc-next/walker@0.12.0': {}
 
   '@swc/helpers@0.5.24': {}
 
@@ -1789,6 +1986,16 @@ snapshots:
     optional: true
 
   reduce-configs@2.0.1: {}
+
+  rsbuild-plugin-dts@1.1.5(@rsbuild/core@2.4.0)(typescript@6.0.3):
+    dependencies:
+      '@rsbuild/core': 2.4.0
+      '@swc-next/parser': 0.12.0
+      '@swc-next/walker': 0.12.0
+    optionalDependencies:
+      typescript: 6.0.3
+    transitivePeerDependencies:
+      - '@swc-next/parser-wasm'
 
   rspack-vue-loader@17.7.3(@rspack/core@2.4.0(@swc/helpers@0.5.24))(@vue/compiler-sfc@3.5.48)(vue@3.5.48(typescript@6.0.3)):
     dependencies:

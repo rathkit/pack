@@ -148,6 +148,10 @@ impl TsConfig {
         options.decorator_metadata |= self.emit_decorator_metadata;
         options.experimental_decorators |= self.experimental_decorators;
         options.strict_null_checks |= self.strict_null_checks.unwrap_or(self.strict);
+        // (JSX that is kept has no runtime.)
+        if options.jsx.preserve {
+            return;
+        }
         match self.jsx.as_deref() {
             Some("react") => options.jsx.automatic = false,
             Some("react-jsx") => options.jsx.automatic = true,

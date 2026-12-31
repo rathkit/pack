@@ -52,9 +52,9 @@ pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
                 other => return Err(format!("--platform is browser, node or neutral, not '{other}'")),
             },
             ("jsx", '=') => match value {
-                "automatic" | "classic" => out.extend(["--jsx".to_string(), value.to_string()]),
+                "automatic" | "classic" | "preserve" => out.extend(["--jsx".to_string(), value.to_string()]),
                 "transform" => out.extend(["--jsx".to_string(), "classic".to_string()]),
-                other => return Err(format!("--jsx is automatic, transform or classic, not '{other}' (preserve is not supported)")),
+                other => return Err(format!("--jsx is automatic, transform, classic or preserve, not '{other}'")),
             },
             ("tree-shaking", '=') => match value {
                 "true" => {}
@@ -105,7 +105,8 @@ mod tests {
 
     #[test]
     fn a_setting_it_cannot_honor_is_an_error() {
-        assert!(run(&["--jsx=preserve"]).is_err());
+        assert!(run(&["--jsx=odd"]).is_err());
+        assert_eq!(run(&["--jsx=preserve"]).unwrap(), ["--jsx", "preserve"]);
         assert!(run(&["--platform=deno"]).is_err());
         assert!(run(&["--bundle=false"]).is_err());
         assert!(run(&["--charset=ascii"]).is_err());

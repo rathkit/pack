@@ -46,7 +46,7 @@ Pack has that itself, so the adapter reads the libraries (`lib`) of Rslib's own 
 
 ## What did not work in the trial
 
-What is marked #50 was done after it: `docs/plugins.md` says what works now.
+What is marked #50, #51 and #52 was done after it: `docs/plugins.md` says what works now.
 
 | | For |
 | --- | --- |

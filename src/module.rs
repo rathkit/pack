@@ -92,11 +92,13 @@ pub struct JsxOptions {
     /// For the automatic runtime: `jsxDEV` from `<import_source>/jsx-dev-runtime`, which is told where each element is written
     /// (file, line, column), as React's development builds want.
     pub dev: bool,
+    /// JSX stays as it is written, for who builds with the output (`--jsx=preserve`): there is no runtime and no factory.
+    pub preserve: bool,
 }
 
 impl Default for JsxOptions {
     fn default() -> Self {
-        JsxOptions { automatic: true, import_source: "react".to_string(), factory: "React.createElement".to_string(), fragment: "React.Fragment".to_string(), dev: false }
+        JsxOptions { automatic: true, import_source: "react".to_string(), factory: "React.createElement".to_string(), fragment: "React.Fragment".to_string(), dev: false, preserve: false }
     }
 }
 
@@ -105,7 +107,7 @@ impl JsxOptions {
     /// `None` for one that says nothing, which nearly all do. A file that names a function (`@jsx`) means that it is called, and one
     /// that names a package that its runtime is used, whatever the project does, unless it names the runtime as well.
     pub fn of_file(&self, source: &str) -> Option<JsxOptions> {
-        if !source.contains("@jsx") {
+        if self.preserve || !source.contains("@jsx") {
             return None;
         }
         let mut own = self.clone();

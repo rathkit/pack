@@ -72,7 +72,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--tree-shaking=true\|false` | supported | | `tree-shaking-false` |
 | `--legal-comments=none\|eof\|linked\|external` | partly | the default is `none` (esbuild: `eof` when bundling); not `inline` | `legal-comments` |
 | `--jsx=automatic\|transform` | supported | `transform` is `--jsx classic` here | `jsx-automatic`, `jsx-transform` |
-| `--jsx=preserve` | gap | gap 5 | `gap-jsx-preserve` |
+| `--jsx=preserve` | partly | not with `--minify` | `jsx-preserve` |
 | `--jsx-factory=`, `--jsx-fragment=`, `--jsx-import-source=`, `--jsx-dev` | supported | | `jsx-transform`, `jsx-fragment`, `jsx-import-source`, `jsx-dev` |
 | `--jsx-side-effects` | gap | gap 5 | `gap-jsx-side-effects` |
 | `--tsconfig=`, `--tsconfig-raw=` | supported | | `tsconfig-file`, `tsconfig-raw` |
@@ -156,7 +156,7 @@ Each is a candidate for an issue. They are numbered as the rows above name them.
 2. Output naming: one file per entry without `--splitting`, a single entry's file named after it, `--outbase`.
 3. `[dir]` in `--entry-names` and `--chunk-names`.
 4. Property mangling: `--mangle-props`, `--reserve-props`, `--mangle-quoted`, `--mangle-cache`.
-5. Feature switches: `--drop-labels`, `--ignore-annotations`, `--jsx-side-effects`, `--jsx=preserve`.
+5. Feature switches: `--drop-labels`, `--ignore-annotations`, `--jsx-side-effects`.
 6. A transform API and standard input as the entry.
 7. A context API (`rebuild`, `watch`, `serve`, `cancel`, `dispose`), `write: false` with `outputFiles`, `metafile: true`.
 8. Source map extras: `--sourcemap=both`, `--source-root`, `--sourcefile`.

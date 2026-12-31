@@ -884,6 +884,16 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
             // --preserve-modules [--preserve-modules-root DIR]: a library written as one file for each module.
             "--preserve-modules" => bundle_options.preserve_modules = true,
+            // Of such a library: each file imports its own style sheet, and `Counter.vue` becomes `Counter.js`.
+            "--css-imports" => bundle_options.css_imports = true,
+            arg if arg == "--module-names" || arg.starts_with("--module-names=") => match arg.split_once('=').map(|(_, value)| value).or_else(|| it.next().map(String::as_str)) {
+                Some("short") => bundle_options.short_files = true,
+                Some("full") => bundle_options.short_files = false,
+                _ => {
+                    eprintln!("error: --module-names is 'full' (Counter.vue.js) or 'short' (Counter.js)");
+                    return Done::Exit(ExitCode::from(2));
+                }
+            },
             arg if arg == "--preserve-modules-root" || arg.starts_with("--preserve-modules-root=") => {
                 let value = if arg == "--preserve-modules-root" { it.next().cloned().unwrap_or_default() } else { arg["--preserve-modules-root=".len()..].to_string() };
                 if value.is_empty() {
@@ -1136,7 +1146,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     options.resolve.alias.push(rathkit_pack::resolve::Alias { pattern: name.to_string(), replacements: vec![target.to_string_lossy().into_owned()], exact_only: false });
                 }
             }
-            "--jsx" => options.jsx.automatic = it.next().is_none_or(|mode| mode != "classic"),
+            "--jsx" => {
+                let mode = it.next().map_or("automatic", |mode| mode.as_str());
+                (options.jsx.automatic, options.jsx.preserve) = (!matches!(mode, "classic" | "preserve"), mode == "preserve");
+            }
             "--jsx-dev" => {
                 options.jsx.automatic = true;
                 options.jsx.dev = true;
@@ -1210,6 +1223,25 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         if entries.len() > 1 && bundle_options.format == rathkit_pack::bundle::Format::Esm {
             bundle_options.splitting = true;
         }
+    }
+    // An Rslib config is a build for each of its libraries: the config says how, and each is started by the first (see rslib.mjs).
+    if config_path.as_deref().and_then(|c| std::path::Path::new(c).file_name()).is_some_and(|n| n.to_string_lossy().starts_with("rslib.config.")) && std::env::var_os("RATHKIT_RSLIB").is_none() {
+        if serve || watch || ssr || environment.is_some() || outfile.is_some() || !entries.is_empty() {
+            eprintln!("error: the libraries of an Rslib config have their own entries and folders: no entry, --outfile, --ssr, --environment, watch or serve with it");
+            return Done::Exit(ExitCode::from(2));
+        }
+        app = true;
+    }
+    if options.jsx.preserve {
+        if bundle_options.minify.any() || serve {
+            eprintln!("error: --jsx=preserve is for a library that is built again by who uses it: not with --minify, and not for the development server");
+            return Done::Exit(ExitCode::from(2));
+        }
+        (options.jsx.automatic, options.jsx.dev, options.jsx.factory, options.jsx.fragment) = (false, false, String::new(), String::new());
+    }
+    if bundle_options.css_imports && !bundle_options.preserve_modules {
+        eprintln!("error: --css-imports needs --preserve-modules");
+        return Done::Exit(ExitCode::from(2));
     }
     if app && (serve || watch || ssr || environment.is_some() || outfile.is_some() || !entries.is_empty()) {
         eprintln!("error: --app builds every environment of the config from the entries it names: no entry, --outfile, --ssr, --environment, watch or serve with it");

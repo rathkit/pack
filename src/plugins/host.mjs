@@ -1808,6 +1808,10 @@ async function init(params) {
   if (/^rsbuild\.config\./.test(path.basename(configPath ?? '')) && !params.object && !hosted) {
     process.env.NODE_ENV ||= cli.serve || cli.mode === 'development' ? 'development' : 'production';
     config = await rsbuildConfig(configPath);
+  } else if (RSLIB_CONFIG.test(path.basename(configPath ?? ''))) {
+    process.env.NODE_ENV ||= 'production';
+    if (cli.app) return resolveRslib(configPath);
+    config = await rslibConfig(configPath, Number(process.env.RATHKIT_RSLIB));
   } else if (params.config && !params.object && !hosted?.object && !parcelrcOnly && !hosted?.shared) {
     // (A build of an app that shares nothing has a config, and plugins, of its own.)
     const url = pathToFileURL(path.resolve(root, params.config)).href + (hosted ? `?build=${hosted.key}` : '');
@@ -1830,7 +1834,7 @@ async function init(params) {
     config = await config;
     if (Array.isArray(config)) config = config[0] ?? {};
   }
-  if (!config.rsbuild && usesNative(config)) config = withoutNative(config);
+  if (!config.rsbuild && !config.rslib && usesNative(config)) config = withoutNative(config);
   configOptions = { define: { ...(config.define ?? {}) }, alias: config.resolve?.alias ?? config.alias };
   // webpack's `mode` sets `process.env.NODE_ENV` (`optimization.nodeEnv` names another value, or false for none).
   {

@@ -251,6 +251,7 @@ async function runBuildApp() {
 }
 
 async function buildApp() {
+  if (app.rslib) return void (await buildRslib()) ?? null;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-app-'));
   app.dir = dir;
   app.file = path.join(dir, 'host.mjs');

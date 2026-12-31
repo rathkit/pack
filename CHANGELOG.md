@@ -20,6 +20,9 @@ about stability.
 
 ### Added
 
+- `rkp bundle --config rslib.config.ts` builds the libraries of an Rslib project. What is different is listed in `docs/plugins.md`.
+- `--jsx preserve` keeps JSX as it is written, for libraries whose users compile it.
+- `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
 
@@ -34,6 +37,7 @@ about stability.
 
 ### Fixed
 
+- `--preserve-modules` with a webpack configuration for Vue: the files for the parts of a component had the whole request of their loaders in the name, which could be longer than a file system allows.
 - With a webpack or Rspack configuration that makes its page (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), a chunk that is loaded later brings its style sheets with it. They were written, and nothing loaded them.
 - The page gets the style sheets of its scripts also when sheets and scripts are named by different patterns.
 - Loaders get the source map of the loader before them (`resolve-url-loader` after `sass-loader` needs it), and `output.publicPath` of the configuration when `--public-path` is not given.
