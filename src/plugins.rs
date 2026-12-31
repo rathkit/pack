@@ -222,6 +222,8 @@ pub struct Resolved {
 /// A plugin's answer to `load`.
 #[derive(Debug, Clone, Default)]
 pub struct Loaded {
+    /// The host's number of the text, when more builds follow.
+    pub number: Option<u64>,
     pub code: Option<String>,
     pub bytes: Option<Vec<u8>>,
     pub map: Option<String>,
@@ -628,7 +630,7 @@ impl PluginHost {
     /// from a plugin (`resolveId` and `load`).
     pub fn page(&self, entry: &str, file: std::path::PathBuf, root: &Path) -> Result<(std::path::PathBuf, String), String> {
         let id = self.resolve_id(entry, None, true, "import-statement")?.filter(|found| !found.external).map(|found| found.id);
-        let given = self.load(id.as_deref().unwrap_or(&file.to_string_lossy()))?.and_then(|loaded| loaded.code);
+        let given = self.load(id.as_deref().unwrap_or(&file.to_string_lossy()), false, None)?.and_then(|loaded| loaded.code);
         let file = id.map_or(file, std::path::PathBuf::from);
         let html = match given {
             Some(html) => html,
@@ -847,17 +849,22 @@ impl PluginHost {
         );
     }
 
-    pub fn load(&self, id: &str) -> Result<Option<Loaded>, String> {
+    /// `again`: more builds follow, so the host keeps the text to compare the next one with. `known`: the text the last build got, with its number;
+    /// when it is the same now, the host says so instead of sending it.
+    pub fn load(&self, id: &str, again: bool, known: Option<(u64, Arc<String>)>) -> Result<Option<Loaded>, String> {
         if !self.has("load") {
             return Ok(None);
         }
-        let result = self.call("load", &format!("{{\"id\":{}}}", quote(id)))?;
+        let number = known.as_ref().map_or("null".to_string(), |(number, _)| number.to_string());
+        let result = self.call("load", &format!("{{\"id\":{},\"again\":{again},\"known\":{number}}}", quote(id)))?;
         if matches!(result, Json::Null) {
             return Ok(None);
         }
         let text = |key: &str| result.get(key).and_then(Json::as_str).map(str::to_string);
+        let same = known.filter(|_| result.get("same").and_then(Json::as_bool) == Some(true));
         Ok(Some(Loaded {
-            code: text("code"),
+            number: result.get("number").and_then(Json::as_f64).map(|n| n as u64),
+            code: same.map(|(_, text)| text.to_string()).or_else(|| text("code")),
             bytes: text("bytes").map(|b| crate::loader::base64_decode(&b)),
             map: text("map"),
             module_type: text("moduleType"),

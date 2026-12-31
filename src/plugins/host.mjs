@@ -2105,6 +2105,9 @@ const encodeCode = (code) => (typeof code === 'string' ? code : code === undefin
 
 // Plugins may ask for a module (this.load) before the bundler gets to it; both see the same work.
 const loadCache = new Map();
+/** The text of each module as the program got it last, with a number of its own (`again`: when more builds follow). */
+const sentTexts = new Map();
+let sentCount = 0;
 const cachedLoad = (id) => {
   if (!loadCache.has(id)) loadCache.set(id, loadModule(id));
   return loadCache.get(id);
@@ -2340,13 +2343,19 @@ const handlers = {
     return external === true ? 'linked' : null;
   },
 
-  async load({ id }) {
+  async load({ id, again, known }) {
     const result = await cachedLoad(id);
     if (!result) return null;
     const info = moduleInfo.get(id);
     const code = result.bytes === undefined ? await replaceFileUrls(encodeCode(result.code), id) : undefined;
+    // A text the program has from the last build is not sent again.
+    let sent = again && code !== undefined ? sentTexts.get(id) : undefined;
+    const same = sent !== undefined && sent.number === known && sent.code === code;
+    if (again && code !== undefined && !same) sentTexts.set(id, (sent = { number: ++sentCount, code }));
     return {
-      code,
+      code: same ? undefined : code,
+      same: same || undefined,
+      number: sent?.number,
       bytes: result.bytes,
       map: result.map ? JSON.stringify(parseMap(result.map)) : undefined,
       moduleType: result.moduleType,

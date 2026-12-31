@@ -77,6 +77,8 @@ pub struct Module {
     pub stamp: Option<Stamp>,
     /// In a build with plugins, where the text of a module is theirs to say: how the text was read, if a module with the same text may stand in for it.
     read_as: Option<ReadAs>,
+    /// The number the plugin host gave the text, when the text of the module is what the host sent and nothing else was done to it.
+    loaded: Option<u64>,
     /// Where each request of the module was found, for builds that reuse modules and the places they found (watching with file events).
     pub targets: Option<Vec<Target>>,
     /// What the bundler works out from this module alone and keeps for the next build while the module itself is kept.
@@ -236,6 +238,13 @@ impl ModuleCache {
     }
 
     /// The module kept under this name, if its text is this one and was read in the same way.
+    /// The text of a module as the plugin host sent it, with the number the host gave it.
+    fn loaded_text(&self, name: &Path) -> Option<(u64, Arc<String>)> {
+        let modules = self.modules.lock().unwrap();
+        let module = modules.get(name).filter(|m| m.cut_off == 0)?;
+        Some((module.loaded?, module.source.clone()))
+    }
+
     fn take_text(&self, name: &Path, text: &str, read_as: ReadAs) -> Option<Module> {
         let mut modules = self.modules.lock().unwrap();
         match modules.get(name) {
@@ -609,7 +618,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: Default::default(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, read_as: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: Default::default(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, read_as: None, loaded: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
@@ -1245,9 +1254,13 @@ impl<'a> Context<'a> {
             plugin_text = Some("module.exports = {};\n".to_string());
             module_type = Some("js".to_string());
         }
+        // The number of the text the host sent, for as long as it is that text.
+        let mut verbatim = None;
         let host = self.options.plugins.as_ref().filter(|_| worker.is_none());
         if let Some(host) = host.filter(|_| plugin_text.is_none()) {
-            if let Some(loaded) = host.load(&id).map_err(plugin_error)? {
+            let known = self.options.cache.as_ref().and_then(|cache| cache.loaded_text(module_path));
+            if let Some(loaded) = host.load(&id, self.options.cache.is_some(), known).map_err(plugin_error)? {
+                verbatim = loaded.number.filter(|_| loaded.map.is_none());
                 plugin_text = loaded.code;
                 plugin_bytes = loaded.bytes;
                 module_type = loaded.module_type;
@@ -1280,6 +1293,7 @@ impl<'a> Context<'a> {
             if let Some(base) = base {
                 if let Some(done) = host.transform(&base, &id, module_type.as_deref()).map_err(plugin_error)? {
                     plugin_text = Some(done.code);
+                    verbatim = None;
                     plugin_bytes = None;
                     // (It goes back through the map of the text that was loaded.)
                     map = done.map;
@@ -1450,6 +1464,7 @@ impl<'a> Context<'a> {
                     if let Some(rewritten) = crate::glob::url_templates(&text, path, self.cwd, self.resolver.file_system(), &mut dirs) {
                         self.state.0.lock().unwrap().watch_dirs.extend(dirs);
                         text = rewritten;
+                        verbatim = None;
                     }
                 }
                 // `import.meta.glob(...)` becomes the imports of the files it names.
@@ -1460,6 +1475,7 @@ impl<'a> Context<'a> {
                     if let Some(rewritten) = rewritten {
                         text = rewritten;
                         used_glob = true;
+                        verbatim = None;
                     }
                 }
                 // A map a plugin made points back to what it read; the maps this bundler builds
@@ -1513,6 +1529,7 @@ impl<'a> Context<'a> {
                 })
                 .collect();
             module.id = ModuleId(slot as u32);
+            module.loaded = verbatim;
             module.edges = Vec::new();
             module.side_effects = plugin_side_effects.unwrap_or_else(|| package.as_ref().is_none_or(|p| p.file_has_side_effects(path)));
             module.package = package;
@@ -1564,6 +1581,7 @@ impl<'a> Context<'a> {
                     diagnostics.extend(warnings.into_iter().map(|message| Diagnostic { severity: Severity::Warning, message, file: Some(path.to_path_buf()), pos: None }));
                     if let Some(rewritten) = rewritten {
                         source = rewritten;
+                        verbatim = None;
                         used_glob = true;
                         (parsed, as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                     }
@@ -1592,6 +1610,7 @@ impl<'a> Context<'a> {
                         // A `#!` line stays the first line.
                         let at = if source.starts_with("#!") { source.find('\n').map_or(source.len(), |n| n + 1) } else { 0 };
                         source.insert_str(at, &format!("{prefix} "));
+                        verbatim = None;
                         (parsed, as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                     }
                 }
@@ -1631,7 +1650,7 @@ impl<'a> Context<'a> {
         let stamp = if used_glob { None } else { stamp };
         // (An import of names that are not told is the files that fit, which may be others next time.)
         let read_as = read_as.filter(|_| !used_glob && diagnostics.is_empty() && !parsed.as_ref().is_some_and(|p| p.ast.variable_import));
-        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, read_as, targets: None, memo: Memo::default() };
+        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, read_as, loaded: verbatim.filter(|_| read_as.is_some()), targets: None, memo: Memo::default() };
         module.passes = self.unasked(&module, &targets);
         Ok(Processed { module, targets, diagnostics })
     }
