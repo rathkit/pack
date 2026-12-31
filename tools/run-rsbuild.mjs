@@ -7,7 +7,8 @@ import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 
@@ -28,9 +29,9 @@ const check = (name, ok, detail = '') => {
   failed++;
   console.log(`FAIL ${name}${detail ? `: ${detail}` : ''}`);
 };
-const run = (cwd, command, args) => new Promise((done) => {
+const run = (cwd, command, args, more = {}) => new Promise((done) => {
   const { NODE_ENV: _, ...env } = process.env;
-  const child = spawn(command, args, { cwd, env: { ...env, NO_COLOR: '1' } });
+  const child = spawn(command, args, { cwd, env: { ...env, NO_COLOR: '1', ...more } });
   let output = '';
   child.stdout.setEncoding('utf8').on('data', (t) => (output += t));
   child.stderr.setEncoding('utf8').on('data', (t) => (output += t));
@@ -155,6 +156,11 @@ const build = async (name) => {
   check(`${name}: Pack builds it`, packed.code === 0 && !/warning/.test(packed.output), packed.output);
   if (wanted) check('the hooks around a build', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
   check(`${name}: nothing is deleted`, existsSync(join(root, 'dist/kept.txt')));
+  // Rsbuild's own command, with the builds that it asks Rspack for made by Pack.
+  if (wanted) rmSync(order, { force: true });
+  const through = await run(root, bin, ['exec', 'rsbuild', 'build', '--dist-path', 'exec']);
+  check(`${name}: Rsbuild's own command builds it with Pack`, through.code === 0 && !/warn|error/.test(through.output) && existsSync(join(root, 'exec')), through.output);
+  if (wanted) check('the hooks around a build of its own command', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
 };
 
 // Rspack's own configuration: its native loaders alone and between others, and the plugins it has in Rust.
@@ -165,7 +171,8 @@ import { pathToFileURL } from 'node:url';
 const core = createRequire(import.meta.url).resolve('@rsbuild/core/package.json');
 export const { rspack } = await import(pathToFileURL(createRequire(core).resolve('@rspack/core')).href);`,
   'rspack.config.mjs': `import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rspack } from './rspack.mjs';
 const here = (file) => fileURLToPath(new URL(file, import.meta.url));
 const swc = () => ({ loader: 'builtin:swc-loader', options: { jsc: { parser: { syntax: 'typescript', tsx: true }, transform: { react: { runtime: 'classic', pragma: 'h' } } } } });
@@ -312,8 +319,62 @@ const library = async () => {
   const said = await Promise.all(['own/esm/index.js', 'again.mjs'].map((file) => run(root, process.execPath, ['use.mjs', 'import', join(root, file)])));
   check('and works once it is built', again.code === 0 && said[0].output === said[1].output, `${again.output}\n${said.map((s) => s.output).join('\n')}`);
 };
+/** The same options given to `rspack()` and to `rkp()` by a program. */
+const code = async () => {
+  const root = join(dir, 'code');
+  const files = {
+    'package.json': '{ "type": "module" }', 'src/index.js': `import './a.css';\nimport text from './t.txt';\nimport('./later.js').then((m) => (globalThis.ready = [NAME, text, m.default].join()));`,
+    'src/later.js': 'export default 5;', 'src/first.js': 'globalThis.first = 1;', 'src/a.css': 'b { color: red; }', 'src/t.txt': 'text', 'src/bad.js': "import './nothing.js';",
+    'use.mjs': `import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+const [who, from] = process.argv.slice(2);
+const b = who === 'rkp' ? (await import(from)).rkp : (await import(from)).rspack;
+const say = (name, ...what) => console.log(name, JSON.stringify(what));
+const run = (compiler) => new Promise((done, fail) => compiler.run((error, stats) => (error ? fail(error) : done(stats))));
+const context = import.meta.dirname;
+const one = (more) => ({ mode: 'production', context, entry: './src/later.js', ...more, output: { path: path.join(context, who), ...more?.output } });
+const compiler = b(one({
+  entry: { main: './src/index.js', two: ['./src/first.js', './src/later.js'] }, output: { filename: 'js/[name].[contenthash:8].js' },
+  module: { rules: [{ test: /\\.txt$/, type: 'asset/source' }, { test: /\\.css$/, type: 'css' }] },
+  plugins: [new b.DefinePlugin({ NAME: '"name"' }), new b.HtmlRspackPlugin({ title: 'Mine' }), { apply(c) { c.hooks.thisCompilation.tap('mine', (k) => k.hooks.processAssets.tap('mine', () => k.emitAsset('mine.txt', new b.sources.RawSource('mine')))); } }],
+}));
+const order = [];
+for (const name of ['beforeRun', 'run', 'compile', 'thisCompilation', 'make', 'finishMake', 'afterCompile', 'emit', 'afterEmit', 'done', 'afterDone', 'shutdown']) compiler.hooks[name].tap('test', () => void order.push(name));
+const stats = await run(compiler);
+await new Promise((done) => compiler.close(done));
+say('hooks', order);
+const json = stats.toJson({ all: true });
+say('result', stats.hasErrors(), stats.hasWarnings(), Object.keys(json.entrypoints), stats.compilation.getAssets().map((a) => a.name.replace(/\\.\\w{8}\\./, '.')).filter((name) => /main|two|html|txt/.test(name) && !/two.*css/.test(name)).sort());
+say('written', stats.compilation.getAssets().every((a) => fs.existsSync(path.join(context, who, a.name))));
+const failing = await run(b(one({ entry: './src/bad.js', mode: 'development' })));
+say('an error', failing.hasErrors(), failing.toJson({ all: true }).errors.length, /nothing/.test(failing.toJson({ all: true }).errors[0].message));
+await new Promise((done) => b([one({ name: 'a', output: { path: path.join(context, who + '-a') } }), one({ name: 'b', dependencies: ['a'], output: { path: path.join(context, who + '-b') } })], (error, both) => { say('two', !error, both.stats.map((s) => s.compilation.compiler.name), both.toJson({ all: true }).children.map((c) => c.assets.map((a) => a.name))); done(); }));
+const watched = path.join(context, 'src', who + '.js');
+fs.writeFileSync(watched, 'console.log("first")');
+const watcher = b(one({ entry: watched, mode: 'development', output: { path: path.join(context, who + '-w') } }));
+// (How often it is told may differ: a file that was just written may be built twice.)
+const writes = async (word) => { for (const stop = Date.now() + 8000; Date.now() < stop; await new Promise((done) => setTimeout(done, 20))) if (told > 0 && fs.readFileSync(path.join(context, who + '-w', 'main.js'), 'utf8').includes(word)) return true; return false; };
+let told = 0;
+let wrong = 0;
+const watching = watcher.watch({}, (error, stats) => { told++; if (error || stats.hasErrors()) wrong++; });
+const first = await writes('first');
+fs.writeFileSync(watched, 'console.log("second")');
+say('watched', first, await writes('second'), wrong);
+await new Promise((done) => watching.close(done));
+await new Promise((done) => watcher.close(done));`,
+  };
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+  const core = pathToFileURL(createRequire(realpathSync(join(modules, '@rsbuild', 'core', 'package.json'))).resolve('@rspack/core')).href;
+  const own = await run(root, process.execPath, ['use.mjs', 'rspack', core]);
+  const pack = await run(root, process.execPath, ['use.mjs', 'rkp', pathToFileURL(join(repository, 'npm', 'pack', 'index.js')).href], { RATHKIT_PACK_BIN: bin });
+  check('rkp(options) does in a program what rspack(options) does', own.code === 0 && own.output.includes('watched') && own.output === pack.output, `\n--- rspack\n${own.output}\n--- rkp\n${pack.output}`);
+};
 const waiting = Object.keys(projects);
-await Promise.all([native(), library(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
+await Promise.all([native(), code(), library(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
 
 // The names of the output: a folder for each kind of file, chunks that are loaded later apart from the others.
 {
@@ -346,7 +407,7 @@ const state = `(() => { if (!globalThis.ready) return null; const h = document.q
 for (const name of show ? Object.keys(projects) : []) {
   for (const page of pagesOf[name] ?? ['/']) {
     const said = [];
-    for (const who of ['own', 'pack']) {
+    for (const who of ['own', 'pack', 'exec']) {
       served = join(dir, name, who);
       errors.length = 0;
       await show.navigate(`http://127.0.0.1:${server.address().port}${page}`);
@@ -356,11 +417,12 @@ for (const name of show ? Object.keys(projects) : []) {
       check(`${name}${page}: the page of ${who} works`, got !== null && errors.length === 0, errors.join('\n'));
     }
     check(`${name}${page}: the pages are the same`, said[0] === said[1], `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
+    check(`${name}${page}: the page of its own command is the same`, said[0] === said[2], `\n--- Rsbuild\n${said[0]}\n--- rkp exec\n${said[2]}`);
   }
 }
 
 // The development server: the same pages as Rsbuild's own, a change that reaches the page, and the settings and hooks of the server.
-const ports = await Promise.all(Array.from({ length: 2 * Object.keys(projects).length + 2 }, () => new Promise((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); })));
+const ports = await Promise.all(Array.from({ length: 3 * Object.keys(projects).length + 2 }, () => new Promise((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); })));
 const started = [];
 const start = async (cwd, command, args, port) => {
   const { NODE_ENV: _, ...env } = process.env;
@@ -377,10 +439,11 @@ const start = async (cwd, command, args, port) => {
 const serving = new Map();
 await Promise.all(Object.keys(projects).map(async (name) => {
   const chosen = name === 'environments' ? ['--environment', 'web'] : [];
-  const [a, b] = [ports.pop(), ports.pop()];
+  const [a, b, c] = [ports.pop(), ports.pop(), ports.pop()];
   // (Not at the same time: hooks of a project write the same file.)
   const own = await start(join(dir, name), process.execPath, [rsbuild, 'dev', '--port', String(a), ...chosen], a);
-  serving.set(name, [own, await start(join(dir, name), bin, ['serve', '--config', 'rsbuild.config.mjs', '--port', String(b), ...chosen], b)]);
+  const pack = await start(join(dir, name), bin, ['serve', '--config', 'rsbuild.config.mjs', '--port', String(b), ...chosen], b);
+  serving.set(name, [own, pack, await start(join(dir, name), bin, ['exec', 'rsbuild', 'dev', '--port', String(c), ...chosen], c)]);
 }));
 const seen = async (expression, wanted = (value) => value !== null) => {
   let got = null;
@@ -395,13 +458,17 @@ for (const name of show ? Object.keys(projects) : []) {
       await show.navigate(`http://localhost:${port}${page}`);
       said.push((await seen(state)) ?? `nothing\n${errors.join('\n')}\n${output}`);
     }
-    check(`${name}${page}: the pages of the development servers are the same`, !said[0].startsWith('nothing') && said[0] === said[1].replaceAll('rgb(4,5,6)', '#040506'), `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
+    check(`${name}${page}: the pages of the development servers are the same`, !said[0].startsWith('nothing') && said.every((one) => one.replaceAll('rgb(4,5,6)', '#040506') === said[0]), `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}\n--- rkp exec\n${said[2]}`);
   }
   const style = Object.keys(projects[name]).find((file) => projects[name][file] === base);
   if (!style) continue;
-  writeFileSync(join(dir, name, style), base.replace('1, 2, 3', '3, 2, 1'));
-  const color = await seen('getComputedStyle(document.body).color', (value) => value === 'rgb(3, 2, 1)');
-  check(`${name}: a change reaches the page`, color === 'rgb(3, 2, 1)', `${color}\n${serving.get(name)[1].output}`);
+  for (const [who, wanted] of [['rkp exec', '3, 2, 1'], ['rkp serve', '4, 2, 1']]) {
+    const { port, output } = serving.get(name)[who === 'rkp exec' ? 2 : 1];
+    if (who === 'rkp serve') await show.navigate(`http://localhost:${port}/`), await seen(state);
+    writeFileSync(join(dir, name, style), base.replace('1, 2, 3', wanted));
+    const color = await seen('getComputedStyle(document.body).color', (value) => value === `rgb(${wanted})`);
+    check(`${name}: a change reaches the page of ${who}`, color === `rgb(${wanted})`, `${color}\n${output}`);
+  }
 }
 {
   const root = join(dir, 'server');

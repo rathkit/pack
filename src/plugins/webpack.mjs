@@ -1152,6 +1152,16 @@ class Compilation {
       chunk.auxiliaryFiles.delete(file);
     }
   }
+  // (What Rsbuild asks of Rspack's compilations.)
+  __internal__getAssetFilenames() {
+    return Object.keys(this.assets);
+  }
+  __internal__getAssetSource(name) {
+    return this.assets[name];
+  }
+  getAssetBuffer(name) {
+    return this.assets[name] && sourceBytes(this.assets[name]);
+  }
   getAssets() {
     return Object.keys(this.assets).map((name) => ({ name, source: this.assets[name], info: this.assetsInfo.get(name) ?? {} }));
   }
@@ -1363,6 +1373,10 @@ class Compiler {
     this.fsStartTime = undefined;
     this.options = options;
     this.context = context;
+    const targets = toArray(options.target).map(String);
+    const isFor = (pattern) => targets.some((target) => pattern.test(target));
+    this.platform = { web: isFor(/^(?:web|browserslist|es\d+$)/) && !isFor(/^(?:async-)?node|^webworker/), browser: isFor(/^(?:web$|browserslist)/), webworker: isFor(/^webworker/), node: isFor(/^(?:async-)?node/), nwjs: isFor(/^(?:nwjs|node-webkit)/), electron: isFor(/^electron/) };
+    options.output.environment = { document: this.platform.web, ...options.output.environment };
     this.requestShortener = { shorten: (s) => relativeId(String(s)) };
     this.cache = { hooks: { shutdown: new AsyncSeriesHook([]), beginIdle: new SyncHook([]), endIdle: new AsyncSeriesHook([]), storeBuildDependencies: new AsyncSeriesHook(['deps']) }, get: (i, e, cb) => cb(null, undefined), store: (i, e, d, cb) => cb?.(null), beginIdle() {}, endIdle(cb) { cb?.(); }, shutdown(cb) { cb?.(); } };
     this.compilerPath = '';
@@ -1799,7 +1813,7 @@ const wpOptions = () => {
 
 const getCompiler = () => {
   if (!wp.compiler) {
-    wp.compiler = new Compiler(root, wpOptions());
+    wp.compiler = hosted?.compiler ? takeOver(hosted.compiler) : new Compiler(root, wpOptions());
     wp.compilation = new Compilation(wp.compiler, { normalModuleFactory: makeNormalModuleFactory(), contextModuleFactory: { hooks: tolerant({}) } });
   }
   return wp.compiler;
@@ -1847,6 +1861,7 @@ async function wpInit() {
   compiler.hooks.afterPlugins.call(compiler);
   compiler.hooks.afterResolvers.call(compiler);
   compiler.hooks.initialize.call();
+  if (hosted?.compiler) addAgain(compiler);
 }
 
 /** The start of a build: everything up to `make`, with a fresh compilation. */
@@ -1865,6 +1880,7 @@ async function wpBuildStart() {
   c.hooks.compile.call(params);
   const compilation = new Compilation(c, params);
   wp.compilation = compilation;
+  if (hosted?.compiler) hosted.compilation = compilation;
   c.hooks.thisCompilation.call(compilation, params);
   c.hooks.compilation.call(compilation, params);
   await c.hooks.make.promise(compilation);
@@ -2050,8 +2066,14 @@ async function wpSeal(bundle) {
   h.beforeRuntimeRequirements.call();
   h.afterRuntimeRequirements.call();
   h.beforeHash.call();
-  compilation.hash = hashText([...chunks].map((k) => k.hash).join(''), 20);
+  compilation.hash = hashText([...[...chunks].map((k) => k.hash), ...Object.values(bundle).filter((item) => item.type !== 'chunk' && item.source !== undefined).map((item) => hashText(item.source, 20))].join(''), 20);
   compilation.fullHash = compilation.hash;
+  // A program may ask which build it is of.
+  for (const [fileName, item] of Object.entries(bundle)) {
+    if (item.type !== 'chunk' || !item.code.includes(HASH_STANDS)) continue;
+    item.code = item.code.replaceAll(HASH_STANDS, compilation.hash);
+    compilation.assets[fileName] = new RawSource(item.code);
+  }
   h.fullHash.call({ digest: () => compilation.hash, update() {} });
   for (const chunk of chunks) h.contentHash.call(chunk);
   h.afterHash.call();
@@ -2072,6 +2094,9 @@ async function wpSeal(bundle) {
   await h.afterSeal.promise();
   await c.hooks.afterCompile.promise(compilation);
 }
+
+/** What stands for the hash of the build in a program that asks for it, until that is known: as long as the hash is. */
+const HASH_STANDS = '__rathkit_hash______';
 
 /** What `emit` hands over: whether to write at all, and the assets plugins left. */
 async function wpEmit() {
@@ -2123,6 +2148,8 @@ async function wpAfterEmit(names, bundle) {
   }
   await c.hooks.afterEmit.promise(compilation);
   compilation.endTime = Date.now();
+  // (The program that made the compiler tells of the end, once the files are there.)
+  if (hosted?.compiler) return;
   const stats = new Stats(compilation);
   for (const warning of compilation.warnings) log('warn', warning?.message ?? String(warning));
   for (const error of compilation.errors) log('error', error?.message ?? String(error));
@@ -2155,7 +2182,7 @@ const wpAdapter = () => ({
     return id.startsWith('\0rathkit:ignored:') ? { code: 'module.exports = {};', moduleType: 'js' } : null;
   },
   async buildEnd(error) {
-    if (error) wp.compiler.hooks.failed.call(error);
+    if (error && !hosted?.compiler) wp.compiler.hooks.failed.call(error);
   },
   async generateBundle(options, bundle) {
     await wpSeal(bundle);
@@ -2169,9 +2196,10 @@ const wpAdapter = () => ({
     await wpAfterEmit(Object.keys(bundle), bundle);
   },
   async closeBundle() {
-    if (!watchMode) await wp.compiler.hooks.shutdown.promise();
+    if (!watchMode && !hosted?.compiler) await wp.compiler.hooks.shutdown.promise();
   },
   async closeWatcher() {
+    if (hosted?.compiler) return;
     wp.compiler.hooks.watchClose.call();
     await wp.compiler.hooks.shutdown.promise();
   },

@@ -106,13 +106,18 @@ fn real_main() -> ExitCode {
         // Which tool a project builds with, and the equivalent commands: `rkp migrate [DIR] [--write]` (src/migrate.rs).
         Some((cmd, rest)) if cmd == "migrate" => migrate_command(rest),
         // A framework's own command, with the builds it asks Vite for done here: `rkp exec astro build` (src/plugins/exec.mjs).
-        Some((cmd, rest)) if cmd == "exec" && !rest.is_empty() => match rathkit_pack::plugins::exec(&rest[0], &rest[1..]) {
+        Some((cmd, rest)) if cmd == "exec" && !rest.is_empty() => match rathkit_pack::plugins::exec(&rest[0], &rest[1..], || {
+            catch_interrupt();
+            &INTERRUPTED
+        }) {
             Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
             Err(message) => {
                 eprintln!("error: rkp exec: {message}");
                 ExitCode::FAILURE
             }
         },
+        // For `rkp(options)` of the npm package.
+        Some((cmd, [])) if cmd == "--plugin-host" => help(rathkit_pack::plugins::host_source()),
         // For Vitest under `rkp exec` (src/plugins/exec.mjs): the modules that its tests need, made ready for Vite's module runner.
         Some((cmd, [])) if cmd == "--runner-modules" => {
             let mut request = String::new();
@@ -3187,7 +3192,8 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     if let Some(host) = &job.host {
         host.set_watch_mode(true);
     }
-    let config_path = job.config_file.as_ref().map(|f| job.cwd.join(f));
+    // (The plugins of a program that runs this one are in no file.)
+    let config_path = job.config_file.as_ref().filter(|f| *f != "rathkit:plugins").map(|f| job.cwd.join(f));
     // Kept for as long as the server runs: dropping it ends the HTTPS proxy.
     let mut _proxy = None;
     // Where the server is, once it is listening: the address of the page and its port.

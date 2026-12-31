@@ -216,23 +216,8 @@ async function rsbuildConfig(file) {
   if (configs.length > 1) throw new Error(`The config has several environments (${configs.map((c) => c.name).join(', ')}): name one with --environment`);
   const [made] = configs;
   await call('onBeforeCreateCompiler', { bundlerConfigs: configs, environments });
-  const config = withoutNative({ ...made, module: { rules: [], ...made.module } }, true);
-  const sheets = (made.plugins ?? []).find((plugin) => RSBUILD_PLUGINS.has(plugin?.constructor?.name))?.options ?? {};
-  // The files of a page are modules here.
-  for (const plugin of config.plugins) {
-    if (plugin.constructor?.name !== 'HtmlRspackPlugin') continue;
-    for (const options of [plugin.options, plugin.userOptions, plugin._args?.[0]]) if (options && typeof options === 'object' && options.scriptLoading !== 'blocking') options.scriptLoading = 'module';
-  }
+  const config = rspackBuild(made, true);
   config.plugins.push(rsbuildAround(call, environments, configs, made.name));
-  const pattern = (value, extension) => (typeof value === 'string' ? value.replace(/\[(?:contenthash|chunkhash|fullhash|hash)(:\d+)?\]/g, '[hash$1]').replaceAll('[ext]', extension) : null);
-  const output = made.output ?? {};
-  config.rsbuild = {
-    names: {
-      entry: pattern(output.filename, '.js'), first: pattern(output.filename, '.js'), chunk: pattern(output.chunkFilename, '.js'), asset: pattern(output.assetModuleFilename, '[extname]'),
-      css: pattern(sheets.filename, '.css'), cssChunk: pattern(sheets.chunkFilename, '.css'), asks: false,
-    },
-    platform: toArray(made.target).some((target) => /^(?:async-)?node/.test(target)) ? 'node' : 'browser',
-  };
   if (cli.serve) {
     if (config.rsbuild.platform === 'node') throw new Error(`The environment "${made.name}" is for Node: the development server runs the program in a browser`);
     const { settings: server, plugin } = rsbuildServer({

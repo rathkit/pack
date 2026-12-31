@@ -63,7 +63,25 @@ await server.close();
   declarations into one file.
 - `target` is a year (`es2020`, `esnext`) or engines (`chrome80,safari14,node18`); syntax an engine lacks is lowered.
 
-Node 22.15 or later is needed only when a config lists plugins.
+### In place of `rspack(options)`
+
+A program that calls Rspack calls Pack instead, with the same options:
+
+```js
+import { rkp } from '@rathkit/pack'; // was: import { rspack } from '@rspack/core';
+
+const compiler = rkp({ mode: 'production', entry: './src/index.js', output: { path: `${import.meta.dirname}/dist` } });
+compiler.run((error, stats) => {
+  console.log(error ?? stats.toString());
+  compiler.close(() => {});
+});
+```
+
+The compiler has `run`, `watch`, `close` and the `hooks` that plugins use, and a list of configurations works too. Plugins are those of
+`@rspack/core`, or the same names here (`new rkp.DefinePlugin({ … })`). Scripts are ES modules, so a page needs `<script type="module">`, as the pages of
+`HtmlRspackPlugin` have. A tool that calls Rspack itself, such as Rsbuild, is run with `rkp exec rsbuild build`.
+
+Node 22.15 or later is needed when a config lists plugins, and for `rkp(options)`.
 
 What works and what is tested: https://github.com/rathkit/pack#readme. How to check a release:
 https://github.com/rathkit/pack/blob/main/docs/verifying.md.

@@ -280,6 +280,41 @@ export interface RunResult {
 /** Starts the program with the command line arguments `rkp` takes. A failed run is not an error: look at `status`. */
 export function run(args: string[], options?: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal }): Promise<RunResult>;
 
+/** The parts of a result that programs read. It has the methods of a `Stats` of Rspack. */
+export interface CompilerStats {
+  readonly hash: string;
+  hasErrors(): boolean;
+  hasWarnings(): boolean;
+  toJson(options?: any): any;
+  toString(options?: any): string;
+}
+export interface Watching {
+  close(callback: (error?: Error | null) => void): void;
+  invalidate(callback?: () => void): void;
+}
+/** A compiler as that of Rspack: `hooks` take the taps of their plugins. */
+export interface PackCompiler {
+  hooks: any;
+  options: any;
+  run(callback: (error: Error | null, stats?: CompilerStats) => void): void;
+  watch(options: any, handler: (error: Error | null, stats?: CompilerStats) => void): Watching;
+  close(callback: (error?: Error | null) => void): void;
+  [name: string]: any;
+}
+export interface Rkp {
+  /** What a program calls in place of `rspack(options)`, with the same options: one configuration, or a list of them. */
+  (options: object | object[]): PackCompiler;
+  /** With a callback the build is started. */
+  (options: object | object[], callback: (error: Error | null, stats?: CompilerStats) => void): PackCompiler;
+  /** The plugins and the rest that `rspack` has: `new rkp.DefinePlugin({ … })`, `rkp.sources`. */
+  [name: string]: any;
+}
+/**
+ * `rkp(options)` replaces `rspack(options)` in a program: the same options, and a compiler with the same `run`, `watch`, `close` and `hooks`. Needs
+ * Node 22.15 or later.
+ */
+export const rkp: Rkp;
+
 /** The path of the program for this platform (`RATHKIT_PACK_BIN` overrides it). Throws when there is none. */
 export function binaryPath(): string;
 

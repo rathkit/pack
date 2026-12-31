@@ -21,7 +21,7 @@ use crate::graph::{Edge, Graph};
 use crate::json::Json;
 use crate::loader::quote;
 
-const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"), "\n", include_str!("plugins/rsbuild.mjs"), "\n", include_str!("plugins/rslib.mjs"));
+const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"), "\n", include_str!("plugins/rsbuild.mjs"), "\n", include_str!("plugins/compiler.mjs"), "\n", include_str!("plugins/rslib.mjs"));
 
 /// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
 #[derive(Debug, Default, Clone)]
@@ -361,9 +361,16 @@ fn string_list(values: &[String]) -> String {
     format!("[{}]", values.iter().map(|s| quote(s)).collect::<Vec<_>>().join(","))
 }
 
+/// The program that runs plugins, for `rkp(options)` of the npm package, which runs it in the process of its caller.
+pub fn host_source() -> &'static str {
+    HOST
+}
+
 /// `rkp exec COMMAND ARGS`: runs a command of the project (`astro build`) with Vite's `createBuilder` and `build` answered by this program.
 /// The command is one of `node_modules/.bin`, or a file for Node.
-pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
+///
+/// `interrupted` starts to listen for a signal to stop, which the command is told of.
+pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'static std::sync::atomic::AtomicBool) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     // (On Windows a package manager writes a script for each shell, and the one without an extension is not for this.)
     let file_name = if cfg!(windows) { format!("{command}.cmd") } else { command.to_string() };
@@ -392,9 +399,34 @@ pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
             return Err(format!("there is no {command} in node_modules/.bin, and no such file"));
         }
     };
-    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).env("RATHKIT_VERSION", env!("CARGO_PKG_VERSION")).status();
+    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).env("RATHKIT_VERSION", env!("CARGO_PKG_VERSION")).spawn().and_then(|mut running| {
+        let stop = interrupted();
+        let id = running.id();
+        // (It is over when the command is: the thread ends with this program.)
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            end_program(id);
+        });
+        running.wait()
+    });
     let _ = std::fs::remove_dir_all(&dir);
     status.map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run {command}: {e}"))
+}
+
+/// Asks a program to end. (One in a terminal was told by the terminal; it hears it a second time.)
+fn end_program(id: u32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signum: i32) -> i32;
+        }
+        // SAFETY: a call of the system's, with the id of a program that this one started and has not waited for yet.
+        unsafe { kill(id as i32, 15) };
+    }
+    #[cfg(not(unix))]
+    let _ = id;
 }
 
 /// A path as a `file:` address without what an option of Node's cannot hold.

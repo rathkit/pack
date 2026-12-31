@@ -296,6 +296,34 @@ async function serve(options = {}) {
   };
 }
 
+/** The part of the program that runs plugins, loaded into this process the first time it is needed. */
+let host = null;
+function pluginHost() {
+  if (host) return host;
+  if (typeof require('node:module').registerHooks !== 'function') throw new Error(`rkp: rkp(options) needs Node.js 22.15 or later, and this is ${process.version}`);
+  const exe = binaryPath();
+  const made = spawnSync(exe, ['--plugin-host'], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  if (made.status !== 0 || !made.stdout) throw new Error(`rkp: cannot start ${exe}: ${made.error?.message ?? made.stderr}`);
+  const dir = mkdtempSync(join(tmpdir(), 'rathkit-host-'));
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'host.mjs');
+  writeFileSync(file, made.stdout, { mode: 0o600 });
+  process.env.RATHKIT_EXE = exe;
+  globalThis[Symbol.for('rathkit.guest')] = true;
+  return (host = require(file));
+}
+
+/**
+ * What a program calls in place of `rspack(options, callback)`: the same options, and the same kind of compiler (`run`,
+ * `watch`, `close`, `hooks`), whose builds this program makes. The plugins and the rest that `rspack` has are here too (`rkp.DefinePlugin`).
+ */
+const rkp = new Proxy(function rkp() {}, {
+  apply: (_target, _self, args) => pluginHost().rkp(...args),
+  get: (target, name) => (typeof name === 'symbol' || name === 'prototype' || name === 'then' ? target[name] : pluginHost().rkp[name]),
+  has: (target, name) => name in target || name in pluginHost().rkp,
+});
+
+exports.rkp = rkp;
 exports.binaryPath = binaryPath;
 exports.version = version;
 exports.run = run;

@@ -2,6 +2,7 @@
 // Pack answers: `createBuilder` and `build`. The server that `createServer` gives Vitest has its modules made ready by Pack (runner.mjs). Everything else (the dev server, `mergeConfig`, the parsers) is Vite's own.
 import fs from 'node:fs';
 import * as nodeModule from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 if (typeof nodeModule.registerHooks !== 'function') {
   process.stderr.write(`error: rkp exec needs Node.js 22.15 or later, and this is ${process.version}.\n`);
@@ -48,6 +49,14 @@ nodeModule.registerHooks({
     if (/\/@angular\/build\/src\/tools\/esbuild\/bundler-context\.js$/.test(file)) {
       const source = fs.readFileSync(new URL(file), 'utf8').replace(/require\("esbuild"\)/, `((real) => ({ ...real, build: async (options) => (await import(${JSON.stringify(angular)})).build(real, options), context: async (options) => (await import(${JSON.stringify(angular)})).context(real, options) }))(require("esbuild"))`);
       return { format: 'commonjs', shortCircuit: true, source };
+    }
+    // (Rspack 2 is an ES module, and Rspack 1 a CommonJS one.)
+    if (query !== 'rathkit-real' && /\/@rspack\/core\/dist\/index\.js$/.test(file)) {
+      const own = `${host}?app=rspack`;
+      const text = fs.readFileSync(new URL(file), 'utf8');
+      if (!/^export\b/m.test(text)) return { format: 'commonjs', shortCircuit: true, source: `${text}\nmodule.exports = require(${JSON.stringify(fileURLToPath(host))}).packOf(module.exports);\n` };
+      const real = JSON.stringify(`${file}?rathkit-real`);
+      return { format: 'module', shortCircuit: true, source: `export * from ${real};\nimport { rspack as real } from ${real};\nimport { packOf } from ${JSON.stringify(own)};\nexport const rspack = packOf(real);\nexport { rspack as default, rspack as 'module.exports' };\n` };
     }
     if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return loaded(url, context, next);
     const real = JSON.stringify(`${file}?rathkit-real`);

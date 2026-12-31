@@ -37,7 +37,8 @@ const HOSTED = Symbol.for('rathkit.hosted-builds');
 const BUILDS = Symbol.for('rathkit.builds');
 const hosted = globalThis[HOSTED]?.get(new URL(import.meta.url).searchParams.get('build')) ?? null;
 // `rkp exec` loads a copy (`?app=N`) into the process of a framework, for a builder of Vite's that the framework asked for.
-const guest = new URL(import.meta.url).searchParams.has('app');
+// (`rkp(options)` of the package does too, in the process of a program. It says so in this process, as a `require` has no address.)
+const guest = !hosted && (new URL(import.meta.url).searchParams.has('app') || !!globalThis[Symbol.for('rathkit.guest')]);
 const ownSource = process.env.RATHKIT_APP && !hosted && !guest ? fs.readFileSync(fileURLToPath(import.meta.url)) : null;
 
 const realWrite = hosted ? hosted.socket.write.bind(hosted.socket) : process.stdout.write.bind(process.stdout);
@@ -79,6 +80,8 @@ const log = (level, message, extra = {}) => send({ log: level, message: String(m
 
 let root = process.cwd();
 let cli = {};
+/** What the addresses that loaders write begin with. (Builds that share this process have one each.) */
+let publicPathGiven = hosted?.compiler ? undefined : process.env.RATHKIT_PUBLIC_PATH;
 let plugins = [];
 let configOptions = {};
 let resolveExtras = { conditions: [], mainFields: [] };
@@ -429,7 +432,7 @@ const replaceFileUrls = async (code, id) => {
     if (match[2] !== undefined) {
       const asset = emitted.get(match[2]);
       if (!asset) throw new Error(`Plugin error - Unable to get file name for unknown file "${match[2]}".`);
-      out += code.slice(last, match.index) + (process.env.RATHKIT_PUBLIC_PATH ?? '') + asset.fileName + (match[3] ?? '');
+      out += code.slice(last, match.index) + (publicPathGiven ?? '') + asset.fileName + (match[3] ?? '');
       last = match.index + match[0].length;
       continue;
     }
@@ -1017,7 +1020,7 @@ const runLoaders = async (resource, query, uses) => {
   for (const file of dependencies) watchFiles.add(file);
   let code = Buffer.isBuffer(content) ? content.toString('utf8') : String(content);
   // file-loader and url-loader write `__webpack_public_path__ + "name"`; webpack's runtime provides it, so here it is the public path.
-  if (code.includes('__webpack_public_path__') && !/\b(var|let|const)\s+__webpack_public_path__/.test(code)) code = `var __webpack_public_path__ = ${JSON.stringify(process.env.RATHKIT_PUBLIC_PATH ?? '')};\n` + code;
+  if (code.includes('__webpack_public_path__') && !/\b(var|let|const)\s+__webpack_public_path__/.test(code)) code = `var __webpack_public_path__ = ${JSON.stringify(publicPathGiven ?? '')};\n` + code;
   return { code, dependencies, content };
 };
 
@@ -1204,7 +1207,7 @@ const assetModule = (type, rule, resource, query, content, outputOptions) => {
   emitted.set(`ref${emitted.size + 1}`, { fileName, source: bytes, explicit: true, owner: resource });
   const configured = typeof wp.config?.output?.publicPath === 'string' && wp.config.output.publicPath !== 'auto' ? wp.config.output.publicPath : undefined;
   const publicPath = rule.generator?.publicPath ?? configured;
-  return `var __webpack_public_path__ = ${JSON.stringify(publicPath ?? process.env.RATHKIT_PUBLIC_PATH ?? '')};\nmodule.exports = __webpack_public_path__ + ${JSON.stringify(fileName)};\n`;
+  return `var __webpack_public_path__ = ${JSON.stringify(publicPath ?? publicPathGiven ?? '')};\nmodule.exports = __webpack_public_path__ + ${JSON.stringify(fileName)};\n`;
 };
 
 /** What loaders make is a script, whatever it was made from; the name says whether it may have types or JSX in it. */
@@ -1219,7 +1222,7 @@ const kindOfScript = (uses, file) => {
   return kind === 'js' ? (syntax?.syntax === 'typescript' ? (syntax.tsx === false ? 'ts' : 'tsx') : 'jsx') : kind;
 };
 
-const EXTRACTS = /(?:mini-css-extract-plugin[\\/]dist[\\/]loader|@rspack[\\/]core[\\/]dist[\\/]cssExtractLoader|@rslib[\\/]core[\\/]dist[\\/]libCssExtractLoader)\.js$/;
+const EXTRACTS = /(?:mini-css-extract-plugin[\\/]dist[\\/]loader|@rspack[\\/]core[\\/]dist[\\/]cssExtractLoader|@rslib[\\/]core[\\/]dist[\\/]libCssExtractLoader)\.js$|^builtin:css-extract-loader$/;
 
 const adaptWebpackRules = (rules) => {
   let list = [], asksAttributes = false, taken = null;
@@ -1843,11 +1846,13 @@ async function init(params) {
   }
   wp.config = config;
   // webpack's `output.publicPath` is what its loaders write addresses with, unless the command line says another; Rspack has a second name for it.
-  if (configPath && /^(?:webpack|rspack|rsbuild)\./.test(path.basename(configPath))) {
+  if (hosted?.compiler || (configPath && /^(?:webpack|rspack|rsbuild)\./.test(path.basename(configPath)))) {
     const { publicPath } = config.output ?? {};
     // (`./` is what the program has when nothing is said.)
-    if (typeof publicPath === 'string' && publicPath !== 'auto' && ['', './', undefined].includes(process.env.RATHKIT_PUBLIC_PATH)) process.env.RATHKIT_PUBLIC_PATH = publicPath;
-    if (!/^webpack\./.test(path.basename(configPath))) configOptions.define['import.meta.rspackPublicPath'] ??= JSON.stringify(process.env.RATHKIT_PUBLIC_PATH ?? '');
+    if (typeof publicPath === 'string' && publicPath !== 'auto' && ['', './', undefined].includes(publicPathGiven)) publicPathGiven = publicPath;
+    if (hosted?.compiler || !/^webpack\./.test(path.basename(configPath))) configOptions.define['import.meta.rspackPublicPath'] ??= JSON.stringify(publicPathGiven ?? '');
+    // (Known when the files are put together: see wpSeal.)
+    for (const name of ['import.meta.rspackHash', '__webpack_hash__']) configOptions.define[name] ??= JSON.stringify(HASH_STANDS);
   }
   if (config.oxc === false || config.esbuild === false) compilesFirst = false;
   let list = hosted?.shared ? [...hosted.shared.list] : [];
@@ -2021,7 +2026,7 @@ async function init(params) {
   // Plugins written for webpack's compiler get one together; they are applied once, before the first build.
   const compilerPlugins = [];
   // (A webpack config that only lists minimizers, terser-webpack-plugin for example, needs the compiler as well.)
-  if (wp.plugins.length || toArray(config.optimization?.minimizer ?? []).some((m) => m && m !== '...')) {
+  if (hosted?.compiler || wp.plugins.length || toArray(config.optimization?.minimizer ?? []).some((m) => m && m !== '...')) {
     wp.active = true;
     await wpInit();
     compilerPlugins.push(wpAdapter());
@@ -2032,7 +2037,7 @@ async function init(params) {
   const ruleLoaders = flatten(rules ?? []).flatMap(function expand(r) { return [r, ...flatten(r.rules ?? []).flatMap(expand), ...flatten(r.oneOf ?? []).flatMap(expand)]; }).flatMap((r) => normalizeUse(r).map((u) => String(u.loader ?? '')));
   const ownPreprocessor = [...pre, ...list, ...post].some((plugin) => /less|sass|scss|stylus/i.test(plugin?.name ?? '')) || ruleLoaders.some((l) => /(?:^|[\\/])(?:sass|less|stylus)-loader(?:[\\/]|$)/.test(l));
   // (Plugins of esbuild's do that themselves.)
-  const preprocessors = hosted?.object ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
+  const preprocessors = hosted?.object && !hosted.compiler ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
   if (hosted?.collector) plugins.push(hosted.collector);
   const { manifest } = environment.options.build ?? {};

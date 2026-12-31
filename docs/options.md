@@ -160,6 +160,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
   It is for frameworks that start Vite themselves and have no Vite config to build from. The rest of `vite` is the installed one, development servers included, and `build` with `watch`
   is left to it. It ends with the exit code of the command.
 - `rkp exec vite build` is `rkp bundle --app` with the options of Vite's command line. (`--watch` is left to Vite.)
+- `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands, with the builds that they ask `@rspack/core` for made by rkp.
 - `rkp exec storybook build` builds a Storybook that uses its Vite builder. (`rkp exec storybook dev` runs too, with Vite's server; the webpack builder is left as it is.)
 - `rkp exec ng build` and `rkp exec ng serve` build Angular applications (the `application` builder) with rkp in place of esbuild. Angular compiles the templates; the style sheets of components stay with esbuild.
 - `rkp exec vitest` runs Vitest with the project's modules and test files made ready by Pack, together, where Vite does them one by one. The configuration, the plugins, mocks and
