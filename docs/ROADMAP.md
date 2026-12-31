@@ -151,9 +151,9 @@ Tools on top of a bundler, and Nx generators: Storybook, Vitest, Angular; Nx gen
 - [x] [7.5](https://github.com/rathkit/pack/issues/43) Storybook with a Vite or webpack builder runs on rkp `P1`
 - [x] [7.6](https://github.com/rathkit/pack/issues/44) Vitest runs on rkp `P1`
 - [x] [7.7](https://github.com/rathkit/pack/issues/45) Angular (esbuild builder) `P2`
-- [ ] [9.6](https://github.com/rathkit/pack/issues/46) Nx configuration generator, application and library generators, and a create-nx-workspace preset `P1`
-- [ ] [9.7](https://github.com/rathkit/pack/issues/47) Nx conversion generators from @nx/vite, @nx/webpack, @nx/rspack and @nx/esbuild targets `P0`
-- [ ] [9.8](https://github.com/rathkit/pack/issues/48) Nx module federation: hosts and remotes served together, using Nx's generators `P1`
+- [x] [9.6](https://github.com/rathkit/pack/issues/46) Nx configuration generator, application and library generators, and a create-nx-workspace preset `P1`
+- [x] [9.7](https://github.com/rathkit/pack/issues/47) Nx conversion generators from @nx/vite, @nx/webpack, @nx/rspack and @nx/esbuild targets `P0`
+- [x] [9.8](https://github.com/rathkit/pack/issues/48) Nx module federation: hosts and remotes served together, using Nx's generators `P1`
 
 ### 0.9.0-beta.0
 
