@@ -23,6 +23,9 @@ about stability.
 - Builds with plugins are faster: answers of the plugins that are ready together are sent in one write, and the `environment` of a plugin context is made only when a plugin asks for it. A project
   of 2,000 modules with four plugins builds in 194 ms instead of 264.
 - Plugins are asked about all imports of a module at the same time, as in Rollup, and not one after another. With this a rebuild of `ng serve` takes 0.19 s instead of 0.21.
+- Plugins with filters (those of esbuild, and `filter` of Rollup's hooks) are not asked about imports that none of the filters matches.
+- In a rebuild with plugins, a module whose loaded text is what it was is not sent to the program again, and plugins are asked to load all files that a module brings in at once.
+  With this and the change before, a rebuild of `ng serve` takes 0.132 s instead of 0.155, on the same small application.
 
 ### Fixed
 

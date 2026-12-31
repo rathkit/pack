@@ -48,19 +48,34 @@ async function run(sourcemap, minify) {
   const root = path.resolve('src-' + (sourcemap ?? 'plain') + minify);
   fs.mkdirSync(root);
   const text = {
-    'main.js': "import { a } from './a.js'; import('./lazy.js').then((m) => m.go(a)); console.log(a, 'v0');",
+    'main.js': "import { a } from './a.js'; import { x } from './x.js'; import('./lazy.js').then((m) => m.go(a)); console.log(a, x, 'v0');",
+    'x.js': "export const x = 'the file';",
+    'y.js': "export const x = 'the other file';",
     'a.js': "import { b } from './b.js'; export const a = 'a0' + b();",
     'b.js': "export function b() { return 'b0'; }",
     'lazy.js': "import { b } from './b.js'; export const go = (x) => console.log('lazy0', x, b());",
   };
   for (const file in text) fs.writeFileSync(path.join(root, file), text[file]);
-  const plugin = { name: 'texts', setup(build) { build.onLoad({ filter: /\\.js$/ }, (args) => ({ contents: text[path.basename(args.path)], loader: 'js' })); } };
+  // (A plugin that has nothing to say of an import now may have later: only what no filter matches is never asked about again.)
+  let other = false;
+  const plugin = { name: 'texts', setup(build) { build.onResolve({ filter: /x\\.js$/ }, () => (other ? { path: path.join(root, 'y.js') } : null)); build.onLoad({ filter: /\\.js$/ }, (args) => ({ contents: text[path.basename(args.path)], loader: 'js' })); } };
   const options = { entryPoints: { main: path.join(root, 'main.js') }, bundle: true, splitting: true, format: 'esm', outdir: path.join(root, 'out'), absWorkingDir: root, metafile: true, write: false, sourcemap, entryNames: '[name]', chunkNames: 'chunk-[hash]', plugins: [plugin], minify };
   const kept = await context({}, options);
-  const changes = [[], ['main.js', 'v0', 'v1'], ['b.js', 'b0', 'b1'], ['lazy.js', 'lazy0', 'lazy1'], ['a.js', "'a0' + b()", "b() + 'a1'"], ['b.js', 'function b() {', 'function c() {} export function b() { c();'], ['main.js', 'v1', 'v0'], []];
-  for (const [file, from, to] of changes) {
-    if (file) text[file] = text[file].replace(from, to);
+  const changes = [[], ['main.js', 'v0', 'v1'], ['b.js', 'b0', 'b1'], ['lazy.js', 'lazy0', 'lazy1'], ['a.js', "'a0' + b()", "b() + 'a1'"], ['b.js', 'function b() {', 'function c() {} export function b() { c();'], ['main.js', 'v1', 'v0'], ['x.js'], ['x.js'], [],
+    // (A build that fails in between: the text after it is compared with the one that was sent last, not with the one the program has.)
+    ['b.js', 'c();', 'c(;', 'fails'], ['b.js', 'c(;', 'c(;', 'fails'], ['b.js', 'c(;', 'c();'], ['b.js', "'b1'", "'b2'"], ['b.js', 'c();', 'c(;', 'fails'], ['b.js', 'c(;', 'c(3);'], []];
+  for (const [file, from, to, fails] of changes) {
+    if (file === 'x.js') other = !other;
+    else if (file) {
+      if (!text[file].includes(from)) throw new Error('nothing to change in ' + file + ': ' + from);
+      text[file] = text[file].replace(from, to);
+    }
+    if (fails) {
+      if (await kept.rebuild().then(() => true, () => false)) throw new Error('a build of a broken file went well');
+      continue;
+    }
     const again = show(await kept.rebuild());
+    if (again.includes('the other file') !== other) throw new Error('the answer to the import of x.js is not the one of now');
     const cold = await context({}, options, false);
     const fresh = show(await cold.rebuild());
     await cold.dispose();
