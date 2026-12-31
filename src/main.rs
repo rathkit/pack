@@ -842,6 +842,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--no-tsconfig" => use_tsconfig = false,
             "--splitting" => bundle_options.splitting = true,
             "--chunk-global" => chunk_global = it.next().cloned(),
+            arg if arg.starts_with("--chunk-global=") => chunk_global = Some(arg["--chunk-global=".len()..].to_string()),
             "--federation" => federation_file = it.next().cloned(),
             "--cors-origin" => cors_origins.extend(it.next().cloned()),
             "--real-federation-plugin" => real_federation_plugin = true,
@@ -1817,6 +1818,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let around = std::env::var("RATHKIT_LIBRARY").ok().and_then(|text| rathkit_pack::json::Json::parse(&text).ok());
     let part = |name: &str| around.as_ref().and_then(|json| json.get(name)).and_then(|value| value.as_str()).map(str::to_string);
     bundle_options.entry_footer = part("footer");
+    bundle_options.chunk_comments = around.is_some();
     if bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.splitting {
         bundle_options.scripts = Some(rathkit_pack::bundle::Scripts {
             name: chunk_global.unwrap_or_else(|| "rkpChunks".to_string()),

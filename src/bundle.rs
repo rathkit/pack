@@ -256,6 +256,8 @@ pub struct Options {
     /// Split into several files: one per entry, one per module loaded with `import()`, and
     /// shared chunks for what several of those use. Needs the esm format.
     pub splitting: bool,
+    /// `/* webpackChunkName: "name" */` in an `import()` names the file.
+    pub chunk_comments: bool,
     /// What stands at the end of each entry's file.
     pub entry_footer: Option<String>,
     /// With `splitting` and `Format::Iife`: how the scripts find one another on the page.
@@ -434,7 +436,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -1820,6 +1822,9 @@ impl<'a> Bundler<'a> {
             }
             break (names, links);
         };
+        if options.chunk_comments {
+            self.name_chunks_by_comments();
+        }
         if let Err(message) = if self.preserve { Ok(()) } else { {
             // For the patterns of a Rollup or Vite config a chunk of shared code is named after the last of its modules to run, as there.
             if options.whole_names {
@@ -2574,6 +2579,21 @@ impl<'a> Bundler<'a> {
             crate::minify::minify_chunk(text, layout, settings, anchors)
         } else {
             crate::cache::minify_chunk(text, layout, settings, anchors)
+        }
+    }
+
+    /// Gives the file of a module loaded by `import(/* webpackChunkName: "name" */ …)` that name. (Two modules with one name are two files here.)
+    fn name_chunks_by_comments(&mut self) {
+        for module in &self.graph.modules {
+            for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+                let (RequestKind::Dynamic, Edge::Module(target)) = (request.kind, edge) else { continue };
+                let Some(call) = module.source.get(request.span.start as usize..request.span.end as usize) else { continue };
+                let (Some(name), Some(&c)) = (scripts::chunk_name(call), self.plan.root_chunk.get(target)) else { continue };
+                let chunk = &mut self.plan.chunks[c];
+                if !chunk.is_entry && !chunk.given {
+                    chunk.base = name.to_string();
+                }
+            }
         }
     }
 

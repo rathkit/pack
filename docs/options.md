@@ -41,7 +41,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--no-treeshake` | `treeShaking` | Keep code that is not used. In the API: `treeShaking: false`. |
 | `--pure NAME...` | `pure` | Calls of this name have no effect, so an unused one is removed: `styled.div`. |
 | `--drop console\|debugger...` | `drop` | Remove every `console.*(...)` call, or every `debugger` statement. |
-| `--legal-comments WHERE` | `legalComments` | License comments when minifying: `eof` (at the end of the file, the default), `none`, `linked` or `external` (a file beside it, with and without a comment that names it). |
+| `--legal-comments WHERE` | `legalComments` | License comments when minifying: `none` (left out, the default), `eof` (at the end of the file), `linked` or `external` (a file beside it, with and without a comment that names it). |
 
 ## Modules
 

@@ -1840,6 +1840,9 @@ const makeNormalModuleFactory = () => {
 /** `apply` for every plugin, and the hooks that webpack runs when the compiler is created. */
 async function wpInit() {
   const compiler = getCompiler();
+  // (webpack gives the compiler its output folder after the plugins were applied.)
+  const folder = compiler.outputPath;
+  compiler.outputPath = '';
   for (const plugin of wp.plugins) {
     if (typeof plugin === 'function') plugin.call(compiler, compiler);
     else plugin.apply(compiler);
@@ -1857,6 +1860,7 @@ async function wpInit() {
   }
   compiler.hooks.environment.call();
   compiler.hooks.afterEnvironment.call();
+  compiler.outputPath = folder;
   compiler.hooks.entryOption.call(root, wp.config.entry ?? cli.entries ?? []);
   compiler.hooks.afterPlugins.call(compiler);
   compiler.hooks.afterResolvers.call(compiler);

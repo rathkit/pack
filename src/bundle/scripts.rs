@@ -92,3 +92,39 @@ pub(super) fn around(scripts: &Scripts, file: &ScriptFile, small: bool, old: boo
     }
     (format!("(self[{name}] = self[{name}] || []).push({item}"), format!("}}{outside}]);"))
 }
+
+/// The name that a comment in an `import()` gives the file: `/* webpackChunkName: "name" */`.
+pub(super) fn chunk_name(call: &str) -> Option<&str> {
+    let mut rest = call;
+    while let Some(start) = rest.find("/*") {
+        let end = start + rest[start..].find("*/")?;
+        if let Some(at) = rest[start..end].find("webpackChunkName") {
+            let value = rest[start + at + "webpackChunkName".len()..end].trim_start().strip_prefix(':')?.trim_start();
+            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
+            let name = value[1..].split(quote).next()?;
+            // (`[request]` and `[index]` are for an import of a pattern.)
+            return Some(name).filter(|name| !name.is_empty() && !name.contains('['));
+        }
+        rest = &rest[end + 2..];
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chunk_name;
+
+    #[test]
+    fn reads_the_name_of_a_chunk() {
+        for (call, name) in [
+            (r#"import(/* webpackChunkName: "a-b" */ './x')"#, Some("a-b")),
+            (r#"import(/* webpackPrefetch: true, webpackChunkName: 'pages/a' */ './x')"#, Some("pages/a")),
+            ("import(/* one */ /*webpackChunkName:`c`*/ './x')", Some("c")),
+            (r#"import(/* webpackChunkName: "[request]" */ './x')"#, None),
+            ("import('./webpackChunkName')", None),
+            ("import(/* webpackMode: \"lazy\" */ './x')", None),
+        ] {
+            assert_eq!(chunk_name(call), name, "{call}");
+        }
+    }
+}

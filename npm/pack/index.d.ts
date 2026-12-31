@@ -102,6 +102,8 @@ export interface Options {
   entryNames?: string;
   /** The names of the other files (shared code, `import()`ed code), with `[name]` and `[hash]`, and folders. Default `[name]-[hash]`. */
   chunkNames?: string;
+  /** With `splitting` and `format: 'iife'`: the global that the scripts find one another by. Default `rkpChunks`; two programs of one page need two names. */
+  chunkGlobal?: string;
   /** The extension of each kind of output file: `{ '.js': '.mjs' }`. */
   outExtension?: { '.js'?: string; '.css'?: string };
   /** The names of copied files; `[name]`, `[hash]` and `[ext]` (no dot) are filled in. */
@@ -280,39 +282,47 @@ export interface RunResult {
 /** Starts the program with the command line arguments `rkp` takes. A failed run is not an error: look at `status`. */
 export function run(args: string[], options?: { cwd?: string; env?: Record<string, string>; signal?: AbortSignal }): Promise<RunResult>;
 
-/** The parts of a result that programs read. It has the methods of a `Stats` of Rspack. */
-export interface CompilerStats {
-  readonly hash: string;
-  hasErrors(): boolean;
-  hasWarnings(): boolean;
-  toJson(options?: any): any;
-  toString(options?: any): string;
+// The options and results of other tools are typed by their own packages, as the project has them installed. Without a package they are `any`.
+// (The comments keep a missing package from being an error of a project that checks declaration files.)
+
+/** What comes after the name of each tool in `rkp(tool, …)`: the first argument of the tool's own function. */
+export interface ToolOptions {
+  // @ts-ignore
+  webpack: import('webpack').Configuration | import('webpack').MultiConfiguration;
+  // @ts-ignore
+  rspack: import('@rspack/core').Configuration | import('@rspack/core').MultiRspackOptions;
 }
-export interface Watching {
-  close(callback: (error?: Error | null) => void): void;
-  invalidate(callback?: () => void): void;
+
+/** The arguments after that one. */
+export interface ToolRest {
+  // @ts-ignore
+  webpack: [callback?: (error: Error | null, stats?: import('webpack').Stats & import('webpack').MultiStats) => void];
+  // @ts-ignore
+  rspack: [callback?: (error: Error | null, stats?: import('@rspack/core').Stats & import('@rspack/core').MultiStats) => void];
 }
-/** A compiler as that of Rspack: `hooks` take the taps of their plugins. */
-export interface PackCompiler {
-  hooks: any;
-  options: any;
-  run(callback: (error: Error | null, stats?: CompilerStats) => void): void;
-  watch(options: any, handler: (error: Error | null, stats?: CompilerStats) => void): Watching;
-  close(callback: (error?: Error | null) => void): void;
-  [name: string]: any;
+
+/** What the tool's own function returns for the options `O`. */
+export interface ToolResults<O> {
+  // @ts-ignore
+  webpack: O extends readonly unknown[] ? import('webpack').MultiCompiler : import('webpack').Compiler;
+  // @ts-ignore
+  rspack: O extends readonly unknown[] ? import('@rspack/core').MultiCompiler : import('@rspack/core').Compiler;
 }
+
+/** The tools that `rkp(tool, …)` takes the place of. */
+export type Tool = keyof ToolOptions;
+
 export interface Rkp {
-  /** What a program calls in place of `rspack(options)`, with the same options: one configuration, or a list of them. */
-  (options: object | object[]): PackCompiler;
-  /** With a callback the build is started. */
-  (options: object | object[], callback: (error: Error | null, stats?: CompilerStats) => void): PackCompiler;
-  /** The plugins and the rest that `rspack` has: `new rkp.DefinePlugin({ … })`, `rkp.sources`. */
-  [name: string]: any;
+  /**
+   * Another tool's options: `rkp('webpack', options, callback)` in place of `webpack(options, callback)`. Everything else in the program stays. Needs
+   * Node.js 22.15 or later.
+   */
+  <T extends Tool, O extends ToolOptions[T]>(tool: T, options: O & ToolOptions[T], ...rest: ToolRest[T]): ToolResults<O>[T];
+  /** Pack's own options: the same as {@link build}. */
+  (options: Options): Promise<BuildResult>;
+  /** The same as {@link serve}. */
+  serve(options: Options): Promise<Server>;
 }
-/**
- * `rkp(options)` replaces `rspack(options)` in a program: the same options, and a compiler with the same `run`, `watch`, `close` and `hooks`. Needs
- * Node 22.15 or later.
- */
 export const rkp: Rkp;
 
 /** The path of the program for this platform (`RATHKIT_PACK_BIN` overrides it). Throws when there is none. */

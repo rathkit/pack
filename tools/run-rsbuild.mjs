@@ -319,62 +319,8 @@ const library = async () => {
   const said = await Promise.all(['own/esm/index.js', 'again.mjs'].map((file) => run(root, process.execPath, ['use.mjs', 'import', join(root, file)])));
   check('and works once it is built', again.code === 0 && said[0].output === said[1].output, `${again.output}\n${said.map((s) => s.output).join('\n')}`);
 };
-/** The same options given to `rspack()` and to `rkp()` by a program. */
-const code = async () => {
-  const root = join(dir, 'code');
-  const files = {
-    'package.json': '{ "type": "module" }', 'src/index.js': `import './a.css';\nimport text from './t.txt';\nimport('./later.js').then((m) => (globalThis.ready = [NAME, text, m.default].join()));`,
-    'src/later.js': 'export default 5;', 'src/first.js': 'globalThis.first = 1;', 'src/a.css': 'b { color: red; }', 'src/t.txt': 'text', 'src/bad.js': "import './nothing.js';",
-    'use.mjs': `import { createRequire } from 'node:module';
-import fs from 'node:fs';
-import path from 'node:path';
-const [who, from] = process.argv.slice(2);
-const b = who === 'rkp' ? (await import(from)).rkp : (await import(from)).rspack;
-const say = (name, ...what) => console.log(name, JSON.stringify(what));
-const run = (compiler) => new Promise((done, fail) => compiler.run((error, stats) => (error ? fail(error) : done(stats))));
-const context = import.meta.dirname;
-const one = (more) => ({ mode: 'production', context, entry: './src/later.js', ...more, output: { path: path.join(context, who), ...more?.output } });
-const compiler = b(one({
-  entry: { main: './src/index.js', two: ['./src/first.js', './src/later.js'] }, output: { filename: 'js/[name].[contenthash:8].js' },
-  module: { rules: [{ test: /\\.txt$/, type: 'asset/source' }, { test: /\\.css$/, type: 'css' }] },
-  plugins: [new b.DefinePlugin({ NAME: '"name"' }), new b.HtmlRspackPlugin({ title: 'Mine' }), { apply(c) { c.hooks.thisCompilation.tap('mine', (k) => k.hooks.processAssets.tap('mine', () => k.emitAsset('mine.txt', new b.sources.RawSource('mine')))); } }],
-}));
-const order = [];
-for (const name of ['beforeRun', 'run', 'compile', 'thisCompilation', 'make', 'finishMake', 'afterCompile', 'emit', 'afterEmit', 'done', 'afterDone', 'shutdown']) compiler.hooks[name].tap('test', () => void order.push(name));
-const stats = await run(compiler);
-await new Promise((done) => compiler.close(done));
-say('hooks', order);
-const json = stats.toJson({ all: true });
-say('result', stats.hasErrors(), stats.hasWarnings(), Object.keys(json.entrypoints), stats.compilation.getAssets().map((a) => a.name.replace(/\\.\\w{8}\\./, '.')).filter((name) => /main|two|html|txt/.test(name) && !/two.*css/.test(name)).sort());
-say('written', stats.compilation.getAssets().every((a) => fs.existsSync(path.join(context, who, a.name))));
-const failing = await run(b(one({ entry: './src/bad.js', mode: 'development' })));
-say('an error', failing.hasErrors(), failing.toJson({ all: true }).errors.length, /nothing/.test(failing.toJson({ all: true }).errors[0].message));
-await new Promise((done) => b([one({ name: 'a', output: { path: path.join(context, who + '-a') } }), one({ name: 'b', dependencies: ['a'], output: { path: path.join(context, who + '-b') } })], (error, both) => { say('two', !error, both.stats.map((s) => s.compilation.compiler.name), both.toJson({ all: true }).children.map((c) => c.assets.map((a) => a.name))); done(); }));
-const watched = path.join(context, 'src', who + '.js');
-fs.writeFileSync(watched, 'console.log("first")');
-const watcher = b(one({ entry: watched, mode: 'development', output: { path: path.join(context, who + '-w') } }));
-// (How often it is told may differ: a file that was just written may be built twice.)
-const writes = async (word) => { for (const stop = Date.now() + 8000; Date.now() < stop; await new Promise((done) => setTimeout(done, 20))) if (told > 0 && fs.readFileSync(path.join(context, who + '-w', 'main.js'), 'utf8').includes(word)) return true; return false; };
-let told = 0;
-let wrong = 0;
-const watching = watcher.watch({}, (error, stats) => { told++; if (error || stats.hasErrors()) wrong++; });
-const first = await writes('first');
-fs.writeFileSync(watched, 'console.log("second")');
-say('watched', first, await writes('second'), wrong);
-await new Promise((done) => watching.close(done));
-await new Promise((done) => watcher.close(done));`,
-  };
-  for (const [file, text] of Object.entries(files)) {
-    mkdirSync(dirname(join(root, file)), { recursive: true });
-    writeFileSync(join(root, file), text);
-  }
-  const core = pathToFileURL(createRequire(realpathSync(join(modules, '@rsbuild', 'core', 'package.json'))).resolve('@rspack/core')).href;
-  const own = await run(root, process.execPath, ['use.mjs', 'rspack', core]);
-  const pack = await run(root, process.execPath, ['use.mjs', 'rkp', pathToFileURL(join(repository, 'npm', 'pack', 'index.js')).href], { RATHKIT_PACK_BIN: bin });
-  check('rkp(options) does in a program what rspack(options) does', own.code === 0 && own.output.includes('watched') && own.output === pack.output, `\n--- rspack\n${own.output}\n--- rkp\n${pack.output}`);
-};
 const waiting = Object.keys(projects);
-await Promise.all([native(), code(), library(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
+await Promise.all([native(), library(), ...[1, 2, 3].map(async () => { for (let name; (name = waiting.shift()); ) await build(name); })]);
 
 // The names of the output: a folder for each kind of file, chunks that are loaded later apart from the others.
 {

@@ -1,4 +1,4 @@
-// ---- `rspack(options)` and its `run` and `watch`, called from a program ----------------------------------------------
+// ---- `rspack(options)`, `webpack(options)` and their `run` and `watch`, called from a program ----------------------------------------------
 // A program that makes its own compiler (Rsbuild's command, the command line of Rspack, a script) gets one whose builds are made by Pack. The
 // compiler is made here, and is what the program adds its hooks to. Each build is a program of its own that talks to a copy of this module in
 // this process (as those of an app are, see app.mjs); the copy takes the compiler over, applies the plugins of the configuration to it, and
@@ -229,7 +229,14 @@ async function startBuild(front, again, built) {
     [...outside.keys()].forEach((name, i) => args.push(`--external:${name}`, `--global:${name}=${outsideName(i)}`));
   }
   const around = libraryAround(library, format, globalObject, outside);
-  if (options.optimization.minimize) args.push('--minify');
+  if (options.optimization.minimize) {
+    args.push('--minify');
+    // webpack's own minimizer puts license comments in a file beside the output, or leaves them where they are with `extractComments: false`. (Rspack's drops them.)
+    if (own.tool === 'webpack') {
+      const kept = toArray(own.config.optimization?.minimizer ?? []).some((one) => one?.constructor?.name === 'TerserPlugin' && one.options?.extractComments === false);
+      args.push(`--legal-comments=${kept ? 'eof' : 'linked'}`);
+    }
+  }
   if (again) args.push('--watch');
   const child = spawn(process.env.RATHKIT_EXE, args, { cwd: front.context, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_LIBRARY: JSON.stringify({ ...around, ...(sharesModules(own.config) ? {} : { apart: 1 }) }), RATHKIT_PUBLIC_PATH: '', RATHKIT_BUILD_HOST: `${server.address().port}:${token}` } });
   let said = '';
@@ -430,7 +437,7 @@ function namedEntries(given, context, added) {
 }
 
 /** Makes the compiler of one configuration. */
-function openCompiler(given, bundler) {
+function openCompiler(given, bundler, tool) {
   const made = { ...given, entry: given.entry ?? './src', plugins: toArray(given.plugins ?? []).filter((plugin) => plugin && !HOT_PLUGINS.has(plugin.constructor?.name)) };
   root = path.resolve(made.context ?? process.cwd());
   const mode = made.mode ?? 'production';
@@ -443,16 +450,16 @@ function openCompiler(given, bundler) {
   compiler.options.optimization.minimize = minimize;
   compiler.outputPath = cli.outdir;
   compiler.rspack = bundler;
-  compiler[FRONT] = { config: { ...rspackBuild(made, ofRsbuild, formatOf(made)), mode }, entries: [], added: [], building: false, closing: false, taps: null };
+  compiler[FRONT] = { config: { ...rspackBuild(made, ofRsbuild, formatOf(made)), mode }, tool, entries: [], added: [], building: false, closing: false, taps: null };
   return compiler;
 }
 
 /** A function that takes options as `rspack` and `webpack` do, and answers with a compiler that Pack builds for. */
-const compilerFor = (bundler, Multi) => (options, callback) => {
+const compilerFor = (bundler, Multi, tool) => (options, callback) => {
   const list = Array.isArray(options) ? options : null;
   let compiler;
   try {
-    compiler = list ? new PackMultiCompiler(list.map((one) => openCompiler(one, bundler())), { parallelism: list.parallelism }, Multi) : openCompiler(options, bundler());
+    compiler = list ? new PackMultiCompiler(list.map((one) => openCompiler(one, bundler(), tool)), { parallelism: list.parallelism }, Multi) : openCompiler(options, bundler(), tool);
   } catch (error) {
     if (!callback) throw error;
     return void process.nextTick(() => callback(error));
@@ -488,5 +495,9 @@ const ownPlugins = Object.fromEntries(['HtmlRspackPlugin', 'CopyRspackPlugin', '
   },
 }[name]]));
 
-/** `rkp(options)`: what a program calls in place of `rspack(options)`. It has the plugins and the rest that those have. */
-export const rkp = Object.assign(compilerFor(() => rkp, MultiStats), webpackNamespace, ownPlugins, { MultiStats, MultiCompiler: PackMultiCompiler });
+/** The functions that `rkp('webpack', …)` and `rkp('rspack', …)` stand for. What a compiler gives its plugins as `compiler.webpack` is this function too, with webpack's plugins on it. */
+const inPlaceOf = (tool) => {
+  const open = Object.assign(compilerFor(() => open, MultiStats, tool), webpackNamespace, ownPlugins, { MultiStats, MultiCompiler: PackMultiCompiler });
+  return open;
+};
+export const tools = { webpack: inPlaceOf('webpack'), rspack: inPlaceOf('rspack') };
