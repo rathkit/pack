@@ -26,6 +26,12 @@ fn a_pattern_names_the_classes() {
 }
 
 #[test]
+fn keyframes_are_exported() {
+    let (_, js, _) = build("frames", "[name]__[local]");
+    assert!(js.contains("turn:\"my_card__turn\""), "{js}");
+}
+
+#[test]
 fn files_are_told_apart_by_the_hash() {
     let (_, js, css) = build("hash", "x-[local]-[hash]");
     let name = css.split(['{', '.']).find(|part| part.starts_with("x-box-")).expect("the class").to_string();

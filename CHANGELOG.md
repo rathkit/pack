@@ -44,7 +44,7 @@ about stability.
 - CSS for older browsers. A target that names browsers (`--target chrome80,safari13`, a browserslist, or `build.target` and `build.cssTarget` of a Vite configuration) rewrites nested rules, `:is()`, media ranges,
   logical properties, `inset`, new colors and `image-set()`, and adds prefixes. Without a target in the configuration Vite's default browsers are used for style sheets. See [building](docs/building.md).
 - `rkp.transform('lightningcss', options)` replaces `transform` of Lightning CSS, and so do `bundle`, `bundleAsync`, `transformStyleAttribute` and `browserslistToTargets`.
-- `--css-module-names '[name]__[local]'` (API: `cssModuleNames`) says what the classes of CSS modules are called.
+- `--css-module-names '[name]__[local]'` (API: `cssModuleNames`) says what the classes of CSS modules are called. `css.modules` of a Vite configuration is read for it, and `module.generator['css/module']` of webpack and Rspack.
 - `rkp.transform({ code, file: 'a.ts' })` and `rkp.minify({ code })` compile and minify one text with Pack's own options. `transformSync` and `minifySync` wait for the answer.
 - `--interop auto|default|compat` (API: `interop`) says what the default import of an external module is, and `output.interop` of a Rollup or Rolldown configuration is read.
 - `--keep-name`, `--top-level`, `--minify-target`, `--all-comments`, `--charset ascii` and `--inline-script`. See the [options](docs/options.md).
@@ -66,6 +66,7 @@ about stability.
 - On Windows a source map named files on another drive than the output with a path that leads nowhere. They have their whole path.
 - Style sheets are as small with `--sourcemap` as without. Until now some of the shortening was left out when a map was asked for.
 - A source map had no place for the rule after an address in quotes (`url("a.png")`).
+- A CSS module exports the names of its `@keyframes`, so a script can set `style.animation`. Under webpack and Rspack every name is a named export, `card-box` too.
 - `composes: name from global` in a CSS module exported the name with the prefix of a local class when the sheet had a class of that name.
 - With a target that does not know colors of eight digits (Internet Explorer 11, Chrome 61), `rgba(255, 0, 0, .5)` was shortened to `#ff000080`.
 - With `--minify`, names inside `with (object) { … }` were shortened or replaced by their value, although the object may have a property of that name. They stay as they are written.

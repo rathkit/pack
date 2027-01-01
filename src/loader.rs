@@ -119,8 +119,8 @@ pub fn synthesize(loader: Loader, bytes: &[u8], file_name: &str, public_url: Opt
 }
 
 /// The module text of a style sheet with local names: the object of names, and each name that is
-/// an identifier as a named export too.
-pub fn local_names_module(exports: &[(String, String)]) -> String {
+/// an identifier as a named export too (with `every` the others as `export { _0 as "card-box" }`).
+pub fn local_names_module(exports: &[(String, String)], every: bool) -> String {
     let mut out = String::from("export default {");
     for (i, (name, value)) in exports.iter().enumerate() {
         if i > 0 {
@@ -129,9 +129,11 @@ pub fn local_names_module(exports: &[(String, String)]) -> String {
         out.push_str(&format!("{}:{}", quote(name), quote(value)));
     }
     out.push_str("};\n");
-    for (name, value) in exports {
+    for (i, (name, value)) in exports.iter().enumerate() {
         if is_export_name(name) {
             out.push_str(&format!("export const {name} = {};\n", quote(value)));
+        } else if every && name != "default" {
+            out.push_str(&format!("const _css{i} = {};\nexport {{ _css{i} as {} }};\n", quote(value), quote(name)));
         }
     }
     out
@@ -371,7 +373,7 @@ mod tests {
 
     #[test]
     fn local_names_become_exports() {
-        let text = local_names_module(&[("btn".into(), "h_btn".into()), ("a-b".into(), "h_a-b".into()), ("class".into(), "h_class".into())]);
+        let text = local_names_module(&[("btn".into(), "h_btn".into()), ("a-b".into(), "h_a-b".into()), ("class".into(), "h_class".into())], false);
         assert!(text.contains("export default {\"btn\":\"h_btn\",\"a-b\":\"h_a-b\",\"class\":\"h_class\"};"));
         assert!(text.contains("export const btn = \"h_btn\";") && !text.contains("export const class") && !text.contains("a-b ="));
     }

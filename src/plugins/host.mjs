@@ -106,7 +106,7 @@ let configPath;
 /** Vite's environment of this build: `client` for a page, `ssr` or another one of the config for a server. `options` is what the config says about it. */
 let environment = { name: 'client', server: false, options: {} };
 /** What is read of a Vite config with what the plugins' `config` hooks add to it. */
-const MERGED = ['ssr', 'environments', 'build', 'builder', 'experimental', 'base', 'publicDir', 'logLevel', 'worker', 'server'];
+const MERGED = ['ssr', 'environments', 'build', 'builder', 'experimental', 'base', 'publicDir', 'logLevel', 'worker', 'server', 'css'];
 let settings = {};
 /** Plugins in the order a hook of theirs asks for (`order: 'pre'` or `'post'`). */
 const inHookOrder = (list, name) => {
@@ -2164,6 +2164,8 @@ async function init(params) {
     loadsSheets: named || config.rsbuild?.platform === 'browser' || wp.plugins.some((plugin) => /^Html(?:Rspack|Webpack|Bundler)Plugin$/.test(plugin?.constructor?.name ?? '')),
     // (All of them in a library, which has no pages to serve files to.)
     inlineLimit: !named ? 0 : own.build?.lib ? 1e9 : typeof inlineLimit() === 'function' ? 4096 : Number(inlineLimit()) || 0,
+    namesClasses: !!(classNaming = isVite ? classNamesOf(settings.css, settings.root ?? process.cwd()) : generatorNames(config)),
+    exportsEveryName: !isVite && !!classNaming,
     asksInline: named && !own.build?.lib && typeof inlineLimit() === 'function',
   };
 }
@@ -2284,6 +2286,47 @@ function buildTargets(build) {
   return { js, css: list(build.cssTarget ?? build.target).join(), byDefault: build.target === undefined && build.cssTarget === undefined };
 }
 
+/** `css.modules` of a Vite config (and `css.lightningcss.cssModules`): what classes are called in the page, and by which names scripts find them. Null without any of it. */
+function classNamesOf(css, root, base = process.cwd(), kept = /[^a-zA-Z0-9\-_\u00A0-\uFFFF]/g) {
+  const modules = css?.modules;
+  const lightning = css?.transformer === 'lightningcss' ? css.lightningcss?.cssModules : null;
+  const digest = (text, length, form = 'hex') => crypto.createHash('md5').update(text).digest(form === 'hex' ? 'hex' : 'base64url').slice(0, length);
+  const word = (name) => name.replace(kept, '-').replace(/^((-?[0-9])|--)/, '_$1');
+  const camel = (name) => name.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').split(/[^\p{L}\p{N}]+|(?<=\p{Ll})(?=\p{Lu})|(?<=\p{L})(?=\p{N})|(?<=\p{N})(?=\p{L})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/u).map((part, i) => (i === 0 ? part.toLowerCase() : part[0].toUpperCase() + part.slice(1).toLowerCase())).join('');
+  const dashes = (name) => name.replace(/-+(\w)/g, (_, letter) => letter.toUpperCase());
+  if (lightning?.pattern) {
+    const fill = (name, file, text) => lightning.pattern.replaceAll('[local]', () => name).replaceAll('[name]', () => path.parse(file).name.replaceAll('.', '-')).replaceAll('[content-hash]', () => digest(text, 6)).replaceAll('[hash]', () => digest(path.relative(root, file), 6));
+    return { name: (name, file, text) => word(fill(name, file, text)), exported: (name) => [name] };
+  }
+  if (!modules || css.transformer === 'lightningcss') return null;
+  const { generateScopedName: given, localsConvention: convention, hashPrefix = '', globalModulePaths = [], scopeBehaviour } = modules;
+  if (!given && !convention && !globalModulePaths.length && scopeBehaviour !== 'global') return null;
+  const isGlobal = (file) => scopeBehaviour === 'global' || globalModulePaths.some((test) => file.match(test));
+  const filled = (name, file) => {
+    const { name: stem, ext, dir } = path.parse(file);
+    const from = path.relative(base, dir).replaceAll('\\', '/').replace(/\.\.(\/)?/g, '_$1');
+    return word(given.replace(/\[local\]/gi, () => name)
+      .replace(/\[(?:[^:\]]+:)?(?:hash|contenthash)(?::([a-z]+\d*(?:safe)?))?(?::(\d+))?\]/gi, (_, form = 'hex', length = 32) => digest(`${hashPrefix}${path.relative(base, file)}\0${name}`, Number(length), form))
+      .replace(/\[ext\]/gi, () => ext.slice(1)).replace(/\[name\]/gi, () => stem).replace(/\[path\]/gi, () => from && `${from}/`).replace(/\[folder\]/gi, () => path.basename(from)).replace(/\[query\]/gi, ''));
+  };
+  return {
+    name: (name, file, text) => (isGlobal(file) ? name : typeof given === 'function' ? given(name, file, text) : given ? filled(name, file) : `_${name}_${digest(`${hashPrefix}${path.relative(root, file)}`, 5, 'base64')}`),
+    exported: (name, scoped, file) => ({ all: [name, camel(name), dashes(name)], camelCase: [name, camel(name)], camelCaseOnly: [camel(name)], dashes: [name, dashes(name)], dashesOnly: [dashes(name)] })[convention] ?? (typeof convention === 'function' ? toArray(convention(name, scoped, file)) : [name]),
+  };
+}
+
+/** The same of webpack and Rspack, for sheets of the types `css/module` and `css/auto`: `module.generator`. */
+function generatorNames(config) {
+  const all = config.module?.generator;
+  const { localIdentName, exportsConvention, localIdentHashSalt } = { ...all?.css, ...all?.['css/auto'], ...all?.['css/module'] };
+  const convention = typeof exportsConvention === 'string' ? exportsConvention.replace(/-(\w)/g, (_, letter) => letter.toUpperCase()) : exportsConvention;
+  const pattern = typeof localIdentName === 'string' ? localIdentName.replaceAll('[uniqueName]', () => config.output?.uniqueName ?? '').replace(/\[(?:id|fullhash|modulehash)((?::\w+)*)\]/g, (_, rest) => `[hash${rest || ':hex:8'}]`) : undefined;
+  // (A sheet that is one of these types without any of it is asked about too: its names are all exports.)
+  const typed = (rules) => toArray(rules ?? []).some((rule) => rule && (/^css\//.test(rule.type ?? '') || typed(rule.oneOf) || typed(rule.rules)));
+  if (!pattern && !convention && !typed(config.module?.rules) && config.experiments?.css !== true) return null;
+  return classNamesOf({ modules: { generateScopedName: pattern ?? '[hash:base64:5]_[local]', localsConvention: convention === 'asIs' ? undefined : convention, hashPrefix: localIdentHashSalt } }, config.context ?? process.cwd(), config.context, /[\s\0]/g);
+}
+
 /** How a Vite config has JSX compiled: `esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc: { jsx: { runtime, importSource, pragma, pragmaFrag } }`. */
 function jsxSettings(config) {
   const esbuild = config.esbuild || {};
@@ -2301,6 +2344,8 @@ function jsxSettings(config) {
 
 /** Vite's `build.assetsInlineLimit` for the environment that is built. */
 let inlineLimit = () => 0;
+/** What a Vite config says of the names in CSS modules (`classNamesOf`). */
+let classNaming = null;
 
 /** The chunks of the output, by file name: what `renderChunk` hooks get as `meta.chunks`. */
 let renderedChunks = {};
@@ -2627,6 +2672,12 @@ const handlers = {
     if (!memory) return result;
     const withUrls = await replaceFileUrls(result?.code ?? code, id);
     return withUrls === (result?.code ?? code) ? result : { moduleType, ...result, code: withUrls };
+  },
+
+  /** What the names of a CSS module are in the page, and in scripts: `[local, name, [as exported]]` of each. */
+  async classNames({ file, code, names, values }) {
+    const all = (name, scoped) => [name, scoped, [...new Set(classNaming.exported(name, scoped, file))]];
+    return [...names.map((name) => all(name, String(classNaming.name(name, file, code)))), ...values.map((name) => all(name, name))];
   },
 
   /** What the config's `build.assetsInlineLimit` function says of a file: a data URL (`true`), a file of its own (`false`), or as its size has it. */

@@ -63,6 +63,20 @@ pub struct Parsed {
     pub values: Vec<(String, String)>,
 }
 
+impl Parsed {
+    /// The names a CSS module has: its classes, ids and keyframes, each once. `text` is the sheet.
+    pub fn own_names(&self, text: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let found = self.pieces.iter().filter_map(|p| match p { Piece::Local(s, e) | Piece::Keyframes(s, e) => Some(text[*s..*e].to_string()), _ => None });
+        for name in found {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
 pub(crate) fn is_ident_char(c: char) -> bool {
     c == '-' || c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii()
 }
@@ -703,11 +717,28 @@ pub enum Replacement {
 
 /// The name of a class of a CSS module in the page. `seed` says of which sheet it is: what stands before the name and an underscore, or a pattern
 /// in which NUL stands for the name.
+/// Or, after a U+0001, each name with what it is called (`table_seed`).
 fn scoped(seed: &str, name: &str) -> String {
+    if let Some(table) = seed.strip_prefix('\u{1}') {
+        return table.split('\u{1}').filter_map(|one| one.split_once('\u{2}')).find(|(raw, _)| *raw == name).map_or(name, |(_, to)| to).to_string();
+    }
     match seed.split_once('\0') {
         Some((before, after)) => format!("{before}{name}{after}"),
         None => format!("{seed}_{name}"),
     }
+}
+
+/// A name as a style sheet has it: `card.module__box` is `card\.module__box`.
+fn written(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.chars().all(|c| is_ident_char(c) || c == '\\') {
+        return name.into();
+    }
+    name.chars().flat_map(|c| if is_ident_char(c) || c == '\\' { [None, Some(c)] } else { [Some('\\'), Some(c)] }).flatten().collect::<String>().into()
+}
+
+/// A seed for `scoped` that says of each name what it is called.
+pub fn table_seed<'a>(names: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    names.map(|(raw, name)| format!("\u{1}{raw}\u{2}{name}")).collect::<String>() + "\u{1}"
 }
 
 /// What a class takes along with `composes`.
@@ -891,21 +922,21 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                 }
                 let raw = &text[*s..*e];
                 let n = mapped(&mut names, &mut order, raw);
-                out.push_str(&n);
+                out.push_str(&written(&n));
                 last_local.push(raw.to_string());
             }
             Piece::Keyframes(s, e) => {
                 if want_map {
                     anchors.push((out.len(), *s as u32));
                 }
-                out.push_str(&keyframes[&text[*s..*e]])
+                out.push_str(&written(&keyframes[&text[*s..*e]]))
             }
             Piece::Animation(s, e) => {
                 if want_map {
                     anchors.push((out.len(), *s as u32));
                 }
                 let raw = &text[*s..*e];
-                out.push_str(keyframes.get(raw).map(String::as_str).unwrap_or(raw));
+                out.push_str(&keyframes.get(raw).map_or(raw.into(), |name| written(name)));
             }
             Piece::Drop(..) | Piece::ValueFrom(..) => {}
             Piece::Value(s, e) => out.push_str(value_map.get(&text[*s..*e]).map_or(&text[*s..*e], String::as_str)),
@@ -967,6 +998,10 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     for piece in &parsed.pieces {
         if let Piece::Keyframes(s, e) = piece {
             let raw = &text[*s..*e];
+            // (A script that sets `style.animation` finds the name here, as with every other bundler.)
+            if local.is_some() && !exports.iter().any(|(n, _)| n == raw) {
+                exports.push((raw.to_string(), keyframes[raw].clone()));
+            }
             scopes.push(Scope { raw: raw.to_string(), name: keyframes[raw].clone(), composes: Vec::new() });
         }
     }
@@ -2893,7 +2928,7 @@ mod tests {
         let r = modules(".btn { color: red } .btn:hover, #id > .a-b::after { x: .5em } :global(.keep) .btn { y: 1 } @keyframes spin { to { x: 1 } } .s { animation: spin 1s; }");
         assert_eq!(r.css, "h_btn { color: red } h_btn:hover, h_id > h_a-b::after { x: .5em } .keep h_btn { y: 1 } @keyframes h_spin { to { x: 1 } } h_s { animation: h_spin 1s; }".replace("h_btn", ".h_btn").replace("h_id", "#h_id").replace("h_a-b", ".h_a-b").replace("h_s {", ".h_s {").replace(" .h_s {", " .h_s {"));
         let names: Vec<&str> = r.exports.iter().map(|(a, _)| a.as_str()).collect();
-        assert_eq!(names, vec!["btn", "id", "a-b", "s"]);
+        assert_eq!(names, vec!["btn", "id", "a-b", "s", "spin"]);
     }
 
     #[test]
@@ -2930,6 +2965,17 @@ mod tests {
         let of = |target: &str| minify_text_for(text, crate::css_fold::Support::of(crate::target::Target::parse(target).unwrap()));
         assert_eq!(of("chrome100"), "a{color:#ff000080;background:0 0;border:1px solid #01020333;fill:url(#abcd);stroke:red}#abcd{content:'#abcd';box-shadow:0 0 1px #0000}");
         assert_eq!(of("chrome100,ie11"), "a{color:rgba(255,0,0,.5);background:0 0;border:1px solid rgba(1,2,3,.2);fill:url(#abcd);stroke:red}#abcd{content:'#abcd';box-shadow:0 0 1px transparent}");
+    }
+
+    #[test]
+    fn names_from_a_table_are_escaped_in_the_sheet_only() {
+        let text = ".box { animation: turn 1s } .free { top: 0 } @keyframes turn { to { top: 0 } }";
+        let parsed = parse(text, true).unwrap();
+        assert_eq!(parsed.own_names(text), ["box", "free", "turn"]);
+        let seed = table_seed([("box", "card.module__box"), ("turn", "card.module__turn")].into_iter());
+        let made = render(text, &parsed, &[], Some(&seed), false);
+        assert_eq!(made.css, ".card\\.module__box { animation: card\\.module__turn 1s } .free { top: 0 } @keyframes card\\.module__turn { to { top: 0 } }");
+        assert_eq!(made.exports, [("box", "card.module__box"), ("free", "free"), ("turn", "card.module__turn")].map(|(a, b)| (a.to_string(), b.to_string())));
     }
 
     #[test]

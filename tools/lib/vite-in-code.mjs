@@ -47,6 +47,24 @@ const programs = {
     const script = fs.readdirSync(path.join(dir, 'from-file/assets')).filter((name) => name.endsWith('.js')).map((name) => fs.readFileSync(path.join(dir, 'from-file/assets', name), 'utf8')).join('');
     return [said, /src="\/app\/assets\//.test(html), /<title>b/.test(html), /changed/.test(script), /buildstaging/.test(script), fs.readFileSync(path.join(dir, 'from-file/own.txt'), 'utf8')];
   },
+  'the names in a CSS module': async (v, dir) => {
+    fs.mkdirSync(path.join(dir, 'src/parts'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/parts/my-card.module.css'), '@value main-color: red;\n.card-box { composes: base from "../base.module.css"; color: main-color; animation: turn-it 1s }\n.Big_Title2 { top: 0 }\n:global(.left) .card-box { top: 1px }\n@keyframes turn-it { to { top: 0 } }\n');
+    fs.writeFileSync(path.join(dir, 'src/base.module.css'), '.base { left: 0 }\n');
+    fs.writeFileSync(path.join(dir, 'src/names.js'), "import * as all from './parts/my-card.module.css';\nconsole.log(JSON.stringify(all.default));\n");
+    const answers = [];
+    const calls = [];
+    for (const modules of [{ generateScopedName: '[name]__[local]' }, { generateScopedName: '[folder]-[local]_[hash:base64:5]', localsConvention: 'camelCase' }, { generateScopedName: (name, file, css) => { calls.push([name, path.basename(file), css.length > 10]); return `own-${name}`; }, localsConvention: 'camelCaseOnly' },
+      { generateScopedName: '[path][local]', localsConvention: 'dashesOnly' }, { generateScopedName: '[local]', localsConvention: (name) => `${name}!` }, { generateScopedName: '2[local]' }]) {
+      const { output } = await v.build({ root: dir, configFile: false, css: { modules }, build: { write: false, minify: false, rollupOptions: { input: path.join(dir, 'src/names.js') } }, ...quiet });
+      const css = String(output.find((file) => file.fileName.endsWith('.css')).source);
+      const hidden = (whole) => hash(whole.replace(/_[\w-]*case-\w{6}/g, 'DIR'));
+      const hash = (text) => (/hash/.test(modules.generateScopedName) ? text.replace(/_[\w-]{5}(?![\w-])/g, '_HASH') : text);
+      const said = JSON.parse(run(dir, output.find((file) => file.type === 'chunk').code));
+      answers.push(Object.entries(said).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, value]) => [name, hidden(value)]), [...new Set(hidden(css).match(/\.[a-zA-Z_][\w-]*/g))].sort());
+    }
+    return [...answers, [...new Set(calls.map((one) => one.join()))].sort()];
+  },
   'the browsers a style sheet is for': async (v, dir) => {
     fs.writeFileSync(path.join(dir, 'src/a.css'), '.a { & .b { top: 0 } } @media (width >= 600px) { .c { top: 1px } } .d { user-select: none }\n');
     const answers = [];

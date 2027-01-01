@@ -109,6 +109,10 @@ const cases = {
     options: { output: { chunkFilename: 'lazy/[name].js' } }, page: '<script src="main.js"></script>', lists: true,
   },
   'an import() that is left alone': { files: { 'src/index.js': "import(/* webpackIgnore: true */ './own.js').then((m) => log.push(m.default));\n", 'out/own.js': "export default 'own';\n" }, page: '<script src="main.js"></script>', lists: true },
+  'the names in a CSS module': {
+    files: { 'src/index.js': "import * as card from './my-card.module.css';\nlog.push(JSON.stringify(Object.entries(card).filter(([name]) => name !== 'default').sort()));\n", 'src/my-card.module.css': '.card-box { top: 0 }\n.Title { top: 1px; animation: turn 1s }\n@keyframes turn { to { top: 0 } }\n' },
+    options: { experiments: { css: true }, module: { rules: [{ test: /\.module\.css$/, type: 'css/module' }], generator: { 'css/module': { localIdentName: '[name]__[local]', exportsConvention: 'camel-case' } } } }, page: '<script src="main.js"></script>',
+  },
   'the query of a module': { files: { 'src/index.js': "import a from './x.js?a=1';\nimport b from './x.js';\nlog.push(a, '|' + b + '|');\n", 'src/x.js': 'export default __resourceQuery;\n' }, page: '<script src="main.js"></script>' },
   'license comments': {
     files: { 'src/index.js': "/*! a license */\nimport './x.js';\nconsole.log('ran');\n", 'src/x.js': "/** @license MIT x */\nmodule.exports = 1;\n" }, options: { target: 'node' },
