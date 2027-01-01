@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import * as nodeModule from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { hook } from './instance.mjs';
 
 if (typeof nodeModule.registerHooks !== 'function') {
   process.stderr.write(`error: rkp exec needs Node.js 22.15 or later, and this is ${process.version}.\n`);
@@ -88,6 +89,8 @@ function rolledCommand(file) {
   return { format: file.endsWith('.mjs') ? 'module' : 'commonjs', shortCircuit: true, source };
 }
 
+// (First, so that what it gives goes through what is below as any file does.)
+hook(true);
 nodeModule.registerHooks({
   load(url, context, next) {
     const made = answer(url, context, next);

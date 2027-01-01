@@ -91,6 +91,9 @@ Your project's own Vite reads the configuration, and the files have the names Vi
 `rkp('rsbuild', options)` and `rkp('rslib', options)` stand for `createRsbuild` and `createRslib`. Your project's own package makes the instance, with your plugins, hooks and
 server, and Pack compiles. `watch` of Rslib's `build` is not carried out.
 
+`rkp('tsdown', options)`, `rkp('tsup', options)`, `rkp('unbuild', folder, stub, config)` and `rkp('bunchee', file, options)` build a library as the tool does, and so
+do `rkp exec tsdown` and the others. Declaration files are made by the tool.
+
 Tools that work on a text have their functions too: `rkp.minify('terser', code, options)`, and the same for `uglify-js`, `swc`, `oxc-minify` and `csso`;
 `rkp.transform('swc', code, options)`; `rkp.transform('lightningcss', options)`; and `rkp.transpileModule('typescript', code, options)`. Pack's own are `rkp.transform({ code, file: 'a.ts' })` and
 `rkp.minify({ code })`.

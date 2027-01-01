@@ -15,6 +15,8 @@ exports.tools = (load) => {
   const rolldown = all(() => load('rollup').rolldown, ['build', 'watch']);
   /** A tool that has no build function: its functions work on a text. */
   const text = (name, names) => ({ functions: all(() => load('text')[name], names), only: [] });
+  /** A tool that is made of another one, which is Pack there: `parts` have what stands in for that one. */
+  const above = (name, create, ...parts) => ({ main: (...args) => { for (const part of parts) load(part); return load('instance')[name][create](...args); }, functions: {}, only: [] });
   const swc = text('swc', ['bundle', 'transform', 'transformSync', 'transformFile', 'transformFileSync', 'minify', 'minifySync']);
   return {
     webpack: { main: (...args) => load('host').tools.webpack(...args), functions: {}, only: ['module', 'optimization', 'output', 'devServer', 'devtool', 'experiments', 'resolve', 'entry', 'externals', 'performance'] },
@@ -23,8 +25,12 @@ exports.tools = (load) => {
     vite: { main: vite.build, functions: vite, only: ['server', 'preview', 'ssr', 'optimizeDeps', 'build', 'css', 'oxc', 'configFile', 'environments', 'base'] },
     rollup: { main: (...args) => load('rollup').rollup.rollup(...args), functions: all(() => load('rollup').rollup, ['watch']), only: ['input', 'treeshake', 'onwarn'] },
     rolldown: { main: (...args) => load('rollup').rolldown.rolldown(...args), functions: rolldown, only: [] },
-    rsbuild: { main: (...args) => load('instance').rsbuild.createRsbuild(...args), functions: {}, only: [] },
-    rslib: { main: (...args) => load('instance').rslib.createRslib(...args), functions: {}, only: [] },
+    rsbuild: above('rsbuild', 'createRsbuild'),
+    rslib: above('rslib', 'createRslib'),
+    tsdown: above('tsdown', 'build', 'rollup'),
+    tsup: above('tsup', 'build', 'esbuild', 'rollup'),
+    unbuild: above('unbuild', 'build', 'esbuild', 'rollup'),
+    bunchee: above('bunchee', 'bundle', 'rollup'),
     terser: text('terser', ['minify', 'minify_sync']),
     'uglify-js': text('uglify', ['minify']),
     swc: { ...swc, main: swc.functions.bundle },

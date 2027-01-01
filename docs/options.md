@@ -60,7 +60,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--preserve-symlinks` | `preserveSymlinks` | A symbolic link counts as the file it is, not as the one it points to. |
 | `--define KEY=VALUE...` | `define` | Replace an expression by a value: `process.env.NODE_ENV="production"`. |
 | `--inject FILE...` | `inject` | What FILE exports stands in for the globals of those names, in the modules that use them. |
-| `--loader .EXT=NAME...` | `loader` | How files with this extension are read: as a language (`js`, `jsx`, `ts`, `tsx`, `json`), or as `text`, `base64`, `dataurl`, `binary`, `file`, `empty`, `css` or `local-css` (CSS modules). `default` undoes one before it. |
+| `--loader .EXT=NAME...` | `loader` | How files with this extension are read: as a language (`js`, `jsx`, `ts`, `tsx`, `json`), or as `text`, `base64`, `dataurl`, `binary`, `file`, `copy` (the import stays and leads to a copy of the file: a native addon), `empty`, `css` or `local-css` (CSS modules). `default` undoes one before it. |
 
 ## JSX and TypeScript
 

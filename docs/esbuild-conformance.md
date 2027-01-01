@@ -65,7 +65,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--external:NAME` | supported | a name also covers what is inside the package (`react/jsx-runtime`); one `*` stands for any text (`@scope/*`, `*.png`) | `external-name`, `external-wildcard`, `external-package-subpath` |
 | `--packages=external\|bundle` | supported | | `packages` |
 | `--alias:A=B` | supported | | `alias` |
-| `--loader:.ext=` | partly | `text`, `base64`, `dataurl`, `binary`, `file`, `empty`, `css`, `local-css`, `global-css`, `js`, `jsx`, `ts`, `tsx`, `json`, `default`; not `copy` (gap 1) | `loader-text`, `loader-json-dataurl-base64-binary-file-empty-css`, `loader-ts`, `loader-global-css`, `gap-copy-loader` |
+| `--loader:.ext=` | supported | `text`, `base64`, `dataurl`, `binary`, `file`, `copy`, `empty`, `css`, `local-css`, `global-css`, `js`, `jsx`, `ts`, `tsx`, `json`, `default` | `loader-text`, `loader-json-dataurl-base64-binary-file-empty-css`, `loader-ts`, `loader-global-css`, `loader-copy` |
 | `--inject:FILE` | supported | | `inject` |
 | `--banner:js=`, `--banner:css=`, `--footer:js=`, `--footer:css=` | supported | | `banner`, `footer` |
 | `--drop:console`, `--drop:debugger` | supported | | `drop-console-debugger` |
@@ -144,7 +144,6 @@ What is different:
 | `mangleProps`, `mangleCache`, `dropLabels`, `ignoreAnnotations`, `jsxSideEffects`, `nodePaths`, `absPaths` | no effect, and a warning that names the option |
 | `charset` | as in esbuild for scripts: what is not ASCII is escaped unless it is `'utf8'`. Style sheets keep it |
 | `lineLimit`, `logOverride`, `logStyle` | no effect |
-| `loader: 'copy'` | an error |
 | `legalComments: 'inline'` | the comments are at the end of the file |
 | Several entries without `splitting` | each is a program of its own, so the time grows with their number |
 | Plugins | in the order of the list, as they are; what the table below says about them |
@@ -172,7 +171,7 @@ option. Their effects are checked with small plugins in `tests/plugins/esbuild-p
 
 Each is a candidate for an issue. They are numbered as the rows above name them.
 
-1. `--loader` with `copy`.
+1. (Closed: `--loader` with `copy`.)
 2. Output naming: one file per entry without `--splitting`, a single entry's file named after it, `--outbase`.
 3. `[dir]` in `--entry-names` and `--chunk-names`.
 4. Property mangling: `--mangle-props`, `--reserve-props`, `--mangle-quoted`, `--mangle-cache`.

@@ -164,7 +164,7 @@ Pack in place of the other tools, from their configurations, their commands and 
 - [x] [6.3](https://github.com/rathkit/pack/issues/51) Rspack native loaders and plugins: builtin:swc-loader, builtin:lightningcss-loader, CSS extract, copy, define, minimizers `P0`
 - [x] [6.4](https://github.com/rathkit/pack/issues/52) Rslib: library mode on Rsbuild `P1`
 - [x] [6.5](https://github.com/rathkit/pack/issues/53) An @rspack/core-compatible API so an unchanged Rsbuild runs, if the spike says it pays `P2`
-- [ ] [6.6](https://github.com/rathkit/pack/issues/54) tsup, tsdown and unbuild configurations `P1`
+- [x] [6.6](https://github.com/rathkit/pack/issues/54) tsup, tsdown and unbuild configurations `P1`
 - [x] [6.7](https://github.com/rathkit/pack/issues/55) Rolldown configuration and its options `P1`
 - [ ] [6.8](https://github.com/rathkit/pack/issues/56) Parcel: the plugin set and configuration that projects use `P1`
 - [ ] [6.9](https://github.com/rathkit/pack/issues/57) Farm configuration `P2`

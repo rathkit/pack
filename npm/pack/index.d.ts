@@ -92,8 +92,8 @@ export interface Options {
   alias?: Record<string, string>;
   /** Expressions replaced by values: `{ 'process.env.NODE_ENV': '"production"' }`. */
   define?: Record<string, string>;
-  /** How files with an extension are loaded: `{ '.svg': 'dataurl' }` (text, base64, dataurl, binary, file, empty, css, local-css). */
-  loader?: Record<string, 'text' | 'base64' | 'dataurl' | 'binary' | 'file' | 'empty' | 'css' | 'local-css'>;
+  /** How files with an extension are loaded: `{ '.svg': 'dataurl' }` (text, base64, dataurl, binary, file, copy, empty, css, local-css). */
+  loader?: Record<string, 'text' | 'base64' | 'dataurl' | 'binary' | 'file' | 'copy' | 'empty' | 'css' | 'local-css'>;
   /** What becomes of the comments that say who wrote code and under what terms (`/*! ... *\/`, `@license`, `@preserve`). Many licenses ask for the notice to go with copies of the code, so choose other than the default for a build you give to others: left out (`none`, the default), put after the code of the file that has it (`eof`), put in `NAME.LEGAL.txt` and named at the end of the file (`linked`), or put in that file without a mention (`external`). */
   legalComments?: 'eof' | 'none' | 'linked' | 'external';
   /** Features the output may use or not, whatever `target` says, by esbuild's names: `{ 'async-await': false }`. */
@@ -308,6 +308,14 @@ export interface ToolOptions {
   // @ts-ignore
   rslib: NonNullable<Parameters<typeof import('@rslib/core').createRslib>[0]>;
   // @ts-ignore
+  tsdown: import('tsdown').InlineConfig;
+  // @ts-ignore
+  tsup: Parameters<typeof import('tsup').build>[0];
+  /** The folder of the project. */
+  unbuild: string;
+  /** The entry file; `''` for what `package.json` asks for. */
+  bunchee: string;
+  // @ts-ignore
   swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
 }
 
@@ -323,6 +331,12 @@ export interface ToolRest {
   rolldown: [];
   rsbuild: [];
   rslib: [];
+  tsdown: [];
+  tsup: [];
+  // @ts-ignore
+  unbuild: Parameters<typeof import('unbuild').build> extends [unknown, ...infer Rest] ? Rest : never;
+  // @ts-ignore
+  bunchee: Parameters<typeof import('bunchee').bundle> extends [unknown, ...infer Rest] ? Rest : never;
   swc: [];
 }
 
@@ -345,8 +359,19 @@ export interface ToolResults<O> {
   // @ts-ignore
   rslib: ReturnType<typeof import('@rslib/core').createRslib>;
   // @ts-ignore
+  tsdown: Promise<O extends { watch: true | string | readonly string[] } ? import('tsdown').TsdownHandle : import('tsdown').TsdownBundle[]>;
+  // @ts-ignore
+  tsup: ReturnType<typeof import('tsup').build>;
+  // @ts-ignore
+  unbuild: ReturnType<typeof import('unbuild').build>;
+  // @ts-ignore
+  bunchee: ReturnType<typeof import('bunchee').bundle>;
+  // @ts-ignore
   swc: ReturnType<typeof import('@swc/core').bundle>;
 }
+
+/** `O` with no option that `All` does not have. (A type that is inferred takes a misspelled name in otherwise.) */
+export type Known<O, All> = O & All & { [K in Exclude<keyof O, keyof All>]: never };
 
 /** The tools that `rkp(tool, …)` takes the place of. */
 export type Tool = keyof ToolOptions;
@@ -356,7 +381,10 @@ export interface Rkp {
    * Another tool's options: `rkp('webpack', options, callback)` in place of `webpack(options, callback)`. Everything else in the program stays. Needs
    * Node.js 22.15 or later.
    */
-  <T extends Tool, O extends ToolOptions[T]>(tool: T, options: O & ToolOptions[T], ...rest: ToolRest[T]): ToolResults<O>[T];
+  <O extends ToolOptions['esbuild']>(tool: 'esbuild', options: Known<O, ToolOptions['esbuild']>): ToolResults<O>['esbuild'];
+  <T extends 'webpack' | 'rspack'>(tool: T, options: Extract<ToolOptions[T], readonly unknown[]>, ...rest: ToolRest[T]): ToolResults<[]>[T];
+  (tool: 'tsdown', options: ToolOptions['tsdown'] & { watch: true | string | string[] }): ToolResults<{ watch: true }>['tsdown'];
+  <T extends Tool>(tool: T, options: ToolOptions[T], ...rest: ToolRest[T]): ToolResults<{}>[T];
   /** Pack's own options: the same as {@link build}. */
   (options: Options): Promise<BuildResult>;
   /** The same as {@link build}. */
@@ -368,11 +396,11 @@ export interface Rkp {
 /** The functions of esbuild: `rkp.transform('esbuild', code, options)` in place of `esbuild.transform(code, options)`. */
 export interface Rkp {
   // @ts-ignore
-  build<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): Promise<import('esbuild').BuildResult<O>>;
+  build<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: Known<O, import('esbuild').BuildOptions>): Promise<import('esbuild').BuildResult<O>>;
   // @ts-ignore
-  buildSync<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): import('esbuild').BuildResult<O>;
+  buildSync<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: Known<O, import('esbuild').BuildOptions>): import('esbuild').BuildResult<O>;
   // @ts-ignore
-  context<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): Promise<import('esbuild').BuildContext<O>>;
+  context<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: Known<O, import('esbuild').BuildOptions>): Promise<import('esbuild').BuildContext<O>>;
   // @ts-ignore
   formatMessages(tool: 'esbuild', messages: import('esbuild').PartialMessage[], options: import('esbuild').FormatMessagesOptions): Promise<string[]>;
   // @ts-ignore
@@ -501,9 +529,9 @@ export interface TextResult {
  */
 export interface Rkp {
   transform(options: TextOptions): Promise<TextResult>;
-  transform<T extends keyof TransformOptionsOf, O extends TransformOptionsOf[T]>(tool: T, code: string | (T extends 'esbuild' ? Uint8Array : never), options?: O & TransformOptionsOf[T]): Promise<TransformResults<O>[T]>;
+  transform<T extends keyof TransformOptionsOf, O extends TransformOptionsOf[T]>(tool: T, code: string | (T extends 'esbuild' ? Uint8Array : never), options?: Known<O, TransformOptionsOf[T]>): Promise<TransformResults<O>[T]>;
   transformSync(options: TextOptions): TextResult;
-  transformSync<T extends keyof TransformOptionsOf, O extends TransformOptionsOf[T]>(tool: T, code: string | (T extends 'esbuild' ? Uint8Array : never), options?: O & TransformOptionsOf[T]): TransformResults<O>[T];
+  transformSync<T extends keyof TransformOptionsOf, O extends TransformOptionsOf[T]>(tool: T, code: string | (T extends 'esbuild' ? Uint8Array : never), options?: Known<O, TransformOptionsOf[T]>): TransformResults<O>[T];
   /** {@link Rkp.transform} with `minify: true`. */
   minify(options: TextOptions): Promise<TextResult>;
   minify<T extends keyof MinifyArguments>(tool: T, ...rest: MinifyArguments[T]): MinifyResults[T];

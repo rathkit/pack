@@ -1,7 +1,7 @@
 // `rkp` in place of another tool in a program: the same options are built with the tool and with Pack, and what the files do is compared, in a
 // browser and in Node.js.
 //
-//   RATHKIT_RSBUILD_DEPS=DIR RATHKIT_TEST_DEPS=DIR node tools/run-in-code.mjs [PATH OF rkp] [CASE] [TOOL]
+//   RATHKIT_RSBUILD_DEPS=DIR RATHKIT_LIBRARY_DEPS=DIR RATHKIT_TEST_DEPS=DIR node tools/run-in-code.mjs [PATH OF rkp] [CASE] [TOOL]
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -11,6 +11,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { esbuildCases } from './lib/esbuild-in-code.mjs';
+import { libraryCases, libraryTools } from './lib/library-in-code.mjs';
 import { rollupCases } from './lib/rollup-in-code.mjs';
 import { rsbuildCases } from './lib/rsbuild-in-code.mjs';
 import { textCases, textTools } from './lib/text-in-code.mjs';
@@ -19,7 +20,7 @@ import { viteCases } from './lib/vite-in-code.mjs';
 const root = path.dirname(import.meta.dirname);
 process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2] ?? process.env.RATHKIT_PACK_BIN ?? path.join(root, 'target', 'release', process.platform === 'win32' ? 'rkp.exe' : 'rkp'));
 const { rkp } = createRequire(import.meta.url)(path.join(root, 'npm/pack/index.js'));
-const deps = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')];
+const deps = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild'), process.env.RATHKIT_LIBRARY_DEPS ?? path.join(root, 'test-deps-libraries')];
 /** A package of the test projects, also one that only another package there depends on. */
 function find(name, version = '') {
   for (const dir of deps) {
@@ -45,8 +46,13 @@ for (const [name, create] of [['rsbuild', 'createRsbuild'], ['rslib', 'createRsl
   const dir = find(`@${name}/core`);
   tools[name] = dir && { create: (await import(pathToFileURL(path.join(dir, 'dist', 'index.js')).href))[create] };
 }
+for (const [name, build] of Object.entries(libraryTools)) {
+  const dir = find(name);
+  const own = dir && (await import(pathToFileURL([path.join(dir, 'dist', 'index.mjs'), path.join(dir, 'dist', 'index.js')].find((file) => fs.existsSync(file))).href));
+  tools[name] = own && { [build]: own[build] ?? own.default?.[build] };
+}
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
-const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
+const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
 /** The file that the command of a tool is. */
 const commandOf = (name) => {
   const { bin } = find(name) ? JSON.parse(fs.readFileSync(path.join(find(name), 'package.json'), 'utf8')) : {};
@@ -267,7 +273,7 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];
@@ -284,6 +290,7 @@ for (const [name, tool] of Object.entries(tools)) {
         fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
         fs.symlinkSync(find(name), path.join(dir, 'node_modules', name), 'junction');
       }
+      if (libraryTools[name]) for (const one of [name, 'typescript']) fs.symlinkSync(fs.realpathSync(path.join(deps[2], 'node_modules', one)), path.join(dir, 'node_modules', one), 'junction');
       if (/^rs(?:build|lib)$/.test(name)) {
         for (const one of ['rsbuild', 'rslib']) {
           fs.mkdirSync(path.join(dir, 'node_modules', `@${one}`), { recursive: true });

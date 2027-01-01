@@ -2513,7 +2513,7 @@ const handlers = {
     // A new build forgets what the last one's own hooks emitted; what its modules emitted stays with their cached results.
     for (const [reference, file] of emitted) if (file.owner === 'build' || file.owner === 'generate') emitted.delete(reference);
     for (let i = emittedChunks.length - 1; i >= 0; i--) if (emittedChunks[i].owner === 'build') emittedChunks.splice(i, 1);
-    for (const plugin of hooksOf('buildStart')) await callHook(plugin, 'buildStart', [{ input: optionsInput === undefined ? cli.entries ?? [] : toArray(optionsInput), plugins }]);
+    for (const plugin of hooksOf('buildStart')) await callHook(plugin, 'buildStart', [{ input: optionsInput === undefined ? cli.entries ?? [] : typeof optionsInput === 'string' ? [optionsInput] : optionsInput, plugins }]);
     return null;
   },
 
