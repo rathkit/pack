@@ -4046,6 +4046,8 @@ impl<'a> Bundler<'a> {
                             continue;
                         }
                         sources.push(id);
+                        // (Its own file first of all: when nobody reads the exports of an entry, nothing else names that file.)
+                        deps.extend(self.plan.of_module[id.index()].filter(|&d| d != c));
                         stack.extend(self.bound_modules(id));
                         for (request, edge) in graph.module(id).record.requests.iter().zip(&graph.module(id).edges) {
                             if let Edge::Module(t) = edge {

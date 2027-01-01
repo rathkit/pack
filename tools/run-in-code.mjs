@@ -312,6 +312,7 @@ for (const [name, tool] of Object.entries(tools)) {
 }
 await page?.close();
 server.close();
-fs.rmSync(work, { recursive: true, force: true });
+// (Windows keeps a file that a tool loaded, an addon, until this program ends.)
+try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 }); } catch (error) { if (process.platform !== 'win32') throw error; }
 console.log(failed === 0 ? `all ${count} programs do the same with Pack` : `${failed} of ${count} programs do something else with Pack`);
 process.exit(failed === 0 ? 0 : 1);

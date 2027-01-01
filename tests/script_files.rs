@@ -29,3 +29,19 @@ fn a_script_has_no_more_around_it_than_it_needs() {
     assert!(files.len() == 2 && files[1].contains("require.give(exports,{") && !files[1].contains("defineProperty"), "{files:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The code of the entry goes to another file when a lazy file reads from it. The entry still has to ask for that file, though nobody reads its exports.
+#[test]
+fn an_entry_runs_when_its_code_is_in_a_shared_file() {
+    let dir = std::env::temp_dir().join(format!("rkp-script-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.js"), "console.log('entry');\nexport let state = 1;\nimport('./lazy.js').then((m) => m.read());\n").unwrap();
+    std::fs::write(dir.join("lazy.js"), "import { state } from './a.js';\nexport const read = () => state;\n").unwrap();
+    let made = Command::new(env!("CARGO_BIN_EXE_rkp")).current_dir(&dir).args(["bundle", "a.js", "--format", "iife", "--splitting", "--outdir", "out", "--no-config"]).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let shared = std::fs::read_dir(dir.join("out")).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap()).find(|name| name.starts_with("chunk-")).unwrap();
+    let entry = std::fs::read_to_string(dir.join("out/a.js")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(entry.contains(&format!("\"{shared}\"")), "{entry}");
+}
