@@ -244,7 +244,7 @@ for (const [name, tool] of Object.entries(tools)) {
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
   for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : cases)) {
-    if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && !test.node && !test.use) || (test.needs && !test.needs())) continue;
+    if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];
     // (A tool that is several functions: each is `rkp.NAME(tool, …)` in its place.)

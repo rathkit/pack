@@ -51,6 +51,7 @@ about stability.
 
 - Two words could become one where the source has no space between them, as code that was minified before often has none: `return"production"===process.env.NODE_ENV?x:y` became `returnx`. It happened with definitions, type casts (`return<T>x`), JSX, lowered syntax and members of a namespace, mostly without `--minify`.
 - `rkp exec` passes a signal to stop on to the command that it runs.
+- A page of `rkp serve` that loaded while a file changed could miss the change, and stayed as it was until the next one. It now hears of it when it connects.
 - In an `iife`, a variable of the program could hide the global that an external module is read from.
 - With a Vite configuration on Windows, plugins get the ids of modules with `/`, as Vite gives them. A plugin that looked for `/src/` in an id found nothing.
 - `rkp serve` shows the page that a plugin of the configuration makes (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), and not one of its own; with several entries, each page loads its own script. `publicDir` of a Vite config is used.

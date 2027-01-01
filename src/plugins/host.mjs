@@ -2722,7 +2722,10 @@ rl.on('line', (line) => {
     Promise.resolve()
       .then(() => {
         if (!handler) throw new Error(`unknown request ${message.method}`);
-        return handler(message.method === 'init' ? message.params : inward(message.params ?? {}));
+        if (message.method === 'init') return handler(message.params);
+        const params = inward(message.params ?? {});
+        // (What an import or an entry says stays as it is written.)
+        return handler(message.method === 'resolveId' ? { ...params, source: message.params.source } : params);
       })
       .then((result) => send({ id: message.id, result: (ANSWERS_WITH_PATHS.includes(message.method) ? outward(result) : result) ?? null }))
       .catch((error) => send({ id: message.id, error: { message: error?.message ?? String(error), stack: error?.stack, plugin: error?.plugin, hook: error?.hook, id: error?.id, loc: error?.loc } }));

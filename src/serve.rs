@@ -29,6 +29,8 @@ pub struct ServeState {
     /// The html pages that are entries: `/` leads to the first.
     pages: Vec<PathBuf>,
     clients: Mutex<Vec<TcpStream>>,
+    /// How many changes the pages have been told of. A page says with which one it was made, and hears at once when it has missed any.
+    changes_told: std::sync::atomic::AtomicUsize,
     stopped: AtomicBool,
     /// The connections that are open, by number.
     open: Mutex<HashMap<u64, TcpStream>>,
@@ -150,7 +152,7 @@ struct Early {
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>, pages: Vec<PathBuf>) -> Arc<ServeState> {
         let settings = host.as_ref().map(|h| h.info.serve.clone()).unwrap_or_default();
-        Arc::new(ServeState { cwd, host, pages, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
+        Arc::new(ServeState { cwd, host, pages, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), changes_told: Default::default(), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -406,6 +408,9 @@ impl ServeState {
     /// Sends a JSON message to every page that is listening.
     pub fn broadcast(&self, json: &str) {
         let mut clients = self.clients.lock().unwrap();
+        if ["hmr", "css-update", "full-reload"].iter().any(|kind| json.starts_with(&format!("{{\"type\":\"{kind}\""))) {
+            self.changes_told.fetch_add(1, Ordering::SeqCst);
+        }
         let line = format!("data: {json}\n\n");
         clients.retain_mut(|c| c.write_all(line.as_bytes()).and_then(|()| c.flush()).is_ok());
     }
@@ -929,13 +934,18 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
                 None => String::new(),
             };
             stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n{allow}connection: keep-alive\r\n\r\n").as_bytes())?;
+            // (No change is told between this answer and the page's place in the list.)
+            let mut clients = state.clients.lock().unwrap();
+            let made_with = request.target.split_once("?at=").and_then(|(_, at)| at.parse::<usize>().ok());
+            let has_missed = made_with.is_some_and(|at| at < state.changes_told.load(Ordering::SeqCst));
             let first = match state.last_error.lock().unwrap().clone() {
                 Some(message) => format!("data: {{\"type\":\"connected\"}}\n\ndata: {{\"type\":\"error\",\"message\":{}}}\n\n", crate::loader::quote(&message)),
+                None if has_missed => "data: {\"type\":\"connected\"}\n\ndata: {\"type\":\"full-reload\"}\n\n".to_string(),
                 None => "data: {\"type\":\"connected\"}\n\n".to_string(),
             };
             stream.write_all(first.as_bytes())?;
             stream.flush()?;
-            state.clients.lock().unwrap().push(stream);
+            clients.push(stream);
             return Ok(());
         }
         // A page whose html the server in front has, and has had the plugins change. One with a script that is not built here is not for us.
@@ -1166,7 +1176,7 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
     if refresh {
         extra.push_str(&format!("<script src=\"{base}__rathkit/react-refresh.js\"></script>\n"));
     }
-    extra.push_str(&format!("<script type=\"module\" src=\"{base}__rathkit/client.js\"></script>\n"));
+    extra.push_str(&format!("<script type=\"module\" src=\"{base}__rathkit/client.js?at={}\"></script>\n", state.changes_told.load(Ordering::SeqCst)));
     match out.to_ascii_lowercase().find("</head>") {
         Some(at) => out.insert_str(at, &extra),
         None => out = format!("{extra}{out}"),

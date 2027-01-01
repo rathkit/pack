@@ -41,7 +41,7 @@ const swapStyles = (files, t) => {
   }
 };
 
-const source = new EventSource(`${base}__rathkit/events`);
+const source = new EventSource(`${base}__rathkit/events${new URL(import.meta.url).search}`);
 let opened = false;
 source.onmessage = (event) => {
   const message = JSON.parse(event.data);

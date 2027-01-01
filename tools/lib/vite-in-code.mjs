@@ -244,4 +244,7 @@ const programs = {
   },
 };
 
-export const viteCases = (page) => Object.fromEntries(Object.entries(programs).map(([title, program]) => [title, { files, use: async ({ own }, dir) => (await program(own, fs.realpathSync.native(dir), page)).map((one) => JSON.stringify(one)).join('\n').replaceAll(fs.realpathSync.native(dir), 'DIR') }]));
+// (A server builds nothing before a page asks.)
+const WITH_A_PAGE = ['the development server', 'what plugins do with the server', 'React with its plugin', 'a server as a middleware', 'two servers, a restart and a page that is not named', 'preview'];
+
+export const viteCases = (page) => Object.fromEntries(Object.entries(programs).map(([title, program]) => [title, { files, page: WITH_A_PAGE.includes(title), use: async ({ own }, dir) => (await program(own, fs.realpathSync.native(dir), page)).map((one) => JSON.stringify(one)).join('\n').replaceAll(fs.realpathSync.native(dir), 'DIR') }]));
