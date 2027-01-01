@@ -103,3 +103,13 @@ fn two_files_with_one_name_are_an_error() {
     assert!(!built(&dir, &args("[name]-[hash]")).contains("share the same path"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn names_without_a_value_are_var_in_es5() {
+    for (code, wanted) in [("let a, b; [a, b] = x; y(a, b); export {}", "var a, b;"), ("const c = 1, d = x(); y(d, c, c); export {}", "var "), ("let a, unused; a = x(); y(a, () => a); export {}", "var a")] {
+        let dir = folder(&format!("es5-{}", code.len()), &[("a.mjs", code)]);
+        let text = built(&dir, &["a.mjs", "--target", "es5", "--format", "iife"]);
+        assert!(text.contains(wanted) && !text.contains("let ") && !text.contains("const "), "{code}: {text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

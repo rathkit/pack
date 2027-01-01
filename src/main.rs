@@ -1178,8 +1178,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 match what.as_str() {
                     "console" => options.dropped.console = true,
                     "debugger" => options.dropped.debugger = true,
-                    "" => {
-                        eprintln!("error: --drop needs console, debugger or the name of a function");
+                    name if !name.split('.').all(rathkit_pack::bundle::is_identifier_name) => {
+                        eprintln!("error: --drop needs console, debugger or the name of a function, and not '{name}'");
                         return Done::Exit(ExitCode::from(2));
                     }
                     name => options.dropped.calls.push(name.to_string()),

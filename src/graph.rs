@@ -453,6 +453,10 @@ impl Module {
     fn is_plain(&self) -> bool {
         use crate::ast::NodeKind;
         let Some(parsed) = self.parsed.as_ref().filter(|tree| self.kind == ModuleKind::CommonJs && !tree.evals && !self.record.uses_commonjs_globals && !self.record.is_esm && self.css.is_none() && self.asset.is_none()) else { return false };
+        // (A plugin makes its own of declarations, which are nothing by themselves.)
+        if self.path.to_str().is_some_and(|path| path.ends_with(".d.ts")) {
+            return false;
+        }
         let ast = &parsed.ast;
         if ast.ts_commonjs || parsed.semantic.unresolved().iter().any(|&id| matches!(ast[id].kind, NodeKind::Ident(name) if ast.atom(name) == "arguments")) {
             return false;

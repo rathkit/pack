@@ -2059,7 +2059,9 @@ impl<'a> Bundler<'a> {
         let mut named: crate::fxhash::FastMap<&str, usize> = Default::default();
         for (i, file) in files.iter().enumerate() {
             let other = *named.entry(file.name.as_str()).or_insert(i);
-            if other != i && (files[other].code != file.code || files[other].data != file.data) {
+            // (With `--outfile a.css` the sheet is written in the place of the script that stands for it.)
+            let of_sheet = |name: &str| self.plan.chunks.iter().any(|chunk| chunk.file == name && !chunk.roots.is_empty() && chunk.roots.iter().all(|root| self.graph.module(*root).css.is_some()));
+            if other != i && (files[other].code != file.code || files[other].data != file.data) && !of_sheet(&file.name) {
                 let message = format!("Two output files share the same path but have different contents: {} (`[dir]`, `[name]` or `[hash]` in `--entry-names`, `--chunk-names` or `--asset-names` tells them apart)", file.name);
                 return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
             }
@@ -4942,6 +4944,8 @@ impl<'a> Scanner<'_, 'a> {
         match (&kept, ast[decl].kind) {
             // Declarators nothing uses are cut out, and only the ones that stay are looked at.
             (Some(kept), NodeKind::VarDecl { decls, .. }) => {
+                // (The word it starts with is not part of what is looked at below.)
+                self.lower_block_scoped(decl);
                 let all = ast.list(decls);
                 for &d in all.iter().filter(|d| kept.contains(d)) {
                     self.walk(d, false);
@@ -6285,7 +6289,7 @@ fn import_statements(from: &str, taken: &[(&ExtName, &str)], out: &mut String) {
     }
 }
 
-pub(crate) fn is_identifier_name(text: &str) -> bool {
+pub fn is_identifier_name(text: &str) -> bool {
     let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
     text.as_bytes().first().is_some_and(|b| part(b) && !b.is_ascii_digit()) && text.as_bytes().iter().all(part)
 }
