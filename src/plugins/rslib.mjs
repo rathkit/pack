@@ -123,14 +123,21 @@ function rslibCommand(content, index) {
   return args;
 }
 
+const rslibUnused = (content) => ['redirect', 'externalHelpers', 'shims', 'exe', 'wasm'].filter((name) => content.lib.some((lib) => rslibSetting(content, lib)(name)));
+/** What a library is called: `esm`, or `esm0` and `esm1` when there are two of the format. */
+function rslibId(content, index) {
+  const formatOf = (lib) => lib.format ?? content.format ?? 'esm';
+  const format = formatOf(content.lib[index]);
+  const alike = content.lib.filter((lib) => formatOf(lib) === format);
+  return content.lib[index].id ?? (alike.length === 1 ? format : `${format}${alike.indexOf(content.lib[index])}`);
+}
+
 /** Ends `init` for an Rslib config: nothing is built by this program itself, `buildApp` runs a build for each library. */
 async function resolveRslib(file) {
   const { content } = await rslibCore(file);
   if (!Array.isArray(content.lib) || content.lib.length === 0) throw new Error('The config has no libraries (`lib`)');
-  for (const name of ['redirect', 'externalHelpers', 'shims', 'exe', 'wasm']) {
-    if (content.lib.some((lib) => rslibSetting(content, lib)(name))) log('warn', `The setting "${name}" of Rslib is not used`);
-  }
-  const named = content.lib.map((lib, index) => ({ index, id: lib.id ?? `${lib.format ?? content.format ?? 'esm'}${index}`, args: rslibCommand(content, index) }));
+  for (const name of rslibUnused(content)) log('warn', `The setting "${name}" of Rslib is not used`);
+  const named = content.lib.map((lib, index) => ({ index, id: rslibId(content, index), args: rslibCommand(content, index) }));
   app = { rslib: named };
   return { plugins: [], hooks: {}, define: [], input: [] };
 }
@@ -157,18 +164,69 @@ async function buildRslib() {
 /** The configuration for the build of one library: the rules and plugins that Rsbuild's plugins make. */
 async function rslibConfig(file, index) {
   const { core, content } = await rslibCore(file);
+  return rslibConfigOf(core, content, index, root, cli.mode);
+}
+
+async function rslibConfigOf(core, content, index, root, mode) {
   // (Asked for as one bundle without types: for a library that keeps the files of its modules, Rslib adds loaders and hooks that rewrite the finished
   // files, which this program writes as they should be.)
   const lib = content.lib[index];
   const { bundle: _bundle, dts: _dts, ...shared } = content;
   const entry = rslibCommand(content, index).find((arg) => !arg.startsWith('-')).replace(/^[^=/]*=/, '');
   const rslib = await core.createRslib({ cwd: root, config: { ...shared, lib: [{ ...lib, bundle: true, dts: false, source: { ...lib.source, entry: { index: `./${entry.replace(/^\.\//, '')}` } } }] } });
-  const { origin } = await rslib.inspectConfig({ mode: cli.mode === 'development' ? 'development' : 'production' });
+  const { origin } = await rslib.inspectConfig({ mode: mode === 'development' ? 'development' : 'production' });
   const made = origin.bundlerConfigs[0];
   const { entry: _entry, externals: _externals, externalsType: _type, optimization: _optimization, output: _output, ...rest } = made;
   const config = withoutNative({ ...rest, module: { rules: [], ...rest.module } }, true);
   // (Rslib's own plugins are about the files of a library and about `import.meta.url` in CommonJS, which are this program's work.)
-  config.plugins = config.plugins.filter((plugin) => !/^(?:Rslib|Lib|EntryChunk|ChunkAsset|WasmPreserve|Html|RsbuildHtml)\w*Plugin$/.test(plugin.constructor?.name ?? '') && !plugin._args?.[0]?.['import.meta.url']);
+  config.plugins = config.plugins.filter((plugin) => !/^(?:Rslib|Lib|EntryChunk|ChunkAsset|WasmPreserve|Html|RsbuildHtml)\w*Plugin$/.test(plugin.constructor?.name ?? ''));
+  // (The values that the library itself defines are given together with that one.)
+  for (const { _args: given } of config.plugins) if (typeof given?.[0]?.['import.meta.url'] === 'string') delete given[0]['import.meta.url'];
   config.rslib = true;
   return config;
+}
+
+/**
+ * `build` of an instance of Rslib in a program (`rkp('rslib', options)`): a build for each library, whose plugins are asked in this process. `content` is the
+ * configuration as the program gave it, `lib` the names of the libraries to build, when not all.
+ */
+export async function buildLibraries(core, content, cwd, { mode = 'production', lib: chosen } = {}) {
+  if (!Array.isArray(content.lib) || content.lib.length === 0) throw new Error('The config has no libraries (`lib`)');
+  for (const name of rslibUnused(content)) process.emitWarning(`rkp: the setting "${name}" of Rslib is not used`, { code: 'RATHKIT_OPTION' });
+  const all = content.lib.map((_, index) => ({ index, id: rslibId(content, index) }));
+  const wanted = chosen?.length ? all.filter(({ id }) => toArray(chosen).includes(id)) : all;
+  if (wanted.length === 0) throw new Error(`The config has no library named ${toArray(chosen).join(', ')}`);
+  // (The command lines are made at once: `root` is what this module last worked for.)
+  root = cwd;
+  for (const one of wanted) one.args = rslibCommand(content, one.index);
+  const builds = (globalThis[HOSTED] ??= new Map());
+  await Promise.all(wanted.map(async (one) => {
+    const object = await rslibConfigOf(core, content, one.index, cwd, mode);
+    const key = `rslib-${process.pid}-${(globalThis[BUILDS] = (globalThis[BUILDS] ?? 0) + 1)}`;
+    const token = crypto.randomBytes(24).toString('hex');
+    const sockets = new Set();
+    let thrown = null;
+    const line = net.createServer({ noDelay: true }, (socket) => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.pause();
+      const copy = `${key}-${sockets.size}`;
+      builds.set(copy, { key: copy, socket, token, object, list: [], mayBeNone: true });
+      import(`${new URL(import.meta.url.split('?')[0]).href}?build=${copy}`).catch((error) => { thrown ??= error; socket.destroy(); });
+    });
+    await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
+    try {
+      const child = spawn(process.env.RATHKIT_EXE, ['bundle', ...one.args, '--config', 'rathkit:plugins', '--mode', mode], { cwd, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_RSLIB: String(one.index), RATHKIT_BUILD_HOST: `${line.address().port}:${token}` } });
+      one.said = '';
+      child.stderr.setEncoding('utf8').on('data', (text) => (one.said += text));
+      one.status = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
+      if (thrown) throw thrown;
+    } finally {
+      line.close();
+      for (const socket of sockets) socket.destroy();
+      for (const copy of builds.keys()) if (copy.startsWith(`${key}-`)) builds.delete(copy);
+    }
+  }));
+  const messages = (kind) => wanted.flatMap(({ said }) => [...said.matchAll(new RegExp(`^(?:\\S+: )?${kind}: .*$`, 'gm'))].map(([message]) => ({ message })));
+  return { failed: wanted.filter(({ status }) => status !== 0), errors: messages('error'), warnings: messages('warning'), said: wanted.map(({ said }) => said).join('') };
 }

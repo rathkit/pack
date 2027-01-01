@@ -8,15 +8,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 const root = path.dirname(import.meta.dirname);
-const stores = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')].map((dir) => path.join(dir, 'node_modules', '.pnpm')).filter((dir) => fs.existsSync(dir));
+const stores = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild'), process.env.RATHKIT_LIBRARY_DEPS ?? path.join(root, 'test-deps-libraries')].map((dir) => path.join(dir, 'node_modules', '.pnpm')).filter((dir) => fs.existsSync(dir));
 const versions = (name) => stores.flatMap((store) => fs.readdirSync(store).filter((one) => one.startsWith(`${name.replace('/', '+')}@`)).map((one) => path.join(store, one, 'node_modules', name))).filter((dir) => fs.existsSync(dir));
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'types-'));
-const both = ['webpack', '@rspack/core', 'esbuild', 'vite', 'rollup', 'rolldown', '@swc/core', 'terser', 'typescript', 'lightningcss'];
+const both = ['webpack', '@rspack/core', 'esbuild', 'vite', 'rollup', 'rolldown', '@swc/core', 'terser', 'typescript', 'lightningcss', '@rsbuild/core', '@rslib/core', 'tsdown', 'tsup', 'unbuild', 'bunchee'];
 let failed = 0;
 const fail = (text) => (failed++, console.log(`FAIL types: ${text}`));
 const compilers = new Map(versions('typescript').map((dir) => [JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version, dir]));
 if (compilers.size === 0 || both.some((name) => !versions(name)[0])) {
-  console.log('types: TypeScript, webpack, Rspack, esbuild, Vite, Rollup, Rolldown, swc, Terser or Lightning CSS is not installed (test-deps, test-deps-rsbuild); skipped');
+  console.log('types: TypeScript, webpack, Rspack, esbuild, Vite, Rollup, Rolldown, swc, Terser, Lightning CSS, Rsbuild, Rslib, tsdown, tsup, unbuild or bunchee is not installed (test-deps, test-deps-rsbuild, test-deps-libraries); skipped');
   process.exit(0);
 }
 /** A project with the package of this repository and those `packages`. */

@@ -18,6 +18,8 @@ pub enum Loader {
     Binary,
     /// The file is copied to the output; the module is its address.
     File,
+    /// The file is copied to the output, and what imports it imports the copy.
+    Copy,
     /// An empty object.
     Empty,
     /// A style sheet; class names stay as written.
@@ -34,6 +36,7 @@ impl Loader {
             "dataurl" => Loader::DataUrl,
             "binary" => Loader::Binary,
             "file" => Loader::File,
+            "copy" => Loader::Copy,
             "empty" => Loader::Empty,
             "css" | "global-css" => Loader::Css,
             "local-css" => Loader::LocalCss,
@@ -62,7 +65,7 @@ impl Loader {
     }
 
     pub fn needs_bytes(self) -> bool {
-        matches!(self, Loader::Base64 | Loader::DataUrl | Loader::Binary | Loader::File)
+        matches!(self, Loader::Base64 | Loader::DataUrl | Loader::Binary | Loader::File | Loader::Copy)
     }
 }
 
@@ -113,7 +116,7 @@ pub fn synthesize(loader: Loader, bytes: &[u8], file_name: &str, public_url: Opt
         Loader::Base64 => format!("export default \"{}\";\n", base64(bytes)),
         Loader::DataUrl => format!("export default \"data:{};base64,{}\";\n", mime(file_name), base64(bytes)),
         Loader::Binary => format!("export default Uint8Array.from(atob(\"{}\"), (c) => c.charCodeAt(0));\n", base64(bytes)),
-        Loader::File => format!("export default {};\n", quote(public_url.unwrap_or(""))),
+        Loader::File | Loader::Copy => format!("export default {};\n", quote(public_url.unwrap_or(""))),
         Loader::Empty | Loader::Css | Loader::LocalCss => "export default {};\n".to_string(),
     }
 }

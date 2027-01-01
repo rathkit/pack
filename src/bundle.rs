@@ -39,6 +39,7 @@ use crate::json::Json;
 use std::fmt::Write as _;
 
 use crate::ast::{Ast, List, NodeId, NodeKind, flags};
+use crate::loader::Asset;
 use crate::graph::{Diagnostic, Edge, Graph, Module, ModuleId, ModuleKind};
 use crate::link::{Binding, Linked, resolve_export};
 use crate::module::{ImportName, RequestKind};
@@ -99,6 +100,8 @@ enum Piece {
     DynamicChunk(ModuleId),
     /// The address of the file that was copied for a module, as a string: from the folder of the chunk it is written in.
     FileAddress(ModuleId),
+    /// What an outside module is imported by, as a string: for a copied file the address of the copy (see `Bundler::outside`).
+    Outside(String),
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +206,7 @@ fn names_written(id: ModuleId, stmts: &[Stmt]) -> Option<HashSet<Key>> {
             }
             // The edits inside a range are the statement's own.
             Piece::Text(_) | Piece::Range(..) => true,
-            Piece::Init(_) | Piece::DynamicChunk(_) | Piece::FileAddress(_) => false,
+            Piece::Init(_) | Piece::DynamicChunk(_) | Piece::FileAddress(_) | Piece::Outside(_) => false,
         })
     }
     let mut found = HashSet::default();
@@ -477,7 +480,7 @@ impl Default for Options {
 macro_rules! borrow_again {
     ($b:expr, $graph:expr, $linked:expr, $shaken:expr, $between:block) => {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
-        param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
+        param_consts, top_consts, copied, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
         emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, interop, wrapped, splitting, scripts, script_links,
@@ -1025,6 +1028,8 @@ struct Bundler<'a> {
     top_consts: std::sync::Arc<crate::topconst::TopConsts>,
     /// Statements of CommonJS modules that write exports nothing reads (`cjs_exports`), cut from the text.
     cjs_cuts: std::sync::Arc<crate::cjs_exports::Cuts>,
+    /// The files that are copied for their imports, by path (see `graph::Copies`).
+    copied: std::sync::Arc<std::collections::BTreeMap<String, Asset>>,
     /// Per CommonJS module that may be cut, the functions that are used once (see `tell_body`).
     used_once: std::sync::Arc<HashMap<ModuleId, std::sync::Arc<Vec<UsedOnce>>>>,
     /// Keys in the order first seen, with the modules whose code refers to each.
@@ -1616,6 +1621,7 @@ const BIG_LIST: usize = 32 * 1024;
 impl<'a> Bundler<'a> {
     fn new(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken) -> Bundler<'a> {
         Bundler {
+            copied: copies_of(graph, shaken),
             graph,
             linked,
             shaken,
@@ -1693,6 +1699,14 @@ impl<'a> Bundler<'a> {
             journal: None,
             scans_to_keep: Vec::new(),
                 }
+    }
+
+    /// What the chunk being written imports an outside module by, as a string.
+    fn outside(&self, spec: &str) -> String {
+        match self.copied.get(spec) {
+            Some(copy) => json_string(&address_from(&self.plan.chunks[self.emitting].file, &copy.url, &copy.name)),
+            None => json_string(spec),
+        }
     }
 
     fn included(&self, id: ModuleId) -> bool {
@@ -2618,6 +2632,11 @@ impl<'a> Bundler<'a> {
                 }
             }
         }
+        for copy in self.copied.values().filter(|_| options.emit_assets) {
+            if seen.insert(copy.name.clone()) {
+                files.push(OutputFile { name: copy.name.clone(), code: String::new(), map: None, data: Some(copy.data.as_ref().clone()), original: Some(copy.original.clone()), title: None });
+            }
+        }
         Ok(files)
     }
 
@@ -2764,6 +2783,18 @@ impl<'a> Bundler<'a> {
                 changed.footer_js = Some([after].into_iter().chain(options.footer_js.clone()).collect::<Vec<_>>().join("\n"));
                 wrapped = changed;
                 &wrapped
+            }
+            None => options,
+        };
+        // The minifier takes out what never runs, and Node reads the names of a CommonJS file from such a line.
+        let listed;
+        let options = match raw.rfind(CJS_NAMES).filter(|&at| settings.syntax && self.format == Format::Cjs && self.plan.chunks[c].is_entry && (at == 0 || raw.as_bytes()[at - 1] == b'\n')) {
+            Some(at) => {
+                let names: String = raw[at + CJS_NAMES.len()..].lines().next().unwrap_or_default().split(' ').collect();
+                let mut changed = options.clone();
+                changed.footer_js = Some([format!("0&&(module.exports={{{names}")].into_iter().chain(options.footer_js.clone()).collect::<Vec<_>>().join("\n"));
+                listed = changed;
+                &listed
             }
             None => options,
         };
@@ -4366,6 +4397,7 @@ impl<'a> Bundler<'a> {
         fork.top_consts = self.top_consts.clone();
         fork.legacy = self.legacy;
         fork.cjs_exports = self.cjs_exports;
+        fork.copied = self.copied.clone();
         fork.preserve = self.preserve;
         fork.preserve_root = self.preserve_root.clone();
         fork.preserve_entries = self.preserve_entries;
@@ -4500,7 +4532,7 @@ impl<'a> Bundler<'a> {
         for edge in &module.edges {
             match edge {
                 Edge::Module(id) => (0u8, id.index()).hash(&mut h),
-                Edge::External(spec) => (1u8, spec).hash(&mut h),
+                Edge::External(spec) => (1u8, spec, self.copied.get(spec).map(|copy| &copy.name)).hash(&mut h),
                 Edge::Unresolved => 2u8.hash(&mut h),
                 Edge::Unasked => 3u8.hash(&mut h),
             }
@@ -5773,8 +5805,7 @@ impl<'a> Scanner<'_, 'a> {
                             if let Some(Edge::External(path)) = external {
                                 if *path != spec && std::path::Path::new(path).is_absolute() {
                                     self.bundler.helpers.require_shim = true;
-                                    let text = json_string(path);
-                                    self.push(list[0], vec![Piece::Text(text)]);
+                                    self.push(list[0], vec![Piece::Outside(path.clone())]);
                                     return;
                                 }
                             }
@@ -5792,6 +5823,10 @@ impl<'a> Scanner<'_, 'a> {
                     if let Some(pieces) = self.load_pieces(&ast.atom(spec).to_string(), RequestKind::Dynamic) {
                         self.push(node, pieces);
                         return;
+                    }
+                    let at = self.module.record.request_index(ast.atom(spec), RequestKind::Dynamic);
+                    if let Some(Edge::External(path)) = at.map(|i| &self.module.edges[i]).filter(|edge| matches!(edge, Edge::External(path) if self.bundler.copied.contains_key(path.as_str()))) {
+                        self.push(source, vec![Piece::Outside(path.clone())]);
                     }
                 }
             }
@@ -5937,7 +5972,8 @@ impl Bundler<'_> {
                 let _ = spec;
                 n.clone()
             }
-            Key::External(spec, _) => identifier_from(spec),
+            // (Of a file the name alone: where it is differs from one computer to the next.)
+            Key::External(spec, _) => identifier_from(if std::path::Path::new(spec).is_absolute() { spec.rsplit(['/', '\\']).next().unwrap_or(spec) } else { spec }),
             Key::Export(_, name) => format!("export_{}", identifier_from(name)),
             Key::Init(m) => format!("init_{}", self.module_stem(*m)),
         }
@@ -6170,6 +6206,29 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// How the line starts that tells Node the names of a CommonJS file.
+const CJS_NAMES: &str = "0 && (module.exports = { ";
+
+/// The files that the modules of the program import and the loader `copy` is for. (One that cannot be read is imported from where it is.)
+fn copies_of(graph: &Graph, shaken: &Shaken) -> std::sync::Arc<std::collections::BTreeMap<String, Asset>> {
+    let mut copied = std::collections::BTreeMap::new();
+    if graph.copies.extensions.is_empty() {
+        return copied.into();
+    }
+    for edge in graph.modules.iter().filter(|m| shaken.modules[m.id.index()].included).flat_map(|m| &m.edges) {
+        let Edge::External(path) = edge else { continue };
+        if copied.contains_key(path) || !graph.copies.has(path) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let file_name = std::path::Path::new(path).file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let name = crate::loader::asset_name(&graph.copies.names, &file_name, &bytes);
+        let url = if graph.copies.public_path.is_empty() { format!("./{name}") } else { format!("{}{name}", graph.copies.public_path) };
+        copied.insert(path.clone(), Asset { name, url, sheet_url: None, data: bytes.into(), original: path.clone(), inlined: None });
+    }
+    copied.into()
+}
+
 /// The way to write the import of the file `to` from the file `from`, both named from the output folder: `./b.js`, `../lib/c.js`.
 /// The address of a copied file in the text of the output file `from`: from its folder when addresses are relative (no `--public-path`).
 fn address_from(from: &str, url: &str, name: &str) -> String {
@@ -6193,8 +6252,7 @@ fn relative_specifier(from: &str, to: &str) -> String {
 }
 
 /// Imports what is taken of an outside module, in as few statements as there can be; the module alone if nothing is (it runs all the same).
-fn import_statements(spec: &str, taken: &[(&ExtName, &str)], out: &mut String) {
-    let from = json_string(spec);
+fn import_statements(from: &str, taken: &[(&ExtName, &str)], out: &mut String) {
     let mut default = taken.iter().filter(|(ext, _)| matches!(ext, ExtName::Default { .. })).map(|(_, name)| *name);
     let mut namespaces = taken.iter().filter(|(ext, _)| matches!(ext, ExtName::Namespace { .. })).map(|(_, name)| *name);
     let named: Vec<String> = taken
@@ -6386,6 +6444,7 @@ impl Bundler<'_> {
                         out.push_str(&json_string(&inlined.unwrap_or_else(|| address_from(&self.plan.chunks[self.emitting].file, &asset.url, &asset.name))));
                     }
                 }
+                Piece::Outside(spec) => out.push_str(&self.outside(spec)),
                 Piece::DynamicChunk(id) => {
                     let file = self.plan.root_chunk.get(id).map(|&c| self.plan.chunks[c].file.as_str()).unwrap_or("");
                     let from = &self.plan.chunks[self.emitting].file;
@@ -7093,7 +7152,7 @@ impl Bundler<'_> {
         if format == Format::Esm {
             for spec in &bare {
                 let taken: Vec<(&ExtName, &str)> = links.externals[chunk].iter().filter_map(|key| if let Key::External(from, ext) = key { (from == spec).then(|| (ext, names[key].as_str())) } else { None }).collect();
-                import_statements(spec, &taken, &mut out);
+                import_statements(&self.outside(spec), &taken, &mut out);
             }
         }
         // Other chunks of this build, in the order they have to run, then outside modules.
@@ -7235,7 +7294,7 @@ impl Bundler<'_> {
                 let read: HashSet<&str> = links.externals[chunk].iter().filter_map(|key| if let Key::External(spec, _) = key { Some(spec.as_str()) } else { None }).collect();
                 let last_alone = bare.iter().rposition(|spec| !read.contains(spec)).map_or(0, |at| at + 1);
                 for spec in &bare[..last_alone] {
-                    let _ = writeln!(out, "require({});", json_string(spec));
+                    let _ = writeln!(out, "require({});", self.outside(spec));
                 }
             }
             let mut taken: Vec<&Key> = links.externals[chunk].iter().collect();
@@ -7244,7 +7303,7 @@ impl Bundler<'_> {
                 let Key::External(spec, ext) = key else { continue };
                 let name = &names[key];
                 let source = match format {
-                    Format::Cjs => format!("require({})", json_string(spec)),
+                    Format::Cjs => format!("require({})", self.outside(spec)),
                     _ => self.globals.iter().find(|(s, _)| s == spec).map(|(_, g)| g.clone()).unwrap_or_else(|| "undefined".to_string()),
                 };
                 let _ = match ext {
@@ -7657,18 +7716,19 @@ impl Bundler<'_> {
         }
         // Node finds the names of a CommonJS file by reading it, not by running it; this says them (as other bundlers write it), so
         // `import { name } from "./file.cjs"` works.
-        if format == Format::Cjs && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && !default_only {
+        let of_node = self.cjs_exports == CjsExports::Auto || !self.browser && self.scripts.is_none() && self.plan.chunks[chunk].is_entry;
+        if format == Format::Cjs && of_node && cjs_entry.is_none() && !default_only {
             let mut listed: Vec<String> = exports.iter().map(|(name, _)| name.clone()).chain(links.exports[chunk].iter().map(|k| names[k].clone())).filter(|n| is_identifier_name(n) && n != "default").collect();
             listed.sort();
             listed.dedup();
             // (`...require("x")` is how Node is told of the names of another module.)
             for star in star_roots.iter().flat_map(|r| self.open_stars.get(r)).flatten() {
                 if let (crate::link::OpenStar::External(spec), _) = star {
-                    listed.push(format!("...require({})", json_string(spec)));
+                    listed.push(format!("...require({})", self.outside(spec)));
                 }
             }
             if !listed.is_empty() {
-                let _ = writeln!(out, "0 && (module.exports = {{ {} }});", listed.join(", "));
+                let _ = writeln!(out, "{CJS_NAMES}{} }});", listed.join(", "));
                 cuts.push(out.len());
             }
         }

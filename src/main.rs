@@ -1015,7 +1015,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     }
                 }
             }
-            // .ext=NAME: files with this extension are loaded as NAME (js, jsx, ts, tsx, json, text, base64, dataurl, binary, file, empty, css, local-css, default).
+            // .ext=NAME: files with this extension are loaded as NAME (js, jsx, ts, tsx, json, text, base64, dataurl, binary, file, copy, empty, css, local-css, default).
             arg if arg == "--loader" || arg.starts_with("--loader:") => {
                 let spec = if arg == "--loader" { it.next().cloned() } else { Some(arg["--loader:".len()..].to_string()) };
                 match spec.as_deref().and_then(|s| s.split_once('=')) {
@@ -1029,7 +1029,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                             (_, Some(language)) => options.languages.push((ext, language)),
                             _ if name == "default" => {}
                             _ => {
-                                eprintln!("error: --loader: '{name}' is not a loader (js, jsx, ts, tsx, json, text, base64, dataurl, binary, file, empty, css, local-css, default)");
+                                eprintln!("error: --loader: '{name}' is not a loader (js, jsx, ts, tsx, json, text, base64, dataurl, binary, file, copy, empty, css, local-css, default)");
                                 return Done::Exit(ExitCode::from(2));
                             }
                         }
@@ -2845,6 +2845,8 @@ fn run_build(job: &Job) -> Outcome {
         }
         outcome.watched.extend(job.workers.watched.lock().unwrap().drain(..));
         outcome.optional.extend(graph.watch_dirs.iter().cloned());
+        // (The files of `--loader:.node=copy` are no modules.)
+        outcome.optional.extend(graph.modules.iter().flat_map(|m| &m.edges).filter_map(|edge| if let rathkit_pack::graph::Edge::External(path) = edge { graph.copies.has(path).then(|| std::path::PathBuf::from(path)) } else { None }));
     }
     if let Some(host) = plugin_host {
         outcome.optional.extend(host.watch_files());

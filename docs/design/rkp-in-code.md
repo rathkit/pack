@@ -178,7 +178,7 @@ All of it is for **0.9.0-beta.0**, which is released when every step is done. Ea
 2. `vite`, `rollup`, `rolldown` and `esbuild`, with all their functions. (#461, #106, #107)
 3. `transform`, `transpileModule` and `minify`: `swc`, `typescript`, `terser`, `uglify-js`, `oxc-minify`, `csso`, `lightningcss`.
 4. `rsbuild` and `rslib`, whose configurations Pack reads already.
-5. `tsup`, `tsdown`, `unbuild`, `bunchee` and `ncc`. (#54)
+5. `tsup`, `tsdown`, `unbuild` and `bunchee` (#54), and `ncc`.
 6. `parcel`, `farm` and `bun`. (#56, #57, #58)
 
 `rkp exec` stays for tools whose code cannot be edited.

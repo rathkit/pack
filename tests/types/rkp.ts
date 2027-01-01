@@ -31,6 +31,12 @@ export async function right() {
   (await (await rkp('rolldown', { input: 'a.ts', platform: 'node' })).generate({ minify: true })).output[0].code.length;
   (await rkp.build('rolldown', { input: 'a.ts', write: false, output: { format: 'cjs' } })).output.length + (await rkp.build('rolldown', [{ input: 'a.ts' }])).length;
   await rkp.watch('rolldown', { input: 'a.ts' }).close();
+  (await (await rkp('rsbuild', { cwd: '.', config: { source: { entry: { index: './a.ts' } }, output: { target: 'web' } } })).build()).stats?.hasErrors();
+  (await rkp('tsdown', { entry: ['a.ts'], format: ['esm', 'cjs'], dts: true }))[0]!.chunks.length;
+  await rkp('tsup', { entry: ['a.ts'], format: 'cjs', splitting: true });
+  await rkp('unbuild', '.', false, { entries: ['a'], rollup: { emitCJS: true } });
+  await rkp('bunchee', 'a.ts', { format: 'esm', dts: { respectExternal: true } });
+  (await (await rkp('rslib', { config: { lib: [{ format: 'esm', dts: true }] } })).build({ lib: ['esm'] })).close();
   (await rkp.transform('swc', 'let a', { jsc: { target: 'es2022', parser: { syntax: 'typescript' } } })).code.length + rkp.minifySync('swc', 'a', { mangle: true }).code.length;
   (await rkp('swc', { entry: 'a.js', output: { name: 'a', path: 'b' }, module: {} })).main.code.length;
   (await rkp.minify('terser', { 'a.js': 'a' }, { toplevel: true, compress: { passes: 2 } })).code?.length;
@@ -66,6 +72,26 @@ export function wrong() {
   rkp('rollup', { inputs: 'a.js' });
   // @ts-expect-error 'treeShake' does not exist
   rkp.build('rolldown', { input: 'a.js', treeShake: true });
+  // @ts-expect-error 'targt' does not exist
+  rkp('rsbuild', { config: { output: { targt: 'web' } } });
+  // @ts-expect-error 'outptu' does not exist
+  rkp('webpack', { entry: './a.js', outptu: { path: 'b' } });
+  // @ts-expect-error 'filname' does not exist
+  rkp('rspack', { entry: './a.js', output: { path: 'b', filname: 'c' } });
+  // @ts-expect-error Did you mean to write 'bundle'?
+  rkp('esbuild', { entryPoints: ['a.js'], bundel: true });
+  // @ts-expect-error Did you mean to write 'minify'?
+  rkp.transform('esbuild', 'a', { loader: 'ts', minfy: true });
+  // @ts-expect-error 'plugin' does not exist
+  rkp('vite', { root: '.', plugin: [] });
+  // @ts-expect-error 'formt' does not exist
+  rkp('tsdown', { entry: 'a.ts', formt: 'esm' });
+  // @ts-expect-error 'entri' does not exist
+  rkp('tsup', { entri: ['a.ts'] });
+  // @ts-expect-error No overload matches this call
+  rkp('unbuild', { entries: ['a'] });
+  // @ts-expect-error '"es"' is not assignable
+  rkp('rslib', { config: { lib: [{ format: 'es' }] } });
   // @ts-expect-error 'mangel' does not exist
   rkp.minify('terser', 'a', { mangel: true });
   // @ts-expect-error 'minfy' does not exist

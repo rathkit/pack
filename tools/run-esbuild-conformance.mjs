@@ -42,6 +42,7 @@ const M = 'src/main.js';
 // id: [files, args, check(result) -> true or a message]
 const supported = {
   'loader-ts': [{ 'src/l.js': "import a from './a.x'; console.log(a);\n", 'src/a.x': 'const v: number = 1; export default v;\n' }, ['src/l.js', '--outfile=o.js', '--loader:.x=ts'], (r) => r.ok && node(r.dir, r.read('o.js')).stdout === '1\n'],
+  'loader-copy': [{ 'src/g.js': "import u from './a.dat'; console.log(u);\n", 'src/a.dat': 'D' }, ['src/g.js', '--outdir=out', '--loader:.dat=copy'], (r) => /from "\.\/a-\w+\.dat"/.test(r.read('out/bundle.js') ?? '')],
   'loader-global-css': [{ 'src/g.js': "import './a.css';\n", 'src/a.css': '.kept{color:red}\n' }, ['src/g.js', '--outfile=o.js', '--loader:.css=global-css'], (r) => r.ok && /\.kept/.test(r.read('o.css') ?? '')],
   stdin: [{}, ['--stdin', 'src/typed.ts', '--outfile=o.js'], (r) => r.ok && node(r.dir, r.read('o.js')).stdout === 'bee\n', "import { b } from './b.js';\nconst own: string = b;\nconsole.log(own);\n"],
   'entry-points': [{ 'src/two.js': 'console.log(2)\n' }, [M, 'src/two.js', '--outdir=out', '--splitting'], (r) => r.list('out').includes('main.js') && r.list('out').includes('two.js')],
@@ -143,7 +144,6 @@ const gaps = {
   'gap-serve-fallback': [{}, [M, '--outfile=o.js', '--serve-fallback=index.html']],
   'gap-keyfile': [{}, [M, '--outfile=o.js', '--keyfile=k.pem']],
   'gap-certfile': [{}, [M, '--outfile=o.js', '--certfile=c.pem']],
-  'gap-copy-loader': [{ 'src/g.js': "import u from './a.dat'; console.log(u);\n", 'src/a.dat': 'D' }, ['src/g.js', '--outdir=out', '--loader:.dat=copy']],
 };
 
 // The JavaScript API (npm/pack): esbuild's names that are accepted, and the ones that are refused with a TypeError.

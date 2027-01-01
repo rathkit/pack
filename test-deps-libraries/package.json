@@ -1,0 +1,14 @@
+{
+  "name": "rathkit-pack-test-deps-libraries",
+  "private": true,
+  "description": "Tools that build libraries, for tools/run-in-code.mjs. Nothing of them is shipped.",
+  "dependencies": {
+    "@vercel/ncc": "0.45.1",
+    "bunchee": "7.2.1",
+    "tsdown": "0.23.13",
+    "tsup": "9.0.0",
+    "typescript": "5.9.3",
+    "unbuild": "3.6.1"
+  },
+  "packageManager": "pnpm@12.14.0"
+}
