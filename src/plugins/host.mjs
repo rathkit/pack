@@ -118,13 +118,13 @@ const inHookOrder = (list, name) => {
  * (`isRead`: this build only writes. It has copies of what plugins may add to.)
  */
 const memory = hosted?.memory;
-const fromReading = (name, make, copy = (kept) => kept) => (memory?.isRead ? copy(memory[name]) : memory ? (memory[name] = make()) : make());
+const fromReading = (name, make, copy = (kept) => kept) => (memory?.isRead ? copy(memory[name]) : memory ? (memory[name] ??= make()) : make());
 const emitted = fromReading('emitted', () => new Map(), (kept) => new Map([...kept].map(([reference, file]) => [reference, { ...file }]))); // reference -> { fileName, source, owner }
 const emittedChunks = fromReading('emittedChunks', () => [], (kept) => kept.map((chunk) => ({ ...chunk }))); // { reference, id, importer, fileName, owner, resolved }
 const usedChunkNames = fromReading('usedChunkNames', () => new Set(), (kept) => new Set(kept));
 /** Modules whose `moduleParsed` has run in this build, as each was read. */
 const parsedEarly = fromReading('parsedEarly', () => new Set());
-const watchDeps = new Map(); // watched file -> ids of the modules that asked for it
+const watchDeps = fromReading('watchDeps', () => new Map()); // watched file -> ids of the modules that asked for it
 let watchMode = false;
 const moduleInfo = fromReading('moduleInfo', () => new Map()); // id -> info
 const watchFiles = fromReading('watchFiles', () => new Set());

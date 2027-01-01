@@ -35,22 +35,32 @@ const OF_READING = ['buildStart', 'resolveId', 'resolveDynamicImport', 'load', '
 const CALLED_HERE = ['options', 'outputOptions', 'closeBundle'];
 
 /** What the lines of the program say went wrong, as the tool throws it. */
-const CODES = [[/^Could not resolve entry|^Cannot find the entry|^entry /i, 'UNRESOLVED_ENTRY'], [/^Could not resolve|^cannot resolve|^cannot find/i, 'UNRESOLVED_IMPORT'], [/is not exported by|has no export|does not export/i, 'MISSING_EXPORT']];
+const shownPath = (cwd, file) => path.relative(cwd, file).split(path.sep).join('/');
+const WORDS = [
+  [/^Entry point: Cannot find '(.+?)' from/, 'UNRESOLVED_ENTRY', ([, name]) => `Could not resolve entry module "${name.replace(/^\.\//, '')}".`],
+  [/^Cannot find '(.+?)' from/, 'UNRESOLVED_IMPORT', ([, name], cwd, file) => `Could not resolve "${name}" from "${shownPath(cwd, file)}"`],
+  [/^No matching export in '(.+?)' for import '(.+?)'/, 'MISSING_EXPORT', ([, from, name], cwd, file) => `"${name}" is not exported by "${from.startsWith('.') ? shownPath(cwd, path.resolve(path.dirname(file), from)) : from}", imported by "${shownPath(cwd, file)}".`],
+];
 function errorOf(tool, cwd, said) {
-  const errors = [...said.matchAll(/^(?:(.+?):(\d+):(\d+): )?error: (.*)$/gm)].map(([, id, line, column, message]) => {
+  const errors = [...said.matchAll(/^(?:(.+?):(\d+):(\d+): )?error: (.*)$/gm)].map(([, id, line, column, text]) => {
     const file = id && path.resolve(cwd, id);
-    const code = CODES.find(([pattern]) => pattern.test(message))?.[1] ?? (id ? 'PARSE_ERROR' : 'BUILD_FAILED');
-    return { code, message, ...(file ? { id: file, loc: { file, line: Number(line), column: Number(column) - 1 } } : {}) };
+    const at = file ? { id: file, loc: { file, line: Number(line), column: Number(column) - 1 } } : {};
+    for (const [pattern, code, message] of WORDS) {
+      const match = pattern.exec(text);
+      if (match && (file || code === 'UNRESOLVED_ENTRY')) return { code, message: message(match, cwd, file), ...at };
+    }
+    return { code: file ? 'PARSE_ERROR' : 'BUILD_FAILED', message: text, ...at };
   });
   if (tool === 'rolldown') return Object.assign(new Error(`Build failed with ${errors.length} error${errors.length === 1 ? '' : 's'}:\n\n${said.trim()}`), { errors });
   const [first] = errors;
   if (!first) return failure(tool, said.trim() || 'the build failed', { code: 'BUILD_FAILED' });
   const { message, ...more } = first;
-  return failure(tool, first.loc ? `${path.relative(cwd, first.id).split(path.sep).join('/')} (${first.loc.line}:${first.loc.column}): ${message}` : message, more);
+  if (more.code === 'UNRESOLVED_IMPORT') delete more.loc;
+  return failure(tool, more.loc ? `${shownPath(cwd, first.id)} (${first.loc.line}:${first.loc.column}): ${message}` : message, more);
 }
 
 /** What the input options ask for, as both tools are given them: with the defaults of the tool. */
-async function normal(tool, given) {
+async function normal(tool, given, isWatching = false) {
   const warn = (warning) => {
     const log = typeof warning === 'string' ? { message: warning } : warning;
     const last = (one) => {
@@ -63,7 +73,7 @@ async function normal(tool, given) {
   };
   let input = { ...given };
   let plugins = await flat(input.plugins);
-  const meta = { rollupVersion: VERSIONS.rollup, ...(tool === 'rolldown' ? { rolldownVersion: VERSIONS.rolldown } : {}), watchMode: !!given[WATCHED] };
+  const meta = { rollupVersion: VERSIONS.rollup, ...(tool === 'rolldown' ? { rolldownVersion: VERSIONS.rolldown } : {}), watchMode: isWatching };
   const context = (plugin) => ({ meta, warn: (one) => warn(typeof one === 'string' ? { code: 'PLUGIN_WARNING', plugin: plugin.name, message: `[plugin ${plugin.name}] ${one}` } : one), info() {}, debug() {}, error: (one) => { throw typeof one === 'string' ? failure(tool, one, { code: 'PLUGIN_ERROR', plugin: plugin.name }) : Object.assign(one instanceof Error ? one : failure(tool, one.message), one); } });
   for (const plugin of inOrder(plugins, 'options')) {
     const returned = await handlerOf(plugin.options).call(context(plugin), input);
@@ -73,9 +83,8 @@ async function normal(tool, given) {
     }
   }
   plugins.forEach((plugin, at) => { plugin.name ??= `at position ${at + 1}`; });
-  return { tool, input, plugins, context, warn, cwd: path.resolve(input.cwd ?? '.') };
+  return { tool, input, plugins, context, warn, isWatching, cwd: path.resolve(input.cwd ?? '.') };
 }
-const WATCHED = Symbol('watched');
 
 /** The command line for one output. */
 function argsOf({ tool, input }, output, outdir) {
@@ -111,7 +120,7 @@ function argsOf({ tool, input }, output, outdir) {
 const LEFT_OUT = { input: ['moduleContext', 'context', 'shimMissingExports', 'inject'], output: ['interop', 'outputPlugins', 'noConflict', 'extend', 'sanitizeFileName', 'sourcemapPathTransform', 'sourcemapIgnoreList', 'sourcemapBaseUrl', 'dynamicImportInCjs', 'virtualDirname'] };
 
 /** One output: Pack builds it, asking the plugins here. `isWritten`: into the folder that the options name. */
-async function render(bundle, given, isWritten, report) {
+async function render(bundle, given, isWritten) {
   const { tool, input, warn, cwd } = bundle;
   const own = await flat(given.plugins);
   let output = { format: 'es', ...given };
@@ -129,7 +138,8 @@ async function render(bundle, given, isWritten, report) {
   const shown = { ...names, ...output, ...(output.file ? { entryFileNames: names.entryFileNames } : {}) };
 
   const list = [...bundle.list, ...own.map((plugin) => without(plugin, [...OF_READING, ...CALLED_HERE]))].map((plugin) => (isWritten ? plugin : without(plugin, ['writeBundle'])));
-  const { files, place } = await run(bundle, { output: shown, list, dir, isWritten, report });
+  if (tool === 'rolldown') bundle.memory = {};
+  const { files, place } = await run(bundle, { output: shown, list, dir, isWritten });
   fs.rmSync(place, { recursive: true, force: true });
   if (output.file && files.filter((file) => file.type === 'chunk').length > 1) throw failure(tool, 'Invalid value for option "output.file" - when building multiple chunks, the "output.dir" option must be used, not "output.file". To inline dynamic imports, set the "inlineDynamicImports" option.', { code: 'INVALID_OPTION' });
   // (Entries first, then the files that are loaded later, and what is no script last.)
@@ -138,7 +148,7 @@ async function render(bundle, given, isWritten, report) {
 }
 
 /** One run of Pack. Without `output` it only reads the modules, and `bundle.memory` has what the plugins said of them. */
-async function run(bundle, { output = {}, list, dir, isWritten = false, report }) {
+async function run(bundle, { output = {}, list, dir, isWritten = false }) {
   const { tool, input, warn, cwd, memory } = bundle;
   const isReading = dir === undefined;
   const place = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-rolled-')));
@@ -160,14 +170,14 @@ async function run(bundle, { output = {}, list, dir, isWritten = false, report }
     socket.on('error', () => {});
     socket.pause();
     const copy = `${key}-${sockets.size}`;
-    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: !!report, environment, list, shared, memory, rolled: { tool, failed: (error) => { thrown ??= error; } } });
+    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: bundle.isWatching, environment, list, shared, memory, rolled: { tool, failed: (error) => { thrown ??= error; } } });
     import(`${host}?build=${copy}`).catch((error) => { thrown ??= error; socket.destroy(); });
   });
   await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
   let isDone = false;
   try {
     const listed = path.join(place, 'files');
-    const args = [...argsOf(bundle, output, outdir), `--list-files=${listed}`, ...(report ? [`--depfile=${report}`] : [])];
+    const args = [...argsOf(bundle, output, outdir), `--list-files=${listed}`];
     const child = spawn(process.env.RATHKIT_EXE, args, { cwd, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${line.address().port}:${token}`, RATHKIT_READ_ONLY: isReading ? '1' : '', ...(isWritten || isReading ? {} : { RATHKIT_MAP_BASE: dir }) } });
     let said = '';
     child.stderr.setEncoding('utf8').on('data', (text) => { said += text; });
@@ -218,25 +228,43 @@ function onlyFiles({ warn, cwd }) {
   };
 }
 
+/** The files that a bundle was made of. */
+const filesOf = ({ memory }) => [...new Set([...[...(memory?.moduleInfo ?? [])].filter(([id, info]) => !info.isExternal && !id.startsWith('\0')).map(([id]) => id), ...(memory?.watchFiles ?? [])])];
+
+/** What the plugins made of each module of an earlier bundle (`cache`): a module with the same text is not transformed again, unless a plugin did more with it. */
+const KEPT = Symbol('kept');
+function remember(memory, before) {
+  if (!before?.transformCache) return;
+  const owners = new Set([...before.emitted.values()].map((file) => file.owner));
+  for (const ids of before.watchDeps.values()) for (const id of ids) owners.add(id);
+  memory.transformCache = new Map([...before.transformCache].filter(([id]) => !owners.has(id)));
+  memory.moduleInfo = new Map([...memory.transformCache.keys()].filter((id) => before.moduleInfo.has(id)).map((id) => {
+    const { meta, moduleSideEffects } = before.moduleInfo.get(id);
+    return [id, { ...before.moduleInfo.get(id), meta, moduleSideEffects, importers: [], dynamicImporters: [] }];
+  }));
+}
+
 /** The bundle that `rollup()` and `rolldown()` give. */
-async function bundleOf(tool, given) {
-  const bundle = await normal(tool, given ?? {});
+async function bundleOf(tool, given, watching) {
+  const bundle = await normal(tool, given ?? {}, !!watching);
   bundle.list = bundle.plugins.map((plugin) => without(plugin, CALLED_HERE));
+  // (A watcher follows the files of a build that failed too.)
+  watching?.(bundle);
   // Rollup reads the modules now, and only then the outputs are asked for. Rolldown reads them for each output.
   if (tool === 'rollup') {
     bundle.list.push(onlyFiles(bundle));
     bundle.memory = {};
+    remember(bundle.memory, given?.cache?.[KEPT]);
     await run(bundle, { list: bundle.list });
     bundle.memory.isRead = true;
   }
-  const watchFiles = () => [...new Set([...(bundle.memory?.moduleInfo ?? [])].filter(([id, info]) => !info.isExternal && !id.startsWith('\0')).map(([id]) => id).concat([...(bundle.memory?.watchFiles ?? [])]))];
   let isClosed = false;
   const make = (isWritten) => async (output = {}) => {
     if (isClosed) throw failure(tool, 'Bundle is already closed, no more calls to "generate" or "write" are allowed.', { code: 'ALREADY_CLOSED' });
     return render(bundle, output, isWritten);
   };
   return {
-    cache: tool === 'rollup' ? { modules: [], plugins: {} } : undefined,
+    cache: tool === 'rollup' ? { modules: [], plugins: {}, [KEPT]: bundle.memory } : undefined,
     async close() {
       if (isClosed) return;
       isClosed = true;
@@ -245,13 +273,142 @@ async function bundleOf(tool, given) {
     get closed() { return isClosed; },
     generate: make(false),
     write: make(true),
-    watchFiles: tool === 'rollup' ? watchFiles() : Promise.resolve([]),
+    watchFiles: tool === 'rollup' ? filesOf(bundle) : Promise.resolve([]),
   };
 }
 
-export const rollup = { rollup: (options) => bundleOf('rollup', options) };
+/** Listeners that are waited for, as those of a watcher are. */
+class Emitter {
+  #listeners = new Map();
+  #ofThisRun = new Map();
+  on(name, listener) { this.#listeners.set(name, [...(this.#listeners.get(name) ?? []), listener]); return this; }
+  onCurrentRun(name, listener) { this.#ofThisRun.set(name, [...(this.#ofThisRun.get(name) ?? []), listener]); return this; }
+  off(name, listener) { this.#listeners.set(name, (this.#listeners.get(name) ?? []).filter((one) => one !== listener)); return this; }
+  clear(name) { this.#listeners.delete(name); }
+  removeAllListeners() { this.#listeners.clear(); this.#ofThisRun.clear(); return this; }
+  removeListenersForCurrentRun() { this.#ofThisRun.clear(); return this; }
+  async emit(name, ...args) { await Promise.all([...(this.#ofThisRun.get(name) ?? []), ...(this.#listeners.get(name) ?? [])].map((listener) => listener(...args))); }
+}
+
+const matcher = (given) => {
+  const list = [given ?? []].flat();
+  return (id) => list.some((one) => (one instanceof RegExp ? ((one.lastIndex = 0), one.test(id)) : path.matchesGlob(id.split(path.sep).join('/'), path.resolve(one).split(path.sep).join('/'))));
+};
+const stampOf = (file) => { try { const stat = fs.statSync(file); return `${stat.mtimeMs} ${stat.size} ${stat.ino}`; } catch { return ''; } };
+
+/** `watch()`: a build now, and one for each change after it. */
+function watch(tool, given) {
+  const emitter = new Emitter();
+  const tasks = [given].flat().filter((config) => config && config.watch !== false).map((config) => {
+    const { output, watch: settings = {}, ...input } = config;
+    return { input, settings, outputs: [output ?? {}].flat(), files: new Map(), isStale: true, cache: undefined, bundle: undefined };
+  });
+  const folders = new Map();
+  const changes = new Map();
+  let isClosed = false;
+  let isRunning = false;
+  let timer;
+  const delay = Math.max(0, ...tasks.map(({ settings }) => settings.buildDelay ?? settings.notify?.pollInterval ?? 0));
+
+  const look = () => {
+    if (isClosed) return;
+    for (const task of tasks) for (const [file, stamp] of task.files) {
+      const now = stampOf(file);
+      if (now === stamp) continue;
+      task.files.set(file, now);
+      task.isStale = true;
+      task.settings.onInvalidate?.(file);
+      changes.set(file, now === '' ? 'delete' : stamp === '' ? 'create' : 'update');
+    }
+    if (changes.size > 0 && !isRunning) {
+      clearTimeout(timer);
+      timer = setTimeout(rebuild, delay);
+    }
+  };
+  let looking;
+  // (An editor writes a file in several steps: one look for all of them.)
+  const soon = () => { clearTimeout(looking); looking = setTimeout(look, 10); };
+  const follow = (task, files, startedAt) => {
+    const isIn = matcher(task.settings.include);
+    const isOut = matcher(task.settings.exclude);
+    const before = task.files;
+    task.files = new Map();
+    for (const file of files) {
+      if (!path.isAbsolute(file) || (task.settings.include && !isIn(file)) || isOut(file)) continue;
+      // What changed while it was read counts as a change.
+      const stamp = stampOf(file);
+      task.files.set(file, before.has(file) && before.get(file) !== stamp && Number(stamp.split(' ')[0]) > startedAt ? before.get(file) : stamp);
+      const folder = path.dirname(file);
+      if (folders.has(folder)) continue;
+      try {
+        folders.set(folder, fs.watch(folder, soon).on('error', () => { folders.get(folder)?.close(); folders.delete(folder); }));
+      } catch { /* (The folder is not there.) */ }
+    }
+  };
+  const build = async (task) => {
+    const startedAt = Date.now();
+    const dirs = task.outputs.map((output) => path.resolve(task.input.cwd ?? '.', output.file ?? output.dir ?? 'dist'));
+    const about = tool === 'rollup' ? { input: task.input.input } : {};
+    await emitter.emit('event', { code: 'BUNDLE_START', ...about, output: dirs });
+    let result = null;
+    let inner;
+    task.isStale = false;
+    try {
+      result = await bundleOf(tool, { ...task.input, cache: task.cache }, (bundle) => { inner = bundle; });
+      if (isClosed) return;
+      task.cache = result.cache;
+      if (!task.settings.skipWrite) for (const output of task.outputs) await result.write(output);
+      follow(task, filesOf(inner), startedAt);
+      await emitter.emit('event', { code: 'BUNDLE_END', duration: Date.now() - startedAt, ...about, output: dirs, result });
+    } catch (error) {
+      if (isClosed) return;
+      const entries = [task.input.input ?? []].flat().flatMap((one) => (typeof one === 'string' ? one : Object.values(one))).map((one) => path.resolve(task.input.cwd ?? '.', one));
+      const named = [error.id, ...(error.errors ?? []).map((one) => one.id)].filter(Boolean);
+      follow(task, [...task.files.keys(), ...entries, ...named, ...(inner ? filesOf(inner) : [])], startedAt);
+      await emitter.emit('event', { code: 'ERROR', error, result });
+    } finally {
+      task.plugins = inner?.plugins;
+      task.context = inner?.context;
+    }
+  };
+  const run = async () => {
+    isRunning = true;
+    await emitter.emit('event', { code: 'START' });
+    for (const task of tasks) if (!isClosed && task.isStale) await build(task);
+    if (!isClosed) await emitter.emit('event', { code: 'END' });
+    isRunning = false;
+    look();
+  };
+  const rebuild = async () => {
+    if (isRunning || isClosed) return;
+    isRunning = true;
+    const all = [...changes];
+    changes.clear();
+    for (const [id, event] of all) {
+      await emitter.emit('change', id, { event });
+      for (const task of tasks) for (const plugin of inOrder(task.plugins ?? [], 'watchChange')) await handlerOf(plugin.watchChange).call(task.context(plugin), id, { event });
+    }
+    await emitter.emit('restart');
+    emitter.removeListenersForCurrentRun();
+    await run();
+  };
+  emitter.close = async () => {
+    if (isClosed) return;
+    isClosed = true;
+    clearTimeout(timer);
+    clearTimeout(looking);
+    for (const watcher of folders.values()) watcher.close();
+    await emitter.emit('close');
+    for (const task of tasks) for (const plugin of inOrder(task.plugins ?? [], 'closeWatcher')) await handlerOf(plugin.closeWatcher).call(task.context(plugin));
+  };
+  process.nextTick(() => run().catch((error) => { throw error; }));
+  return emitter;
+}
+
+export const rollup = { rollup: (options) => bundleOf('rollup', options), watch: (options) => watch('rollup', options) };
 export const rolldown = {
   rolldown: (options) => bundleOf('rolldown', options),
+  watch: (options) => watch('rolldown', options),
   async build(options) {
     if (Array.isArray(options)) return Promise.all(options.map((one) => rolldown.build(one)));
     const { output = {}, write = true, ...input } = options;

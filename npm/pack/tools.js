@@ -12,13 +12,13 @@ const all = (part, names) => Object.fromEntries(names.map((name) => [name, (...a
 exports.tools = (load) => {
   const esbuild = all(() => load('esbuild').esbuild, ['build', 'context', 'transform', 'formatMessages', 'analyzeMetafile', 'buildSync', 'transformSync', 'formatMessagesSync', 'analyzeMetafileSync']);
   const vite = all(() => load('vite').vite, ['build', 'createBuilder', 'createServer', 'preview']);
-  const rolldown = all(() => load('rollup').rolldown, ['build']);
+  const rolldown = all(() => load('rollup').rolldown, ['build', 'watch']);
   return {
     webpack: { main: (...args) => load('host').tools.webpack(...args), functions: {}, only: ['module', 'optimization', 'output', 'devServer', 'devtool', 'experiments', 'resolve', 'entry', 'externals', 'performance'] },
     rspack: { main: (...args) => load('host').tools.rspack(...args), functions: {}, only: [] },
     esbuild: { main: esbuild.build, functions: esbuild, only: ['outbase', 'stdin', 'write', 'mangleProps', 'reserveProps', 'dropLabels', 'nodePaths', 'sourceRoot', 'logOverride', 'absPaths'] },
     vite: { main: vite.build, functions: vite, only: ['server', 'preview', 'ssr', 'optimizeDeps', 'build', 'css', 'oxc', 'configFile', 'environments', 'base'] },
-    rollup: { main: (...args) => load('rollup').rollup.rollup(...args), functions: {}, only: ['input', 'treeshake', 'onwarn'] },
+    rollup: { main: (...args) => load('rollup').rollup.rollup(...args), functions: all(() => load('rollup').rollup, ['watch']), only: ['input', 'treeshake', 'onwarn'] },
     rolldown: { main: (...args) => load('rollup').rolldown.rolldown(...args), functions: rolldown, only: [] },
   };
 };

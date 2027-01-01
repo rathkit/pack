@@ -11,6 +11,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { esbuildCases } from './lib/esbuild-in-code.mjs';
+import { rollupCases } from './lib/rollup-in-code.mjs';
 import { viteCases } from './lib/vite-in-code.mjs';
 
 const root = path.dirname(import.meta.dirname);
@@ -35,7 +36,9 @@ const load = async (name) => {
   const module = await import(pathToFileURL(path.join(dir, typeof start === 'string' ? start : main)).href);
   return module.rspack ?? module.default ?? module;
 };
-const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild'), vite: await load('vite') };
+const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild'), vite: await load('vite'), rollup: await load('rollup'), rolldown: await load('rolldown') };
+/** Tools that are several functions: the one that `rkp(name, …)` stands for. */
+const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown' };
 const Html = await load('html-webpack-plugin');
 const Css = await load('mini-css-extract-plugin');
 const cssLoader = find('css-loader') && createRequire(import.meta.url).resolve(find('css-loader'));
@@ -246,12 +249,12 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];
     // (A tool that is several functions: each is `rkp.NAME(tool, …)` in its place.)
-    const calls = name === 'esbuild' || name === 'vite' ? [{ own: tool }, { own: new Proxy({}, { get: (_, one) => (...args) => (one === 'build' ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
+    const calls = main[name] ? [{ own: tool }, { own: new Proxy({}, { get: (_, one) => (...args) => (one === main[name] ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
     for (const call of calls) {
       const late = setTimeout(() => { console.log(`FAIL ${name}: ${title}: no end after two minutes${call === calls[0] ? '' : ', with Pack'}`); process.exit(1); }, 120000);
       const dir = fs.mkdtempSync(path.join(work, 'case-'));
