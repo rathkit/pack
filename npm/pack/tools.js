@@ -23,6 +23,8 @@ exports.tools = (load) => {
     vite: { main: vite.build, functions: vite, only: ['server', 'preview', 'ssr', 'optimizeDeps', 'build', 'css', 'oxc', 'configFile', 'environments', 'base'] },
     rollup: { main: (...args) => load('rollup').rollup.rollup(...args), functions: all(() => load('rollup').rollup, ['watch']), only: ['input', 'treeshake', 'onwarn'] },
     rolldown: { main: (...args) => load('rollup').rolldown.rolldown(...args), functions: rolldown, only: [] },
+    rsbuild: { main: (...args) => load('instance').rsbuild.createRsbuild(...args), functions: {}, only: [] },
+    rslib: { main: (...args) => load('instance').rslib.createRslib(...args), functions: {}, only: [] },
     terser: text('terser', ['minify', 'minify_sync']),
     'uglify-js': text('uglify', ['minify']),
     swc: { ...swc, main: swc.functions.bundle },
