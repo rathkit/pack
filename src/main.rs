@@ -917,6 +917,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                         None => file,
                     };
                     let path = rathkit_pack::resolve::normalize(&working_dir().join(&file));
+                    // (By the real name of its folder, as the modules beside it are named.)
+                    let real = path.parent().and_then(|dir| std::fs::canonicalize(dir).ok()).map(|dir| rathkit_pack::resolve::without_verbatim_prefix(&dir));
+                    let path = real.zip(path.file_name()).map(|(dir, name)| dir.join(name)).unwrap_or(path);
                     entries.push(path.to_string_lossy().into_owned());
                     options.typed = Some(std::sync::Arc::new((path, text)));
                 }

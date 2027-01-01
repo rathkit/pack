@@ -14,6 +14,12 @@ const HOSTED = Symbol.for('rathkit.hosted-builds');
 const BUILDS = Symbol.for('rathkit.builds');
 const host = new URL('./host.mjs', import.meta.url).href;
 const posix = (file) => file.split(path.sep).join('/');
+/** A path by the real names of its folders, which are those the program uses: a link, and a short name of Windows (`RUNNER~1`), is another name for one. */
+function realOf(file) {
+  try { return fs.realpathSync.native(file); } catch { /* (It is not there yet: its folder may be.) */ }
+  const above = path.dirname(file);
+  return above === file ? file : path.join(realOf(above), path.basename(file));
+}
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 // ---- messages ---------------------------------------------------------------------------------
@@ -31,7 +37,8 @@ function printed(text, kind, textOf) {
   return text.split(/\r?\n/).flatMap((line) => {
     const found = /^(?:(.*?):(\d+):(\d+): |(.*?): )?(error|warning): (.*)$/.exec(line);
     if (!found || found[5] !== kind) return [];
-    const [, file, row, column, only, , said] = found;
+    const [, where, row, column, only, , said] = found;
+    const file = where && posix(where);
     if (!file) return [messageOf({ text: only ? `${said} (${only})` : said })];
     const lineText = textOf?.(file)?.split(/\r?\n/)[row - 1] ?? '';
     const location = { file, namespace: '', line: Number(row), column: Number(column) - 1, lineText };
@@ -53,7 +60,7 @@ function printed(text, kind, textOf) {
 /** `formatMessages` of esbuild: a text for each message. */
 function textsOf(messages, { kind = 'error', color = false } = {}) {
   const c = (code) => (color ? `\x1b[${code}m` : '');
-  const [icon, label, tone] = kind === 'warning' ? ['▲', 'WARNING', 33] : ['✘', 'ERROR', 31];
+  const [icon, label, tone] = kind === 'warning' ? ['▲', 'WARNING', 33] : [process.platform === 'win32' ? 'X' : '✘', 'ERROR', 31];
   const inside = kind === 'warning' ? '43;30' : '41;97';
   const around = kind === 'warning' ? '43;33' : '41;31';
   const place = (at) => {
@@ -143,16 +150,21 @@ const STDIN = '.rkstdin';
 
 /** The entries, where their files go, and which are built together. */
 function planOf(options, sheets = false) {
-  const root = path.resolve(options.absWorkingDir ?? '.');
+  // (`given` is the folder as the caller names it, for what the caller gets.)
+  const given = path.resolve(options.absWorkingDir ?? '.');
+  const root = realOf(given);
   const { stdin } = options;
-  const given = Array.isArray(options.entryPoints) ? options.entryPoints : Object.entries(options.entryPoints ?? {}).map(([out, file]) => ({ in: file, out }));
-  const list = given.flatMap((entry) => (typeof entry !== 'string' ? [{ ...entry }] : /\*/.test(entry) && !fs.existsSync(path.resolve(root, entry)) ? fs.globSync(entry, { cwd: root }).sort().map((file) => ({ in: posix(file) })) : [{ in: entry }]));
-  const entries = list.map((entry) => ({ ...entry, file: path.resolve(root, entry.in) }));
+  const points = Array.isArray(options.entryPoints) ? options.entryPoints : Object.entries(options.entryPoints ?? {}).map(([out, file]) => ({ in: file, out }));
+  const list = points.flatMap((entry) => (typeof entry !== 'string' ? [{ ...entry }] : /\*/.test(entry) && !fs.existsSync(path.resolve(root, entry)) ? fs.globSync(entry, { cwd: root }).sort().map((file) => ({ in: posix(file) })) : [{ in: entry }]));
+  const entries = list.map((entry) => {
+    const file = path.resolve(root, entry.in);
+    return { ...entry, file: path.join(realOf(path.dirname(file)), path.basename(file)) };
+  });
   if (stdin) {
     // The text has a name of its own on the way, with an ending that no option for other files is about. In what comes back it has the name that was given.
     const loader = !stdin.loader || stdin.loader === 'default' ? 'js' : stdin.loader;
-    const file = path.join(path.resolve(root, stdin.resolveDir ?? '.'), `__stdin__${STDIN}`);
-    entries.push({ in: file, file, out: 'stdin', text: typeof stdin.contents === 'string' ? stdin.contents : Buffer.from(stdin.contents ?? '').toString('utf8'), named: !stdin.sourcefile ? '<stdin>' : stdin.resolveDir ? posix(path.relative(root, path.resolve(root, stdin.resolveDir, stdin.sourcefile))) : stdin.sourcefile, loader });
+    const file = path.join(realOf(path.resolve(root, stdin.resolveDir ?? '.')), `__stdin__${STDIN}`);
+    entries.push({ in: file, file, out: 'stdin', text: typeof stdin.contents === 'string' ? stdin.contents : Buffer.from(stdin.contents ?? '').toString('utf8'), named: !stdin.sourcefile ? '<stdin>' : stdin.resolveDir ? posix(path.relative(root, path.resolve(realOf(path.resolve(root, stdin.resolveDir)), stdin.sourcefile))) : stdin.sourcefile, loader });
   }
   const wrong = (text) => { throw failure('Build', [messageOf({ text, location: null })], []); };
   if (!options.outdir && !options.outfile && entries.length > 1) wrong('Must use "outdir" when there are multiple input files');
@@ -161,10 +173,10 @@ function planOf(options, sheets = false) {
   const bundle = options.bundle === true;
   const format = options.format ?? (bundle ? { node: 'cjs', neutral: 'esm' }[options.platform] ?? 'iife' : undefined);
   if (options.splitting && format !== 'esm') wrong('Splitting currently only works with the "esm" format');
-  const outdir = path.resolve(root, options.outfile ? path.dirname(options.outfile) : options.outdir ?? '.');
+  const outdir = path.resolve(given, options.outfile ? path.dirname(options.outfile) : options.outdir ?? '.');
   // The folder that the names of the files start from.
   const own = entries.filter((entry) => entry.out === undefined);
-  const base = options.outbase !== undefined ? path.resolve(root, options.outbase) : own.map((entry) => path.dirname(entry.file)).reduce((a, b) => {
+  const base = options.outbase !== undefined ? realOf(path.resolve(root, options.outbase)) : own.map((entry) => path.dirname(entry.file)).reduce((a, b) => {
     if (a === undefined) return b;
     const [one, two] = [a.split(path.sep), b.split(path.sep)];
     const at = one.findIndex((part, i) => part !== two[i]);
@@ -181,7 +193,7 @@ function planOf(options, sheets = false) {
   const typed = entries.filter((entry) => entry.text !== undefined);
   const files = entries.filter((entry) => entry.text === undefined);
   const programs = split && options.splitting ? [entries] : split ? [files, typed].filter((some) => some.length) : entries.map((entry) => [entry]);
-  return { options, root, entries, outdir, bundle, format, split, programs, toOutput: !options.outdir && !options.outfile };
+  return { options, given, root, entries, outdir, bundle, format, split, programs, toOutput: !options.outdir && !options.outfile };
 }
 
 /** The command line of one program of a plan. */
@@ -262,7 +274,7 @@ function commandOf(plan, entries, dir, metafile) {
   return args;
 }
 
-const environmentOf = (plan, more) => ({ ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_PLACE_OF: 'esbuild', RATHKIT_MAP_BASE: plan.outdir, ...more });
+const environmentOf = (plan, more) => ({ ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_PLACE_OF: 'esbuild', RATHKIT_MAP_BASE: realOf(plan.outdir), ...more });
 
 // ---- results ----------------------------------------------------------------------------------
 
@@ -278,7 +290,7 @@ const renamed = (plan) => plan.entries.filter((entry) => entry.named !== undefin
 
 /** What a program wrote to `dir`, as the files and the metafile of a build into `plan.outdir`. */
 function filesOf(plan, entries, dir, metafile) {
-  const { options, root, outdir } = plan;
+  const { options, given, root, outdir } = plan;
   const meta = JSON.parse(fs.readFileSync(metafile, 'utf8'));
   const from = path.join(dir, 'out');
   // (A build before this one may have left files.)
@@ -295,6 +307,7 @@ function filesOf(plan, entries, dir, metafile) {
   };
   const kept = allFiles(from).filter((file) => made.has(file) && !beside(file)).sort((a, b) => turn(a) - turn(b));
   const names = renamed(plan);
+  const realOutdir = realOf(outdir);
   const sizes = new Map();
   const files = [];
   if (plan.toOutput && !entries[0].sheet && kept.some((file) => file.endsWith('.css'))) plan.sheets = Object.keys(meta.inputs).find((name) => /\.(?:css|scss|sass|less|styl|stylus|pcss)$/.test(name)) ?? 'a style sheet';
@@ -309,7 +322,7 @@ function filesOf(plan, entries, dir, metafile) {
       let map = fs.readFileSync(`${file}.map`);
       if (names.length || options.sourceRoot !== undefined) {
         const read = JSON.parse(map);
-        read.sources = read.sources.map((source) => names.find(([name]) => posix(path.resolve(outdir, path.dirname(path.relative(from, file)), source)) === name)?.[1] ?? source);
+        read.sources = read.sources.map((source) => names.find(([name]) => posix(path.resolve(realOutdir, path.dirname(path.relative(from, file)), source)) === name)?.[1] ?? source);
         map = Buffer.from(JSON.stringify(options.sourceRoot === undefined ? read : { version: 3, sourceRoot: options.sourceRoot, ...read }));
       }
       const address = mode === 'linked' ? `${path.basename(place)}.map` : mode === 'inline' || mode === 'both' ? `data:application/json;base64,${map.toString('base64')}` : null;
@@ -324,7 +337,7 @@ function filesOf(plan, entries, dir, metafile) {
   }
   // (The metafile names the files from the working folder: those of the folder this build wrote to become those of the folder that was asked for.)
   const here = `${posix(path.relative(root, from))}/`;
-  const place = (name) => (name.startsWith(here) ? (plan.toOutput ? '<stdout>' : posix(path.relative(root, path.join(outdir, name.slice(here.length))))) : name);
+  const place = (name) => (name.startsWith(here) ? (plan.toOutput ? '<stdout>' : posix(path.relative(given, path.join(outdir, name.slice(here.length))))) : name);
   const source = (name) => names.find(([one]) => one === name)?.[1] ?? name;
   const entry = sheets ? Object.values(meta.outputs).find((output) => output.entryPoint)?.entryPoint : undefined;
   meta.inputs = Object.fromEntries(Object.entries(meta.inputs).map(([name, input]) => [source(name), input]));
@@ -357,11 +370,11 @@ function resultOf(plan, parts) {
 }
 
 function writeFiles(plan, { files, inputs }) {
-  const { options, root, toOutput } = plan;
+  const { options, given, toOutput } = plan;
   if (toOutput) return void files.filter((file) => file.path === '<stdout>').forEach((file) => process.stdout.write(file.contents));
   const read = new Set(inputs);
   const over = options.allowOverwrite ? [] : files.filter((file) => read.has(file.path));
-  if (over.length) return over.map((file) => messageOf({ text: `Refusing to overwrite input file "${posix(path.relative(root, file.path))}" (use "allowOverwrite: true" to allow this)` }));
+  if (over.length) return over.map((file) => messageOf({ text: `Refusing to overwrite input file "${posix(path.relative(given, file.path))}" (use "allowOverwrite: true" to allow this)` }));
   for (const file of files) {
     fs.mkdirSync(path.dirname(file.path), { recursive: true });
     fs.writeFileSync(file.path, file.contents);
@@ -521,7 +534,7 @@ export async function contextOf(given, { again = true, self, call = 'context', s
   const unknown = unknownToPack(options);
   let plan;
   try { plan = planOf(options, sheets); } catch (error) { if (error.errors) tell(options, usual, error.errors, []); throw error; }
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')));
   const clean = () => fs.rmSync(dir, { recursive: true, force: true });
   process.once('exit', clean);
   const running = [];
@@ -643,7 +656,7 @@ function serverOf(plan, rebuild, latest, watching) {
   return {
     async start(asked) {
       if (server) throw new Error('Serve mode has already been enabled');
-      const folder = asked.servedir === undefined ? null : path.resolve(plan.root, asked.servedir);
+      const folder = asked.servedir === undefined ? null : path.resolve(plan.given, asked.servedir);
       const from = folder ?? plan.outdir;
       if (folder && path.relative(folder, plan.outdir).startsWith('..')) throw new Error(`Output directory "${plan.options.outdir ?? path.dirname(plan.options.outfile ?? '.')}" must be contained in serve directory "${asked.servedir}"`);
       const origins = [].concat(asked.cors?.origin ?? []);
@@ -680,13 +693,13 @@ function serverOf(plan, rebuild, latest, watching) {
         const typeOf = (one) => TYPES[path.extname(one).slice(1).toLowerCase()] ?? 'application/octet-stream';
         const made = latest().find((one) => one.path === file);
         if (made) return send(200, typeOf(file), Buffer.from(made.contents));
-        const read = (one) => { try { return fs.statSync(one).isFile() ? fs.readFileSync(one) : null; } catch { return null; } };
+        const read = (one) => { try { return fs.readFileSync(one); } catch { return null; } };
         if (folder && !path.relative(folder, file).startsWith('..')) {
           if (!name.endsWith('/') && fs.existsSync(file) && fs.statSync(file).isDirectory()) return send(302, null, Buffer.from(''), { location: `${name.replace(/^\/+/, '/')}/` });
           const bytes = read(name.endsWith('/') ? path.join(file, 'index.html') : file);
           if (bytes) return send(200, name.endsWith('/') ? TYPES.html : typeOf(file), bytes);
         }
-        const other = asked.fallback && read(path.resolve(plan.root, asked.fallback));
+        const other = asked.fallback && read(path.resolve(plan.given, asked.fallback));
         if (other) return send(200, TYPES.html, other);
         send(404, TYPES.txt, Buffer.from('404 - Not Found'));
       };
@@ -695,7 +708,7 @@ function serverOf(plan, rebuild, latest, watching) {
       const host = asked.host ?? '0.0.0.0';
       const ports = asked.port ? [asked.port] : [...Array.from({ length: 10 }, (_, i) => 8000 + i), 0];
       for (const port of ports) {
-        server = secure ? https.createServer({ key: fs.readFileSync(path.resolve(plan.root, asked.keyfile)), cert: fs.readFileSync(path.resolve(plan.root, asked.certfile)) }, heard) : http.createServer(heard);
+        server = secure ? https.createServer({ key: fs.readFileSync(path.resolve(plan.given, asked.keyfile)), cert: fs.readFileSync(path.resolve(plan.given, asked.certfile)) }, heard) : http.createServer(heard);
         const wrong = await new Promise((done) => server.once('error', done).listen(port, host, () => done(null)));
         if (!wrong) break;
         server = null;
@@ -717,7 +730,7 @@ function serverOf(plan, rebuild, latest, watching) {
 
 /** All programs of a plan, one after the other, while the caller waits. */
 function runNow(plan, use) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')));
   try {
     const [errors, warnings, parts] = [[], unknownToPack(plan.options), []];
     plan.programs.forEach((entries, i) => {
@@ -808,7 +821,7 @@ export async function transformOf(input, options = {}) {
   if (data) ({ text: input, ...options } = data);
   let plan;
   try { plan = transformPlan(input, options, 'transform'); } catch (error) { throw transformFailure(options, error.errors ?? [messageOf({ text: error.message, detail: error })]); }
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-build-')));
   try {
     const [entries] = plan.programs;
     const metafile = path.join(dir, 'meta.json');
