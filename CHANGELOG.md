@@ -70,6 +70,7 @@ about stability.
 ### Fixed
 
 - Two different files with one name in the output (`--asset-names '[name]'` with `a/logo.svg` and `b/logo.svg`) were written over each other. That is an error now.
+- Scripts that Rsbuild's, webpack's and Rspack's commands have Pack write carried a loader for style sheets that nothing loads later, and exports that nothing can read. A small script with a style sheet is 46 bytes, and was 675. A file that is loaded later is about 135 bytes smaller.
 - What only a call of `console` used stayed in the bundle with `--drop console`.
 - An entry without imports and exports had the wrapper of a CommonJS file around it: a file of 20 bytes became one of 300.
 - On Windows a source map named files on another drive than the output with a path that leads nowhere. They have their whole path.

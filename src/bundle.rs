@@ -2750,6 +2750,7 @@ impl<'a> Bundler<'a> {
             linked: !needs.is_empty() || raw.contains("require") || self.script_links.iter().any(|(needs, _)| needs.contains(&c)),
             waits: *waits,
             outside: self.globals.iter().filter(|(spec, _)| raw.contains(&format!("require({})", json_string(spec)))).map(|(spec, name)| (spec.as_str(), name.as_str())).collect(),
+            exports: !self.unread_entries || chunk.roots.iter().any(|root| { let module = self.graph.module(*root); module.kind != ModuleKind::Esm && !module.record.plain }),
             given: scripts.around.clone().or_else(|| self.global_name.as_deref().map(scripts::global)).filter(|_| chunk.is_entry),
         };
         Some(scripts::around(scripts, &file, options.minify.whitespace, self.legacy))
@@ -4633,6 +4634,16 @@ impl<'a> Bundler<'a> {
     /// Whether a module of the output loads `root` with `import()`.
     fn loaded_later(&self, root: ModuleId) -> bool {
         self.graph.modules.iter().filter(|m| self.included(m.id)).any(|m| m.record.requests.iter().zip(&m.edges).any(|(request, edge)| request.kind == RequestKind::Dynamic && matches!(edge, Edge::Module(to) if *to == root)))
+    }
+
+    /// Something in the chunk `c` loads a file that has style sheets. (The page has those of its entries.)
+    fn loads_sheets(&self, c: usize) -> bool {
+        let sheets = |to: &ModuleId| self.plan.root_chunk.get(to).and_then(|&c| self.sheets_of.get(c)).is_some_and(|list| !list.is_empty());
+        let loads = |id: &ModuleId| {
+            let module = self.graph.module(*id);
+            module.record.requests.iter().zip(&module.edges).any(|(request, edge)| request.kind == RequestKind::Dynamic && matches!(edge, Edge::Module(to) if sheets(to)))
+        };
+        !self.sheets_of.is_empty() && self.plan.chunks[c].modules.iter().any(loads)
     }
 
     /// What each root makes available to whoever loads it.
@@ -7260,7 +7271,7 @@ impl Bundler<'_> {
         if has_ns {
             out.push_str(if self.legacy { es5_helpers::NS } else { HELPER_NS });
         }
-        if self.sheets_of.iter().any(|list| !list.is_empty()) {
+        if self.loads_sheets(chunk) {
             if self.scripts.is_some() {
                 // The file is no module, and `modulepreload` would get it as one.
                 out.push_str(&HELPER_SHEETS.replace("if (!has(\"modulepreload\", at(script))) add(\"modulepreload\", at(script)); ", ""));
@@ -7313,7 +7324,11 @@ impl Bundler<'_> {
                 default_value = Some(self.text_of(&exports[0].1, names));
             }
             if (!exports.is_empty() || root_stars || !links.exports[chunk].is_empty()) && cjs_entry.is_none() && !default_only && (format != Format::Iife || self.global_name.is_some()) {
-                out.push_str(if self.legacy { es5_helpers::EXPORT } else { HELPER_EXPORT });
+                // (A file that the table of the scripts runs is given the function with its `require`.)
+                let given = self.scripts.is_some() && !self.plan.chunks[chunk].is_entry;
+                if !given {
+                    out.push_str(if self.legacy { es5_helpers::EXPORT } else { HELPER_EXPORT });
+                }
                 if format == Format::Iife {
                     out.push_str("var __exports = {};\n");
                 }
@@ -7333,8 +7348,8 @@ impl Bundler<'_> {
                         }
                     }
                 }
-                let _ = writeln!(out, "__export({target}, {{ {} }});", fields.join(", "));
-                if format == Format::Cjs {
+                let _ = writeln!(out, "{}({target}, {{ {} }});", if given { "require.give" } else { "__export" }, fields.join(", "));
+                if format == Format::Cjs && !given {
                     out.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
                 }
             }

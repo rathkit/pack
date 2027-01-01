@@ -3,7 +3,7 @@
 // same files. Small limits for cutting a bundle into pieces make the programs, which are small, go the way big ones do.
 //   node tools/run-rebuild.mjs [name...]
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,6 +77,36 @@ for (const name of names) {
       watcher.kill('SIGINT');
       await new Promise((r) => (watcher.exitCode !== null ? r() : watcher.once('exit', r)));
     }
+  }
+}
+
+// An entry that is a plain script is written without the function around a CommonJS file, until another file imports it or it uses `exports` or `this`.
+if (!only.length) {
+  const dir = join(tmp, 'plain-entries');
+  mkdirSync(dir);
+  const plain = 'function f(a) { return a + 1 }\nconsole.log(f(1));\n';
+  const steps = [['b.js', "import './a.js';\n"], ['a.js', `${plain}console.log(2);\n`], ['b.js', "console.log('b');\n"], ['a.js', 'exports.x = 1;\n'], ['a.js', plain], ['b.js', "console.log(require('./a.js'));\n"], ['b.js', 'console.log(5);\n'], ['a.js', 'console.log(this);\n']];
+  for (const flags of [[], ['--minify']]) {
+    writeFileSync(join(dir, 'a.js'), plain);
+    writeFileSync(join(dir, 'b.js'), "console.log('b');\n");
+    const args = ['bundle', 'a.js', 'b.js', '--splitting', '--no-config', ...flags];
+    const text = (out) => ['a.js', 'b.js'].map((file) => (existsSync(join(dir, out, file)) ? readFileSync(join(dir, out, file), 'utf8') : '')).join('\n----\n');
+    const watcher = spawn(bin, [...args, '--outdir', 'warm', '--watch'], { cwd: dir, env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let log = '';
+    watcher.stderr.on('data', (d) => (log += d));
+    for (let i = 0; i < 150 && !/^watching /m.test(log); i++) await sleep(20);
+    for (const [file, code] of steps) {
+      writeFileSync(join(dir, file), code);
+      const cold = spawnSync(bin, [...args, '--outdir', 'cold'], { cwd: dir, env, encoding: 'utf8' });
+      for (let t = 0; t < 250 && text('warm') !== text('cold'); t++) await sleep(20);
+      compared++;
+      if (cold.status !== 0 || text('warm') !== text('cold')) {
+        failed++;
+        console.log(`FAIL plain entries ${flags.join(' ')}: after ${file} became ${JSON.stringify(code)} the rebuilt output is not that of a fresh build`);
+      }
+    }
+    watcher.kill('SIGINT');
+    await new Promise((r) => (watcher.exitCode !== null ? r() : watcher.once('exit', r)));
   }
 }
 rmSync(tmp, { recursive: true, force: true });

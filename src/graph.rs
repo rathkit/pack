@@ -480,16 +480,22 @@ impl Graph {
     /// An entry that is a plain script, with nothing of CommonJS in it, is code like that of an ES module: it needs no function around it, and what it
     /// does not use is left out. (`this` at the top is `{}` in CommonJS, `arguments` is there, and a `return` ends it: a file with one of them stays one.)
     pub fn plain_entries(&mut self) {
-        let mut plain: Vec<ModuleId> = self.entries.iter().copied().filter(|&id| self.module(id).is_plain()).collect();
+        let mut plain: Vec<ModuleId> = self.entries.iter().copied().filter(|&id| self.module(id).record.plain || self.module(id).is_plain()).collect();
         if !plain.is_empty() {
             for module in &self.modules {
                 plain.retain(|id| !module.edges.iter().any(|edge| matches!(edge, Edge::Module(to) if to == id)));
             }
         }
-        for id in plain {
-            let module = &mut self.modules[id.index()];
-            module.kind = ModuleKind::Esm;
-            module.record.plain = true;
+        // (A module of the last build may have been one and be none now: something imports it. What was worked out from it as it was is of no use then.)
+        for module in &mut self.modules {
+            let is = plain.contains(&module.id);
+            if module.record.plain != is {
+                module.kind = if is { ModuleKind::Esm } else { ModuleKind::CommonJs };
+                module.record.plain = is;
+                module.memo = Memo::default();
+                *self.kept_links.get_mut().unwrap() = None;
+                *self.kept_shake.get_mut().unwrap() = None;
+            }
         }
     }
 

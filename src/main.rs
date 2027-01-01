@@ -2925,9 +2925,9 @@ fn run_build(job: &Job) -> Outcome {
         entry_names.push(None);
     }
     bundle_options.entry_names = entry_names;
-    // (Not where a file is known by what its exports are: a script with a name, a `.cjs`, a module that is replaced in a page, or one that is kept for the next build.)
+    // (Not where a file is known by what its exports are: a script with a name, a `.cjs`, or a module that is replaced in a page.)
     let is_program = matches!(bundle_options.format, rathkit_pack::bundle::Format::Esm | rathkit_pack::bundle::Format::Iife) && bundle_options.global_name.is_none() && bundle_options.universal.is_none();
-    if is_program && !bundle_options.hmr && !bundle_options.preserve_modules && options.federation.is_none() && options.cache.is_none() && !options.alone {
+    if is_program && !bundle_options.hmr && !bundle_options.preserve_modules && options.federation.is_none() && !options.alone {
         graph.plain_entries();
     }
     // A big file is parsed in segments, in the memory of several threads, and put together in that of one. What the others hold is not used again
@@ -2981,7 +2981,9 @@ fn run_build(job: &Job) -> Outcome {
         return outcome;
     }
     let shake_at = Instant::now();
-    let entry_exports = !bundle_options.unread_entries && !(bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none() && bundle_options.scripts.as_ref().is_none_or(|scripts| scripts.around.is_none()));
+    // (A script without a name has nobody to hand its exports to.)
+    bundle_options.unread_entries |= bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none() && bundle_options.scripts.as_ref().is_none_or(|scripts| scripts.around.is_none());
+    let entry_exports = !bundle_options.unread_entries;
     let shaken = if job.treeshake { rathkit_pack::shake::shake_entries(&graph, &linked, entry_exports) } else { rathkit_pack::shake::keep_everything(&graph) };
     if timing {
         eprintln!("  shake: {:.1} ms{}", shake_at.elapsed().as_secs_f64() * 1000.0, rathkit_pack::par::memory_note());
