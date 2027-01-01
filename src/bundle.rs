@@ -346,8 +346,6 @@ pub struct Options {
     pub banner_css: Option<String>,
     pub footer_css: Option<String>,
     /// Remove every `console.*(...)` call, and every `debugger` statement.
-    pub drop_console: bool,
-    pub drop_debugger: bool,
     /// How files are named: `[name]` and `[hash]` (a hash of what is in the file and in the files it loads) filled in. Entries and the
     /// other chunks have a template each; none means the names the build chooses (`name`, and `name-hash` or `chunk-hash` for the rest).
     pub entry_template: Option<String>,
@@ -472,7 +470,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { all_comments: false, escape: Default::default(), minify_target: None, css_target: None, first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, interop: Interop::Auto, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { all_comments: false, escape: Default::default(), minify_target: None, css_target: None, first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, interop: Interop::Auto, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -482,7 +480,7 @@ macro_rules! borrow_again {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
         param_consts, top_consts, copied, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
-        drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
+        runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
         emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, interop, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
@@ -1057,8 +1055,6 @@ struct Bundler<'a> {
     tla_possible: bool,
     /// Some module does use top-level await, so the program is wrapped.
     tla_wrap: bool,
-    drop_console: bool,
-    drop_debugger: bool,
     out_extensions: Vec<(String, String)>,
     /// `--target`: syntax newer than this is rewritten.
     target: crate::target::Target,
@@ -1647,8 +1643,6 @@ impl<'a> Bundler<'a> {
             registry_externals: Vec::new(),
             tla_possible: false,
             tla_wrap: false,
-            drop_console: false,
-            drop_debugger: false,
             out_extensions: Vec::new(),
             target: crate::target::Target::ESNEXT,
             legacy: false,
@@ -1705,6 +1699,10 @@ impl<'a> Bundler<'a> {
     fn outside(&self, spec: &str) -> String {
         match self.copied.get(spec) {
             Some(copy) => json_string(&address_from(&self.plan.chunks[self.emitting].file, &copy.url, &copy.name)),
+            None if self.graph.outside_files.has(std::path::Path::new(spec)) => {
+                let address = relative_specifier(&self.plan.chunks[self.emitting].file, &self.graph.outside_files.from_output(std::path::Path::new(spec)));
+                json_string(address.strip_prefix("./").filter(|rest| rest.starts_with("../")).unwrap_or(&address))
+            }
             None => json_string(spec),
         }
     }
@@ -1724,8 +1722,6 @@ impl<'a> Bundler<'a> {
         self.registry = options.hmr;
         self.runner = options.runner;
         self.react_refresh = options.hmr && options.react_refresh;
-        self.drop_console = options.drop_console;
-        self.drop_debugger = options.drop_debugger;
         self.out_extensions = options.out_extensions.clone();
         self.target = options.target;
         self.legacy = options.target.lacks_es2015();
@@ -2058,6 +2054,17 @@ impl<'a> Bundler<'a> {
             let dropped: HashSet<&str> = self.sheet_files.iter().zip(&self.plan.chunks).filter(|(file, _)| file.dropped).map(|(_, chunk)| chunk.file.as_str()).collect();
             files.retain(|file| !dropped.contains(file.name.as_str()));
             chunk_infos.retain(|info| !dropped.contains(info.file.as_str()));
+        }
+        // Two files cannot have one name: one of them would be lost.
+        let mut named: crate::fxhash::FastMap<&str, usize> = Default::default();
+        for (i, file) in files.iter().enumerate() {
+            let other = *named.entry(file.name.as_str()).or_insert(i);
+            // (With `--outfile a.css` the sheet is written in the place of the script that stands for it.)
+            let of_sheet = |name: &str| self.plan.chunks.iter().any(|chunk| chunk.file == name && !chunk.roots.is_empty() && chunk.roots.iter().all(|root| self.graph.module(*root).css.is_some()));
+            if other != i && (files[other].code != file.code || files[other].data != file.data) && !of_sheet(&file.name) {
+                let message = format!("Two output files share the same path but have different contents: {} (`[dir]`, `[name]` or `[hash]` in `--entry-names`, `--chunk-names` or `--asset-names` tells them apart)", file.name);
+                return Err(vec![Diagnostic { severity: crate::graph::Severity::Error, message, file: None, pos: None }]);
+            }
         }
         let mut output = Output { files, chunks: chunk_infos, hmr: None };
         if self.hashed && !options.hash_later {
@@ -2624,16 +2631,17 @@ impl<'a> Bundler<'a> {
                 }
             }
         }
-        let mut seen = crate::fxhash::FastSet::default();
+        // (One file for what is the same. Two that are not the same are both given, and that is an error: see `emit`.)
+        let mut seen: crate::fxhash::FastSet<(String, &[u8])> = crate::fxhash::FastSet::default();
         for module in &graph.modules {
             if let (true, Some(asset)) = (self.included(module.id) || used_by_sheets.contains(&module.id), &module.asset) {
-                if options.emit_assets && (asset.inlined.is_none() || opened.contains(&module.id)) && seen.insert(asset.name.clone()) {
+                if options.emit_assets && (asset.inlined.is_none() || opened.contains(&module.id)) && seen.insert((asset.name.clone(), asset.data.as_slice())) {
                     files.push(OutputFile { name: asset.name.clone(), code: String::new(), map: None, data: Some(asset.data.as_ref().clone()), original: Some(asset.original.clone()), title: None });
                 }
             }
         }
         for copy in self.copied.values().filter(|_| options.emit_assets) {
-            if seen.insert(copy.name.clone()) {
+            if seen.insert((copy.name.clone(), copy.data.as_slice())) {
                 files.push(OutputFile { name: copy.name.clone(), code: String::new(), map: None, data: Some(copy.data.as_ref().clone()), original: Some(copy.original.clone()), title: None });
             }
         }
@@ -2744,6 +2752,7 @@ impl<'a> Bundler<'a> {
             linked: !needs.is_empty() || raw.contains("require") || self.script_links.iter().any(|(needs, _)| needs.contains(&c)),
             waits: *waits,
             outside: self.globals.iter().filter(|(spec, _)| raw.contains(&format!("require({})", json_string(spec)))).map(|(spec, name)| (spec.as_str(), name.as_str())).collect(),
+            exports: !self.unread_entries || chunk.roots.iter().any(|root| { let module = self.graph.module(*root); module.kind != ModuleKind::Esm && !module.record.plain }),
             given: scripts.around.clone().or_else(|| self.global_name.as_deref().map(scripts::global)).filter(|_| chunk.is_entry),
         };
         Some(scripts::around(scripts, &file, options.minify.whitespace, self.legacy))
@@ -3321,7 +3330,7 @@ impl<'a> Bundler<'a> {
 
     /// The texts of the modules a chunk holds, escaped for a map's `sourcesContent`, by module number.
     fn escape_sources(&self, ids: &[u32]) -> crate::fxhash::FastMap<u32, String> {
-        let texts: Vec<&str> = ids.iter().map(|&i| self.graph.modules[i as usize].source.as_str()).collect();
+        let texts: Vec<&str> = ids.iter().map(|&i| self.graph.modules[i as usize].text()).collect();
         ids.iter().copied().zip(crate::sourcemap::escape_texts(&texts)).collect()
     }
 
@@ -3333,7 +3342,7 @@ impl<'a> Bundler<'a> {
             let id = marks[span.mark].module;
             if !std::mem::replace(&mut met[id.index()], true) {
                 let module = self.graph.module(id);
-                builder.add_source(shown_path(module, options), Some(std::borrow::Cow::Borrowed(module.source.as_str())));
+                builder.add_source(shown_path(module, options), Some(std::borrow::Cow::Borrowed(module.text())));
                 keys.push((id.index() as u32, u32::MAX));
             }
         }
@@ -4037,6 +4046,8 @@ impl<'a> Bundler<'a> {
                             continue;
                         }
                         sources.push(id);
+                        // (Its own file first of all: when nobody reads the exports of an entry, nothing else names that file.)
+                        deps.extend(self.plan.of_module[id.index()].filter(|&d| d != c));
                         stack.extend(self.bound_modules(id));
                         for (request, edge) in graph.module(id).record.requests.iter().zip(&graph.module(id).edges) {
                             if let Edge::Module(t) = edge {
@@ -4389,8 +4400,6 @@ impl<'a> Bundler<'a> {
         fork.runner = self.runner;
         fork.react_refresh = self.react_refresh;
         fork.tla_possible = self.tla_possible;
-        fork.drop_console = self.drop_console;
-        fork.drop_debugger = self.drop_debugger;
         fork.out_extensions = self.out_extensions.clone();
         fork.target = self.target;
         fork.param_consts = self.param_consts.clone();
@@ -4532,7 +4541,7 @@ impl<'a> Bundler<'a> {
         for edge in &module.edges {
             match edge {
                 Edge::Module(id) => (0u8, id.index()).hash(&mut h),
-                Edge::External(spec) => (1u8, spec, self.copied.get(spec).map(|copy| &copy.name)).hash(&mut h),
+                Edge::External(spec) => (1u8, spec, &self.graph.outside_files.out_dir, self.copied.get(spec).map(|copy| &copy.name)).hash(&mut h),
                 Edge::Unresolved => 2u8.hash(&mut h),
                 Edge::Unasked => 3u8.hash(&mut h),
             }
@@ -4551,7 +4560,7 @@ impl<'a> Bundler<'a> {
         // Its own text (the number above holds what other modules can read of it, not the text).
         match module.stamp {
             Some(stamp) => stamp.hash(&mut h),
-            None => module.source.hash(&mut h),
+            None => (&module.source, &module.shown).hash(&mut h),
         }
         // And the properties of objects nothing writes that it reads as values.
         if self.shaken.frozen_folded {
@@ -4615,7 +4624,7 @@ impl<'a> Bundler<'a> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let graph = self.graph;
-        (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
+        (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.legacy).hash(&mut h);
         (self.preserve, self.preserve_entries, self.splitting, &self.scripts, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
         format!("{:?}", (self.target, self.cjs_exports, self.format, (self.universal, self.unread_entries, self.marked_default, &self.global_name), &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, graph.assign_fields, self.interop, &graph.defines, &graph.pure_calls)).hash(&mut h);
@@ -4629,6 +4638,16 @@ impl<'a> Bundler<'a> {
     /// Whether a module of the output loads `root` with `import()`.
     fn loaded_later(&self, root: ModuleId) -> bool {
         self.graph.modules.iter().filter(|m| self.included(m.id)).any(|m| m.record.requests.iter().zip(&m.edges).any(|(request, edge)| request.kind == RequestKind::Dynamic && matches!(edge, Edge::Module(to) if *to == root)))
+    }
+
+    /// Something in the chunk `c` loads a file that has style sheets. (The page has those of its entries.)
+    fn loads_sheets(&self, c: usize) -> bool {
+        let sheets = |to: &ModuleId| self.plan.root_chunk.get(to).and_then(|&c| self.sheets_of.get(c)).is_some_and(|list| !list.is_empty());
+        let loads = |id: &ModuleId| {
+            let module = self.graph.module(*id);
+            module.record.requests.iter().zip(&module.edges).any(|(request, edge)| request.kind == RequestKind::Dynamic && matches!(edge, Edge::Module(to) if sheets(to)))
+        };
+        !self.sheets_of.is_empty() && self.plan.chunks[c].modules.iter().any(loads)
     }
 
     /// What each root makes available to whoever loads it.
@@ -4927,6 +4946,8 @@ impl<'a> Scanner<'_, 'a> {
         match (&kept, ast[decl].kind) {
             // Declarators nothing uses are cut out, and only the ones that stay are looked at.
             (Some(kept), NodeKind::VarDecl { decls, .. }) => {
+                // (The word it starts with is not part of what is looked at below.)
+                self.lower_block_scoped(decl);
                 let all = ast.list(decls);
                 for &d in all.iter().filter(|d| kept.contains(d)) {
                     self.walk(d, false);
@@ -5760,19 +5781,6 @@ impl<'a> Scanner<'_, 'a> {
             }
             }
             }
-            // `--drop:console`: a call of a method of the global `console` is not made.
-            NodeKind::Call { callee, .. }
-                if self.bundler.drop_console
-                    && matches!(ast[callee].kind, NodeKind::Member { object, .. } if matches!(ast[object].kind, NodeKind::Ident(n) if ast.atom(n) == "console") && self.semantic.symbol_of(object).is_none()) =>
-            {
-                self.push(node, vec![Piece::Text("(void 0)".into())]);
-                return;
-            }
-            // `--drop:debugger`
-            NodeKind::Debugger if self.bundler.drop_debugger => {
-                self.push(node, vec![Piece::Text(";".into())]);
-                return;
-            }
             NodeKind::Call { callee, args } => {
                 // `require.resolve("x")` becomes the path it resolved to.
                 if let NodeKind::Member { object, prop } = ast[callee].kind {
@@ -5800,10 +5808,10 @@ impl<'a> Scanner<'_, 'a> {
                                 self.push(node, pieces);
                                 return;
                             }
-                            // A file left outside the bundle (a native addon) is loaded from where it is.
+                            // A file left outside the bundle (a native addon) is loaded from where it is, and a package under the name that a plugin gave it.
                             let external = self.module.record.request_index(&spec, RequestKind::Require).map(|i| &self.module.edges[i]);
                             if let Some(Edge::External(path)) = external {
-                                if *path != spec && std::path::Path::new(path).is_absolute() {
+                                if *path != spec {
                                     self.bundler.helpers.require_shim = true;
                                     self.push(list[0], vec![Piece::Outside(path.clone())]);
                                     return;
@@ -5825,7 +5833,7 @@ impl<'a> Scanner<'_, 'a> {
                         return;
                     }
                     let at = self.module.record.request_index(ast.atom(spec), RequestKind::Dynamic);
-                    if let Some(Edge::External(path)) = at.map(|i| &self.module.edges[i]).filter(|edge| matches!(edge, Edge::External(path) if self.bundler.copied.contains_key(path.as_str()))) {
+                    if let Some(Edge::External(path)) = at.map(|i| &self.module.edges[i]).filter(|edge| matches!(edge, Edge::External(path) if path != ast.atom(spec) || self.bundler.copied.contains_key(path.as_str()))) {
                         self.push(source, vec![Piece::Outside(path.clone())]);
                     }
                 }
@@ -6283,7 +6291,7 @@ fn import_statements(from: &str, taken: &[(&ExtName, &str)], out: &mut String) {
     }
 }
 
-pub(crate) fn is_identifier_name(text: &str) -> bool {
+pub fn is_identifier_name(text: &str) -> bool {
     let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
     text.as_bytes().first().is_some_and(|b| part(b) && !b.is_ascii_digit()) && text.as_bytes().iter().all(part)
 }
@@ -6978,7 +6986,7 @@ impl Bundler<'_> {
                 continue;
             }
             match module.kind {
-                ModuleKind::Esm if module.record.script => sloppy |= !starts_with_strict_directive(&module.source),
+                ModuleKind::Esm if module.record.script || module.record.plain => sloppy |= !starts_with_strict_directive(&module.source),
                 ModuleKind::Esm => return false,
                 ModuleKind::CommonJs => sloppy |= !starts_with_strict_directive(&module.source),
                 _ => {}
@@ -7269,7 +7277,7 @@ impl Bundler<'_> {
         if has_ns {
             out.push_str(if self.legacy { es5_helpers::NS } else { HELPER_NS });
         }
-        if self.sheets_of.iter().any(|list| !list.is_empty()) {
+        if self.loads_sheets(chunk) {
             if self.scripts.is_some() {
                 // The file is no module, and `modulepreload` would get it as one.
                 out.push_str(&HELPER_SHEETS.replace("if (!has(\"modulepreload\", at(script))) add(\"modulepreload\", at(script)); ", ""));
@@ -7322,7 +7330,11 @@ impl Bundler<'_> {
                 default_value = Some(self.text_of(&exports[0].1, names));
             }
             if (!exports.is_empty() || root_stars || !links.exports[chunk].is_empty()) && cjs_entry.is_none() && !default_only && (format != Format::Iife || self.global_name.is_some()) {
-                out.push_str(if self.legacy { es5_helpers::EXPORT } else { HELPER_EXPORT });
+                // (A file that the table of the scripts runs is given the function with its `require`.)
+                let given = self.scripts.is_some() && !self.plan.chunks[chunk].is_entry;
+                if !given {
+                    out.push_str(if self.legacy { es5_helpers::EXPORT } else { HELPER_EXPORT });
+                }
                 if format == Format::Iife {
                     out.push_str("var __exports = {};\n");
                 }
@@ -7342,8 +7354,8 @@ impl Bundler<'_> {
                         }
                     }
                 }
-                let _ = writeln!(out, "__export({target}, {{ {} }});", fields.join(", "));
-                if format == Format::Cjs {
+                let _ = writeln!(out, "{}({target}, {{ {} }});", if given { "require.give" } else { "__export" }, fields.join(", "));
+                if format == Format::Cjs && !given {
                     out.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
                 }
             }

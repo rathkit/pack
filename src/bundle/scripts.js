@@ -21,6 +21,11 @@ function (self, name, base, apart, first) {
     else list.push(file);
     return list;
   };
+  // What a file gives to the others.
+  var give = function (exports, all) {
+    for (var name in all) Object.defineProperty(exports, name, { get: all[name], enumerable: true });
+    Object.defineProperty(exports, "__esModule", { value: true });
+  };
   // `ran` has the files that have run, for one entry or for all of them.
   var run = function (file, ran) {
     if (ran[file]) return ran[file].wait;
@@ -34,6 +39,7 @@ function (self, name, base, apart, first) {
     require.load = function (other) {
       return ready(other).then(function () { return run(other, ran); }).then(function () { return ran[other].module.exports; });
     };
+    require.give = give;
     if (page || self.location) require.url = address(file);
     var body = function () { return entry.code.call(void 0, one.module.exports, require, one.module); };
     return one.wait = waits.length ? Promise.all(waits).then(body) : body();

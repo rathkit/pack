@@ -1,14 +1,21 @@
 {
   "name": "rathkit-pack-test-deps-libraries",
   "private": true,
-  "description": "Tools that build libraries, for tools/run-in-code.mjs. Nothing of them is shipped.",
+  "description": "Tools that build libraries, and Bun, for tools/run-in-code.mjs and tools/run-bun.mjs. Nothing of them is shipped.",
   "dependencies": {
     "@vercel/ncc": "0.45.1",
+    "bun-types": "1.5.0",
     "bunchee": "7.2.1",
     "tsdown": "0.23.13",
     "tsup": "9.0.0",
     "typescript": "5.9.3",
     "unbuild": "3.6.1"
+  },
+  "optionalDependencies": {
+    "@oven/bun-darwin-aarch64": "1.5.0",
+    "@oven/bun-linux-aarch64": "1.5.0",
+    "@oven/bun-linux-x64": "1.5.0",
+    "@oven/bun-windows-x64": "1.5.0"
   },
   "packageManager": "pnpm@12.14.0"
 }

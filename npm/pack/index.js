@@ -148,6 +148,7 @@ function toArgs(options, cleanups) {
     else for (const [kind, text] of Object.entries(value ?? {})) args.push(`${flag}:${kind}=${text}`);
   }
   each('--drop', options.drop);
+  if (options.dropLabels?.length) args.push(`--drop-labels=${options.dropLabels.join()}`);
   each('--inject', options.inject);
   add('--legal-comments', options.legalComments);
   Object.entries(options.supported ?? {}).forEach(([name, value]) => args.push(`--supported:${name}=${value}`));
@@ -305,7 +306,8 @@ let parts = null;
 function part(name) {
   if (name !== 'host') part('host');
   if (parts && existsSync(join(parts, `${name}.mjs`))) return require(join(parts, `${name}.mjs`));
-  if (typeof require('node:module').registerHooks !== 'function') throw new Error(`rkp: rkp(tool, options) with another tool's options needs Node.js 22.15 or later, and this is ${process.version}`);
+  // (Bun has no hooks, and `rkp('bun', …)` needs none.)
+  if (!process.versions.bun && typeof require('node:module').registerHooks !== 'function') throw new Error(`rkp: rkp(tool, options) with another tool's options needs Node.js 22.15 or later, and this is ${process.version}`);
   const exe = binaryPath();
   const { status, stdout, stderr, error } = spawnSync(exe, ['--plugin-host', ...(name === 'host' ? [] : [name])], { encoding: 'utf8', maxBuffer: 1 << 26 });
   if (status !== 0 || !stdout) throw new Error(`rkp: cannot start ${exe}: ${error?.message ?? stderr}`);

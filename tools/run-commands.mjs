@@ -5,10 +5,10 @@
 //   node tools/run-commands.mjs [PATH OF rkp]
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
+import { freePort } from './lib/ports.mjs';
 
 const root = dirname(import.meta.dirname);
 const bin = resolve(process.argv[2] ?? process.env.RATHKIT_PACK_BIN ?? join(root, 'target', 'release', process.platform === 'win32' ? 'rkp.exe' : 'rkp'));
@@ -54,9 +54,6 @@ module.exports = (env, argv) => ({
   'public/index.html': '<!doctype html><title>Commands</title><body><script src="/js/main.js"></script></body>',
   'src/index.js': "import text from './words.txt';\nimport('./later.js' /* webpackChunkName: \"later\" */).then((later) => { document.body.append([NAME, text, later.default].join()); });\n",
   'src/later.js': "export default 'later';\n", 'src/about.js': "console.log('about');\n", 'src/words.txt': 'words', 'src/bad.js': "import './nothing.js';\n",
-});
-const freePort = () => new Promise((done) => {
-  const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => done(port)); });
 });
 const started = [];
 const start = async (cwd, command, args, port) => {

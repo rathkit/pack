@@ -86,10 +86,10 @@ fn wrapped_lines_are_joined_where_the_break_means_nothing() {
     assert!(text.contains("\treturn a + b;\n"), "{text:?}");
     assert!(text.contains("[f(1, 2), 'a,', /[(]/.source];"), "{text:?}");
     assert!(text.contains("{ one: 1, two: x ? 'yes' : 'no' };"), "{text:?}");
-    assert!(text.contains("'abc'.toUpperCase().length\n"), "{text:?}");
+    assert!(text.contains("'abc'.toUpperCase().length;\n"), "{text:?}");
     // (What stands after the `return` never runs.)
     assert!(text.contains("\treturn\n}") && !text.contains("return x"), "{text:?}");
-    assert!(text.contains("const n = x\n++globalThis.count\n"), "{text:?}");
+    assert!(text.contains("const n = x;\n++globalThis.count;\n"), "{text:?}");
     assert!(text.contains("= 1\n\t.toString()"), "{text:?}");
     if !ran.is_empty() {
         assert!(ran.contains("'a,'") && ran.contains("two: 'yes'"), "{ran}");

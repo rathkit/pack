@@ -69,7 +69,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--inject:FILE` | supported | | `inject` |
 | `--banner:js=`, `--banner:css=`, `--footer:js=`, `--footer:css=` | supported | | `banner`, `footer` |
 | `--drop:console`, `--drop:debugger` | supported | | `drop-console-debugger` |
-| `--drop-labels=` | gap | gap 5 | `gap-drop-labels` |
+| `--drop-labels=` | supported | | `drop-labels` |
 | `--pure:NAME` | supported | | `pure` |
 | `--ignore-annotations` | gap | gap 5 | `gap-ignore-annotations` |
 | `--tree-shaking=true\|false` | supported | | `tree-shaking-false` |
@@ -112,7 +112,7 @@ differ are listed. An option the API does not have is a `TypeError` (a typo is n
 | `write` | gap | `write: false` and `outputFiles` (gap 7) | `gap-api-write-false` |
 | `stdin` | gap | gap 6 | `gap-api-stdin` |
 | `supported` | partly | as `--supported:` | `api-supported` |
-| `dropLabels`, `ignoreAnnotations`, `jsxSideEffects` | gap | gap 5 | none (an unknown option is a `TypeError`) |
+| `ignoreAnnotations`, `jsxSideEffects` | gap | gap 5 | none (an unknown option is a `TypeError`) |
 | `mangleProps`, `reserveProps`, `mangleQuoted`, `mangleCache` | gap | gap 4 | `gap-api-mangleProps` |
 | `outbase`, `sourceRoot`, `lineLimit`, `logOverride`, `nodePaths` | gap | gaps 3, 8, 10 | none (an unknown option is a `TypeError`) |
 | `plugins` | partly | plugin objects (esbuild's `{ name, setup(build) }` among them, and Rollup and Vite hooks), `{ module }` descriptors, or a config file; see the plugin table | `tools/run-plugins.mjs` |
@@ -141,7 +141,7 @@ What is different:
 
 | | With Pack |
 | --- | --- |
-| `mangleProps`, `mangleCache`, `dropLabels`, `ignoreAnnotations`, `jsxSideEffects`, `nodePaths`, `absPaths` | no effect, and a warning that names the option |
+| `mangleProps`, `mangleCache`, `ignoreAnnotations`, `jsxSideEffects`, `nodePaths`, `absPaths` | no effect, and a warning that names the option |
 | `charset` | as in esbuild for scripts: what is not ASCII is escaped unless it is `'utf8'`. Style sheets keep it |
 | `lineLimit`, `logOverride`, `logStyle` | no effect |
 | `legalComments: 'inline'` | the comments are at the end of the file |
@@ -175,7 +175,7 @@ Each is a candidate for an issue. They are numbered as the rows above name them.
 2. Output naming: one file per entry without `--splitting`, a single entry's file named after it, `--outbase`.
 3. `[dir]` in `--entry-names` and `--chunk-names`.
 4. Property mangling: `--mangle-props`, `--reserve-props`, `--mangle-quoted`, `--mangle-cache`.
-5. Feature switches: `--drop-labels`, `--ignore-annotations`, `--jsx-side-effects`.
+5. Feature switches: `--ignore-annotations`, `--jsx-side-effects`.
 6. `stdin` in `build(options)` of the package (the command and `rkp('esbuild', …)` have it).
 7. `write: false` with `outputFiles` and `metafile: true` in `build(options)` of the package (`rkp('esbuild', …)` has them).
 8. Source map extras: `--sourcemap=both`, `--source-root`, `--sourcefile`.

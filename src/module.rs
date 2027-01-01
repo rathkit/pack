@@ -169,6 +169,8 @@ pub struct ModuleRecord {
     pub is_esm: bool,
     /// Compiled by itself, and not an ES module: its top level is that of the page, or of a CommonJS module.
     pub script: bool,
+    /// A script that is read as an ES module, though without the strictness of one (see `Graph::plain_entries`).
+    pub plain: bool,
     /// The file uses `module`, `exports` or `require` freely, as CommonJS does.
     pub uses_commonjs_globals: bool,
     /// For JSX compiled to the automatic runtime: the request for `jsx-runtime`.

@@ -120,6 +120,7 @@ jobs:
       - run: node tools/run-css-engines.mjs
       - run: pnpm install --dir test-deps-libraries --frozen-lockfile --ignore-scripts
       - run: node tools/run-in-code.mjs
+      - run: node tools/run-bun.mjs
       - run: node tools/check-types.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
@@ -305,6 +306,7 @@ jobs:
         env:
           # (The Chrome that the Windows machines come with.)
           CHROME: ${{ runner.os == 'Windows' && 'C:\Program Files\Google\Chrome\Application\chrome.exe' || '' }}
+      - run: node tools/run-bun.mjs
       - run: node tools/check-types.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs

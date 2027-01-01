@@ -344,8 +344,8 @@ fn banner_footer_and_dropped_calls() {
         assert!(String::from_utf8_lossy(&run.stdout).starts_with("shadowed"), "{text}");
         assert!(text.contains("a.js:2"), "minify={minify}: a banner broke the map:\n{text}");
     }
-    // Only console and debugger can be dropped; a banner is for js or css.
-    assert_eq!(rkp(&["--outfile", "x.mjs", "--drop:everything"]).status.code(), Some(2));
+    // What is dropped is a name; a banner is for js or css.
+    assert_eq!(rkp(&["--outfile", "x.mjs", "--drop:not-a-name"]).status.code(), Some(2));
     assert_eq!(rkp(&["--outfile", "x.mjs", "--banner:html=x"]).status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&dir);
 }

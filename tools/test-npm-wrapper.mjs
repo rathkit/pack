@@ -183,8 +183,9 @@ const tsc = join(testModules, 'typescript', 'bin', 'tsc');
 if (existsSync(tsc)) {
   writeFileSync(join(project, 'use.mts'), `import { build, serve, type Options, BuildError } from '@rathkit/pack';
 const typed: Options = { target: 'es2019', jsxDev: true, tsconfigRaw: { compilerOptions: {} }, inject: ['shim.js'], legalComments: 'linked', entryNames: '[name]-[hash]', chunkNames: 'c-[hash]', outExtension: { '.js': '.mjs' }, pure: ['a.b'], metafile: 'meta.json', entries: 'a.js', banner: { css: 'x' }, footer: 'y', drop: ['console', 'debugger'], packages: 'external', resolveExtensions: ['.ts'], preserveSymlinks: true, envDir: '.', envPrefix: ['A_'], envFiles: false, ssr: true, environment: 'ssr' };
-// @ts-expect-error only console and debugger can be dropped
 await build({ entries: 'a.js', drop: ['alert'] });
+// @ts-expect-error what is dropped is a name
+await build({ entries: 'a.js', drop: [1] });
 const options: Options = { entries: ['a.js'], outdir: 'dist', minify: { whitespace: true }, define: { A: '1' }, loader: { '.svg': 'dataurl' }, federation: { name: 'x' } };
 const result = await build(options);
 const files: string[] = result.files;

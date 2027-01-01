@@ -29,6 +29,8 @@ pub(super) struct ScriptFile<'t> {
     pub waits: bool,
     /// The external modules it reads, with the global each one is.
     pub outside: Vec<(&'t str, &'t str)>,
+    /// Its text may name `exports` or `module`.
+    pub exports: bool,
     /// The text around the exports of an entry.
     pub given: Option<(String, String)>,
 }
@@ -69,6 +71,14 @@ pub(super) fn around(scripts: &Scripts, file: &ScriptFile, small: bool, old: boo
     let exported = file.given.is_some();
     let (given, end) = file.given.clone().unwrap_or_else(|| (String::new(), ";".to_string()));
     if file.entry && !file.linked && file.outside.is_empty() && !file.waits {
+        if !exported && !file.exports {
+            let before = match (old, small) {
+                (true, _) => "(function () {",
+                (false, false) => "(() => {",
+                (false, true) => "(()=>{",
+            };
+            return (before.to_string(), "})();".to_string());
+        }
         // `module.exports` is set by a file whose entry is CommonJS.
         let exports = if !exported { "" } else { "return \"exports\" in module ? module.exports : exports;\n" };
         return (format!("{given}(function (exports, module) {{"), format!("{exports}}})({{}}, {{}}){end}"));
