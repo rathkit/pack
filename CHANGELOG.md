@@ -59,6 +59,7 @@ about stability.
 
 ### Fixed
 
+- On Windows a source map named files on another drive than the output with a path that leads nowhere. They have their whole path.
 - With `--minify`, names inside `with (object) { … }` were shortened or replaced by their value, although the object may have a property of that name. They stay as they are written.
 - `--no-bundle` and `rkp.transform('esbuild', …)` without a format: a script that starts with `"use strict"` keeps it.
 - Two words could become one where the source has no space between them, as code that was minified before often has none: `return"production"===process.env.NODE_ENV?x:y` became `returnx`. It happened with definitions, type casts (`return<T>x`), JSX, lowered syntax and members of a namespace, mostly without `--minify`.
