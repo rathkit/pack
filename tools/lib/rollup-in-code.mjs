@@ -173,6 +173,8 @@ const programs = {
   'watching': async ({ make, t, isRollup }, dir) => {
     const said = [];
     const plugin = { name: 'own', watchChange: (id, { event }) => void said.push(['watchChange', path.basename(id), event]), closeWatcher: () => void said.push(['closeWatcher']), buildStart() { said.push(['watchMode', this.meta.watchMode]); } };
+    // (macOS tells a new watcher of what was written a moment before it.)
+    if (process.platform === 'darwin') await new Promise((done) => setTimeout(done, 2000));
     const watcher = t.watch({ input: at(dir, 'src/one.js'), plugins: [plugin], ...quiet, output: { file: at(dir, 'out/one.js') } });
     let ends = 0;
     watcher.on('event', async (event) => {

@@ -2259,11 +2259,12 @@ function matchCodeGroups(paths) {
   codeGroups.forEach(({ test, name }, g) => {
     const named = new Map();
     paths.forEach((path, index) => {
+      // (A pattern is written with `/`. A function is given the id that its tool has: with `\` on Windows, but for Vite.)
       const id = path.replaceAll('\\', '/');
       if (test instanceof RegExp) test.lastIndex = 0;
       if (test !== undefined && test !== null && !(typeof test === 'function' ? test(id) : test instanceof RegExp ? test.test(id) : id.includes(test))) return;
       if (typeof name === 'string') return void matches[index].push(g);
-      const given = name(id, { getModuleInfo: (of) => moduleInfo.get(of) ?? null });
+      const given = name(isVite ? id : path, { getModuleInfo: (of) => moduleInfo.get(of) ?? null });
       if (typeof given !== 'string') return;
       if (!named.has(given)) named.set(given, groups.push({ ...groups[g], key: given, name: given }) - 1);
       matches[index].push(named.get(given));
