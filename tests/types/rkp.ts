@@ -31,6 +31,12 @@ export async function right() {
   (await (await rkp('rolldown', { input: 'a.ts', platform: 'node' })).generate({ minify: true })).output[0].code.length;
   (await rkp.build('rolldown', { input: 'a.ts', write: false, output: { format: 'cjs' } })).output.length + (await rkp.build('rolldown', [{ input: 'a.ts' }])).length;
   await rkp.watch('rolldown', { input: 'a.ts' }).close();
+  (await rkp.transform('swc', 'let a', { jsc: { target: 'es2022', parser: { syntax: 'typescript' } } })).code.length + rkp.minifySync('swc', 'a', { mangle: true }).code.length;
+  (await rkp('swc', { entry: 'a.js', output: { name: 'a', path: 'b' }, module: {} })).main.code.length;
+  (await rkp.minify('terser', { 'a.js': 'a' }, { toplevel: true, compress: { passes: 2 } })).code?.length;
+  rkp.transpileModule('typescript', 'let a: 1', { compilerOptions: { target: 9 }, reportDiagnostics: true }).diagnostics?.length;
+  (await rkp.transform({ code: 'let a: 1', file: 'a.ts', target: 'es2020', sourcemap: 'inline' })).map?.length;
+  rkp.minifySync({ code: 'a', topLevel: true }).warnings.join();
   const { files } = await rkp({ entries: 'src/main.ts', outdir: 'dist' });
   const server = await rkp.serve({ entries: 'src/main.ts', port: 5173 });
   return [files.length, server.url];
@@ -57,6 +63,10 @@ export function wrong() {
   rkp('rollup', { inputs: 'a.js' });
   // @ts-expect-error 'treeShake' does not exist
   rkp.build('rolldown', { input: 'a.js', treeShake: true });
+  // @ts-expect-error 'mangel' does not exist
+  rkp.minify('terser', 'a', { mangel: true });
+  // @ts-expect-error 'outdir' does not exist
+  rkp.transform({ code: 'a', outdir: 'dist' });
   // @ts-expect-error '"webpack"' is not assignable
   rkp.context('webpack', { entry: './x' });
   // @ts-expect-error does not exist on type 'Compiler'

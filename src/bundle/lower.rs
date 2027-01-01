@@ -254,6 +254,7 @@ impl Scanner<'_, '_> {
             NodeKind::ObjectPattern(_) if self.has_object_rest(node) && self.lowers(Feature::ObjectRest) && !self.lowers(Feature::Destructuring) && !self.skip.contains(&node) => self.lower_error(Feature::ObjectRest, node),
             // Fields, private members and static blocks are rewritten with the class that has them.
             // Fields, private members and static blocks are rewritten together: an engine can have some and lack the others.
+            NodeKind::Class { .. } if self.assigns_fields() && !self.lowers(Feature::Class) && self.fields_only(node) && (self.bundler.graph.experimental_decorators || !self.needs_standard_lowering(node)) => self.assign_fields(node),
             NodeKind::Class { .. } if (self.lowers(Feature::ClassField) || self.lowers(Feature::ClassPrivate) || self.lowers(Feature::ClassStaticBlock)) && !self.lowers(Feature::Class) && self.class_needs_lowering(node) => self.lower_class(node),
             NodeKind::Await(_) if self.fn_depth == 0 && self.lowers(Feature::TopLevelAwait) && !self.bundler.tla_possible => self.lower_error(Feature::TopLevelAwait, node),
             _ => {}

@@ -15,8 +15,8 @@ rkp bundle src/main.ts --outfile dist/app.mjs
   A build matches a package's `production` export condition and `rkp serve` its `development` one (`--mode` says otherwise;
   `--condition production` or `--condition development` overrides both).
 - Options in the style of esbuild's: `--banner:js=TEXT` / `--banner:css=TEXT` (`--banner=TEXT` is for scripts) and the same for
-  `--footer`, put around every file of that kind (source maps are moved to match; a banner goes before a `#!` line too, so a
-  script that needs one should put it in the banner); `--drop:console` (every `console.*(...)` call of the global `console`
+  `--footer`, put around every file of that kind (source maps are moved to match). The `#!` line of an entry stays the first line of its file,
+  before the banner, unless the banner starts with one of its own; `--drop:console` (every `console.*(...)` call of the global `console`
   becomes `(void 0)`, arguments included) and `--drop:debugger`; `--packages=external` (every package import is left out of the
   bundle: a name that is not a path, and not made into one by an alias); `--resolve-extensions=.ts,.js`; `--jsx-dev` (JSX to `jsxDEV` of `<import source>/jsx-dev-runtime`, with the file, line and column of each element, as React's development
   builds want; `"jsx": "react-jsxdev"` in a tsconfig does the same); `--tsconfig-raw=JSON` (a tsconfig given as text, used in place of any

@@ -11,7 +11,7 @@ pub(super) struct Blocks {
     /// The names given to block-scoped bindings and the references to them.
     pub(super) renames: HashMap<NodeId, String>,
     /// Declarations in a loop, whose names without a value start as `undefined` in every turn.
-    loop_decls: HashSet<NodeId>,
+    pub(super) loop_decls: HashSet<NodeId>,
     /// Function declarations in a block, which es5 has no place for in strict code.
     block_functions: HashSet<NodeId>,
     /// Declarations that are the head of a `for in` or `for of`.

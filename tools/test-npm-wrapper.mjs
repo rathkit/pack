@@ -112,6 +112,10 @@ for (const tool of ['webpack', 'rspack']) {
 const thrown = (...args) => { try { rkp(...args); return 'nothing'; } catch (error) { return error.constructor.name + ': ' + error.message; } };
 check(/^TypeError: .*'webpak' is not a tool/.test(thrown('webpak', {})), 'an unknown tool: ' + thrown('webpak', {}));
 check(/^TypeError: .*write rkp\\('webpack', options\\)/.test(thrown({ entry: './a.js', module: {} })), 'the options of a tool without its name: ' + thrown({ entry: './a.js', module: {} }));
+// One text, with Pack's own options.
+const text = await rkp.transform({ code: 'export const a: number = 1;', file: 'a.ts', sourcemap: true }).catch((error) => error);
+check(/needs Node\\.js 22\\.15/.test(text.message) || /const a = 1/.test(text.code) && JSON.parse(text.map).sources[0] === 'a.ts', 'rkp.transform({ code }) ' + JSON.stringify(text));
+check(/needs Node\\.js 22\\.15/.test(text.message) || (await rkp.transform({ code: 'let a = ;' }).catch((error) => error)) instanceof BuildError, 'a text that does not parse');
 check(/^TypeError: .*needs the arguments/.test(thrown('webpack')), 'a name alone: ' + thrown('webpack'));
 
 // Options of other kinds: text around the files, dropped calls, packages left out, extensions to try.

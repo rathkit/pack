@@ -114,6 +114,7 @@ const supported = {
 const partly = {
   'platform-neutral': [{}, [M, '--outfile=o.js', '--platform=neutral'], (r) => r.ok],
   'charset-utf8': [{ 'src/u.js': "export const s = 'h\u00e9llo';\n" }, ['src/u.js', '--outfile=o.js', '--charset=utf8'], (r) => r.ok && r.read('o.js').includes('h\u00e9llo')],
+  'charset-ascii': [{ 'src/u.js': "export const s = 'h\u00e9llo';\n" }, ['src/u.js', '--outfile=o.js', '--charset=ascii'], (r) => r.ok && r.read('o.js').includes('h\\xe9llo')],
   color: [{}, [M, '--outfile=o.js', '--color=false'], (r) => r.ok],
   'log-limit': [{}, [M, '--outfile=o.js', '--log-limit=0'], (r) => r.ok],
 };
@@ -132,7 +133,6 @@ const gaps = {
   'gap-ignore-annotations': [{}, [M, '--outfile=o.js', '--ignore-annotations']],
   'gap-jsx-side-effects': [{}, [M, '--outfile=o.js', '--jsx-side-effects']],
   'gap-outbase': [{}, [M, '--outdir=out', '--outbase=src']],
-  'gap-charset-ascii': [{ 'src/u.js': "export const s = 'h\u00e9llo';\n" }, ['src/u.js', '--outfile=o.js', '--charset=ascii']],
   'gap-line-limit': [{}, [M, '--outfile=o.js', '--line-limit=80']],
   'gap-source-root': [{}, [M, '--outfile=o.js', '--sourcemap', '--source-root=/x']],
   'gap-sourcefile': [{}, [M, '--outfile=o.js', '--sourcefile=x.js']],

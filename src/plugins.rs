@@ -380,6 +380,7 @@ pub fn functions_source(tool: &str) -> Option<&'static str> {
         "esbuild" => Some(include_str!("plugins/esbuild.mjs")),
         "vite" => Some(include_str!("plugins/vite.mjs")),
         "rollup" => Some(include_str!("plugins/rollup.mjs")),
+        "text" => Some(include_str!("plugins/text.mjs")),
         _ => None,
     }
 }

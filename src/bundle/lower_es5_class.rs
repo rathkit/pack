@@ -186,6 +186,7 @@ impl Scanner<'_, '_> {
         };
         let named = |pieces: &mut Vec<Piece>| pieces.extend(class_name.clone());
         // Fields set for each new object.
+        let assign = self.assigns_fields();
         let instance_fields: Vec<NodeId> = members.iter().copied().filter(|&m| matches!(ast[m].kind, NodeKind::ClassField { .. }) && !ast[m].has(crate::ast::flags::STATIC)).collect();
         // Private methods and accessors of the objects are recorded for each new object.
         let mut instance_brands: Vec<String> = Vec::new();
@@ -212,7 +213,12 @@ impl Scanner<'_, '_> {
                         self.es5.derived.insert(value);
                     }
                 }
-                self.es5.homes.insert(value, Home { base: base.clone(), is_static, init: init.clone(), is_ctor });
+                // (Fields that are assigned come after the parameter properties.)
+                let late = is_ctor && assign && !ast.param_props_of(value).is_empty();
+                if let (true, Some(init)) = (late, &init) {
+                    self.late_fields.insert(value, init.clone());
+                }
+                self.es5.homes.insert(value, Home { base: base.clone(), is_static, init: if late { None } else { init.clone() }, is_ctor });
             }
         }
         let mut body: Vec<Piece> = Vec::new();
@@ -238,12 +244,12 @@ impl Scanner<'_, '_> {
                 head.push(text(");"));
                 if derived {
                     head.push(text(" var _$this;"));
-                } else if let Some(init) = &init {
+                } else if let (Some(init), false) = (&init, self.late_fields.contains_key(&function)) {
                     head.push(Piece::Text(format!(" {init}.call(this);")));
                 }
                 self.insert(ba + 1, head);
                 if derived {
-                    self.insert(bb - 1, vec![text(" return _$this; ")]);
+                    self.insert(bb - 1, vec![text("; return _$this; ")]);
                 }
             }
             None => {
@@ -278,6 +284,16 @@ impl Scanner<'_, '_> {
                     match self.private_info(key) {
                         Some(info) => {
                             statements.push(Piece::Text(format!(" __privateAdd(this, {}, ", info.brand)));
+                        }
+                        None if assign => {
+                            let Some(v) = value else { continue };
+                            statements.push(text(" this["));
+                            statements.extend(self.field_key(f, key));
+                            statements.push(text("] = ("));
+                            statements.extend(self.rng(v));
+                            self.arrow_uses(v, false, &mut uses);
+                            statements.push(text(");"));
+                            continue;
                         }
                         None => {
                             let key_pieces = self.field_key(f, key);
@@ -357,6 +373,16 @@ impl Scanner<'_, '_> {
                     NodeKind::ClassField { key, value } => {
                         match self.private_info(key) {
                             Some(info) => statements.push(Piece::Text(format!(" __privateAdd(this, {}, ", info.brand))),
+                            None if assign => {
+                                let Some(v) = value else { continue };
+                                statements.push(text(" this["));
+                                statements.extend(self.field_key(s, key));
+                                statements.push(text("] = ("));
+                                statements.extend(self.rng(v));
+                                self.arrow_uses(v, false, &mut uses);
+                                statements.push(text(");"));
+                                continue;
+                            }
                             None => {
                                 statements.push(text(" __ck(this, "));
                                 statements.extend(self.field_key(s, key));

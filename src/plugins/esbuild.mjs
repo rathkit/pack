@@ -224,12 +224,15 @@ function commandOf(plan, entries, dir, metafile) {
   if (options.minify || options.minifyIdentifiers) args.push('--minify-identifiers');
   if (options.minify || options.minifySyntax) args.push('--minify-syntax');
   args.push(options.keepNames ? '--keep-names' : '--no-keep-names');
+  // (What esbuild does unless it is told not to: a file that is read right with any encoding, and in a page.)
+  if (options.charset !== 'utf8') args.push('--charset=ascii');
+  if ((options.platform ?? 'browser') === 'browser' && options.supported?.['inline-script'] !== false) args.push('--inline-script');
   if (options.treeShaking === false) args.push('--no-treeshake');
   // (The comment that names a map, and a map in the file, are written here: see `filesOf`.)
   if (options.sourcemap) args.push('--sourcemap=external');
   if (options.sourcesContent === false) args.push('--no-sources-content');
   args.push(`--target=${[].concat(options.target ?? 'esnext').join(',') || 'esnext'}`);
-  for (const [name, value] of Object.entries(options.supported ?? {})) args.push(`--supported:${name}=${value}`);
+  for (const [name, value] of Object.entries(options.supported ?? {})) if (name !== 'inline-script') args.push(`--supported:${name}=${value}`);
   if (bundle) {
     each('--external', options.external);
     each('--condition', options.conditions);

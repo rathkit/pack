@@ -50,7 +50,7 @@ class BuildError extends Error {
   }
 }
 
-const KEYS = new Set(['entries', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'chunkGlobal', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'supported', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
+const KEYS = new Set(['entries', 'charset', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'interop', 'chunkGlobal', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'supported', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
 
 /**
  * esbuild's spellings of options that mean what this program's do: `entryPoints` (file names, `{ name: file }`, `{ in, out }`),
@@ -74,8 +74,8 @@ function esbuildNames(options) {
     rest.cwd = absWorkingDir;
   }
   if (bundle === false) throw new TypeError('rkp: bundle: false is not supported, this program always bundles');
-  if (charset !== undefined && charset !== 'utf8') throw new TypeError(`rkp: charset: '${charset}' is not supported, the output keeps non-ASCII characters as they are ('utf8')`);
-  return rest;
+  if (charset !== undefined && charset !== 'utf8' && charset !== 'ascii') throw new TypeError(`rkp: charset is 'utf8' or 'ascii', not '${charset}'`);
+  return charset === 'ascii' ? { ...rest, charset } : rest;
 }
 
 /** The command line for options. A key that is not an option is an error, so a typo is not ignored. */
@@ -102,6 +102,7 @@ function toArgs(options, cleanups) {
   if (options.dtsBundle) args.push('--dts-bundle');
   if (options.dts || options.dtsDir) args.push(options.dtsDir ? `--dts-dir=${resolve(options.cwd ?? process.cwd(), options.dtsDir)}` : '--dts');
   add('--global-name', options.globalName);
+  add('--interop', options.interop);
   pairs('--global', options.globals);
   const m = options.minify;
   if (m === true) args.push('--minify');
@@ -110,6 +111,7 @@ function toArgs(options, cleanups) {
     if (m.identifiers) args.push('--minify-identifiers');
     if (m.syntax) args.push('--minify-syntax');
   }
+  if (options.charset === 'ascii') args.push('--charset=ascii');
   if (options.keepNames === true) args.push('--keep-names');
   if (options.keepNames === false) args.push('--no-keep-names');
   if (options.sourcemap === true) args.push('--sourcemap');
@@ -332,7 +334,8 @@ function toolOf(name) {
  */
 function rkp(first, ...rest) {
   if (typeof first === 'string') {
-    const { main } = toolOf(first);
+    const { main, functions } = toolOf(first);
+    if (!main) throw new TypeError(`rkp: ${first} has no build function. Its functions are ${Object.keys(functions).map((name) => `rkp.${name}('${first}', …)`).join(', ')}`);
     if (rest.length === 0) throw new TypeError(`rkp: rkp('${first}', …) needs the arguments of ${first}'s own function after the name`);
     return main(...rest);
   }
@@ -343,10 +346,32 @@ function rkp(first, ...rest) {
   if (Array.isArray(first)) throw new TypeError(`rkp: a list of configurations is for another tool's options: write rkp('webpack', options), or another name (${names()})`);
   return build(first);
 }
-// The other functions: `rkp.NAME(tool, …)` for the tool's own NAME. With an object first, `build` is Pack's own.
+/** The options of `build` that say something about one text. */
+const TEXT_KEYS = new Set(['code', 'file', 'topLevel', 'format', 'target', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'charset', 'legalComments', 'banner', 'footer', 'drop', 'pure', 'define', 'globalName', 'interop', 'jsx', 'jsxDev', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfigRaw', 'supported']);
+
+/** `rkp.transform({ code, … })`, `rkp.minify({ code, … })` and the same that wait. */
+function ownText(name, options) {
+  const { code, file = 'input.js', topLevel, sourcemap, ...rest } = { ...(name.startsWith('minify') && { minify: true }), ...options };
+  if (typeof code !== 'string') throw new TypeError(`rkp: rkp.${name} needs the text as \`code\`: rkp.${name}({ code, file: 'a.ts' })`);
+  for (const key of Object.keys(options)) if (!TEXT_KEYS.has(key)) throw new TypeError(`rkp: "${key}" is not an option of rkp.${name}`);
+  const { args } = toArgs(rest, []);
+  // The names at the top of an ES module are its own; those of a script belong to the page.
+  if (topLevel ?? (/\.m[jt]s$/.test(file) || rest.format === 'esm')) args.push('--top-level');
+  const answer = ({ errors, ...result }) => {
+    if (errors) throw new BuildError({ status: 1, errors, warnings: result.warnings, stdout: '', stderr: errors.join('\n') });
+    return result;
+  };
+  const { transform, transformSync } = part('text').pack;
+  const given = { code, file, sourcemap, sourcesContent: rest.sourcesContent };
+  return name.endsWith('Sync') ? answer(transformSync(given, args)) : transform(given, args).then(answer);
+}
+const OWN_TEXT = new Set(['transform', 'transformSync', 'minify', 'minifySync']);
+
+// The other functions: `rkp.NAME(tool, …)` for the tool's own NAME. With an object first, they are Pack's own, where it has one of that name.
 for (const name of new Set(Object.values(tools).flatMap((tool) => Object.keys(tool.functions)))) {
   rkp[name] = (tool, ...args) => {
     if (name === 'build' && typeof tool === 'object' && tool) return rkp(tool);
+    if (OWN_TEXT.has(name) && typeof tool === 'object' && tool) return name.endsWith('Sync') ? ownText(name, tool) : (async () => ownText(name, tool))();
     const having = Object.entries(tools).filter(([, { functions }]) => functions[name]).map(([one]) => `'${one}'`).join(', ');
     if (typeof tool !== 'string') throw new TypeError(`rkp: rkp.${name} needs the name of a tool first (${having}), and then what the tool's own ${name} takes`);
     const own = toolOf(tool).functions[name];

@@ -77,7 +77,7 @@ fn real_main() -> ExitCode {
         Some((cmd, files)) if cmd == "--minify-verify" && !files.is_empty() => minify_verify(files),
         // Development aid: prints each file as the minifier writes it.
         Some((cmd, files)) if cmd == "--minify-print" && !files.is_empty() => {
-            let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
+            let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false, reserved: &[], top_level: false };
             for file in files {
                 match std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|src| rathkit_pack::minify::minify(&src, &options)) {
                     Ok(out) => println!("{out}"),
@@ -260,7 +260,7 @@ fn check_command(args: &[String]) -> ExitCode {
 /// Development aid: minifies each file as a module (those that parse as one) and checks the
 /// result is the same program under other names. Files that need script mode are skipped.
 fn minify_verify(files: &[String]) -> ExitCode {
-    let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
+    let options = rathkit_pack::minify::Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false, reserved: &[], top_level: false };
     let (mut checked, mut skipped, mut failures, mut before, mut after) = (0, 0, 0, 0usize, 0usize);
     for file in files {
         let Ok(src) = std::fs::read_to_string(file) else { continue };
@@ -796,6 +796,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut tsconfig_raw: Option<String> = None;
     let mut target_given = false;
     let mut supported: Vec<(String, bool)> = Vec::new();
+    let mut kept_names: Vec<String> = Vec::new();
     let mut browserslist_queries: Option<String> = None;
     let mut bundle_options = rathkit_pack::bundle::Options::default();
     let mut it = args.iter();
@@ -861,6 +862,28 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--minify-identifiers" => bundle_options.minify.identifiers = true,
             "--keep-names" => bundle_options.minify.keep_names = Some(true),
             "--no-keep-names" => bundle_options.minify.keep_names = Some(false),
+            // --keep-name NAME: a name that is not shortened, and that nothing else is given.
+            "--keep-name" => kept_names.extend(it.next().cloned()),
+            // --top-level: what a script declares at its top is for that script alone.
+            "--top-level" => bundle_options.minify.top_level = true,
+            "--charset" => match it.next().map(String::as_str) {
+                Some("ascii") => bundle_options.escape.non_ascii = true,
+                Some("utf8") => bundle_options.escape.non_ascii = false,
+                other => {
+                    eprintln!("error: --charset is utf8 or ascii, not '{}'", other.unwrap_or_default());
+                    return Done::Exit(ExitCode::from(2));
+                }
+            },
+            "--inline-script" => bundle_options.escape.end_of_script = true,
+            "--all-comments" => bundle_options.all_comments = true,
+            // --minify-target LIST: syntax that the minifier may write, where the sources are not to be rewritten for it.
+            "--minify-target" => match rathkit_pack::target::Target::parse(it.next().map_or("", String::as_str)) {
+                Ok(target) => bundle_options.minify_target = Some(target),
+                Err(message) => {
+                    eprintln!("error: {message}");
+                    return Done::Exit(ExitCode::from(2));
+                }
+            },
             "--outdir" => outdir = it.next().cloned(),
             "--sourcemap" | "--sourcemap=linked" => bundle_options.sourcemap = rathkit_pack::bundle::SourceMapMode::Linked,
             "--sourcemap=inline" => bundle_options.sourcemap = rathkit_pack::bundle::SourceMapMode::Inline,
@@ -1196,6 +1219,17 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--no-env-files" => env_files = false,
             "--decorator-metadata" => options.decorator_metadata = true,
             "--experimental-decorators" => options.experimental_decorators = true,
+            "--interop" => {
+                bundle_options.interop = match it.next().map(String::as_str) {
+                    Some("auto") => rathkit_pack::bundle::Interop::Auto,
+                    Some("default") => rathkit_pack::bundle::Interop::Default,
+                    Some("compat") => rathkit_pack::bundle::Interop::Compat,
+                    _ => {
+                        eprintln!("error: --interop is `auto`, `default` or `compat`");
+                        return Done::Exit(ExitCode::from(2));
+                    }
+                };
+            }
             "--strict-null-checks" => options.strict_null_checks = true,
             "--alias" => {
                 // NAME=PATH: the name, and anything below it, resolves to the path.
@@ -1242,12 +1276,18 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             },
         }
     }
+    if !kept_names.is_empty() {
+        // (The command line is read once in the life of the program.)
+        bundle_options.minify.reserved = Box::leak(std::mem::take(&mut kept_names).into_boxed_slice());
+    }
     if options.alone {
         if serve || watch || bundle_options.preserve_modules {
             eprintln!("error: --no-bundle compiles files once, each by itself; it does not go with serve, --watch and --preserve-modules");
             return Done::Exit(ExitCode::from(2));
         }
-        treeshake = false;
+        // (What nothing in it uses may be for others, unless they cannot see it.)
+        options.keeps_names = !bundle_options.minify.top_level;
+        treeshake &= bundle_options.minify.syntax;
     }
     let cwd = working_dir();
     // No --target: the project's browserslist (a variable, a file, or package.json) says which engines the output must run in.

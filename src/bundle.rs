@@ -25,6 +25,7 @@ mod lower_es5_blocks;
 mod lower_es5_class;
 mod lower_es5_gen;
 mod lower_es5_stmt;
+mod assign_fields;
 mod es5_helpers;
 mod refresh;
 mod registry;
@@ -67,9 +68,22 @@ enum Key {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ExtName {
-    Default,
+    /// What `default` stands for; with `marked`, by the `__esModule` convention, and the whole of what `require` gives otherwise, as Node has it.
+    Default { marked: bool },
     Named(String),
-    Namespace,
+    Namespace { marked: bool },
+}
+
+/// What the default import of an external module is where it is loaded with `require` or read from a global.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Interop {
+    /// Its `default` when it says `__esModule`, but the whole of it for a file that Node runs as an ES module.
+    #[default]
+    Auto,
+    /// The whole of it.
+    Default,
+    /// Its `default` when it says `__esModule`.
+    Compat,
 }
 
 /// Text to put in place of a span: literal text, or a name decided later.
@@ -273,6 +287,7 @@ pub struct Options {
     pub unread_entries: bool,
     /// A `default` import of CommonJS follows the `__esModule` convention everywhere, as `@rollup/plugin-commonjs` has it, and not Node's rules in a package of ES modules.
     pub marked_default: bool,
+    pub interop: Interop,
     /// For `Iife`: the global variable the entry's exports are assigned to.
     pub global_name: Option<String>,
     /// For `Iife`: which global holds each external module, as `(specifier, global)`.
@@ -358,6 +373,12 @@ pub struct Options {
     pub out_extensions: Vec<(String, String)>,
     /// What becomes of the legal comments (`/*! ... */`, `@license`, `@preserve`) of the modules when the output is minified.
     pub legal_comments: crate::legal::LegalComments,
+    /// Every comment counts as one of those.
+    pub all_comments: bool,
+    /// What the finished text of scripts is not to hold.
+    pub escape: crate::escape::Escape,
+    /// The engines that the minifier may write newer syntax for, when they are not `target` (which also rewrites what the sources have).
+    pub minify_target: Option<crate::target::Target>,
     /// The version of JavaScript the output may use; newer syntax is rewritten (or refused).
     pub target: crate::target::Target,
     /// For `Cjs`: how an entry's exports are written. `Auto` makes an entry whose only export is `default` the `module.exports` itself.
@@ -446,7 +467,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { all_comments: false, escape: Default::default(), minify_target: None, first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, interop: Interop::Auto, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -457,7 +478,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, wrapped, splitting, scripts, script_links,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, interop, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -1070,6 +1091,7 @@ struct Bundler<'a> {
     universal: Option<Universal>,
     unread_entries: bool,
     marked_default: bool,
+    interop: Interop,
     /// ES modules that run when first loaded, not at startup.
     wrapped: HashSet<ModuleId>,
     splitting: bool,
@@ -1646,6 +1668,7 @@ impl<'a> Bundler<'a> {
             universal: None,
             unread_entries: false,
             marked_default: false,
+            interop: Interop::Auto,
             wrapped: HashSet::default(),
             splitting: false,
             scripts: None,
@@ -1704,6 +1727,7 @@ impl<'a> Bundler<'a> {
         self.universal = options.universal;
         self.unread_entries = options.unread_entries;
         self.marked_default = options.marked_default;
+        self.interop = options.interop;
         let graph = self.graph;
         self.mapping = options.sourcemap != SourceMapMode::None;
         if let Some(name) = &options.file_name {
@@ -1969,7 +1993,8 @@ impl<'a> Bundler<'a> {
         // Frameworks that use decorators read class names at run time (Nest builds its module
         // tokens from them), so shortening them breaks those programs unless asked for.
         let keep_names = options.minify.keep_names.unwrap_or(graph.decorator_metadata || graph.experimental_decorators);
-        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife || graph.modules.iter().any(|m| m.record.script), keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), old_assign: !self.target.supports(crate::target::Feature::LogicalAssignment), old_null: !self.target.supports(crate::target::Feature::OptionalChain) || !self.target.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
+        let written_for = options.minify_target.as_ref().unwrap_or(&self.target);
+        let settings = crate::minify::Options { keep_top_level: !options.minify.top_level && (self.format == Format::Iife || graph.modules.iter().any(|m| m.record.script)), keep_names: Some(keep_names), legacy: !written_for.supports(crate::target::Feature::Template) || !written_for.supports(crate::target::Feature::OptionalCatch), old_assign: !written_for.supports(crate::target::Feature::LogicalAssignment), old_null: !written_for.supports(crate::target::Feature::OptionalChain) || !written_for.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
@@ -1992,7 +2017,8 @@ impl<'a> Bundler<'a> {
         // The chunks are independent from here on, so with several they are finished side by side.
         let finish = |c: usize, (raw, layout): (String, crate::minify::Layout)| {
             // A file with no `"use strict"` at its top is minified as what it is.
-            let settings = crate::minify::Options { sloppy: self.is_sloppy_chunk(self.graph, c) && (self.format != Format::Esm || self.graph.modules.iter().any(|m| m.record.script)), ..settings.clone() };
+            let sloppy = self.is_sloppy_chunk(self.graph, c) && (self.format != Format::Esm || self.graph.modules.iter().any(|m| m.record.script));
+            let settings = crate::minify::Options { sloppy, strict: settings.strict && !sloppy, ..settings.clone() };
             self.finish_chunk(c, raw, layout, options, &settings, &marks)
         };
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
@@ -2581,12 +2607,13 @@ impl<'a> Bundler<'a> {
 
     /// The legal comments of the modules in chunk `c`, one after another, that are not already in `code` (text that is not minified keeps
     /// the comments inside what it copies, and loses only those between statements at the top of a module, which is where licenses are).
-    fn legal_text(&self, c: usize, code: &str) -> String {
+    fn legal_text(&self, c: usize, code: &str, every: bool) -> String {
         let mut all: Vec<String> = Vec::new();
         for &m in &self.plan.chunks[c].modules {
             let module = self.graph.module(m);
+            let every = if every { crate::legal::every(&module.source) } else { Vec::new() };
             // The parser noted where they are; a module it did not parse (a sheet, JSON) has none worth keeping.
-            for &(start, end) in module.parsed.as_ref().and_then(|tree| tree.held()).map_or(&module.legal, |parsed| &parsed.legal) {
+            for &(start, end) in module.parsed.as_ref().and_then(|tree| tree.held()).map_or(&module.legal, |parsed| &parsed.legal).iter().filter(|_| every.is_empty()).chain(&every) {
                 let comment = module.source[start as usize..end as usize].trim_end().to_string();
                 if !all.contains(&comment) && !code.contains(&comment) {
                     all.push(comment);
@@ -2602,7 +2629,7 @@ impl<'a> Bundler<'a> {
         if options.legal_comments == LegalComments::None || options.legal_comments == LegalComments::External {
             return code;
         }
-        let text = self.legal_text(c, &code);
+        let text = self.legal_text(c, &code, options.all_comments);
         if text.is_empty() {
             return code;
         }
@@ -2630,7 +2657,7 @@ impl<'a> Bundler<'a> {
         let mut out = Vec::new();
         for (c, chunk) in self.plan.chunks.iter().enumerate() {
             let text = match files.iter().find(|f| f.name == chunk.file) {
-                Some(file) => self.legal_text(c, &file.code),
+                Some(file) => self.legal_text(c, &file.code, options.all_comments),
                 None => continue,
             };
             if !text.is_empty() {
@@ -2643,7 +2670,10 @@ impl<'a> Bundler<'a> {
     /// The minifier on a chunk's text. A build that is not kept for the next one (no watch, no dev server) keeps its answer in the
     /// persistent cache instead (`cache.rs`); one that is kept reuses the pieces it still holds.
     fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut crate::minify::Anchors>) -> Result<String, String> {
-        if self.graph.modules.iter().any(|m| m.record.script) {
+        if !settings.reserved.is_empty() && !self.graph.modules.iter().any(|m| m.record.script) {
+            // (The pieces of a big text choose the names of the top level in another place.)
+            crate::minify::minify_script(text, &crate::minify::Options { top_level: true, ..settings.clone() }, anchors)
+        } else if self.graph.modules.iter().any(|m| m.record.script) {
             crate::minify::minify_script(text, settings, anchors)
         } else if self.keep_scans {
             crate::minify::minify_chunk(text, layout, settings, anchors)
@@ -2684,11 +2714,31 @@ impl<'a> Bundler<'a> {
         Some(scripts::around(scripts, &file, options.minify.whitespace, self.legacy))
     }
 
+    /// The `#!` line of an entry, which says what runs the file: it stays the first line, before a banner too (unless that brings its own).
+    fn hashbang(&self, c: usize, options: &Options) -> Option<&str> {
+        let chunk = &self.plan.chunks[c];
+        if !chunk.is_entry || self.scripts.is_some() || options.banner_js.as_ref().is_some_and(|banner| banner.starts_with("#!")) {
+            return None;
+        }
+        let source = &self.graph.module(*chunk.roots.first()?).source;
+        source.starts_with("#!").then(|| source.lines().next().unwrap_or_default().trim_end())
+    }
+
     /// Minifies one chunk's text and builds its map, as asked for.
     fn finish_chunk(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark]) -> Result<OutputFile, Vec<Diagnostic>> {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
+        let started;
+        let options = match self.hashbang(c, options) {
+            Some(line) => {
+                let mut changed = options.clone();
+                changed.banner_js = Some([Some(line.to_string()), options.banner_js.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+                started = changed;
+                &started
+            }
+            None => options,
+        };
         let wrapped;
         let options = match self.script_around(c, &raw, options).or_else(|| options.entry_footer.clone().filter(|_| self.plan.chunks[c].is_entry).map(|after| (String::new(), after))) {
             Some((before, after)) => {
@@ -2703,6 +2753,7 @@ impl<'a> Bundler<'a> {
         };
         if !self.mapping {
             let code = if settings.any() { self.minify_text(&raw, &layout, settings, None).map_err(fail)? } else { raw };
+            let code = options.escape.apply(code, None);
             let code = self.with_legal_comments(code, c, &file, options, settings);
             let mut code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
             if options.map_later {
@@ -2771,8 +2822,8 @@ impl<'a> Bundler<'a> {
             }
         };
         let (minified, (((lines, inputs, shown), written), escaped)) = crate::par::join(minify, || if much { crate::par::join(index, escape) } else { (index(), escape()) });
-        let (code, anchors) = minified?;
-        let mut code = code.unwrap_or(text);
+        let (code, mut anchors) = minified?;
+        let mut code = options.escape.apply(code.unwrap_or(text), Some(&mut anchors));
         let mut prep = SourcePrep { escaped, lines, inputs, written, shown };
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);
@@ -4202,6 +4253,16 @@ impl<'a> Bundler<'a> {
         }
     }
 
+    /// Whether the default import of an external follows `__esModule` in `from`. (An `import` that stays one is the engine's to answer.)
+    fn marks_external(&self, from: Option<ModuleId>) -> bool {
+        self.format != Format::Esm
+            && match self.interop {
+                Interop::Auto => self.marked_default || !self.node_mode(from),
+                Interop::Default => false,
+                Interop::Compat => true,
+            }
+    }
+
     /// The text that stands for `binding`, as seen from code in `from`.
     fn binding_pieces(&mut self, from: Option<ModuleId>, binding: &Binding) -> Vec<Piece> {
         // What a federated import reads follows the `__esModule` convention, as the other bundlers read it.
@@ -4253,9 +4314,9 @@ impl<'a> Bundler<'a> {
             }
             Binding::External { specifier, name } => {
                 let ext = match name {
-                    ImportName::Default => ExtName::Default,
+                    ImportName::Default => ExtName::Default { marked: self.marks_external(from) },
                     ImportName::Named(n) => ExtName::Named(n.clone()),
-                    ImportName::Namespace => ExtName::Namespace,
+                    ImportName::Namespace => ExtName::Namespace { marked: self.marks_external(from) },
                 };
                 let key = Key::External(specifier.clone(), ext);
                 self.register(key.clone(), from);
@@ -4303,6 +4364,7 @@ impl<'a> Bundler<'a> {
         fork.universal = self.universal;
         fork.unread_entries = self.unread_entries;
         fork.marked_default = self.marked_default;
+        fork.interop = self.interop;
         fork.splitting = self.splitting;
         fork.scripts = self.scripts.clone();
         fork.apart = self.apart.clone();
@@ -4508,7 +4570,7 @@ impl<'a> Bundler<'a> {
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
         (self.preserve, self.preserve_entries, self.splitting, &self.scripts, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
         format!("{:?}", (self.target, self.cjs_exports, self.format, (self.universal, self.unread_entries, self.marked_default, &self.global_name), &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
-        format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
+        format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, graph.assign_fields, self.interop, &graph.defines, &graph.pure_calls)).hash(&mut h);
         // (Which modules have a chunk of their own decides how `import()` of them is written.)
         let mut apart: Vec<&std::path::Path> = self.apart.iter().map(|&m| graph.module(m).path.as_path()).collect();
         apart.sort_unstable();
@@ -4611,6 +4673,10 @@ struct Scanner<'b, 'a> {
     shorthand: HashSet<NodeId>,
     /// Identifiers already handled by the statement form.
     skip: HashSet<NodeId>,
+    /// Constructors whose parameter properties are set along with the fields.
+    assigned: HashSet<NodeId>,
+    /// Constructors of es5 whose fields are set after the parameter properties, by the function of this name.
+    late_fields: HashMap<NodeId, String>,
     /// Expressions that are assigned to, which a definition does not replace.
     written: HashSet<NodeId>,
     /// Names that are a whole argument of a call. Where such a parameter is `undefined` at every call, the name stays: it is shorter
@@ -4642,7 +4708,7 @@ struct Scanner<'b, 'a> {
 
 impl<'b, 'a> Scanner<'b, 'a> {
     fn new(bundler: &'b mut Bundler<'a>, module: &'a Module, ast: &'a Ast, semantic: &'a Semantic, defines: crate::define::Defines) -> Scanner<'b, 'a> {
-        Scanner { hoisted: Default::default(), living: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), unended: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
+        Scanner { assigned: Default::default(), late_fields: Default::default(), hoisted: Default::default(), living: Default::default(), bundler, module, defines, places: None, private_scopes: Vec::new(), private_refs: HashMap::default(), chain_members: HashSet::default(), chain_outer: HashSet::default(), call_callees: HashSet::default(), passed: HashSet::default(), ast, semantic, edits: Vec::new(), unended: HashSet::default(), shorthand: HashSet::default(), skip: HashSet::default(), written: HashSet::default(), fn_depth: 0, async_ctx: Vec::new(), site_next: HashMap::default(), has_tla: false, needs_require: false, top_decl: None, in_wrapper: false, name_hint: None, shared_names: None, es5: Default::default() }
     }
 }
 
@@ -4780,7 +4846,7 @@ impl<'a> Scanner<'_, 'a> {
             if self.class_is_decorated(decl) {
                 *decorated = true;
                 let key = key.clone();
-                trailer = self.decorator_trailer(decl, &key);
+                trailer = self.decorator_trailer(decl, &Piece::Name(key), true);
             }
         }
         let shape = match ast[decl].kind {
@@ -5309,6 +5375,16 @@ impl<'a> Scanner<'_, 'a> {
         if matches!(ast[node].kind, NodeKind::Class { .. }) && !self.bundler.graph.experimental_decorators && !self.skip.contains(&node) && self.needs_standard_lowering(node) {
             self.lower_nested_class(node);
         }
+        // A class that is not at the top level of an ES module: in a function, a namespace or a file without `import` and `export`.
+        if self.bundler.graph.experimental_decorators && self.top_decl != Some(node) && self.class_is_decorated(node) {
+            if let NodeKind::Class { name: Some(name), .. } = ast[node].kind {
+                let (start, end) = self.span(name);
+                let name = Piece::Text(self.source_between(start, end).to_string());
+                let trailer = self.decorator_trailer(node, &name, false);
+                let end = self.span(node).1;
+                self.edits.push(Edit { start: end, end, pieces: trailer, shorthand: None, transparent: false });
+            }
+        }
         // `X.p = value;` in a function, where nothing that stays reads `X`: the write cannot be seen.
         if matches!(ast[node].kind, NodeKind::ExprStmt(_)) && self.bundler.shaken.modules[self.module.id.index()].removed.contains(&node) {
             self.push(node, vec![Piece::Text(";".to_string())]);
@@ -5459,7 +5535,8 @@ impl<'a> Scanner<'_, 'a> {
                 return;
             }
         }
-        if !self.bundler.target.is_esnext() {
+        // (Fields that are assigned are rewritten for every target.)
+        if !self.bundler.target.is_esnext() || matches!(ast[node].kind, NodeKind::Class { .. }) && self.assigns_fields() {
             self.lower(node);
         }
         match ast[node].kind {
@@ -6102,8 +6179,8 @@ fn relative_specifier(from: &str, to: &str) -> String {
 /// Imports what is taken of an outside module, in as few statements as there can be; the module alone if nothing is (it runs all the same).
 fn import_statements(spec: &str, taken: &[(&ExtName, &str)], out: &mut String) {
     let from = json_string(spec);
-    let mut default = taken.iter().filter(|(ext, _)| **ext == ExtName::Default).map(|(_, name)| *name);
-    let mut namespaces = taken.iter().filter(|(ext, _)| **ext == ExtName::Namespace).map(|(_, name)| *name);
+    let mut default = taken.iter().filter(|(ext, _)| matches!(ext, ExtName::Default { .. })).map(|(_, name)| *name);
+    let mut namespaces = taken.iter().filter(|(ext, _)| matches!(ext, ExtName::Namespace { .. })).map(|(_, name)| *name);
     let named: Vec<String> = taken
         .iter()
         .filter_map(|(ext, name)| match ext {
@@ -6883,8 +6960,8 @@ impl Bundler<'_> {
             for key in &links.externals[chunk] {
                 if let Key::External(_, ext) = key {
                     match ext {
-                        ExtName::Namespace => self.helpers.to_ns = true,
-                        ExtName::Default => self.helpers.to_default = true,
+                        ExtName::Namespace { .. } => self.helpers.to_ns = true,
+                        ExtName::Default { .. } => self.helpers.to_default = true,
                         ExtName::Named(_) => {}
                     }
                 }
@@ -7144,8 +7221,8 @@ impl Bundler<'_> {
                     _ => self.globals.iter().find(|(s, _)| s == spec).map(|(_, g)| g.clone()).unwrap_or_else(|| "undefined".to_string()),
                 };
                 let _ = match ext {
-                    ExtName::Namespace => writeln!(out, "var {name} = __toNs({source}, 1);"),
-                    ExtName::Default => writeln!(out, "var {name} = __toDefault({source}, 1);"),
+                    ExtName::Namespace { marked } => writeln!(out, "var {name} = __toNs({source}{});", if *marked { "" } else { ", 1" }),
+                    ExtName::Default { marked } => writeln!(out, "var {name} = __toDefault({source}{});", if *marked { "" } else { ", 1" }),
                     ExtName::Named(n) if is_identifier_name(n) => writeln!(out, "var {name} = {source}.{n};"),
                     ExtName::Named(n) => writeln!(out, "var {name} = {source}[{}];", json_string(n)),
                 };
@@ -7874,7 +7951,7 @@ impl Scanner<'_, '_> {
     /// `super(...)` if there is one.
     fn parameter_properties(&mut self, function: NodeId) {
         let props = self.ast.param_props_of(function);
-        if props.is_empty() {
+        if props.is_empty() || self.assigned.contains(&function) {
             return;
         }
         let NodeKind::Function { body, .. } = self.ast[function].kind else { return };
@@ -7887,12 +7964,17 @@ impl Scanner<'_, '_> {
             Some(&s) => self.ast[s].span.end,
             None => self.ast[body].span.start + 1,
         };
+        // (An object of an es5 class is what `super` gave, not the `this` that `new` made.)
+        let this = if super_call.is_some() && self.legacy_syntax() { "_$this" } else { "this" };
         let mut text = String::new();
         for &prop in props {
             if let NodeKind::BindingIdent(a) = self.ast[prop].kind {
                 let name = self.ast.atom(a);
-                text.push_str(&format!("\nthis.{name} = {name};"));
+                text.push_str(&format!("\n{this}.{name} = {name};"));
             }
+        }
+        if let Some(init) = self.late_fields.get(&function) {
+            text.push_str(&format!(" {init}.call({this});"));
         }
         self.edits.push(Edit { start: at, end: at, pieces: vec![Piece::Text(text)], shorthand: None, transparent: false });
     }
@@ -8023,7 +8105,7 @@ impl Scanner<'_, '_> {
             Some(Binding::Symbol { module, symbol }) => Some(Key::Symbol(module, symbol)),
             Some(Binding::DefaultValue { module, .. }) => Some(Key::Default(module)),
             Some(Binding::External { specifier, name: ImportName::Named(name) }) if name != "default" => Some(Key::External(specifier, ExtName::Named(name))),
-            Some(Binding::External { specifier, name: ImportName::Default | ImportName::Named(_) }) => Some(Key::External(specifier, ExtName::Default)),
+            Some(Binding::External { specifier, name: ImportName::Default | ImportName::Named(_) }) => Some(Key::External(specifier, ExtName::Default { marked: self.bundler.marks_external(Some(self.module.id)) })),
             _ => None,
         };
         if let Some(key) = key {
@@ -8210,7 +8292,8 @@ impl Scanner<'_, '_> {
 
     /// Decorators are cut out of the class and applied after it, as TypeScript's
     /// `experimentalDecorators` does: member decorators first, then the class's own.
-    fn decorator_trailer(&mut self, class: NodeId, class_key: &Key) -> Vec<Piece> {
+    /// `class_name` is what the class is called from behind it; `moved` says that the text of the class is not read where it stands.
+    fn decorator_trailer(&mut self, class: NodeId, class_name: &Piece, moved: bool) -> Vec<Piece> {
         let ast = self.ast;
         let text = |s: &str| Piece::Text(s.to_string());
         self.bundler.helpers.decorate = true;
@@ -8296,7 +8379,7 @@ impl Scanner<'_, '_> {
                 target.extend(entry);
             }
             target.push(text("], "));
-            target.push(Piece::Name(class_key.clone()));
+            target.push(class_name.clone());
             target.push(text(&format!("{}, {key_text}, {descriptor});", if is_static { "" } else { ".prototype" })));
         }
         pieces.extend(static_pieces);
@@ -8313,7 +8396,7 @@ impl Scanner<'_, '_> {
         }
         if !class_entries.is_empty() {
             pieces.push(text("\n"));
-            pieces.push(Piece::Name(class_key.clone()));
+            pieces.push(class_name.clone());
             pieces.push(text(" = __decorate(["));
             for (i, entry) in class_entries.into_iter().enumerate() {
                 if i > 0 {
@@ -8322,11 +8405,11 @@ impl Scanner<'_, '_> {
                 pieces.extend(entry);
             }
             pieces.push(text("], "));
-            pieces.push(Piece::Name(class_key.clone()));
+            pieces.push(class_name.clone());
             pieces.push(text(");"));
         }
         for span in removals {
-            self.edits.push(Edit { start: span.start, end: span.end, pieces: Vec::new(), shorthand: None, transparent: true });
+            self.edits.push(Edit { start: span.start, end: span.end, pieces: Vec::new(), shorthand: None, transparent: moved });
         }
         // A decorator's expression may stand outside the class's own text, and still holds
         // TypeScript syntax of its own (`(config: Config) => ...`).

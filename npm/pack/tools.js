@@ -13,6 +13,9 @@ exports.tools = (load) => {
   const esbuild = all(() => load('esbuild').esbuild, ['build', 'context', 'transform', 'formatMessages', 'analyzeMetafile', 'buildSync', 'transformSync', 'formatMessagesSync', 'analyzeMetafileSync']);
   const vite = all(() => load('vite').vite, ['build', 'createBuilder', 'createServer', 'preview']);
   const rolldown = all(() => load('rollup').rolldown, ['build', 'watch']);
+  /** A tool that has no build function: its functions work on a text. */
+  const text = (name, names) => ({ functions: all(() => load('text')[name], names), only: [] });
+  const swc = text('swc', ['bundle', 'transform', 'transformSync', 'transformFile', 'transformFileSync', 'minify', 'minifySync']);
   return {
     webpack: { main: (...args) => load('host').tools.webpack(...args), functions: {}, only: ['module', 'optimization', 'output', 'devServer', 'devtool', 'experiments', 'resolve', 'entry', 'externals', 'performance'] },
     rspack: { main: (...args) => load('host').tools.rspack(...args), functions: {}, only: [] },
@@ -20,5 +23,11 @@ exports.tools = (load) => {
     vite: { main: vite.build, functions: vite, only: ['server', 'preview', 'ssr', 'optimizeDeps', 'build', 'css', 'oxc', 'configFile', 'environments', 'base'] },
     rollup: { main: (...args) => load('rollup').rollup.rollup(...args), functions: all(() => load('rollup').rollup, ['watch']), only: ['input', 'treeshake', 'onwarn'] },
     rolldown: { main: (...args) => load('rollup').rolldown.rolldown(...args), functions: rolldown, only: [] },
+    terser: text('terser', ['minify', 'minify_sync']),
+    'uglify-js': text('uglify', ['minify']),
+    swc: { ...swc, main: swc.functions.bundle },
+    typescript: text('typescript', ['transpileModule']),
+    'oxc-minify': text('oxc', ['minify', 'minifySync']),
+    csso: text('csso', ['minify']),
   };
 };

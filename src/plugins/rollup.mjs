@@ -99,6 +99,9 @@ function argsOf({ tool, input }, output, outdir) {
   if (input.treeshake === false) args.push('--no-treeshake');
   if (input.preserveSymlinks ?? input.resolve?.symlinks === false) args.push('--preserve-symlinks');
   if (output.compact) args.push('--minify-whitespace');
+  // What the default import of an external is. Rollup takes the whole module when nothing is said, Rolldown looks for `__esModule`.
+  const interop = typeof output.interop === 'function' ? undefined : output.interop;
+  if (tool === 'rollup' || interop) args.push('--interop', { auto: 'compat', compat: 'compat', esModule: 'compat' }[interop] ?? 'default');
   if (tool === 'rollup') return [...args, '--no-tsconfig'];
   const { transform = {}, resolve = {}, platform = output.format === 'cjs' ? 'node' : 'browser' } = input;
   const { minify } = output;
@@ -118,7 +121,7 @@ function argsOf({ tool, input }, output, outdir) {
 }
 
 /** Options that change what is written and that have no counterpart here. */
-const LEFT_OUT = { input: ['moduleContext', 'context', 'shimMissingExports', 'inject'], output: ['interop', 'outputPlugins', 'noConflict', 'extend', 'sanitizeFileName', 'sourcemapPathTransform', 'sourcemapIgnoreList', 'sourcemapBaseUrl', 'dynamicImportInCjs', 'virtualDirname'] };
+const LEFT_OUT = { input: ['moduleContext', 'context', 'shimMissingExports', 'inject'], output: ['outputPlugins', 'noConflict', 'extend', 'sanitizeFileName', 'sourcemapPathTransform', 'sourcemapIgnoreList', 'sourcemapBaseUrl', 'dynamicImportInCjs', 'virtualDirname'] };
 
 const LEFT_OUT_INSIDE = [['input', 'experimental', 'chunkImportMap'], ['input', 'transform', 'plugins']];
 
@@ -149,6 +152,7 @@ async function render(bundle, given, isWritten) {
   output.format = { esm: 'es', module: 'es', commonjs: 'cjs' }[output.format] ?? output.format;
   if (output.format === 'system' || output.format === 'systemjs') throw failure(tool, "rkp: output.format 'system' is not supported (es, cjs, iife, umd and amd are)", { code: 'INVALID_OPTION' });
   for (const [where, from] of [['input', input], ['output', output]]) for (const name of LEFT_OUT[where]) if (from[name] !== undefined) warn({ code: 'UNSUPPORTED_OPTION', message: `rkp: the option "${where === 'output' ? 'output.' : ''}${name}" has no effect with Pack` });
+  if (typeof output.interop === 'function') warn({ code: 'UNSUPPORTED_OPTION', message: 'rkp: "output.interop" as a function has no effect with Pack' });
   for (const [where, group, name] of LEFT_OUT_INSIDE) if ((where === 'input' ? input : output)[group]?.[name] !== undefined) warn({ code: 'UNSUPPORTED_OPTION', message: `rkp: the option "${group}.${name}" has no effect with Pack` });
   for (const { name } of bundle.plugins.filter((plugin) => /^builtin:/.test(plugin.name) && !Object.values(plugin).some((value) => typeof value === 'function'))) warn({ code: 'UNSUPPORTED_PLUGIN', message: `rkp: the plugin "${name}" is a part of Rolldown, and has no effect with Pack` });
   if (isWritten && !output.file && !output.dir) {

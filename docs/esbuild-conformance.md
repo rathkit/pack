@@ -51,7 +51,7 @@ How `rkp` is shaped differently, once, so the rows can be short:
 | `--mangle-props=`, `--reserve-props=`, `--mangle-quoted`, `--mangle-cache=` | gap | gap 4 | `gap-mangle-props`, `gap-reserve-props`, `gap-mangle-quoted`, `gap-mangle-cache` |
 | `--line-limit=` | gap | gap 10 | `gap-line-limit` |
 | `--charset=utf8` | supported | non-ASCII text is always kept as written | `charset-utf8` |
-| `--charset=ascii` (esbuild's default) | gap | esbuild escapes non-ASCII text by default; this program does not (gap 10) | `gap-charset-ascii` |
+| `--charset=ascii` (esbuild's default) | partly | escapes in scripts, not in style sheets; not the default | `charset-ascii` |
 | `--sourcemap`, `--sourcemap=linked\|inline\|external` | supported | | `sourcemap-linked`, `sourcemap-inline`, `sourcemap-external` |
 | `--sourcemap=both` | gap | gap 8 | `gap-sourcemap-both` |
 | `--sources-content=false` | supported | | `sources-content` |
@@ -106,7 +106,7 @@ differ are listed. An option the API does not have is a `TypeError` (a typo is n
 | `bundle` | supported | accepted when `true`; `false` is a `TypeError` (`rkp('esbuild', …)` takes it) | `api-bundle-true`, `gap-api-bundle-false` |
 | `outfile`, `outdir`, `format`, `globalName`, `platform`, `target`, `minify` (a boolean, or `{ whitespace, identifiers, syntax }`), `keepNames`, `sourcemap`, `sourcesContent`, `splitting`, `treeShaking`, `define`, `external`, `packages`, `alias`, `loader`, `inject`, `banner`, `footer`, `drop`, `pure`, `legalComments`, `entryNames`, `chunkNames`, `assetNames`, `outExtension`, `publicPath`, `jsx`, `jsxDev`, `jsxFactory`, `jsxFragment`, `jsxImportSource`, `tsconfig`, `tsconfigRaw`, `mainFields`, `conditions`, `resolveExtensions`, `preserveSymlinks` | supported | the same as the command line option of the rows above, with the notes there | `api-banner-footer`, and the command line probes |
 | `allowOverwrite` | supported | | `api-allowOverwrite` |
-| `charset` | supported | only `'utf8'` | `api-charset-utf8`, `gap-charset-ascii` |
+| `charset` | supported | `'utf8'` is the default | `api-charset-utf8`, `charset-ascii` |
 | `logLevel`, `color`, `logLimit` | partly | accepted and ignored; messages are in the result's `warnings` and `errors` | `api-logLevel` |
 | `metafile` | partly | a file name, not `true`; the result has the metafile too (esbuild: `true`, and the result has it) (gap 7) | `gap-api-metafile-boolean` |
 | `write` | gap | `write: false` and `outputFiles` (gap 7) | `gap-api-write-false` |
@@ -142,7 +142,8 @@ What is different:
 | | With Pack |
 | --- | --- |
 | `mangleProps`, `mangleCache`, `dropLabels`, `ignoreAnnotations`, `jsxSideEffects`, `nodePaths`, `absPaths` | no effect, and a warning that names the option |
-| `charset`, `lineLimit`, `logOverride`, `logStyle` | no effect: text that is not ASCII stays as it is written |
+| `charset` | as in esbuild for scripts: what is not ASCII is escaped unless it is `'utf8'`. Style sheets keep it |
+| `lineLimit`, `logOverride`, `logStyle` | no effect |
 | `loader: 'copy'` | an error |
 | `legalComments: 'inline'` | the comments are at the end of the file |
 | Several entries without `splitting` | each is a program of its own, so the time grows with their number |
@@ -180,6 +181,6 @@ Each is a candidate for an issue. They are numbered as the rows above name them.
 7. `write: false` with `outputFiles` and `metafile: true` in `build(options)` of the package (`rkp('esbuild', …)` has them).
 8. Source map extras: `--sourcemap=both`, `--source-root`, `--sourcefile`.
 9. esbuild's `--serve`, `--servedir`, `--serve-fallback`, `--certfile`, `--keyfile`, `--watch=forever`.
-10. Output and message options: `--charset=ascii`, `--line-limit`, `--abs-paths`, `--log-override`, `--analyze`.
+10. Output and message options: `--line-limit`, `--abs-paths`, `--log-override`, `--analyze`.
 11. Plugin API completeness and `--platform=neutral` defaults.
 12. The output format `system` (Rollup's `output.format`; esbuild does not have it).

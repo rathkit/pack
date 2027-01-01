@@ -24,10 +24,14 @@ ENTRY... | entries | The files to build, or html pages (their scripts and style 
 --minify-syntax | minify | Write the same thing in fewer characters. In the API: `minify: { syntax: true }`.
 --keep-names | keepNames | Do not shorten the names of functions and classes, for a program that reads `.name`.
 --no-keep-names | keepNames | Shorten them although the project has decorators (there they are kept by default).
+--keep-name NAME... | | Do not shorten this name, whatever it belongs to, and give it to nothing else.
+--top-level | | With `--no-bundle`: what a script declares at its top is used by that script alone, so it may be shortened or left out.
+--minify-target LIST | | Engines that the minifier may write newer syntax for, as in `--target`, when the sources are not to be rewritten for them.
 --no-treeshake | treeShaking | Keep code that is not used. In the API: `treeShaking: false`.
 --pure NAME... | pure | Calls of this name have no effect, so an unused one is removed: `styled.div`.
 --drop console|debugger... | drop | Remove every `console.*(...)` call, or every `debugger` statement.
 --legal-comments WHERE | legalComments | License comments when minifying: `none` (left out, the default), `eof` (at the end of the file), `linked` or `external` (a file beside it, with and without a comment that names it).
+--all-comments | | Every comment counts as a license comment.
 
 # Modules
 --external NAME... | external | Leave an import as it is: `react` (and `react/jsx-runtime`), or a pattern with one `*`.
@@ -67,6 +71,8 @@ ENTRY... | entries | The files to build, or html pages (their scripts and style 
 --no-sources-content | sourcesContent | Leave the original text out of the maps. In the API: `sourcesContent: false`.
 --banner[:js|:css]=TEXT | banner | Text before the code of every script, or of every style sheet.
 --footer[:js|:css]=TEXT | footer | The same, after the code.
+--charset utf8|ascii | charset | `ascii` writes every other character of a script as an escape, for a file that is served without an encoding. Default `utf8`.
+--inline-script | | Write `</script` in strings so that the code can stand in a page.
 --original-paths | originalPaths | `import.meta.url`, `__dirname` and `__filename` are those of the source files.
 --allow-overwrite | allowOverwrite | Let the build write over one of the files it reads.
 --metafile FILE | metafile | What went in and what came out, as JSON in the shape of esbuild's. `rkp analyze FILE` makes a page of it.
@@ -82,6 +88,7 @@ ENTRY... | entries | The files to build, or html pages (their scripts and style 
 --css-imports | | With `--preserve-modules`: a file imports the style sheet of its module, which is named after its source (`button.module.scss` is `button_module.css`). Without it nothing imports the sheets.
 --module-names full|short | | With `--preserve-modules`: `Counter.vue` is written as `Counter.vue.js` (the default) or as `Counter.js`.
 --exports auto|named | | `cjs`, `umd`, `amd`, and `iife` with a global name: with `auto` a single default export is the value itself (`module.exports`), with `named` it is in an object. A list of formats has `auto` when nothing is said.
+--interop auto|default|compat | interop | `cjs`, `umd`, `iife`: what the default import of an external module is. `auto`: its `default` if it says `__esModule`, but the whole module for a file that Node runs as an ES module. `default`: always the whole. `compat`: by `__esModule` everywhere.
 --write-exports[=FILE] | | Set `main`, `module`, `types` and `exports` of package.json (or FILE) to what was written.
 
 # Config files, plugins and environments
@@ -118,7 +125,6 @@ ENTRY... | entries | The files to build, or html pages (their scripts and style 
 - | entryPoints | esbuild's name of `entries`.
 - | absWorkingDir | esbuild's name of `cwd`.
 - | bundle | Taken when `true`: this program always bundles.
-- | charset | Taken when `utf8`: other characters stay as they are.
 - | logLevel | Taken, and has no effect: warnings and errors are in the result.
 - | color | The same.
 - | logLimit | The same.

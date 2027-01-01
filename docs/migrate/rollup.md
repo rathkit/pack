@@ -80,7 +80,7 @@ each output. As with Rollup, a package that no plugin finds stays outside, with 
 
 What is different:
 
-- `format: 'system'` stops with an error. `interop`, `extend`, `noConflict`, `sanitizeFileName`, `context`, `moduleContext`, `shimMissingExports`, `inject` and the
+- `format: 'system'` stops with an error. `interop` as a function, `extend`, `noConflict`, `sanitizeFileName`, `context`, `moduleContext`, `shimMissingExports`, `inject` and the
   `sourcemap…` options other than `sourcemap` and `sourcemapExcludeSources` have no effect, and a warning says so.
 - The `augmentChunkHash` hook is not called, and the code of a single module in `chunk.modules` is `null`.
 - `intro` and `outro` of an `iife`, `umd` or `amd` file are written outside the function.

@@ -795,6 +795,12 @@ pub fn relative(base: &std::path::Path, path: &std::path::Path) -> String {
 fn relative_by_parts(base: &std::path::Path, path: &std::path::Path) -> String {
     let base: Vec<_> = base.components().collect();
     let path_parts: Vec<_> = path.components().collect();
+    // (On Windows no relative path leads to another drive.)
+    if let (Some(std::path::Component::Prefix(one)), Some(std::path::Component::Prefix(other))) = (base.first(), path_parts.first()) {
+        if one != other {
+            return path.to_string_lossy().replace('\\', "/");
+        }
+    }
     let common = base.iter().zip(&path_parts).take_while(|(a, b)| a == b).count();
     let mut parts: Vec<String> = Vec::new();
     for _ in common..base.len() {
@@ -962,6 +968,14 @@ mod tests {
         }
         out.push('"');
         out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_on_another_drive_has_its_whole_path() {
+        let of = |base: &str, path: &str| relative(std::path::Path::new(base), std::path::Path::new(path));
+        assert_eq!(of(r"D:\a\pack", r"C:\Users\b.js"), "C:/Users/b.js");
+        assert_eq!(of(r"D:\a\pack", r"D:\a\b.js"), "../b.js");
     }
 
     #[test]

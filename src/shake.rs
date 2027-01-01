@@ -463,9 +463,13 @@ impl Shaker<'_> {
             if self.modules[id.index()].parts[index].effects {
                 self.work.push(Work::Part(id, index));
             }
+            if self.graph.keeps_names {
+                let declared = &self.modules[id.index()].parts[index].declares;
+                self.work.extend(declared.iter().map(|&symbol| Work::Symbol(id, symbol)));
+            }
         }
-        // A direct `eval` can name any of the imports.
-        if module.parsed.as_ref().is_some_and(|p| p.evals) {
+        // A direct `eval` can name any of the imports. And what a file compiled by itself declares may be for others.
+        if self.graph.keeps_names || module.parsed.as_ref().is_some_and(|p| p.evals) {
             for entry in &module.record.imports {
                 self.work.push(Work::Symbol(id, entry.local));
             }
@@ -1261,6 +1265,8 @@ fn build_parts_in(graph: &Graph, id: ModuleId, enums: Option<(&EnumTable, &Linke
     };
     if eval {
         parts.iter_mut().for_each(|p| p.effects = true);
+    } else if graph.keeps_names {
+        parts.iter_mut().filter(|p| !p.declares.is_empty() || p.default_value.is_some()).for_each(|p| p.effects = true);
     }
     let live = vec![false; parts.len()];
     let conditional_live = vec![false; conditionals.len()];
