@@ -399,6 +399,8 @@ pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'stat
             return Err(format!("there is no {command} in node_modules/.bin, and no such file"));
         }
     };
+    #[cfg(windows)]
+    let together = job::Together::new();
     let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).env("RATHKIT_VERSION", env!("CARGO_PKG_VERSION")).spawn().and_then(|mut running| {
         let stop = interrupted();
         let id = running.id();
@@ -411,8 +413,72 @@ pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'stat
         });
         running.wait()
     });
+    #[cfg(windows)]
+    together.release();
     let _ = std::fs::remove_dir_all(&dir);
     status.map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run {command}: {e}"))
+}
+
+/// On Windows, ending a program leaves those it started running. `rkp exec` and its command are one job, which the system ends when this program is
+/// ended from outside; what the command leaves running when it is over by itself (a browser it opened) stays.
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, information: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    /// Ctrl-C and Ctrl-Break reach the command too: this program waits for it to end. (Programs that are started do not inherit a handler.)
+    unsafe extern "system" fn wait_for_command(event: u32) -> i32 {
+        i32::from(event <= 1)
+    }
+
+    pub struct Together(*mut c_void);
+
+    impl Together {
+        /// Puts this program in a job, before it starts the command: what it starts is in the job from its first moment.
+        pub fn new() -> Together {
+            // SAFETY: calls of the system's, with a job that was just made. The handle stays open until this program ends, which is what ends the job.
+            unsafe {
+                SetConsoleCtrlHandler(Some(wait_for_command), 1);
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                let together = Together(job);
+                if !job.is_null() && together.end_with_this(true) {
+                    AssignProcessToJobObject(job, GetCurrentProcess());
+                }
+                together
+            }
+        }
+
+        /// The command is over: nothing ends with this program any more.
+        pub fn release(&self) {
+            if !self.0.is_null() {
+                self.end_with_this(false);
+            }
+        }
+
+        fn end_with_this(&self, yes: bool) -> bool {
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9), 144 bytes: the flags are at byte 16, and 0x2000 is JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            #[cfg(target_pointer_width = "64")]
+            {
+                let mut limits = [0u64; 18];
+                limits[2] = if yes { 0x2000 } else { 0 };
+                // SAFETY: the system reads as many bytes as are said, of an array of that size.
+                unsafe { SetInformationJobObject(self.0, 9, limits.as_ptr().cast(), 144) != 0 }
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                let _ = yes;
+                false
+            }
+        }
+    }
 }
 
 /// Asks a program to end. (One in a terminal was told by the terminal; it hears it a second time.)

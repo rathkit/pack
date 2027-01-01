@@ -449,8 +449,10 @@ export default { plugins: [plugin], server: { port: ${given}, headers: { 'x-own'
   check('the hooks around the server', called.join('\n') === wanted.join('\n'), own.output);
   behind.close();
 }
+// (`rkp exec` ends the command it runs when it is ended itself: one that stays would hold the output open.)
 for (const { child } of started) child.kill();
-await Promise.all(started.map(({ closed }) => closed));
+const over = await Promise.race([Promise.all(started.map(({ closed }) => closed)).then(() => true), new Promise((done) => setTimeout(done, 30000, false))]);
+check('every server ends when it is told to', over);
 await show?.close();
 server.close();
 console.log(failed ? `${failed} of ${checks} checks failed (${dir})` : `all ${checks} Rsbuild checks pass`);
