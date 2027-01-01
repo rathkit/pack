@@ -149,6 +149,12 @@ function filesPlugin(files, cwd) {
 
 /** `external: ['./src/big.js']` is a file of the folder the program runs in, not what is written in an import. The import stays as it is written. */
 const isFile = (name) => /^\.{0,2}\//.test(name) || path.isAbsolute(name);
+/** A folder can have two names (a link, or a short one on Windows), and an import is looked up from the real one. */
+const bothNames = (file) => {
+  const whole = file.split('*')[0];
+  const dir = whole.endsWith(path.sep) ? whole : path.dirname(whole);
+  try { return [...new Set([file, path.join(fs.realpathSync.native(dir), file.slice(dir.length))])]; } catch { return [file]; }
+};
 const outsidePlugin = (files) => ({
   name: 'outside',
   setup(build) {
@@ -174,7 +180,7 @@ function optionsOf(config, ends, cwd) {
   const defines = {};
   if (env === 'inline' || env?.endsWith?.('*')) for (const [name, value] of Object.entries(process.env)) if (name !== 'NODE_ENV' && (env === 'inline' || name.startsWith(env.slice(0, -1))) && /^[A-Za-z_$][\w$]*$/.test(name)) defines[`process.env.${name}`] = JSON.stringify(value);
   const own = [];
-  if (config.external?.some(isFile)) own.push(outsidePlugin(config.external.filter(isFile).map((name) => path.resolve(cwd, name))));
+  if (config.external?.some(isFile)) own.push(outsidePlugin(config.external.filter(isFile).flatMap((name) => bothNames(path.resolve(cwd, name)))));
   if (config.files) own.push(filesPlugin(config.files, cwd));
   for (const plugin of config.plugins ?? []) own.push(pluginOf(plugin, config, ends));
   own.push(dataPlugin(config.loader));
