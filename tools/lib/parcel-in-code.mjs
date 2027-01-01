@@ -139,7 +139,7 @@ const programs = {
   'what is wrong': async ({ build, dir }) => {
     const all = [];
     for (const options of [{ entries: 'src/wrong.js' }, { entries: 'src/absent.js' }, { entries: 'src/none.js' }, { entries: 'src/strict.html' }, { entries: 'src/a.js', targets: ['nope'] }, { entries: 'src/a.js', targets: { one: {} } }]) {
-      try { await build(options); all.push('built'); } catch (error) { all.push([error.name, error.diagnostics?.length > 0, ...(/wrong/.test(options.entries) ? [error.diagnostics[0].codeFrames[0].codeHighlights[0].start.line] : [error.diagnostics?.[0].message.replace(/[\\/]+/g, '/').replaceAll(dir.replaceAll('\\', '/'), '')])]); }
+      try { await build(options); all.push('built'); } catch (error) { all.push([error.name, error.diagnostics?.length > 0, ...(/wrong/.test(options.entries) ? [error.diagnostics[0].codeFrames[0].codeHighlights[0].start.line] : [error.diagnostics?.[0].message.replace(/^Entry .*[\\/]src[\\/]+/, 'Entry /src/').replaceAll('\\', '/')])]); }
     }
     return all;
   },

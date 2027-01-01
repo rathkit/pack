@@ -646,7 +646,10 @@ function finishPage(build, page, built) {
 const shorter = (html) => {
   const kept = [];
   const keep = (text) => `\0${kept.push(text) - 1}\0`;
-  return html.replace(/<(script|style|pre|textarea)\b[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->/gi, (text) => (/^<!--(?!\[if|#)/.test(text) ? '' : keep(text))).replace(/[ \t\r\n]+/g, ' ')
+  // (Three parts at a time: what is between, an element or a comment as it is, and the name of the element.)
+  const parts = html.split(/(<(script|style|pre|textarea)\b[\s\S]*?<\/\2\s*>|<!--[\s\S]*?-->)/i);
+  const isNote = (part) => part.startsWith('<!--') && !/^<!--(?:\[if|#)/.test(part);
+  return parts.map((part, i) => (i % 3 === 0 ? part : i % 3 === 2 || isNote(part) ? '' : keep(part))).join('').replace(/[ \t\r\n]+/g, ' ')
     .replace(/\s*(<\/?(?:!doctype|html|head|body|meta|link|title|base|div|p|ul|ol|li|main|section|header|footer|nav|article|aside|h[1-6]|table|tr|td|th|thead|tbody|form|br|hr)\b(?:[^>"']|"[^"]*"|'[^']*')*>)\s*/gi, '$1')
     .replace(/\0(\d+)\0\s*(?=\0)/g, '\0$1\0').replace(/\0(\d+)\0/g, (_, at) => kept[at]).trim();
 };
