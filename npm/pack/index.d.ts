@@ -367,6 +367,8 @@ export interface ToolOptions {
   ncc: string;
   // @ts-ignore
   parcel: ConstructorParameters<typeof import('@parcel/core').Parcel>[0];
+  // @ts-ignore
+  farm: NonNullable<Parameters<typeof import('@farmfe/core').build>[0]>;
   bunchee: string;
   // @ts-ignore
   swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
@@ -393,6 +395,7 @@ export interface ToolRest {
   bun: [];
   ncc: [options?: NccOptions];
   parcel: [];
+  farm: [];
   swc: [];
 }
 
@@ -427,6 +430,8 @@ export interface ToolResults<O> {
   ncc: Promise<NccResult>;
   // @ts-ignore
   parcel: import('@parcel/core').Parcel;
+  // @ts-ignore
+  farm: ReturnType<typeof import('@farmfe/core').build>;
   // @ts-ignore
   swc: ReturnType<typeof import('@swc/core').bundle>;
 }
@@ -473,10 +478,19 @@ export interface Rkp {
   analyzeMetafileSync(tool: 'esbuild', metafile: import('esbuild').Metafile | string, options?: import('esbuild').AnalyzeMetafileOptions): string;
 }
 
+/** What `rkp.build` takes and answers. (One signature for these tools: of several that do not fit, TypeScript explains the last one, whichever tool was named.) */
+export interface ToolBuilds {
+  // @ts-ignore
+  rolldown: { options: import('rolldown').BuildOptions; result: Promise<import('rolldown').RolldownOutput> };
+  // @ts-ignore
+  vite: { options: import('vite').InlineConfig; result: ReturnType<typeof import('vite').build> };
+  // @ts-ignore
+  farm: { options: NonNullable<Parameters<typeof import('@farmfe/core').build>[0]>; result: ReturnType<typeof import('@farmfe/core').build> };
+}
+
 /** The functions of Vite: `rkp.createServer('vite', config)` in place of `createServer(config)`. */
 export interface Rkp {
-  // @ts-ignore
-  build(tool: 'vite', config?: import('vite').InlineConfig): ReturnType<typeof import('vite').build>;
+  build<T extends keyof ToolBuilds>(tool: T, config?: ToolBuilds[T]['options']): ToolBuilds[T]['result'];
   // @ts-ignore
   createBuilder(tool: 'vite', config?: import('vite').InlineConfig): Promise<import('vite').ViteBuilder>;
   // @ts-ignore
@@ -493,8 +507,6 @@ export interface Rkp {
   watch(tool: 'rolldown', options: import('rolldown').WatchOptions | import('rolldown').WatchOptions[]): import('rolldown').RolldownWatcher;
   // @ts-ignore
   build(tool: 'rolldown', options: import('rolldown').BuildOptions[]): Promise<import('rolldown').RolldownOutput[]>;
-  // @ts-ignore
-  build(tool: 'rolldown', options: import('rolldown').BuildOptions): Promise<import('rolldown').RolldownOutput>;
 }
 
 /** What `transform` of a tool takes as its options. */
@@ -599,6 +611,16 @@ export interface Rkp {
   minify<T extends keyof MinifyArguments>(tool: T, ...rest: MinifyArguments[T]): MinifyResults[T];
   minifySync(options: TextOptions): TextResult;
   minifySync<T extends 'swc' | 'oxc-minify'>(tool: T, ...rest: MinifyArguments[T]): Awaited<MinifyResults[T]>;
+}
+
+/** The functions of Farm: `rkp.start('farm', options)` in place of `start(options)`. */
+export interface Rkp {
+  // @ts-ignore
+  start(tool: 'farm', options?: Parameters<typeof import('@farmfe/core').start>[0]): ReturnType<typeof import('@farmfe/core').start>;
+  // @ts-ignore
+  watch(tool: 'farm', options?: Parameters<typeof import('@farmfe/core').watch>[0]): ReturnType<typeof import('@farmfe/core').watch>;
+  // @ts-ignore
+  preview(tool: 'farm', options?: Parameters<typeof import('@farmfe/core').preview>[0]): ReturnType<typeof import('@farmfe/core').preview>;
 }
 export const rkp: Rkp;
 

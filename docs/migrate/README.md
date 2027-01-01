@@ -10,6 +10,7 @@ and lists what is different. Both builds were run and print the same line when t
 - [From Rollup](rollup.md): the resolve, CommonJS, replace and minify plugins are built in; your own plugins stay in a config file.
 - [From tsdown, tsup, unbuild or bunchee](libraries.md): `rkp exec tsup`, or `rkp('tsup', options)` in a program.
 - [From Parcel](parcel.md): `rkp exec parcel`, or `rkp('parcel', options)` in a program.
+- [From Farm](farm.md): `rkp exec farm`, or `rkp('farm', config)` in a program.
 - [From ncc](ncc.md): `rkp exec ncc build`, or `rkp('ncc', file, options)` in a program.
 - [From `Bun.build`](bun.md): `rkp('bun', options)` in a program.
 - [From Terser, UglifyJS, swc, oxc-minify, csso, Lightning CSS and `ts.transpileModule`](text-tools.md): in a program, `rkp.minify('terser', code, options)` and the like.

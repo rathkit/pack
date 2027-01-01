@@ -14,6 +14,7 @@ import { esbuildCases } from './lib/esbuild-in-code.mjs';
 import { libraryCases, libraryTools } from './lib/library-in-code.mjs';
 import { nccCases } from './lib/ncc-in-code.mjs';
 import { parcelCases, runParcel } from './lib/parcel-in-code.mjs';
+import { farmCases, runFarm } from './lib/farm-in-code.mjs';
 import { rollupCases } from './lib/rollup-in-code.mjs';
 import { rsbuildCases } from './lib/rsbuild-in-code.mjs';
 import { textCases, textTools } from './lib/text-in-code.mjs';
@@ -58,11 +59,13 @@ tools.ncc = nccIn && { ncc: createRequire(import.meta.url)(nccIn) };
 // (Loading Parcel takes a second, so it is loaded when it is its turn.)
 const parcelIn = find('@parcel/core');
 tools.parcel = parcelIn && { get parcel() { const { Parcel } = createRequire(import.meta.url)(parcelIn); return (options) => new Parcel(options); } };
+const farmIn = find('@farmfe/core');
+tools.farm = farmIn && (await import(pathToFileURL(path.join(farmIn, 'dist', 'index.js'))));
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
-const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ncc: 'ncc', parcel: 'parcel', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
+const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ncc: 'ncc', parcel: 'parcel', farm: 'build', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
 /** The file that the command of a tool is. */
 const commandOf = (name) => {
-  const dir = name === 'ncc' ? nccIn : find(name);
+  const dir = name === 'ncc' ? nccIn : find(name === 'farm' ? '@farmfe/cli' : name);
   const { bin } = dir ? JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) : {};
   return path.join(dir ?? '', bin?.[name] ?? (typeof bin === 'string' ? bin : ''));
 };
@@ -293,6 +296,7 @@ const logged = (dir) => async (folder, name, expression = "''") => {
 };
 /** Parcel finds its plugins from the folder of the project. */
 const parcelCase = (title) => ({ files: {}, use: async ({ own, command }, dir) => JSON.stringify(await runParcel(title, { Parcel: function Parcel(options) { return own.parcel(options); }, command, dir: fs.realpathSync.native(dir), modules: path.join(deps[2], 'node_modules'), config: createRequire(path.join(deps[2], 'package.json')).resolve('@parcel/config-default'), show: logged(dir) }), null, 1) });
+const farmCase = (title) => ({ files: {}, use: async ({ own, command }, dir) => JSON.stringify(await runFarm(title, { farm: own, command, dir: fs.realpathSync.native(dir), modules: path.join(deps[2], 'node_modules'), show: logged(dir), visit: shown.visit }), null, 1) });
 
 let failed = 0;
 const shownLength = process.env.RATHKIT_WIDE ? 9000 : 900;
@@ -303,7 +307,7 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : name === 'ncc' ? nccCases : name === 'parcel' ? Object.fromEntries(Object.keys(parcelCases).map((title) => [title, parcelCase(title)])) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : name === 'ncc' ? nccCases : name === 'parcel' ? Object.fromEntries(Object.keys(parcelCases).map((title) => [title, parcelCase(title)])) : name === 'farm' ? Object.fromEntries(Object.keys(farmCases).map((title) => [title, farmCase(title)])) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];

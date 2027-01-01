@@ -1,0 +1,5 @@
+$later: url("../pictures/b.svg?x#y");
+.part { background: url(../pictures/a.svg); }
+.both { background-image: url("../pictures/a.svg"), $later; }
+.root { background: url(pictures/a.svg); }
+.far { background: url(https://example.com/a.svg); }

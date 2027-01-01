@@ -39,6 +39,10 @@ export async function right() {
   Object.keys((await rkp('ncc', 'a.ts', { externals: ['b'], license: 'l.txt' })).assets).length + (await rkp('ncc', 'a.ts')).code.length;
   (await rkp('parcel', { entries: 'a.html', mode: 'production', defaultTargetOptions: { publicUrl: './' } }).run()).bundleGraph.getBundles()[0]!.filePath.length;
   await (await rkp('parcel', { entries: ['a.html'], targets: { main: { distDir: 'a', context: 'node' } }, serveOptions: { port: 1 } }).watch((_error, event) => void (event?.type === 'buildFailure' && event.diagnostics))).unsubscribe();
+  await rkp('farm', { compilation: { input: { index: './index.html' }, output: { targetEnv: 'browser' } }, vitePlugins: [] });
+  await rkp.start('farm', { server: { port: 1 } });
+  await rkp.watch('farm', { compilation: { sourcemap: true } });
+  await rkp.preview('farm');
   rkp('ncc', 'a.ts', { watch: true }).handler(({ err, code }) => void (err?.message ?? code.length));
   await rkp('bunchee', 'a.ts', { format: 'esm', dts: { respectExternal: true } });
   (await (await rkp('rslib', { config: { lib: [{ format: 'esm', dts: true }] } })).build({ lib: ['esm'] })).close();
@@ -75,6 +79,10 @@ export function wrong() {
   rkp('vite', { build: { outdir: 'x' } });
   // @ts-expect-error 'inputs' does not exist
   rkp('rollup', { inputs: 'a.js' });
+  // @ts-expect-error 'outdirr' does not exist
+  rkp.build('vite', { build: { outdirr: 'a' } });
+  // @ts-expect-error 'compilaton' does not exist
+  rkp.build('farm', { compilaton: {} });
   // @ts-expect-error 'treeShake' does not exist
   rkp.build('rolldown', { input: 'a.js', treeShake: true });
   // @ts-expect-error 'targt' does not exist
@@ -97,6 +105,10 @@ export function wrong() {
   rkp('ncc', 'a.ts', { minfy: true });
   // @ts-expect-error 'publicURL' does not exist
   rkp('parcel', { entries: 'a.html', defaultTargetOptions: { publicURL: '/' } });
+  // @ts-expect-error '"nowhere"' is not assignable
+  rkp('farm', { compilation: { output: { targetEnv: 'nowhere' } } });
+  // @ts-expect-error 'sever' does not exist
+  rkp.start('farm', { sever: { port: 1 } });
   // @ts-expect-error 'entri' does not exist
   rkp('tsup', { entri: ['a.ts'] });
   // @ts-expect-error No overload matches this call

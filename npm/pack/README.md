@@ -104,6 +104,9 @@ addons beside it. `rkp exec ncc build` runs its command. Types are not checked.
 targets and `.env` files are read. `rkp exec parcel` runs its commands. What is different is in
 [the guide](https://github.com/rathkit/pack/blob/main/docs/migrate/parcel.md).
 
+`rkp('farm', config)` is `build(config)` of `@farmfe/core`, and `rkp.start`, `rkp.watch` and `rkp.preview` are the others. `rkp exec farm` runs its commands. Farm reads your configuration, and Pack
+compiles. Plugins written in Rust for Farm do not run, except those for React and Sass: see [the guide](https://github.com/rathkit/pack/blob/main/docs/migrate/farm.md).
+
 Tools that work on a text have their functions too: `rkp.minify('terser', code, options)`, and the same for `uglify-js`, `swc`, `oxc-minify` and `csso`;
 `rkp.transform('swc', code, options)`; `rkp.transform('lightningcss', options)`; and `rkp.transpileModule('typescript', code, options)`. Pack's own are `rkp.transform({ code, file: 'a.ts' })` and
 `rkp.minify({ code })`.
