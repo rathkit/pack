@@ -13,7 +13,7 @@ const posix = (name) => name.split(path.sep).join('/');
 const warn = (text) => process.emitWarning(`rkp: ${text}`, { code: 'RATHKIT_OPTION' });
 const readable = 0o666;
 /** A part of a path that is only known when the program runs. */
-const LATER = '\0';
+export const LATER = '\0';
 const kindOf = (file) => { try { const stat = fs.statSync(file); return stat.isFile() ? 'file' : stat.isDirectory() ? 'folder' : ''; } catch { return ''; } };
 
 /** The folder of the package a file is in: the nearest one with a package.json that has a name. */
@@ -58,7 +58,7 @@ const nameOf = (node) => (node.computed ? undefined : node.type === 'Identifier'
  * What the names of a file stand for, as far as that is plain: a module, a function of a module, or the value of a `const`. A name that the file declares
  * twice or writes to stands for nothing.
  */
-function namesOf(tree) {
+export function namesOf(tree) {
   const names = new Map();
   const counts = new Map();
   const values = new Map();
@@ -99,7 +99,7 @@ function namesOf(tree) {
   };
 }
 
-function visit(node, tell) {
+export function visit(node, tell) {
   if (tell(node) === false) return;
   for (const key in node) {
     const one = node[key];
@@ -108,7 +108,7 @@ function visit(node, tell) {
 }
 
 /** Reads the expressions of one file. An answer is `{ text }` or `{ url }`, where `placed` says that the place of the file is in it. */
-function reader(file, names) {
+export function reader(file, names) {
   const require = createRequire(file);
   const open = new Set();
   const known = (node) => {

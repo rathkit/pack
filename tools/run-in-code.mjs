@@ -13,6 +13,7 @@ import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { esbuildCases } from './lib/esbuild-in-code.mjs';
 import { libraryCases, libraryTools } from './lib/library-in-code.mjs';
 import { nccCases } from './lib/ncc-in-code.mjs';
+import { parcelCases, runParcel } from './lib/parcel-in-code.mjs';
 import { rollupCases } from './lib/rollup-in-code.mjs';
 import { rsbuildCases } from './lib/rsbuild-in-code.mjs';
 import { textCases, textTools } from './lib/text-in-code.mjs';
@@ -54,8 +55,11 @@ for (const [name, build] of Object.entries(libraryTools)) {
 }
 const nccIn = find('@vercel/ncc');
 tools.ncc = nccIn && { ncc: createRequire(import.meta.url)(nccIn) };
+// (Loading Parcel takes a second, so it is loaded when it is its turn.)
+const parcelIn = find('@parcel/core');
+tools.parcel = parcelIn && { get parcel() { const { Parcel } = createRequire(import.meta.url)(parcelIn); return (options) => new Parcel(options); } };
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
-const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ncc: 'ncc', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
+const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ncc: 'ncc', parcel: 'parcel', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
 /** The file that the command of a tool is. */
 const commandOf = (name) => {
   const dir = name === 'ncc' ? nccIn : find(name);
@@ -139,11 +143,14 @@ const cases = {
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'in-code-'));
 let here = '';
-const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' };
+/** Whether the pages get a `log` from the server. */
+let logs = false;
+const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
 const server = createServer((request, response) => {
   const file = path.join(here, new URL(request.url, 'http://x').pathname.slice(1) || 'index.html');
   let bytes;
   try { bytes = fs.readFileSync(file); } catch { return response.writeHead(404).end(); }
+  if (logs && file.endsWith('.html')) bytes = String(bytes).replace(/^(?:<!doctype[^>]*>)?/i, (start) => `${start}<script>globalThis.log = [];</script>`);
   response.writeHead(200, { 'content-type': types[path.extname(file)] ?? 'application/octet-stream' }).end(bytes);
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
@@ -268,6 +275,25 @@ shown.visit = async (url) => {
   };
 };
 
+/** A page of a folder that the build wrote: its `log` when nothing has come to it for a while, and the value of an expression. */
+const logged = (dir) => async (folder, name, expression = "''") => {
+  if (!page) return 'no browser';
+  here = path.join(dir, folder);
+  logs = true;
+  uncaught = [];
+  await page.navigate(`http://127.0.0.1:${server.address().port}/${name}`);
+  let said;
+  for (let same = 0, end = Date.now() + 5000; same < 20 && Date.now() < end; await new Promise((done) => setTimeout(done, 20))) {
+    const now = String(await page.evaluate(`globalThis.log?.map(String).sort().join(' ') + ' / ' + ${expression}`));
+    same = now === said ? same + 1 : 0;
+    said = now;
+  }
+  logs = false;
+  return said + uncaught.join();
+};
+/** Parcel finds its plugins from the folder of the project. */
+const parcelCase = (title) => ({ files: {}, use: async ({ own, command }, dir) => JSON.stringify(await runParcel(title, { Parcel: function Parcel(options) { return own.parcel(options); }, command, dir: fs.realpathSync.native(dir), modules: path.join(deps[2], 'node_modules'), config: createRequire(path.join(deps[2], 'package.json')).resolve('@parcel/config-default'), show: logged(dir) }), null, 1) });
+
 let failed = 0;
 const shownLength = process.env.RATHKIT_WIDE ? 9000 : 900;
 let count = 0;
@@ -277,7 +303,7 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : name === 'ncc' ? nccCases : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : name === 'ncc' ? nccCases : name === 'parcel' ? Object.fromEntries(Object.keys(parcelCases).map((title) => [title, parcelCase(title)])) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];

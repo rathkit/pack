@@ -37,6 +37,8 @@ export async function right() {
   await rkp('unbuild', '.', false, { entries: ['a'], rollup: { emitCJS: true } });
   (await rkp('bun', { entrypoints: ['a.ts'], outdir: 'dist', target: 'browser', naming: { entry: '[name].[ext]' } })).outputs[0]!.kind === 'entry-point';
   Object.keys((await rkp('ncc', 'a.ts', { externals: ['b'], license: 'l.txt' })).assets).length + (await rkp('ncc', 'a.ts')).code.length;
+  (await rkp('parcel', { entries: 'a.html', mode: 'production', defaultTargetOptions: { publicUrl: './' } }).run()).bundleGraph.getBundles()[0]!.filePath.length;
+  await (await rkp('parcel', { entries: ['a.html'], targets: { main: { distDir: 'a', context: 'node' } }, serveOptions: { port: 1 } }).watch((_error, event) => void (event?.type === 'buildFailure' && event.diagnostics))).unsubscribe();
   rkp('ncc', 'a.ts', { watch: true }).handler(({ err, code }) => void (err?.message ?? code.length));
   await rkp('bunchee', 'a.ts', { format: 'esm', dts: { respectExternal: true } });
   (await (await rkp('rslib', { config: { lib: [{ format: 'esm', dts: true }] } })).build({ lib: ['esm'] })).close();
@@ -93,6 +95,8 @@ export function wrong() {
   rkp('bun', { entrypoints: ['a.ts'], outDir: 'dist' });
   // @ts-expect-error 'minfy' does not exist
   rkp('ncc', 'a.ts', { minfy: true });
+  // @ts-expect-error 'publicURL' does not exist
+  rkp('parcel', { entries: 'a.html', defaultTargetOptions: { publicURL: '/' } });
   // @ts-expect-error 'entri' does not exist
   rkp('tsup', { entri: ['a.ts'] });
   // @ts-expect-error No overload matches this call

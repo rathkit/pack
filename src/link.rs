@@ -125,6 +125,8 @@ enum Lookup {
     NotFound,
     /// It leads to a module that was not read, since nothing asks for the name.
     Unasked,
+    /// It leads to a file that was not found or has an error, which is reported: what it exports is not known, so nothing more is said.
+    Gone,
     Ambiguous,
 }
 
@@ -148,6 +150,7 @@ pub fn link(graph: &Graph) -> Linked {
                     bindings.insert(entry.local, binding);
                 }
                 Lookup::NotFound | Lookup::Unasked => linked.diagnostics.push(linker.missing(module.id, entry.request, &entry.name, graph.module(module.id).ast_pos(entry.node))),
+                Lookup::Gone => {}
                 Lookup::Ambiguous => linked.diagnostics.push(linker.ambiguous(module.id, entry.request, &entry.name, graph.module(module.id).ast_pos(entry.node))),
             }
         }
@@ -157,7 +160,7 @@ pub fn link(graph: &Graph) -> Linked {
             let origin = ImportSite { module: module.id, request: *request, name };
             let mut set = Vec::new();
             match linker.follow(&origin, &mut set) {
-                Lookup::Found(_) | Lookup::Unasked => {}
+                Lookup::Found(_) | Lookup::Unasked | Lookup::Gone => {}
                 // In a TypeScript file `export { Draft } from './x'` may name a type, which is gone from the output (as `tsc` and esbuild treat it).
                 Lookup::NotFound if module.parsed.as_ref().is_some_and(|p| p.is_ts) => {}
                 Lookup::NotFound => linked.diagnostics.push(linker.missing(module.id, *request, name, graph.module(module.id).ast_pos(export.node))),
@@ -178,7 +181,7 @@ pub fn link(graph: &Graph) -> Linked {
 pub fn resolve_export(graph: &Graph, module: ModuleId, name: &str) -> Option<Binding> {
     match (Linker { graph }).resolve_export(module, name, &mut Vec::new()) {
         Lookup::Found(binding) => Some(binding),
-        Lookup::NotFound | Lookup::Unasked | Lookup::Ambiguous => None,
+        Lookup::NotFound | Lookup::Unasked | Lookup::Gone | Lookup::Ambiguous => None,
     }
 }
 
@@ -219,7 +222,7 @@ pub fn open_stars(graph: &Graph, module: ModuleId) -> Vec<OpenStar> {
 pub fn has_export(graph: &Graph, module: ModuleId, name: &str) -> Option<bool> {
     match (Linker { graph }).resolve_export(module, name, &mut Vec::new()) {
         Lookup::Found(binding) => (!binding.is_weak()).then_some(true),
-        Lookup::NotFound | Lookup::Ambiguous => Some(false),
+        Lookup::NotFound | Lookup::Gone | Lookup::Ambiguous => Some(false),
         Lookup::Unasked => None,
     }
 }
@@ -256,12 +259,16 @@ struct ImportSite<'a> {
 }
 
 impl<'a> Linker<'a> {
+    /// What an import is that leads to no module. (Without an error that says why, its names are what is missing.)
+    fn nowhere(&self) -> Lookup {
+        if self.graph.diagnostics.iter().any(|d| d.severity == Severity::Error) { Lookup::Gone } else { Lookup::NotFound }
+    }
+
     /// Finds what `site` refers to.
     fn follow(&self, site: &ImportSite<'a>, set: &mut Vec<(ModuleId, &'a str)>) -> Lookup {
         let module = self.graph.module(site.module);
         match &module.edges[site.request] {
-            // Already reported where the specifier failed to resolve.
-            Edge::Unresolved => Lookup::NotFound,
+            Edge::Unresolved => self.nowhere(),
             Edge::Unasked => Lookup::Unasked,
             Edge::External(specifier) => Lookup::Found(Binding::External { specifier: specifier.clone(), name: site.name.clone() }),
             Edge::Module(target) => match site.name {
@@ -314,10 +321,10 @@ impl<'a> Linker<'a> {
         }
         let mut strong: Vec<Binding> = Vec::new();
         let mut weak: Option<Binding> = None;
-        let mut unasked = false;
+        let (mut unasked, mut gone) = (false, false);
         for &request in &module.record.star_exports {
             let found = match &module.edges[request] {
-                Edge::Unresolved => continue,
+                Edge::Unresolved => self.nowhere(),
                 Edge::Unasked => Lookup::Unasked,
                 Edge::External(specifier) => Lookup::Found(Binding::External { specifier: specifier.clone(), name: ImportName::Named(name.to_string()) }),
                 Edge::Module(target) => self.resolve_export(*target, name, set),
@@ -334,12 +341,14 @@ impl<'a> Linker<'a> {
                 Lookup::Ambiguous => return Lookup::Ambiguous,
                 Lookup::NotFound => {}
                 Lookup::Unasked => unasked = true,
+                Lookup::Gone => gone = true,
             }
         }
         match (strong.len(), weak) {
             (1, _) => Lookup::Found(strong.pop().unwrap()),
             (0, Some(weak)) => Lookup::Found(weak),
             (0, None) if unasked => Lookup::Unasked,
+            (0, None) if gone => Lookup::Gone,
             (0, None) => Lookup::NotFound,
             _ => Lookup::Ambiguous,
         }

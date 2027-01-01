@@ -368,6 +368,27 @@ impl Defines {
         })
     }
 
+    /// `const { A, B } = process.env` where `process.env` is defined as `{}` and `process.env.A` has a value of its own: the object that has those the
+    /// pattern reads.
+    pub fn object_read_by(&self, ast: &Ast, sem: &Semantic, pattern: NodeId, init: NodeId) -> Option<String> {
+        let NodeKind::ObjectPattern(list) = ast[pattern].kind else { return None };
+        let whole = self.lookup(ast, sem, init).filter(|d| d.text == "{}")?;
+        let mut read: Vec<String> = Vec::new();
+        for &prop in ast.list(list) {
+            let NodeKind::PatternProp { key, .. } = ast[prop].kind else { continue };
+            let NodeKind::PropName(name) = ast[key].kind else { continue };
+            if ast[prop].has(crate::ast::flags::COMPUTED) {
+                continue;
+            }
+            let name = ast.atom(name);
+            let own = self.list.iter().find(|d| d.path.len() == whole.path.len() + 1 && d.path.starts_with(&whole.path) && d.path.last().is_some_and(|last| last == name));
+            if let Some(own) = own {
+                read.push(format!("{name}: {}", own.replacement()));
+            }
+        }
+        (!read.is_empty()).then(|| format!("({{ {} }})", read.join(", ")))
+    }
+
     /// The value of `node` when it is a constant: a literal, a defined expression whose value is
     /// one, or an operator on those.
     pub fn eval(&self, ast: &Ast, sem: &Semantic, node: NodeId) -> Option<Const> {

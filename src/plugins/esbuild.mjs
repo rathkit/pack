@@ -172,7 +172,7 @@ function planOf(options, sheets = false) {
   if (options.outfile && entries.length > 1) wrong('Must use "outdir" when there are multiple input files');
   const bundle = options.bundle === true;
   const format = options.format ?? (bundle ? { node: 'cjs', neutral: 'esm' }[options.platform] ?? 'iife' : undefined);
-  if (options.splitting && format !== 'esm') wrong('Splitting currently only works with the "esm" format');
+  if (options.splitting && format !== 'esm' && !options[MORE]?.scripts) wrong('Splitting currently only works with the "esm" format');
   const outdir = path.resolve(given, options.outfile ? path.dirname(options.outfile) : options.outdir ?? '.');
   // The folder that the names of the files start from.
   const own = entries.filter((entry) => entry.out === undefined);
@@ -231,7 +231,8 @@ function commandOf(plan, entries, dir, metafile) {
   // (The comment that names a map, and a map in the file, are written here: see `filesOf`.)
   if (options.sourcemap) args.push('--sourcemap=external');
   if (options.sourcesContent === false) args.push('--no-sources-content');
-  args.push(`--target=${[].concat(options.target ?? 'esnext').join(',') || 'esnext'}`);
+  if (options[MORE]?.args.length) args.push(...options[MORE].args);
+  else args.push(`--target=${[].concat(options.target ?? 'esnext').join(',') || 'esnext'}`);
   for (const [name, value] of Object.entries(options.supported ?? {})) if (name !== 'inline-script') args.push(`--supported:${name}=${value}`);
   if (bundle) {
     each('--external', options.external);
@@ -280,6 +281,8 @@ function commandOf(plan, entries, dir, metafile) {
 
 /** What else is said to Pack for another tool whose options came as those of esbuild (see bun.mjs). */
 export const PLACE = Symbol('the place of');
+/** `args`: more of the command line; `config`: what the plugin host gets beside plugins; `scripts`: files that are split are plain scripts too. */
+export const MORE = Symbol('more');
 const environmentOf = (plan, more) => ({ ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_PLACE_OF: 'esbuild', ...plan.options[PLACE], RATHKIT_MAP_BASE: realOf(plan.outdir), ...more });
 
 // ---- results ----------------------------------------------------------------------------------
@@ -437,7 +440,7 @@ async function start(plan, args, plugins, again, typed) {
       socket.on('error', () => {});
       socket.pause();
       const copy = `${key}-${sockets.size}`;
-      builds.set(copy, { key, socket, token, object: { plugins } });
+      builds.set(copy, { key, socket, token, object: { ...plan.options[MORE]?.config, plugins } });
       import(`${host}?build=${copy}`).catch((error) => { console.error(error); socket.destroy(); });
     });
     await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));

@@ -33,6 +33,7 @@ exports.tools = (load) => {
     bunchee: above('bunchee', 'bundle', 'rollup'),
     bun: { main: (...args) => { load('esbuild'); return load('bun').bun.build(...args); }, functions: {}, only: ['entrypoints', 'naming'] },
     ncc: { main: (...args) => { load('esbuild'); return load('ncc').ncc(...args); }, functions: {}, only: ['filterAssetBase', 'sourceMapRegister', 'sourceMapBasePrefix', 'assetBuilds', 'v8cache'] },
+    parcel: { main: (...args) => { load('esbuild'); load('ncc'); if (args[0]?.serveOptions) load('parcel-server'); return load('parcel-core').parcel(...args); }, functions: {}, only: ['defaultTargetOptions', 'defaultConfig', 'shouldDisableCache', 'serveOptions', 'hmrOptions', 'additionalReporters', 'shouldContentHash'] },
     terser: text('terser', ['minify', 'minify_sync']),
     'uglify-js': text('uglify', ['minify']),
     swc: { ...swc, main: swc.functions.bundle },

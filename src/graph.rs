@@ -2089,6 +2089,9 @@ impl<'a> Context<'a> {
                     return Target::Unresolved;
                 }
             }
+            if self.is_package_outside(specifier) {
+                return Target::External(specifier.to_string());
+            }
         }
         if self.options.empty_builtins && is_node_builtin(specifier) {
             return Target::Path(PathBuf::from(format!("\0browser-external:{}", specifier.trim_start_matches("node:"))));
@@ -2221,11 +2224,16 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// A package with `--packages=external`. Plugins have the first word: `virtual:a` and `@/a` look like packages and may be theirs.
+    fn is_package_outside(&self, specifier: &str) -> bool {
+        self.options.packages_external && is_package_name(specifier) && !self.options.resolve.alias.iter().any(|a| a.matches(specifier))
+    }
+
     fn is_external(&self, specifier: &str) -> bool {
         if self.options.node_builtins && !self.options.empty_builtins && is_node_builtin(specifier) {
             return true;
         }
-        if self.options.packages_external && is_package_name(specifier) && !self.options.resolve.alias.iter().any(|a| a.matches(specifier)) {
+        if self.options.plugins.is_none() && self.is_package_outside(specifier) {
             return true;
         }
         self.options.external.iter().any(|e| external_matches(e, specifier))
@@ -2524,6 +2532,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
         }
     }
     let entries = entry_slots.iter().filter_map(|&s| new_id[s].map(ModuleId)).collect();
+    crate::missing::settle(&result, &mut diagnostics);
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);

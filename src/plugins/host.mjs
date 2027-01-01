@@ -1427,7 +1427,7 @@ const loadPostcssPlugins = async (found, ctx) => {
  * (`additionalData`, include paths) are honored. Returns null when there is nothing to do. `compiling` is false when the project lists a plugin
  * of its own for these languages.
  */
-const stylePlugin = async (projectRoot, cssConfig = {}, mode = 'production', compiling = true) => {
+const stylePlugin = async (projectRoot, cssConfig = {}, mode = 'production', compiling = true, isMade = false) => {
   const req = nodeModule.createRequire(path.join(projectRoot, 'noop.js'));
   const load = (names) => {
     for (const name of names) {
@@ -1569,7 +1569,8 @@ const stylePlugin = async (projectRoot, cssConfig = {}, mode = 'production', com
         const lang = /[?&]lang\.([\w.]+)$/.exec(id);
         const named = lang ? `${file}.${lang[1]}` : file;
         const kind = Object.entries(compilers).find(([k, { test }]) => available[k] && test.test(named))?.[0] ?? null;
-        const isStyle = kind || /\.(css|pcss|postcss)$/i.test(named);
+        // (Or a plugin of Parcel's has made CSS of it already.)
+        const isStyle = kind || isMade || /\.(css|pcss|postcss)$/i.test(named);
         if (!isStyle) return null;
         if (!kind && !postcssSetup) return null;
         let text = code;
@@ -1851,7 +1852,7 @@ async function init(params) {
   isVite = !!configPath && /^vite\.config\./.test(path.basename(configPath));
   compilesFirst = isVite;
   // As Vite does before it reads the config: what a config loads may set it otherwise, and the builds of an app inherit it.
-  if (compilesFirst) process.env.NODE_ENV ||= cli.serve ? 'development' : 'production';
+  if (compilesFirst && !guest && !hosted) process.env.NODE_ENV ||= cli.serve ? 'development' : 'production';
   if (!hosted && !guest) installWebpackShims();
   for (const entry of cli.entries ?? []) usedChunkNames.add(`${path.basename(entry, path.extname(entry))}.js`);
   let config = hosted?.shared?.config ?? hosted?.object ?? params.object ?? {};
@@ -2086,8 +2087,10 @@ async function init(params) {
   const ruleLoaders = flatten(rules ?? []).flatMap(function expand(r) { return [r, ...flatten(r.rules ?? []).flatMap(expand), ...flatten(r.oneOf ?? []).flatMap(expand)]; }).flatMap((r) => normalizeUse(r).map((u) => String(u.loader ?? '')));
   const ownPreprocessor = [...pre, ...list, ...post].some((plugin) => /less|sass|scss|stylus/i.test(plugin?.name ?? '')) || ruleLoaders.some((l) => /(?:^|[\\/])(?:sass|less|stylus)-loader(?:[\\/]|$)/.test(l));
   // (Plugins of esbuild's do that themselves.)
-  const preprocessors = hosted?.object && !hosted.compiler && !config.rslib ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
-  plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
+  const preprocessors = hosted?.object && !hosted.compiler && !config.rslib && !config.styles ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor && config.styles?.compiled !== false, config.styles?.compiled === false);
+  // (Where a plugin of Parcel's compiles a sheet, PostCSS gets what it made.)
+  const late = preprocessors && config.styles?.compiled === false;
+  plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors && !late ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...(late ? [preprocessors] : []), ...list, ...post];
   // (Rollup's plugin for CommonJS turns such modules into ES modules with names that only Rollup can look up. The program reads CommonJS itself.)
   const isForCommonjs = (plugin) => plugin.name === 'commonjs' && handlerOf(plugin.transform);
   const readsCommonjs = plugins.some(isForCommonjs);
@@ -2161,7 +2164,7 @@ async function init(params) {
     forBrowser: config.rsbuild?.platform === 'browser',
     buildsUrls: named,
     // (What makes the page puts the sheets of its first scripts in it. The others are loaded with their chunks.)
-    loadsSheets: named || config.rsbuild?.platform === 'browser' || wp.plugins.some((plugin) => /^Html(?:Rspack|Webpack|Bundler)Plugin$/.test(plugin?.constructor?.name ?? '')),
+    loadsSheets: named || config.loadsSheets === true || config.rsbuild?.platform === 'browser' || wp.plugins.some((plugin) => /^Html(?:Rspack|Webpack|Bundler)Plugin$/.test(plugin?.constructor?.name ?? '')),
     // (All of them in a library, which has no pages to serve files to.)
     inlineLimit: !named ? 0 : own.build?.lib ? 1e9 : typeof inlineLimit() === 'function' ? 4096 : Number(inlineLimit()) || 0,
     namesClasses: !!(classNaming = isVite ? classNamesOf(settings.css, settings.root ?? process.cwd()) : generatorNames(config)),

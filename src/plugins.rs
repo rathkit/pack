@@ -393,6 +393,9 @@ pub fn functions_source(tool: &str) -> Option<&'static str> {
         "text" => Some(include_str!("plugins/text.mjs")),
         "instance" => Some(include_str!("plugins/instance.mjs")),
         "bun" => Some(include_str!("plugins/bun.mjs")),
+        "parcel-core" => Some(include_str!("plugins/parcel-core.mjs")),
+        "parcel-server" => Some(include_str!("plugins/parcel-server.mjs")),
+        "https" => Some(include_str!("serve/https.mjs")),
         "ncc" => Some(include_str!("plugins/ncc.mjs")),
         _ => None,
     }
@@ -413,7 +416,7 @@ pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'stat
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("rollup.mjs", include_str!("plugins/rollup.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", include_str!("plugins/esbuild.mjs")), ("vite.mjs", include_str!("plugins/vite.mjs")), ("instance.mjs", include_str!("plugins/instance.mjs")), ("ncc.mjs", include_str!("plugins/ncc.mjs"))] {
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("rollup.mjs", include_str!("plugins/rollup.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", include_str!("plugins/esbuild.mjs")), ("vite.mjs", include_str!("plugins/vite.mjs")), ("instance.mjs", include_str!("plugins/instance.mjs")), ("ncc.mjs", include_str!("plugins/ncc.mjs")), ("parcel-core.mjs", include_str!("plugins/parcel-core.mjs")), ("parcel-server.mjs", include_str!("plugins/parcel-server.mjs"))] {
             std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
         }
     }
