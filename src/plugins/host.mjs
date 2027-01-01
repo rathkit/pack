@@ -13,8 +13,8 @@ import * as nodeModule from 'node:module';
 const { createRequire } = nodeModule;
 
 // Node 22.15 is the oldest release with `module.registerHooks`, which this host needs for the stand-ins of webpack and Parcel; it has `require()` of ES
-// modules too. A clear message beats a failure somewhere inside a plugin. (What is asked is whether it is there: Node 23.0 to 23.4 do not have it.)
-if (typeof nodeModule.registerHooks !== 'function') {
+// modules too. A clear message beats a failure somewhere inside a plugin. (What is asked is whether it is there: Node 23.0 to 23.4 do not have it. In a program that runs in Bun, `rkp('bun', options)` needs none of them.)
+if (typeof nodeModule.registerHooks !== 'function' && !(process.versions.bun && globalThis[Symbol.for('rathkit.guest')])) {
   process.stderr.write(`error: plugins need Node.js 22.15 or later, and this is ${process.version}. Install a newer Node, or set RATHKIT_NODE to one.\n`);
   process.exit(1);
 }

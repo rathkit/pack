@@ -55,8 +55,10 @@ export interface Options {
   banner?: string | { js?: string; css?: string };
   /** Text put after the code of every file. */
   footer?: string | { js?: string; css?: string };
-  /** Remove every `console.*(...)` call, and every `debugger` statement. */
-  drop?: Array<'console' | 'debugger'>;
+  /** Remove every `console.*(...)` call, every `debugger` statement, or every call of the function with this name (`'assert'`, `'log.debug'`), with all that only its arguments need. */
+  drop?: Array<'console' | 'debugger' | (string & {})>;
+  /** Remove every statement with one of these labels: `DEV: check()`. */
+  dropLabels?: string[];
   /** Names whose calls have no effects (`'styled.div'`), as if each carried a `@__PURE__` comment: an unused call is removed, if what it is given has no effects either. */
   pure?: string[];
   /** `external` leaves every package import out of the output (paths and aliases are still bundled). Default `bundle`. */
@@ -314,6 +316,8 @@ export interface ToolOptions {
   /** The folder of the project. */
   unbuild: string;
   /** The entry file; `''` for what `package.json` asks for. */
+  // @ts-ignore
+  bun: import('bun').BuildConfig;
   bunchee: string;
   // @ts-ignore
   swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
@@ -337,6 +341,7 @@ export interface ToolRest {
   unbuild: Parameters<typeof import('unbuild').build> extends [unknown, ...infer Rest] ? Rest : never;
   // @ts-ignore
   bunchee: Parameters<typeof import('bunchee').bundle> extends [unknown, ...infer Rest] ? Rest : never;
+  bun: [];
   swc: [];
 }
 
@@ -366,6 +371,8 @@ export interface ToolResults<O> {
   unbuild: ReturnType<typeof import('unbuild').build>;
   // @ts-ignore
   bunchee: ReturnType<typeof import('bunchee').bundle>;
+  // @ts-ignore
+  bun: Promise<import('bun').BuildOutput>;
   // @ts-ignore
   swc: ReturnType<typeof import('@swc/core').bundle>;
 }

@@ -43,7 +43,8 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--minify-target LIST` |  | Engines that the minifier may write newer syntax for, as in `--target`, when the sources are not to be rewritten for them. |
 | `--no-treeshake` | `treeShaking` | Keep code that is not used. In the API: `treeShaking: false`. |
 | `--pure NAME...` | `pure` | Calls of this name have no effect, so an unused one is removed: `styled.div`. |
-| `--drop console\|debugger...` | `drop` | Remove every `console.*(...)` call, or every `debugger` statement. |
+| `--drop console\|debugger\|NAME...` | `drop` | Remove every `console.*(...)` call, every `debugger` statement, or every call of this function (`assert`, `log.debug`), with all that only its arguments need. |
+| `--drop-labels NAME,...` | `dropLabels` | Remove every statement with one of these labels: `DEV: check()`. |
 | `--legal-comments WHERE` | `legalComments` | License comments when minifying: `none` (left out, the default), `eof` (at the end of the file), `linked` or `external` (a file beside it, with and without a comment that names it). |
 | `--all-comments` |  | Every comment counts as a license comment. |
 

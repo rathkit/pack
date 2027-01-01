@@ -138,7 +138,7 @@ const KNOWN = {
   transform: new Set([...BOTH, 'sourcefile']),
 };
 /** Options that would change the output, and that Pack does not carry out. */
-const WITHOUT = ['mangleProps', 'mangleCache', 'dropLabels', 'ignoreAnnotations', 'jsxSideEffects', 'nodePaths', 'absPaths'];
+const WITHOUT = ['mangleProps', 'mangleCache', 'ignoreAnnotations', 'jsxSideEffects', 'nodePaths', 'absPaths'];
 
 function checkNames(options, call, known) {
   for (const key of Object.keys(options)) if (options[key] !== undefined && !known.has(key)) throw new Error(`Invalid option in ${call}() call: "${key}"`);
@@ -242,6 +242,7 @@ function commandOf(plan, entries, dir, metafile) {
   }
   each('--inject', options.inject);
   each('--drop', options.drop);
+  if (options.dropLabels?.length) args.push(`--drop-labels=${options.dropLabels.join()}`);
   (options.pure ?? []).forEach((name) => args.push(`--pure:${name}`));
   const define = { ...options.define };
   if ((options.platform ?? 'browser') === 'browser' && !('process.env.NODE_ENV' in define) && !('process.env' in define) && !('process' in define) && !plan.transform) {
@@ -277,7 +278,9 @@ function commandOf(plan, entries, dir, metafile) {
   return args;
 }
 
-const environmentOf = (plan, more) => ({ ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_PLACE_OF: 'esbuild', RATHKIT_MAP_BASE: realOf(plan.outdir), ...more });
+/** What else is said to Pack for another tool whose options came as those of esbuild (see bun.mjs). */
+export const PLACE = Symbol('the place of');
+const environmentOf = (plan, more) => ({ ...process.env, RATHKIT_APP: '', RATHKIT_HASHES: 'capitals', RATHKIT_PLACE_OF: 'esbuild', ...plan.options[PLACE], RATHKIT_MAP_BASE: realOf(plan.outdir), ...more });
 
 // ---- results ----------------------------------------------------------------------------------
 
@@ -367,9 +370,16 @@ function onlyOne(plan, files) {
 /** The answer of a build: its files, in memory or written. */
 function resultOf(plan, parts) {
   const { options, root } = plan;
-  const files = [...new Map(parts.flatMap((part) => part.files).map((file) => [file.path, file])).values()];
+  const named = new Map();
+  const lost = new Set();
+  for (const file of parts.flatMap((part) => part.files)) {
+    if (named.has(file.path) && !Buffer.from(named.get(file.path).contents).equals(Buffer.from(file.contents))) lost.add(file.path);
+    named.set(file.path, file);
+  }
+  const files = [...named.values()];
+  const clashes = [...lost].map((file) => messageOf({ text: `Two output files share the same path but have different contents: ${posix(path.relative(plan.given, file))}` }));
   const metafile = { inputs: Object.assign({}, ...parts.map((part) => part.meta.inputs)), outputs: Object.assign({}, ...parts.map((part) => part.meta.outputs)) };
-  return { files, metafile, inputs: Object.keys(metafile.inputs).map((name) => path.resolve(root, name)) };
+  return { files, clashes, metafile, inputs: Object.keys(metafile.inputs).map((name) => path.resolve(root, name)) };
 }
 
 function writeFiles(plan, { files, inputs }) {
@@ -573,7 +583,7 @@ export async function contextOf(given, { again = true, self, call = 'context', s
         const all = resultOf(plan, parts);
         inputs = all.inputs;
         latest = all.files;
-        errors.push(...onlyOne(plan, all.files));
+        errors.push(...all.clashes, ...onlyOne(plan, all.files));
         if (options.metafile) result.metafile = all.metafile;
         if (options.write === false) result.outputFiles = all.files;
         else if (!errors.length) errors.push(...(writeFiles(plan, all) ?? []));
@@ -770,7 +780,7 @@ export function buildNow(options) {
     const result = { errors, warnings, outputFiles: undefined, metafile: undefined, mangleCache: undefined };
     if (!errors.length) {
       const all = resultOf(plan, parts);
-      errors.push(...onlyOne(plan, all.files));
+      errors.push(...all.clashes, ...onlyOne(plan, all.files));
       if (options.metafile) result.metafile = all.metafile;
       if (options.write === false) result.outputFiles = all.files;
       else if (!errors.length) errors.push(...(writeFiles(plan, all) ?? []));

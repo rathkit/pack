@@ -48,6 +48,7 @@ node tools/test-npm-wrapper.mjs                 # the npm launcher and platform 
 node tools/check-options.mjs                  # the list of options (src/help.txt) against the parser, the API's types and docs/options.md
 node tools/check-types.mjs                    # the types of rkp(tool, …) with each TypeScript, and in a project without the tools
 node tools/run-scripts.mjs                    # pages of plain scripts (--format iife --splitting) in a browser
+node tools/run-bun.mjs                        # `rkp('bun', options)` against `Bun.build`, in Bun and in Node (needs test-deps-libraries)
 node tools/run-css-engines.mjs                # style sheets written for older browsers look the same as the originals, in a browser
 node tools/run-in-code.mjs                    # rkp('webpack', …), rkp('rspack', …), rkp('esbuild', …), rkp('vite', …), rkp('rollup', …), rkp('rolldown', …) and rkp.minify('terser', …) and the like against the tools themselves: what the files do, in a browser and Node
 node tools/run-commands.mjs                   # rkp exec webpack|rspack build|serve against the commands themselves

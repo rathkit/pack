@@ -40,6 +40,9 @@ about stability.
 - `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
+- `rkp('bun', options)` replaces `Bun.build(options)`, in Bun and in Node: entries, pages, splitting, names, maps, plugins, `define`, `env`, `features`, `files` and the rest. Executables, bytecode and declaration files are not made.
+- `--external ./src/big.js`, a file of the project, leaves that file outside, and the output imports it from where it is.
+- `--drop NAME` removes the calls of a function, and `--drop-labels` the statements with a label (API: `drop`, `dropLabels`, also in `rkp('esbuild', …)`, where `dropLabels` had no effect).
 - `rkp('tsdown', options)`, `rkp('tsup', options)`, `rkp('unbuild', …)` and `rkp('bunchee', …)` replace the build functions of those tools, and `rkp exec tsdown` and the others their commands.
 - `--loader .EXT=copy` copies a file to the output and keeps the import, which then leads to the copy: for native addons (`.node`), for example.
 - `rkp('rsbuild', options)` and `rkp('rslib', options)` replace `createRsbuild` and `createRslib` in a program, with the plugins, hooks and development server of the project.
@@ -66,6 +69,9 @@ about stability.
 
 ### Fixed
 
+- Two different files with one name in the output (`--asset-names '[name]'` with `a/logo.svg` and `b/logo.svg`) were written over each other. That is an error now.
+- What only a call of `console` used stayed in the bundle with `--drop console`.
+- An entry without imports and exports had the wrapper of a CommonJS file around it: a file of 20 bytes became one of 300.
 - On Windows a source map named files on another drive than the output with a path that leads nowhere. They have their whole path.
 - Style sheets are as small with `--sourcemap` as without. Until now some of the shortening was left out when a map was asked for.
 - A source map had no place for the rule after an address in quotes (`url("a.png")`).

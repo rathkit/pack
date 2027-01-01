@@ -22,7 +22,7 @@ const CONFIG_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "ts", "mts", "cts"];
 /// esbuild options that `rkp bundle` stops with an error on (docs/esbuild-conformance.md: the rows that are gaps).
 const ESBUILD_GAPS: &[&str] = &[
     "--outbase", "--supported:", "--mangle-props", "--reserve-props", "--mangle-quoted", "--mangle-cache", "--line-limit", "--sourcemap=both", "--source-root",
-    "--sourcefile", "--drop-labels", "--ignore-annotations", "--jsx-side-effects", "--analyze", "--abs-paths", "--log-override", "--servedir", "--serve=",
+    "--sourcefile", "--ignore-annotations", "--jsx-side-effects", "--analyze", "--abs-paths", "--log-override", "--servedir", "--serve=",
     "--serve-fallback", "--certfile", "--keyfile", "--stdin", "--watch=forever",
 ];
 /// Folders the search for a config file does not enter.
@@ -303,7 +303,6 @@ fn esbuild_api_notes(file: &str, text: &str) -> Vec<String> {
         ("mangleCache", "`mangleCache`: mangling properties is not done"),
         ("bundle: false", "a build with `bundle: false` is `rkp('esbuild', options)`"),
         ("outbase", "a build with `outbase` is `rkp('esbuild', options)`"),
-        ("dropLabels", "`dropLabels` is not done"),
         ("metafile: true", "a build with `metafile: true` is `rkp('esbuild', options)`; `build` takes the name of a file"),
     ];
     let mut notes = Vec::new();

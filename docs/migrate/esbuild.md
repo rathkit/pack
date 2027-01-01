@@ -87,7 +87,7 @@ When the entry points and the `outfile` or `outdir` and `format` of the `build()
 - **`transform`, `context`, `write: false`, `stdin`.** In a program these are `rkp('esbuild', …)`, as above. On the command line there are `--no-bundle`, `--stdin FILE`, `--watch`
   and `rkp serve`.
 - **`--serve` and `--servedir`.** `rkp serve ENTRY [--port N] [--host H] [--hmr]` is a different command.
-- **`--mangle-props`, `--supported:`, `--drop-labels`, `--jsx=preserve`.** Not done; the build stops with an error.
+- **`--mangle-props`, `--supported:`, `--jsx=preserve`.** Not done; the build stops with an error.
 - **`--external`.** A name also covers what is inside the package (`react` and `react/jsx-runtime`); one `*` stands for any text.
 - **`--metafile`.** The same shape; `rkp analyze meta.json --outfile report.html` makes a report of it.
 

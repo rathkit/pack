@@ -53,6 +53,8 @@ pub struct Module {
     pub id: ModuleId,
     pub path: PathBuf,
     pub source: Arc<String>,
+    /// The text of the file, when `source` is without what the build drops (see `dropped`).
+    pub shown: Option<Arc<String>>,
     /// How many bytes were cut off the end of `source` once nothing read them any more (see `bundle::bundle_once`).
     pub cut_off: usize,
     pub kind: ModuleKind,
@@ -370,6 +372,43 @@ impl Copies {
     }
 }
 
+/// `--external ./lib/big.js`: files of the project that stay outside, and are imported from where they are. An edge to one is an outside module named by its
+/// whole path, as one to a copy is (`Copies`).
+#[derive(Clone, Debug, Default)]
+pub struct OutsideFiles {
+    /// Whole paths with `/`; one `*` stands for any text.
+    pub patterns: Vec<String>,
+    /// The folder the output is for.
+    pub out_dir: PathBuf,
+}
+
+impl OutsideFiles {
+    pub fn of(external: &[String], cwd: &Path, out_dir: PathBuf) -> OutsideFiles {
+        let patterns = external.iter().filter(|name| name.starts_with("./") || name.starts_with("../") || Path::new(name.as_str()).is_absolute());
+        OutsideFiles { patterns: patterns.map(|name| slashes(&crate::resolve::normalize(&cwd.join(name)))).collect(), out_dir }
+    }
+
+    pub fn has(&self, path: &Path) -> bool {
+        !self.patterns.is_empty() && path.is_absolute() && {
+            let path = slashes(path);
+            self.patterns.iter().any(|pattern| external_matches(pattern, &path))
+        }
+    }
+
+    /// The file from the folder of the output, with `/`.
+    pub fn from_output(&self, path: &Path) -> String {
+        let (from, to) = (slashes(&self.out_dir), slashes(path));
+        let (from, to): (Vec<&str>, Vec<&str>) = (from.split('/').filter(|part| !part.is_empty()).collect(), to.split('/').filter(|part| !part.is_empty()).collect());
+        let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        format!("{}{}", "../".repeat(from.len() - common), to[common..].join("/"))
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
 pub struct Graph {
     pub jsx: JsxOptions,
     pub decorator_metadata: bool,
@@ -389,6 +428,7 @@ pub struct Graph {
     pub pure_calls: Vec<String>,
     /// Files that are copied, and imported from where the copy is (`--loader:.node=copy`). An edge to one is an outside module named by its whole path.
     pub copies: Copies,
+    pub outside_files: OutsideFiles,
     /// Directories read for `import.meta.glob`: a file added to one changes the build.
     pub watch_dirs: Vec<PathBuf>,
     /// The graph was built with a cache: its modules may be kept for another build, with what is worked out about them.
@@ -408,7 +448,51 @@ pub struct Graph {
     pub json_names: crate::json_names::Changed,
 }
 
+impl Module {
+    /// See `Graph::plain_entries`.
+    fn is_plain(&self) -> bool {
+        use crate::ast::NodeKind;
+        let Some(parsed) = self.parsed.as_ref().filter(|tree| self.kind == ModuleKind::CommonJs && !tree.evals && !self.record.uses_commonjs_globals && !self.record.is_esm && self.css.is_none() && self.asset.is_none()) else { return false };
+        let ast = &parsed.ast;
+        if ast.ts_commonjs || parsed.semantic.unresolved().iter().any(|&id| matches!(ast[id].kind, NodeKind::Ident(name) if ast.atom(name) == "arguments")) {
+            return false;
+        }
+        let mut open = vec![(ast.root, false)];
+        while let Some((node, in_arrow)) = open.pop() {
+            match ast[node].kind {
+                NodeKind::This | NodeKind::With { .. } => return false,
+                NodeKind::Return(_) if !in_arrow => return false,
+                NodeKind::Function { .. } if !ast[node].has(crate::ast::flags::ARROW) => {}
+                NodeKind::Function { .. } => ast.for_each_child(node, |child| open.push((child, true))),
+                _ => ast.for_each_child(node, |child| open.push((child, in_arrow))),
+            }
+        }
+        true
+    }
+
+    /// The text of the file as a source map shows it.
+    pub fn text(&self) -> &str {
+        self.shown.as_ref().unwrap_or(&self.source)
+    }
+}
+
 impl Graph {
+    /// An entry that is a plain script, with nothing of CommonJS in it, is code like that of an ES module: it needs no function around it, and what it
+    /// does not use is left out. (`this` at the top is `{}` in CommonJS, `arguments` is there, and a `return` ends it: a file with one of them stays one.)
+    pub fn plain_entries(&mut self) {
+        let mut plain: Vec<ModuleId> = self.entries.iter().copied().filter(|&id| self.module(id).is_plain()).collect();
+        if !plain.is_empty() {
+            for module in &self.modules {
+                plain.retain(|id| !module.edges.iter().any(|edge| matches!(edge, Edge::Module(to) if to == id)));
+            }
+        }
+        for id in plain {
+            let module = &mut self.modules[id.index()];
+            module.kind = ModuleKind::Esm;
+            module.record.plain = true;
+        }
+    }
+
     /// How the JSX of a module is compiled: as the project says, or the file itself.
     pub fn jsx_of<'a>(&'a self, module: &'a Module) -> &'a JsxOptions {
         module.record.jsx.as_deref().unwrap_or(&self.jsx)
@@ -445,7 +529,7 @@ impl Graph {
                 } else {
                     match module.stamp {
                         Some(stamp) => stamp.hash(&mut h),
-                        None => module.source.hash(&mut h),
+                        None => (&module.source, &module.shown).hash(&mut h),
                     }
                 }
                 also(id, &mut h);
@@ -550,6 +634,8 @@ pub struct GraphOptions {
     pub decorator_metadata: bool,
     /// Note which comments the output can leave out (set when it is not minified, which takes them out itself).
     pub drop_comments: bool,
+    /// What the program is not to do in this build: see `dropped`.
+    pub dropped: crate::dropped::Dropped,
     /// Use TypeScript's legacy decorators instead of the standard ones.
     pub experimental_decorators: bool,
     /// Fields of the classes in TypeScript files are assigned in the constructor (`useDefineForClassFields: false`).
@@ -583,6 +669,8 @@ pub struct GraphOptions {
     pub inject: Vec<Inject>,
     /// Specifiers left out of the bundle: exact names, or a prefix ending in `/*`.
     pub external: Vec<String>,
+    /// Those of them that are files.
+    pub outside_files: OutsideFiles,
     /// Treat Node's built-in modules (`fs`, `node:path`, ...) as external.
     pub node_builtins: bool,
     /// A program for a browser: a Node built-in (`crypto`, `fs`) that no plugin supplies is an empty module, as in Vite, not an import the page cannot load.
@@ -619,7 +707,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, css_target: None, css_module_names: None, keep_css_urls: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, css_target: None, css_module_names: None, keep_css_urls: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, dropped: Default::default(), experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), outside_files: OutsideFiles::default(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -699,14 +787,14 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         let index = known.unwrap_or_else(|| {
             let id = ModuleId(stubs.len() as u32 + 1);
             let kind = if esm { ModuleKind::Esm } else { ModuleKind::CommonJs };
-            stubs.push(Module { id, path: found, source: Default::default(), kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, read_as: None, loaded: None, targets: None, memo: Default::default() });
+            stubs.push(Module { id, path: found, source: Default::default(), shown: None, kind, parsed: None, legal: Vec::new(), cut_off: 0, record: Default::default(), edges: Vec::new(), passes: Vec::new(), package: None, side_effects: true, asset: None, css: None, stamp: None, read_as: None, loaded: None, targets: None, memo: Default::default() });
             stubs.len() - 1
         });
         module.edges.push(Edge::Module(ModuleId(index as u32 + 1)));
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { copies: Copies::default(), keeps_names: options.keeps_names, jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, assign_fields: options.assign_fields, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() })
+    Some(Graph { copies: Copies::default(), outside_files: OutsideFiles::default(), keeps_names: options.keeps_names, jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, assign_fields: options.assign_fields, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -819,6 +907,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     graph.defines = options.defines.clone();
     graph.pure_calls = options.pure_calls.clone();
     graph.copies = Copies::of(options);
+    graph.outside_files = options.outside_files.clone();
     graph.keeps_names = options.keeps_names;
     graph.keeps_modules = options.cache.is_some();
     if options.cache.is_some() {
@@ -852,6 +941,7 @@ fn patch_kept(resolver: &Resolver, cwd: &Path, entries: &[String], options: &Gra
             graph.defines = options.defines.clone();
             graph.pure_calls = options.pure_calls.clone();
     graph.copies = Copies::of(options);
+    graph.outside_files = options.outside_files.clone();
     graph.keeps_names = options.keeps_names;
             PATCHED_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(graph)
@@ -1361,6 +1451,7 @@ impl<'a> Context<'a> {
         }
         // The number of the text the host sent, for as long as it is that text.
         let mut verbatim = None;
+        let mut shown = None;
         let host = self.options.plugins.as_ref().filter(|_| worker.is_none());
         if let Some(host) = host.filter(|_| plugin_text.is_none()) {
             let known = self.options.cache.as_ref().and_then(|cache| cache.loaded_text(module_path));
@@ -1703,6 +1794,11 @@ impl<'a> Context<'a> {
                     ahead(&targets[given..]);
                 }
                 let (mut parsed, mut as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
+                if let Some(rest) = self.options.dropped.from(&source, &parsed) {
+                    shown = Some(Arc::new(std::mem::replace(&mut source, rest)));
+                    verbatim = None;
+                    (parsed, as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
+                }
                 // `import(\`./dir/${name}.js\`)` becomes a choice among imports of the files that fit (the parser noted there is one).
                 if !self.options.alone && parsed.ast.variable_import {
                     let mut dirs = Vec::new();
@@ -1783,7 +1879,7 @@ impl<'a> Context<'a> {
         let stamp = if used_glob { None } else { stamp };
         // (An import of names that are not told is the files that fit, which may be others next time.)
         let read_as = read_as.filter(|_| !used_glob && diagnostics.is_empty() && !parsed.as_ref().is_some_and(|p| p.ast.variable_import));
-        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, read_as, loaded: verbatim.filter(|_| read_as.is_some()), targets: None, memo: Memo::default() };
+        let mut module = Module { id: ModuleId(slot as u32), path: module_path.to_path_buf(), source: Arc::new(source), shown, kind, parsed, legal: Vec::new(), cut_off: 0, record, edges: Vec::new(), passes: Vec::new(), package, side_effects, asset, css, stamp, read_as, loaded: verbatim.filter(|_| read_as.is_some()), targets: None, memo: Memo::default() };
         module.passes = self.unasked(&module, &targets);
         Ok(Processed { module, targets, diagnostics })
     }
@@ -1929,6 +2025,7 @@ impl<'a> Context<'a> {
         let target = if beside { self.resolve_beside(dir, file, request) } else { self.resolve_request_inner(dir, file, request, relative_first, told, diagnostics) };
         if request.kind != RequestKind::AssetUrl {
             return match target {
+                Target::Path(p) if self.options.outside_files.has(&p) => Target::External(p.to_string_lossy().into_owned()),
                 Target::Path(p) if !relative_first && self.options.loaders.iter().any(|(_, loader)| *loader == Loader::Copy) && Copies::of(self.options).has(&p.to_string_lossy()) => Target::External(p.to_string_lossy().into_owned()),
                 other => other,
             };
@@ -1953,6 +2050,13 @@ impl<'a> Context<'a> {
         }
         if self.is_external(specifier) {
             return Target::External(specifier.to_string());
+        }
+        // (As it is written, before it is looked for: the file need not be there yet.)
+        if !self.options.outside_files.patterns.is_empty() && specifier.starts_with(['.', '/']) {
+            let named = crate::resolve::normalize(&dir.join(specifier));
+            if self.options.outside_files.has(&named) {
+                return Target::External(named.to_string_lossy().into_owned());
+            }
         }
         let kind = if matches!(request.kind, RequestKind::Require | RequestKind::Resolve) { ResolveKind::Require } else { ResolveKind::Import };
         if let Some(host) = &self.options.plugins {
@@ -2409,7 +2513,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { copies: Copies::default(), keeps_names: false, jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, assign_fields: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() }
+    Graph { copies: Copies::default(), outside_files: OutsideFiles::default(), keeps_names: false, jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, assign_fields: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() }
 }
 
 const NODE_BUILTINS: &[&str] = &[

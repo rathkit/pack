@@ -8,6 +8,7 @@ mod css_order;
 mod css_places;
 mod gzip_size;
 pub mod define;
+pub mod dropped;
 pub mod dts;
 pub mod dump;
 pub mod enums;

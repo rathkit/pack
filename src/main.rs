@@ -747,6 +747,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     if std::env::var_os("RATHKIT_PLACE_OF").is_some_and(|tool| tool == "esbuild") {
         options.jsx.automatic = false;
     }
+    // (From `rkp('bun', { features })`.)
+    options.dropped.features = std::env::var("RATHKIT_FEATURES").ok().map(|all| all.split(',').map(str::to_string).collect());
     let mut outfile: Option<String> = None;
     let mut treeshake = true;
     let mut allow_overwrite = false;
@@ -1170,17 +1172,23 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             arg if arg == "--metafile" || arg.starts_with("--metafile=") => {
                 metafile = if arg == "--metafile" { it.next().cloned() } else { Some(arg["--metafile=".len()..].to_string()) };
             }
-            // --drop:console and --drop:debugger (also --drop console).
+            // --drop:console, --drop:debugger and --drop:NAME, for the calls of a global (also --drop console).
             arg if arg == "--drop" || arg.starts_with("--drop:") => {
                 let what = if arg == "--drop" { it.next().cloned().unwrap_or_default() } else { arg["--drop:".len()..].to_string() };
                 match what.as_str() {
-                    "console" => bundle_options.drop_console = true,
-                    "debugger" => bundle_options.drop_debugger = true,
-                    other => {
-                        eprintln!("error: --drop is console or debugger, not '{other}'");
+                    "console" => options.dropped.console = true,
+                    "debugger" => options.dropped.debugger = true,
+                    "" => {
+                        eprintln!("error: --drop needs console, debugger or the name of a function");
                         return Done::Exit(ExitCode::from(2));
                     }
+                    name => options.dropped.calls.push(name.to_string()),
                 }
+            }
+            // --drop-labels=DEV,TEST: statements with these labels.
+            arg if arg == "--drop-labels" || arg.starts_with("--drop-labels=") => {
+                let labels = if arg == "--drop-labels" { it.next().cloned().unwrap_or_default() } else { arg["--drop-labels=".len()..].to_string() };
+                options.dropped.labels.extend(labels.split(',').map(str::trim).filter(|label| !label.is_empty()).map(str::to_string));
             }
             // Text before and after the code of every file: --banner:js=TEXT, --banner:css=TEXT, --banner=TEXT (script), and the same for --footer.
             arg if arg == "--banner" || arg == "--footer" || arg.starts_with("--banner:") || arg.starts_with("--footer:") || arg.starts_with("--banner=") || arg.starts_with("--footer=") => {
@@ -2047,6 +2055,11 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         return Done::Exit(ExitCode::from(2));
     }
     let exports_target = write_exports.clone();
+    if options.external.iter().any(|name| name.starts_with('.') || std::path::Path::new(name.as_str()).is_absolute()) {
+        let folder = outdir.clone().map(std::path::PathBuf::from).or_else(|| outfile.as_ref().and_then(|file| std::path::Path::new(file).parent().map(std::path::Path::to_path_buf))).unwrap_or_default();
+        let out_dir = std::env::var_os("RATHKIT_MAP_BASE").filter(|base| !base.is_empty()).map_or_else(|| rathkit_pack::resolve::normalize(&cwd.join(folder)), std::path::PathBuf::from);
+        options.outside_files = rathkit_pack::graph::OutsideFiles::of(&options.external, &cwd, out_dir);
+    }
     let job = std::sync::Arc::new(Job { allow_overwrite, cwd, entries, options, bundle_options, treeshake, outfile, outdir, host: plugin_host, config_file, watch, serve: serve_state, bind: (host_name, port), next_ports, open_page, restart_files, workers, pages, served_pages, metafile, list_files, depfile, ready_file, dts: dts.then(|| (dts_dir, tsconfig_path.clone(), dts_bundle)), https: https.then(|| (https_cert, https_key)), more_builds: exports_target.is_some() });
     if let Some(host) = &job.host {
         // Child compilers of webpack plugins build one entry as a script that sets a global.
@@ -2482,7 +2495,7 @@ fn write_pages(job: &Job, dir: &std::path::Path, output: &rathkit_pack::bundle::
     let public = job.cwd.join("public");
     // A page is written at its place under the folder that holds all the pages, so `index.html` and `nested/index.html` stay two files.
     // (Those of an app, under the folder of the project, as in Vite.)
-    let of_app = std::env::var_os("RATHKIT_BUILD_HOST").is_some();
+    let of_app = std::env::var_os("RATHKIT_BUILD_HOST").is_some() && std::env::var_os("RATHKIT_PLACE_OF").is_none_or(|tool| tool != "bun");
     let root = pages_root(&job.pages).filter(|_| !of_app || job.pages.iter().any(|p| !p.file.starts_with(&job.cwd))).unwrap_or_else(|| job.cwd.clone());
     for page in &job.pages {
         let mut html = page.html.clone();
@@ -2912,6 +2925,11 @@ fn run_build(job: &Job) -> Outcome {
         entry_names.push(None);
     }
     bundle_options.entry_names = entry_names;
+    // (Not where a file is known by what its exports are: a script with a name, a `.cjs`, a module that is replaced in a page, or one that is kept for the next build.)
+    let is_program = matches!(bundle_options.format, rathkit_pack::bundle::Format::Esm | rathkit_pack::bundle::Format::Iife) && bundle_options.global_name.is_none() && bundle_options.universal.is_none();
+    if is_program && !bundle_options.hmr && !bundle_options.preserve_modules && options.federation.is_none() && options.cache.is_none() && !options.alone {
+        graph.plain_entries();
+    }
     // A big file is parsed in segments, in the memory of several threads, and put together in that of one. What the others hold is not used again
     // when the modules are only written out. A minified build needs as much again for its own trees.
     if !bundle_options.minify.any() && graph.modules.iter().any(|m| m.source.len() >= rathkit_pack::parser::IN_SEGMENTS) {

@@ -31,6 +31,7 @@ exports.tools = (load) => {
     tsup: above('tsup', 'build', 'esbuild', 'rollup'),
     unbuild: above('unbuild', 'build', 'esbuild', 'rollup'),
     bunchee: above('bunchee', 'bundle', 'rollup'),
+    bun: { main: (...args) => { load('esbuild'); return load('bun').bun.build(...args); }, functions: {}, only: ['entrypoints', 'naming'] },
     terser: text('terser', ['minify', 'minify_sync']),
     'uglify-js': text('uglify', ['minify']),
     swc: { ...swc, main: swc.functions.bundle },
