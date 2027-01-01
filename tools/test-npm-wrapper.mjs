@@ -66,7 +66,7 @@ const lonely = join(tmp, 'lonely');
 mkdirSync(join(lonely, 'bin'), { recursive: true });
 cpSync(launcher, join(lonely, 'bin', 'rkp.js'));
 cpSync(join(scope, 'pack', 'index.js'), join(lonely, 'index.js'));
-cpSync(join(scope, 'pack', 'bridge.js'), join(lonely, 'bridge.js'));
+for (const file of ['bridge.js', 'tools.js']) cpSync(join(scope, 'pack', file), join(lonely, file));
 const none = run(process.execPath, [join(lonely, 'bin', 'rkp.js'), '--version'], { cwd: lonely });
 if (none.status === 0 || !/there is no build for/.test(none.stderr)) fail(`a missing platform package gave ${none.status} ${none.stderr}`);
 
@@ -79,7 +79,7 @@ writeFileSync(join(project, 'index.html'), '<!doctype html><html><head></head><b
 writeFileSync(join(project, 'remote.js'), 'export const hello = () => "remote";\n');
 writeFileSync(
   join(project, 'api.mjs'),
-  `import { build, serve, run, version, binaryPath, BuildError } from '@rathkit/pack';
+  `import { build, serve, run, rkp, version, binaryPath, BuildError } from '@rathkit/pack';
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -94,6 +94,20 @@ check(one.ok && one.files.some((f) => f.endsWith('one.mjs')), 'build files ' + J
 check(existsSync('dist/one.mjs.map'), 'a source map was asked for');
 const ran = spawnSync(process.execPath, ['dist/one.mjs'], { encoding: 'utf8' });
 check(ran.stdout.trim() === '42 a note', 'the output printed ' + JSON.stringify(ran.stdout));
+
+// \`rkp\`: with options of its own it is \`build\`, and with the name of a tool first it takes what the tool's function takes.
+const own = await rkp({ entries: 'remote.js', outdir: 'dist/own' });
+check(own.ok && own.files.length === 1 && existsSync(own.files[0]), 'rkp(options) files ' + JSON.stringify(own.files));
+for (const tool of ['webpack', 'rspack']) {
+  const made = await new Promise((done) => {
+    try { rkp(tool, { mode: 'production', entry: './remote.js', output: { path: process.cwd() + '/dist/' + tool } }, (error, stats) => done(error ?? stats)); } catch (error) { done(error); }
+  });
+  check(made.hasErrors?.() === false && existsSync('dist/' + tool + '/main.js') || /needs Node\\.js 22\\.15/.test(made.message), 'rkp(' + tool + ') ' + made);
+}
+const thrown = (...args) => { try { rkp(...args); return 'nothing'; } catch (error) { return error.constructor.name + ': ' + error.message; } };
+check(/^TypeError: .*'webpak' is not a tool/.test(thrown('webpak', {})), 'an unknown tool: ' + thrown('webpak', {}));
+check(/^TypeError: .*write rkp\\('webpack', options\\)/.test(thrown({ entry: './a.js', module: {} })), 'the options of a tool without its name: ' + thrown({ entry: './a.js', module: {} }));
+check(/^TypeError: .*needs the arguments/.test(thrown('webpack')), 'a name alone: ' + thrown('webpack'));
 
 // Options of other kinds: text around the files, dropped calls, packages left out, extensions to try.
 const wrapped = await build({ metafile: 'dist/meta.json', entries: 'api-main.js', outfile: 'dist/wrapped.mjs', define: { __ANSWER__: '1' }, loader: { '.txt': 'text' }, banner: { js: '// top', css: '/* top */' }, footer: '// bottom', drop: ['console'], pure: ['unusedHelper'], packages: 'external', resolveExtensions: ['.js', 'mjs'], preserveSymlinks: true });
