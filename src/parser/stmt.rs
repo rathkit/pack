@@ -942,6 +942,8 @@ impl<'a> Parser<'a> {
         self.next()?;
         let object = self.parse_paren_expression()?;
         self.push_scope(ScopeKind::With);
+        // (A name in it may be a property of the object, as it is written: it is seen by that name, as an `eval` would see it.)
+        self.sb.mark_direct_eval();
         let body = self.parse_statement()?;
         let node = self.finish(NodeKind::With { object, body }, start);
         self.sb.pop(node);

@@ -6937,6 +6937,8 @@ impl Bundler<'_> {
                     out.push_str("\"use strict\";\n");
                 }
             }
+            // (A script that is compiled by itself may be run as one.)
+            Format::Esm if graph.modules.iter().any(|m| m.record.script && self.included(m.id) && self.in_chunk(m.id, chunk) && starts_with_strict_directive(&m.source)) => out.push_str("\"use strict\";\n"),
             Format::Esm => {}
         }
         // Imports from outside the bundle come first, as imports are hoisted anyway.
