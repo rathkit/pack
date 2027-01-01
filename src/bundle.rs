@@ -18,6 +18,7 @@
 //! of a bundled ES module runs that module on first use but loads nothing), and CommonJS code
 //! becomes strict when the output is an ES module.
 
+mod joined;
 mod lower;
 mod lower_class;
 mod lower_es5;
@@ -480,7 +481,7 @@ macro_rules! borrow_again {
         borrow_again!(@fields $b, $graph, $linked, $shaken, $between,
         param_consts, top_consts, copied, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
-        runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
+        runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart, joined,
         emitting, required, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, interop, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
@@ -1071,6 +1072,8 @@ struct Bundler<'a> {
     sheet_files: Vec<SheetFile>,
     /// The CommonJS and JSON modules that `import()` loads into a chunk of their own (see `find_apart`).
     apart: HashSet<ModuleId>,
+    /// What webpack's comments ask of the modules that `import()` loads.
+    joined: joined::Joined,
     /// The chunk being written, which a relative `import()` is written from.
     emitting: usize,
     /// The ES modules that something asks for with `require`: what it gets says `__esModule`, as with the other bundlers and with Node.
@@ -1655,6 +1658,7 @@ impl<'a> Bundler<'a> {
             jsx_tags: Default::default(),
             sheet_files: Vec::new(),
             apart: HashSet::default(),
+            joined: Default::default(),
             emitting: 0,
             required: required_modules(graph),
             temps: Vec::new(),
@@ -1828,6 +1832,10 @@ impl<'a> Bundler<'a> {
             return if self.runner { Ok(Emitted::Modules(self.run_runner(options))) } else { self.run_registry(options).map(Emitted::Done) };
         }
         // What each root (an entry, or with splitting a module loaded by `import()`) exports.
+        if options.chunk_comments && self.splitting && !self.preserve {
+            self.joined = self.find_joined();
+            self.register_eager();
+        }
         let roots = self.roots();
         let root_exports = self.root_exports(&roots);
         if !self.target.supports(crate::target::Feature::TopLevelAwait) {
@@ -1909,7 +1917,9 @@ impl<'a> Bundler<'a> {
                 return Err(std::mem::take(&mut self.errors));
             }
         }
-        let order = self.execution_order(&roots, &forced);
+        // (A module that shares its file is started by whoever asks for it.)
+        let at_once: Vec<ModuleId> = roots.iter().copied().filter(|id| !self.joined.members.contains_key(id)).collect();
+        let order = self.execution_order(&at_once, &forced);
         // Groups can make chunks that import from each other (a vendors chunk whose package calls back into the app's own chunk): the
         // layout is made again without the group of a chunk that is in a cycle, and a warning names it. The chunks of the
         // roots alone have no cycle, so this ends.
@@ -2728,7 +2738,7 @@ impl<'a> Bundler<'a> {
         }
     }
 
-    /// Gives the file of a module loaded by `import(/* webpackChunkName: "name" */ …)` that name. (Two modules with one name are two files here.)
+    /// Gives the file of a module loaded by `import(/* webpackChunkName: "name" */ …)` that name.
     fn name_chunks_by_comments(&mut self) {
         for module in &self.graph.modules {
             for (request, edge) in module.record.requests.iter().zip(&module.edges) {
@@ -3645,7 +3655,10 @@ impl<'a> Bundler<'a> {
         let graph = self.graph;
         let words = roots.len().div_ceil(64).max(1);
         let mut reach: Vec<Vec<u64>> = vec![vec![0; words]; graph.modules.len()];
+        // Modules that share a file count as one: the first of them.
+        let place_of = |index: usize| self.joined.members.get(&roots[index]).and_then(|(first, _)| roots.iter().position(|root| root == first)).unwrap_or(index);
         for (index, &root) in roots.iter().enumerate() {
+            let index = place_of(index);
             let mut stack = vec![root];
             // What the root exports may be declared in a module it reaches only through files of re-exports.
             if graph.module(root).kind == ModuleKind::Esm {
@@ -3692,8 +3705,11 @@ impl<'a> Bundler<'a> {
         let mut root_chunk = HashMap::default();
         let popcount = |bits: &[u64]| bits.iter().map(|w| w.count_ones()).sum::<u32>();
         for (index, &root) in roots.iter().enumerate() {
-            let own = of_module[root.index()];
-            let exclusive = own.filter(|&c| popcount(&signatures[c]) == 1 && signatures[c][index / 64] >> (index % 64) & 1 == 1 || chunks[c].group.is_some() && graph.entries.as_slice() == [root]);
+            let joined = self.joined.members.contains_key(&root);
+            let index = place_of(index);
+            let own = of_module[root.index()].filter(|_| !joined).or_else(|| signatures.iter().position(|bits| joined && popcount(bits) == 1 && bits[index / 64] >> (index % 64) & 1 == 1));
+            let shared = self.joined.members.get(&root).and_then(|(first, _)| root_chunk.get(first).copied());
+            let exclusive = shared.or_else(|| own.filter(|&c| popcount(&signatures[c]) == 1 && signatures[c][index / 64] >> (index % 64) & 1 == 1 || chunks[c].group.is_some() && graph.entries.as_slice() == [root]));
             let chunk = match exclusive {
                 Some(c) => c,
                 None => {
@@ -3961,7 +3977,7 @@ impl<'a> Bundler<'a> {
 
     /// Whether loading `target` this way starts a chunk of its own: `import()` of an ES module, or of another that `find_apart` found.
     fn starts_chunk(&self, kind: RequestKind, target: ModuleId) -> bool {
-        kind == RequestKind::Dynamic && (self.graph.module(target).kind == ModuleKind::Esm || self.apart.contains(&target))
+        kind == RequestKind::Dynamic && (self.graph.module(target).kind == ModuleKind::Esm || self.apart.contains(&target)) && !self.joined.eager.contains(&target)
     }
 
     fn in_chunk(&self, module: ModuleId, chunk: usize) -> bool {
@@ -4120,7 +4136,11 @@ impl<'a> Bundler<'a> {
             }
             for (request, edge) in module.record.requests.iter().zip(&module.edges) {
                 let lazy_edge = request.kind == RequestKind::Require || (request.kind == RequestKind::Dynamic && !self.splitting);
-                if let (Edge::Module(target), true) = (edge, lazy_edge) {
+                let eager = |target: &ModuleId| request.kind == RequestKind::Dynamic && self.joined.eager.contains(target);
+                if let Edge::Module(target) = edge {
+                    if !lazy_edge && !eager(target) {
+                        continue;
+                    }
                     if graph.module(*target).kind == ModuleKind::Esm && self.included(*target) {
                         stack.push(*target);
                     }
@@ -4141,7 +4161,9 @@ impl<'a> Bundler<'a> {
                 }
             }
         }
+        group.extend(self.joined.lazy.iter().copied().filter(|&id| graph.module(id).kind == ModuleKind::Esm && self.included(id)));
         group.sort();
+        group.dedup();
         let mut forced = Vec::new();
         for id in group {
             let ok = matches!(self.code.get(&id), Some(Code::Esm(code)) if !code.has_tla && code.hoistable);
@@ -4156,6 +4178,20 @@ impl<'a> Bundler<'a> {
                 }
             } else {
                 forced.push(id);
+            }
+        }
+        // (What starts a module may be in another file than the modules that need it started.)
+        if self.splitting || self.preserve {
+            let mut wrapped: Vec<ModuleId> = self.wrapped.iter().copied().collect();
+            wrapped.sort();
+            for id in wrapped {
+                for first in self.lazy_first(id) {
+                    if let Item::RunLazy(m) = first {
+                        if self.wrapped.contains(&m) {
+                            self.register(Key::Init(m), Some(id));
+                        }
+                    }
+                }
             }
         }
         forced
@@ -4658,6 +4694,10 @@ impl<'a> Bundler<'a> {
         let graph = self.graph;
         let mut all = Vec::new();
         for &root in roots {
+            if let Some(&(_, place)) = self.joined.members.get(&root) {
+                all.push((root, self.joined_exports(root, place)));
+                continue;
+            }
             let module = graph.module(root);
             let mut out = Vec::new();
             match module.kind {
@@ -6476,6 +6516,7 @@ impl Bundler<'_> {
                     }
                 }
                 Piece::Outside(spec) => out.push_str(&self.outside(spec)),
+                Piece::DynamicChunk(id) if self.joined.eager.contains(id) => out.push_str(&self.load_eager(*id, names)),
                 Piece::DynamicChunk(id) => {
                     let file = self.plan.root_chunk.get(id).map(|&c| self.plan.chunks[c].file.as_str()).unwrap_or("");
                     let from = &self.plan.chunks[self.emitting].file;
@@ -6495,6 +6536,9 @@ impl Bundler<'_> {
                             out.push_str(&format!("__withSheets({script}, [{}], {base}, {call})", list.join(", ")));
                         }
                         None => out.push_str(&load),
+                    }
+                    if let Some(&(_, place)) = self.joined.members.get(id) {
+                        out.push_str(&self.of_joined(*id, place));
                     }
                 }
             }

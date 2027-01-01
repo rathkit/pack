@@ -105,15 +105,19 @@ pub(super) fn around(scripts: &Scripts, file: &ScriptFile, small: bool, old: boo
 
 /// The name that a comment in an `import()` gives the file: `/* webpackChunkName: "name" */`.
 pub(super) fn chunk_name(call: &str) -> Option<&str> {
+    // (`[request]` and `[index]` are for an import of a pattern.)
+    comment_value(call, "webpackChunkName").filter(|name| !name.is_empty() && !name.contains('['))
+}
+
+/// The string that a comment in an `import()` gives to one of webpack's names.
+pub(super) fn comment_value<'a>(call: &'a str, what: &str) -> Option<&'a str> {
     let mut rest = call;
     while let Some(start) = rest.find("/*") {
         let end = start + rest[start..].find("*/")?;
-        if let Some(at) = rest[start..end].find("webpackChunkName") {
-            let value = rest[start + at + "webpackChunkName".len()..end].trim_start().strip_prefix(':')?.trim_start();
+        if let Some(at) = rest[start..end].find(what) {
+            let value = rest[start + at + what.len()..end].trim_start().strip_prefix(':')?.trim_start();
             let quote = value.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'))?;
-            let name = value[1..].split(quote).next()?;
-            // (`[request]` and `[index]` are for an import of a pattern.)
-            return Some(name).filter(|name| !name.is_empty() && !name.contains('['));
+            return value[1..].split(quote).next();
         }
         rest = &rest[end + 2..];
     }
