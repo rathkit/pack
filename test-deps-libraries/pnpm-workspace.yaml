@@ -3,3 +3,6 @@ ignoreScripts: true
 # (A fresh install of Parcel 2.16.4 takes a later one, with which it cannot read a package.json.)
 overrides:
   '@lezer/lr': 1.4.12
+  # Advisories (GitHub Dependabot, 2027-01-01): only the vulnerable range is lifted.
+  'css-what@<8.1.0': '>=8.1.0'
+  'domutils@<4.1.0': '>=4.1.0'
