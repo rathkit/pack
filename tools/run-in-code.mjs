@@ -74,6 +74,14 @@ const Css = await load('mini-css-extract-plugin');
 const cssLoader = find('css-loader') && createRequire(import.meta.url).resolve(find('css-loader'));
 
 const lib = { 'src/index.js': "import dep from 'dep';\nexport const x = dep.v + 1;\nexport default { inner: 'inner' };\nexport const later = () => import('./later.js').then((m) => m.default);\n", 'src/later.js': "export default 'later';\n" };
+/** Lazy files with one name: what each of them uses runs when it is asked for, and once. */
+const sharing = {
+  'src/index.js': "import { s } from './s.js';\nlog.push('main' + s);\nconst a = () => import(/* webpackChunkName: 'account' */ './a.js');\na().then((one) => { log.push(one.a, one.default, Object.keys(one).sort().join()); return Promise.all([a(), import(/* webpackChunkName: 'account' */ './b.js'), import(/* webpackChunkName: 'account' */ './old.js')]); }).then(([one, two, old]) => { log.push(one.count(), two.b, old.default.old, old.old); return import(/* webpackChunkName: 'alone' */ './alone.js'); }).then((alone) => log.push(alone.default));\n",
+  'src/s.js': "log.push('run s');\nexport const s = 's';\n", 'src/d.js': "log.push('run d');\nexport let d = 0;\nexport const next = () => ++d;\n",
+  'src/a.js': "import { d, next } from './d.js';\nimport { s } from './s.js';\nlog.push('run a');\nexport const a = 'a' + next() + s;\nexport const count = () => d;\nexport default 'default of a';\n",
+  'src/b.js': "import { next } from './d.js';\nimport { only } from './only.js';\nlog.push('run b');\nexport const b = 'b' + next() + only;\n", 'src/only.js': "log.push('run only');\nexport const only = 'only';\n",
+  'src/old.js': "const { only } = require('./only.js');\nlog.push('run old');\nexports.old = 'old' + only;\n", 'src/alone.js': "log.push('run alone');\nexport default 'alone';\n",
+};
 const dep = "<script>globalThis.Dep = { v: 1 };</script>";
 const say = (what) => `<script>Promise.resolve(${what}).then((value) => log.push(value));</script>`;
 /** `page`: the body of a page of one's own; without it the first page that the build wrote. `node`: a program that Node.js runs beside the files. */
@@ -129,6 +137,41 @@ const cases = {
   'names of lazy files': {
     files: { 'src/index.js': "Promise.all([import(/* webpackChunkName: \"first\" */ './x.js'), import(/* webpackPrefetch: false */ /* webpackChunkName: 'deep/second' */ './y.js')]).then(([x, y]) => log.push(x.default + y.default));\n", 'src/x.js': 'export default 1;\n', 'src/y.js': 'export default 2;\n' },
     options: { output: { chunkFilename: 'lazy/[name].js' } }, page: '<script src="main.js"></script>', lists: true,
+  },
+  'lazy files that share a name': {
+    files: sharing, options: { output: { chunkFilename: 'lazy/[name].js' } }, page: '<script src="main.js"></script>',
+  },
+  'the files of imports that share a name': {
+    files: { 'src/index.js': "Promise.all(['a', 'b'].map((one) => (one === 'a' ? import(/* webpackChunkName: 'both' */ './a.js') : import(/* webpackChunkName: 'both' */ './b.js')))).then(([a, b]) => log.push(a.default, b.default));\n", 'src/a.js': "import d from './d.js';\nexport default 'a' + d;\n", 'src/b.js': "import d from './d.js';\nexport default 'b' + d;\n", 'src/d.js': "export default 'd';\n" },
+    page: '<script src="main.js"></script>', lists: true,
+  },
+  'lazy files that share a name, in Node.js': {
+    files: sharing, options: { target: 'node' }, node: "globalThis.log = { push: (...words) => console.log(words.join()) }; require('./main.js')",
+  },
+  'lazy files that share a name, for old browsers': { files: sharing, options: { target: ['web', 'es5'] }, page: '<script src="main.js"></script>' },
+  // (Where a file for both would run something early, Pack leaves them two: the order is the same.)
+  'lazy files that share a name, with a module that others use': {
+    files: {
+      'src/index.js': "import(/* webpackChunkName: 'both' */ './a.js').then(({ a }) => { log.push(a); return import(/* webpackChunkName: 'both' */ './b.js'); }).then(({ b }) => { log.push(b); return import('./other.js'); }).then(({ other }) => log.push(other));\n",
+      'src/a.js': "import { plain } from './plain.js';\nlog.push('run a');\nexport const a = 'a' + plain;\n", 'src/b.js': "import { loud } from './loud.js';\nimport { plain } from './plain.js';\nlog.push('run b');\nexport const b = 'b' + loud + plain;\n",
+      'src/other.js': "import { loud } from './loud.js';\nimport { plain } from './plain.js';\nlog.push('run other');\nexport const other = loud + plain;\n", 'src/loud.js': "log.push('run loud');\nexport const loud = 'loud';\n", 'src/plain.js': "export const plain = 'plain';\n",
+    },
+    page: '<script src="main.js"></script>',
+  },
+  'lazy files that share a name, one with an await': {
+    files: { 'src/index.js': "import(/* webpackChunkName: 'both' */ './a.js').then(({ a }) => { log.push(a); return import(/* webpackChunkName: 'both' */ './b.js'); }).then(({ b }) => log.push(b));\n", 'src/a.js': "log.push('run a');\nexport const a = 'a';\n", 'src/b.js': "log.push('run b');\nexport const b = await Promise.resolve('b');\n" },
+    page: '<script src="main.js"></script>',
+  },
+  'lazy files that share a name, beside a file for packages': {
+    files: { ...sharing, 'src/a.js': `import { far } from 'far';\nlog.push(far);\n${sharing['src/a.js']}`, 'node_modules/far/index.js': "log.push('run far');\nexport const far = 'far';\n", 'node_modules/far/package.json': '{ "name": "far", "type": "module", "main": "index.js" }' },
+    options: { optimization: { splitChunks: { chunks: 'all', minSize: 0, cacheGroups: { vendors: { test: /node_modules/, name: 'vendors', chunks: 'all' } } } } }, page: '<script src="main.js"></script>',
+  },
+  'an import() that needs no file': {
+    files: {
+      'src/index.js': "log.push('main');\nimport(/* webpackMode: \"eager\" */ './a.js').then(({ a }) => { log.push(a); return import(/* webpackMode: 'eager' */ './old.js'); }).then((old) => { log.push(old.default.old, old.old); return import(/* webpackMode: 'eager' */ './never.js').catch((error) => log.push(error.message)); });\nlog.push('after');\n",
+      'src/a.js': "import { d } from './d.js';\nlog.push('run a');\nexport const a = 'a' + d;\n", 'src/d.js': "log.push('run d');\nexport const d = 'd';\n", 'src/old.js': "log.push('run old');\nexports.old = 'old';\n", 'src/never.js': "throw new Error('never');\nexport const never = 1;\n",
+    },
+    page: '<script src="main.js"></script>', lists: true,
   },
   'an import() that is left alone': { files: { 'src/index.js': "import(/* webpackIgnore: true */ './own.js').then((m) => log.push(m.default));\n", 'out/own.js': "export default 'own';\n" }, page: '<script src="main.js"></script>', lists: true },
   'the names in a CSS module': {

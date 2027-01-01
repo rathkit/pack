@@ -42,6 +42,7 @@ about stability.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
 - `rkp('parcel', options)` replaces `new Parcel(options)` of `@parcel/core`, and `rkp exec parcel` its command: pages, targets, libraries, `.env` files, `.parcelrc`, `run()`, `watch()` and the development server. What is different is in [the guide](docs/migrate/parcel.md).
 - `rkp('farm', config)` replaces `build(config)` of `@farmfe/core`, `rkp.start`, `rkp.watch` and `rkp.preview` its other functions, and `rkp exec farm` its command: pages, libraries, plugins written in JavaScript, and the development server. What is different is in [the guide](docs/migrate/farm.md).
+- In `rkp('webpack', …)` and `rkp('rspack', …)`, imports with the same `webpackChunkName` are in one file, and each module runs when it is asked for. An `import()` with `webpackMode: "eager"` gets no file.
 - `rkp('ncc', file, options)` replaces `ncc(file, options)` of `@vercel/ncc`, and `rkp exec ncc build` its command: a program in one file, with the files it reads by their place and its native addons beside it.
 - `rkp('bun', options)` replaces `Bun.build(options)`, in Bun and in Node: entries, pages, splitting, names, maps, plugins, `define`, `env`, `features`, `files` and the rest. Executables, bytecode and declaration files are not made.
 - `--external ./src/big.js`, a file of the project, leaves that file outside, and the output imports it from where it is.
@@ -72,6 +73,7 @@ about stability.
 
 ### Fixed
 
+- With `--splitting`, `require()` of an ES module whose own imports are in another file failed with `init_… is not defined`.
 - `new URL('./note.txt', import.meta.url)` copies the file and points at the copy, as for pictures. So it does for Markdown, HTML, CSS and JSON. Until now the address stayed as written, and led nowhere from the output.
 - `url()` in a Sass or Less file that another one imports is looked for beside the file it is written in, when it is there. Until now only beside the importing one.
 - A plugin that answers `moduleSideEffects: true` keeps a module whose package says `"sideEffects": false`.
