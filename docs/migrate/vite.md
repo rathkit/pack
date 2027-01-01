@@ -40,7 +40,7 @@ rkp serve src/main.js --config vite.config.js --hmr
 ## In code
 
 A program that calls Vite's `build(config)` can call `rkp('vite', config)` of `@rathkit/pack`, and `rkp.createBuilder('vite', config)` for
-`createBuilder(config)`. Everything else in the program stays. Your project's own Vite reads and merges the configuration, and Pack builds. The files have
+`createBuilder(config)`. `createServer` and `preview` have their counterparts as well. Everything else in the program stays. Your project's own Vite reads and merges the configuration, and Pack builds. The files have
 the names and folders that Vite gives them, and the result lists the same files. `build.lib`, several outputs, `build.write: false`, `build.ssr`,
 `build.watch` and `logLevel` work.
 
@@ -57,7 +57,24 @@ What is different:
 - With `build.sourcemap` there is a source map for each style sheet too.
 - A file that several entries share can have another name.
 - What a failed build throws has Pack's text, with `id`, `loc` and `errors`.
-- `createServer` and `preview` are not there yet.
+
+### The development server
+
+```js
+const server = await rkp.createServer('vite', { server: { port: 5173 } });
+await server.listen();
+server.printUrls();
+```
+
+The server is Vite's: its middlewares, its watcher, `server.ws`, `ssrLoadModule` and restarts work as before, also with `middlewareMode`. What the pages
+load is bundled by Pack, with the same plugins, and changes are replaced in the open page. What is different:
+
+- The pages are those of `build.rolldownOptions.input`, or `index.html`. Vite itself serves any other page.
+- The page loads a bundle and not each module by its address. A module that a program asks for by its address (`/src/main.js`) is made by Vite.
+- In `hotUpdate` and in `server.moduleGraph` the modules of the page have `id`, `url`, `file`, `type`, `importers` and `importedModules`. Other fields of
+  Vite's modules, such as `transformResult`, are missing.
+
+`rkp.preview('vite', config)` is Vite's own `preview`, which only hands out the built files.
 
 ## What is read from `vite.config`, and what is not
 

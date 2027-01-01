@@ -23,6 +23,7 @@ about stability.
 - `rkp('webpack', options, callback)` replaces `webpack(options, callback)` in a program, and `rkp('rspack', …)` replaces `rspack(…)`: the same options, the same kind of compiler, and the types of the tool that is installed. `rkp(options)` takes Pack's own options, as `build` does.
 - `rkp('esbuild', options)` replaces `build(options)` of esbuild, and `rkp.transform('esbuild', code, options)` its `transform`. So do `context`, `formatMessages`, `analyzeMetafile` and the functions that end in `Sync`. The options, the results and the messages are esbuild's. What is different is listed in `docs/esbuild-conformance.md`.
 - `rkp('vite', config)` replaces `build(config)` of Vite, and `rkp.createBuilder('vite', config)` its `createBuilder`. Your project's own Vite reads the configuration. Libraries in several formats, builds in memory, builds for a server and watching work. What is different is listed in `docs/migrate/vite.md`.
+- `rkp.createServer('vite', config)` and `rkp.preview('vite', config)` replace `createServer` and `preview` of Vite. The server is Vite's, and what the pages load is bundled by Pack with the same plugins. Hot updates, `middlewareMode` and `ssrLoadModule` work.
 - `--format umd` and `--format amd`, for a library that Node, an AMD loader and a plain `<script>` can load. `rkp migrate` writes them for a Rollup or Vite library.
 - `--no-bundle` compiles each file by itself and leaves its imports as they are. `--stdin FILE` reads the text of an entry from standard input.
 - `--loader` takes `js`, `jsx`, `ts`, `tsx`, `json`, `global-css` and `default`, for files with other endings.
@@ -49,7 +50,11 @@ about stability.
 ### Fixed
 
 - Two words could become one where the source has no space between them, as code that was minified before often has none: `return"production"===process.env.NODE_ENV?x:y` became `returnx`. It happened with definitions, type casts (`return<T>x`), JSX, lowered syntax and members of a namespace, mostly without `--minify`.
+- `rkp serve --hmr`: a style sheet that a plugin's `handleHotUpdate` names, or that changes together with another file, is swapped in the page. The page was loaded again.
 - `rkp exec` passes a signal to stop on to the command that it runs.
+- A page of `rkp serve` that loaded while a file changed could miss the change, and stayed as it was until the next one. It now hears of it when it connects.
+- In an `iife`, a variable of the program could hide the global that an external module is read from.
+- With a Vite configuration on Windows, plugins get the ids of modules with `/`, as Vite gives them. A plugin that looked for `/src/` in an id found nothing.
 - `rkp serve` shows the page that a plugin of the configuration makes (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), and not one of its own; with several entries, each page loads its own script. `publicDir` of a Vite config is used.
 - webpack's `done` and `afterEmit` hooks are called under `rkp serve`.
 - `--preserve-modules` with a webpack configuration for Vue: the files for the parts of a component had the whole request of their loaders in the name, which could be longer than a file system allows.

@@ -82,8 +82,8 @@ The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp 
 esbuild's other functions keep their names: `rkp.transform('esbuild', code, options)`, and so on for `context`, `formatMessages`, `analyzeMetafile`, `buildSync`,
 `transformSync`, `formatMessagesSync` and `analyzeMetafileSync`.
 
-`rkp('vite', config)` is `build(config)` of Vite, and `rkp.createBuilder('vite', config)` its `createBuilder`. Your project's own Vite reads the configuration,
-and the files have the names Vite gives them. `createServer` and `preview` are not there yet.
+`rkp('vite', config)` is `build(config)` of Vite, and `rkp.createBuilder`, `rkp.createServer` and `rkp.preview` take the place of its other functions.
+Your project's own Vite reads the configuration, and the files have the names Vite gives them.
 
 This is meant for the move. Without a name, `rkp(options)` takes Pack's own options and is the same as `build(options)`.
 

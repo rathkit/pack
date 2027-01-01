@@ -41,7 +41,7 @@ const marked = project('marked', both, source);
 // Without the marks each wrong line shows its text.
 const wanted = [...source.matchAll(/@ts-expect-error (.*)\r?\n(.*)/g)].map(([, text, line]) => ({ text, line: line.trim() }));
 const plain = project('plain', both, source.replaceAll('// @ts-expect-error', '//'));
-const alone = project('alone', [], "import { build, rkp } from '@rathkit/pack';\nexport const made = [build({ entries: 'a' }), rkp({ entries: 'a' }), rkp('webpack', { anything: 1 }), rkp('esbuild', { anything: 1 }), rkp.transform('esbuild', 'x'), rkp('vite', { anything: 1 }), rkp.createBuilder('vite')];\n");
+const alone = project('alone', [], "import { build, rkp } from '@rathkit/pack';\nexport const made = [build({ entries: 'a' }), rkp({ entries: 'a' }), rkp('webpack', { anything: 1 }), rkp('esbuild', { anything: 1 }), rkp.transform('esbuild', 'x'), rkp('vite', { anything: 1 }), rkp.createBuilder('vite'), rkp.createServer('vite')];\n");
 for (const [version, dir] of compilers) {
   const clean = check(dir, marked);
   if (clean) fail(`TypeScript ${version}:\n${clean}`);

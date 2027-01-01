@@ -24,12 +24,14 @@ import { hello } from 'virtual:messages';
 import { note } from './note.js';
 import { clock } from './clock.js';
 import { shown } from './view.js';
+import './look.css';
 globalThis.log = ['main ' + [hello, note, clock, shown].join()];
 import.meta.hot.accept('virtual:messages', (m) => globalThis.log.push('messages ' + m.hello));
 import.meta.hot.accept('./note.js', (m) => globalThis.log.push('note ' + m.note));
 import.meta.hot.accept('./clock.js', (m) => globalThis.log.push('clock ' + m.clock));
 import.meta.hot.accept('./view.js', (m) => globalThis.log.push('view ' + m.shown));
 `);
+write('look.css', 'body { color: red }\n');
 write('note.js', "export const note = 'note 1';\n");
 write('clock.js', 'globalThis.runs = (globalThis.runs ?? 0) + 1;\nexport const clock = globalThis.runs;\n');
 write('view.js', "import { part } from './part.js';\nexport const shown = 'view 1 ' + part;\n");
@@ -54,6 +56,7 @@ export default {
           graph.invalidateModule(module);
           return [module];
         }
+        if (file.endsWith('look.css')) return modules;
         if (text.includes('quiet')) return [];
         // The clock is run again, and the note stays as it is.
         if (text.includes('clock')) return [await graph.getModuleByUrl('/clock.js')];
@@ -130,6 +133,8 @@ try {
   expect('a module made from a file is swapped when the plugin names it', await change('messages.json', '{ "hello": "hello 2" }'), 'messages', 'messages hello 2');
   expect('a module is run again though its text is the same, and the changed one is left out', await change('note.js', "export const note = 'note 2'; // clock\n"), 'clock.js', 'clock 2');
   expect('what was left out comes with the next update', await change('note.js', "export const note = 'note 3';\n"), 'note.js', 'note note 3');
+  const styled = await change('look.css', 'body { color: blue }\n');
+  check(styled.types === 'css-update' && styled.modules === '', 'a style sheet that the plugin names is swapped, and is no module for the page', JSON.stringify(styled));
   expect('no modules, no update', await change('note.js', "export const note = 'note 4'; // quiet\n"), '', '');
   expect('a file no plugin has an answer for, with what the page missed', await change('part.js', "export const part = 'part 2';\n"), 'note.js,part.js', 'note note 4; view view 1 part 2');
   expect('a module that imports a chosen one comes along', await change('view.js', "import { part } from './part.js';\nexport const shown = 'view 2 ' + part;\n"), 'part.js,view.js', 'view view 2 part 2');

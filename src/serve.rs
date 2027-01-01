@@ -29,6 +29,8 @@ pub struct ServeState {
     /// The html pages that are entries: `/` leads to the first.
     pages: Vec<PathBuf>,
     clients: Mutex<Vec<TcpStream>>,
+    /// How many changes the pages have been told of. A page says with which one it was made, and hears at once when it has missed any.
+    changes_told: std::sync::atomic::AtomicUsize,
     stopped: AtomicBool,
     /// The connections that are open, by number.
     open: Mutex<HashMap<u64, TcpStream>>,
@@ -150,7 +152,7 @@ struct Early {
 impl ServeState {
     pub fn new(cwd: PathBuf, host: Option<Arc<PluginHost>>, pages: Vec<PathBuf>) -> Arc<ServeState> {
         let settings = host.as_ref().map(|h| h.info.serve.clone()).unwrap_or_default();
-        Arc::new(ServeState { cwd, host, pages, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
+        Arc::new(ServeState { cwd, host, pages, settings, files: Mutex::new(HashMap::new()), entries: Mutex::new(Vec::new()), clients: Mutex::new(Vec::new()), changes_told: Default::default(), stopped: AtomicBool::new(false), open: Mutex::new(HashMap::new()), middlewares: Mutex::new(false), proxy: Mutex::new(None), last_error: Mutex::new(None), exposed: Mutex::new(false), bound_host: Mutex::new(String::new()), cors: Mutex::new(Vec::new()), modules: Mutex::new(None), waits: AtomicBool::new(false), update: Mutex::new(None), known_ids: Mutex::new(std::collections::HashSet::new()), refresh_runtime: Mutex::new(None), coming: Mutex::new(None), chosen: Mutex::new(None), early: Mutex::new(Early::default()), gate: (Mutex::new(false), std::sync::Condvar::new()), maps: Default::default() })
     }
 
     /// The finished build: files by name, and which file holds which entry.
@@ -307,7 +309,8 @@ impl ServeState {
         let mut update = None;
         if let Some(before) = known.as_ref() {
             let same_rest = |m: &HmrModule| m.passes.is_some() && before.get(&m.id).is_some_and(|old| without_passes(m) == without_passes(old));
-            let is_chosen = |m: &HmrModule| chosen.as_ref().is_some_and(|c| c.ids.contains(&m.id));
+            // (A style sheet is swapped by a message of its own: its module has nothing that the page could take.)
+            let is_chosen = |m: &HmrModule| !m.id.ends_with(".css") && chosen.as_ref().is_some_and(|c| c.ids.contains(&m.id));
             let changed = modules.iter().filter(|m| is_chosen(m) || !before.get(&m.id).is_some_and(|old| same_code(old, m)));
             // What is left out is still the page's old module: the next update that may have it does.
             let left_out: Vec<String> = chosen.iter().flat_map(|c| before.keys().filter(|id| next.contains_key(*id) && c.leaves_out(id, &next))).cloned().collect();
@@ -406,6 +409,9 @@ impl ServeState {
     /// Sends a JSON message to every page that is listening.
     pub fn broadcast(&self, json: &str) {
         let mut clients = self.clients.lock().unwrap();
+        if ["hmr", "css-update", "full-reload"].iter().any(|kind| json.starts_with(&format!("{{\"type\":\"{kind}\""))) {
+            self.changes_told.fetch_add(1, Ordering::SeqCst);
+        }
         let line = format!("data: {json}\n\n");
         clients.retain_mut(|c| c.write_all(line.as_bytes()).and_then(|()| c.flush()).is_ok());
     }
@@ -929,14 +935,31 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
                 None => String::new(),
             };
             stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n{allow}connection: keep-alive\r\n\r\n").as_bytes())?;
+            // (No change is told between this answer and the page's place in the list.)
+            let mut clients = state.clients.lock().unwrap();
+            let made_with = request.target.split_once("?at=").and_then(|(_, at)| at.parse::<usize>().ok());
+            let has_missed = made_with.is_some_and(|at| at < state.changes_told.load(Ordering::SeqCst));
             let first = match state.last_error.lock().unwrap().clone() {
                 Some(message) => format!("data: {{\"type\":\"connected\"}}\n\ndata: {{\"type\":\"error\",\"message\":{}}}\n\n", crate::loader::quote(&message)),
+                None if has_missed => "data: {\"type\":\"connected\"}\n\ndata: {\"type\":\"full-reload\"}\n\n".to_string(),
                 None => "data: {\"type\":\"connected\"}\n\n".to_string(),
             };
             stream.write_all(first.as_bytes())?;
             stream.flush()?;
-            state.clients.lock().unwrap().push(stream);
+            clients.push(stream);
             return Ok(());
+        }
+        // A page whose html the server in front has, and has had the plugins change. One with a script that is not built here is not for us.
+        "/__rathkit/page" if request.method == "POST" && state.settings.behind.is_some() => {
+            let name = request.target.split_once('?').map_or("", |(_, name)| name);
+            let file = state.cwd.join(percent_decode(name).trim_start_matches('/'));
+            let html = String::from_utf8_lossy(&request.body);
+            let folder = file.parent().unwrap_or(&state.cwd);
+            state.wait_for_files();
+            if !builds_all(&html, folder, state) {
+                return respond(connection, 404, &[], b"");
+            }
+            return respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into())], prepare_page(&html, folder, state, false).as_bytes());
         }
         "/__rathkit/send" if request.method == "POST" => {
             if let Some(host) = &state.host {
@@ -992,6 +1015,12 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
         None if state.ask_for_map(name) => state.files.lock().unwrap().get(name).cloned(),
         other => other,
     };
+    if state.settings.behind.is_some() {
+        return match found {
+            Some(bytes) => respond(connection, 200, &[("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())], &bytes),
+            None => respond(connection, 404, &[], b""),
+        };
+    }
     // A page that a plugin made (`HtmlWebpackPlugin`, Rsbuild) is prepared as any other: `/`, `/about.html`, `/about`.
     let opened = request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
     let made = |name: String| state.files.lock().unwrap().get(&name).cloned().map(|bytes| (name, bytes));
@@ -1092,9 +1121,17 @@ fn default_page(state: &ServeState) -> String {
     format!("<!doctype html>\n<html>\n<head>\n{head}</head>\n<body>\n{body}</body>\n</html>\n")
 }
 
+/// Whether every module script of the project's that a page names is built.
+fn builds_all(html: &str, page_dir: &Path, state: &ServeState) -> bool {
+    let real_path = |p: &Path| std::fs::canonicalize(p).ok();
+    let built: Vec<PathBuf> = state.entries.lock().unwrap().iter().filter_map(|(entry, _)| real_path(entry)).collect();
+    crate::html::module_scripts(html).iter().filter_map(|script| real_path(&crate::html::target(&script.src, page_dir, &state.cwd))).all(|file| built.contains(&file))
+}
+
 /// Points an html file's scripts at the built files, and adds the style sheets and the reload client.
 fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> String {
     let entries = state.entries.lock().unwrap().clone();
+    let base = state.settings.behind.as_deref().unwrap_or("/");
     let mut out = html.to_string();
     // What the page names, from where the page is. A style sheet that is built is among those added below, so its own tag goes.
     let real_path = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1103,7 +1140,7 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
         let wanted = real_path(&crate::html::target(src, page_dir, &state.cwd));
         built.iter().find(|(entry, _)| *entry == wanted).map(|(_, file)| *file)
     };
-    let scripts = crate::html::module_scripts(&out).into_iter().filter_map(|s| find(&s.src).map(|file| (s.start, s.end, format!("/{file}"))));
+    let scripts = crate::html::module_scripts(&out).into_iter().filter_map(|s| find(&s.src).map(|file| (s.start, s.end, format!("{base}{file}"))));
     let sheets = crate::html::style_sheets(&out).into_iter().filter(|s| find(&s.src).is_some()).map(|s| (s.tag_start, s.tag_end, String::new()));
     let mut edits: Vec<(usize, usize, String)> = scripts.chain(sheets).collect();
     edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
@@ -1118,7 +1155,7 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
         let relative = relative.trim_start_matches("./").to_string();
         for needle in [format!("/{relative}"), format!("./{relative}"), relative.clone()] {
             for quote in ['"', '\''] {
-                out = out.replace(&format!("src={quote}{needle}{quote}"), &format!("src={quote}/{file}{quote}"));
+                out = out.replace(&format!("src={quote}{needle}{quote}"), &format!("src={quote}{base}{file}{quote}"));
             }
         }
     }
@@ -1133,14 +1170,14 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
     }
     let mut extra = String::new();
     for sheet in state.style_sheets().into_iter().filter(|_| !made) {
-        if !out.contains(&format!("/{sheet}")) {
-            extra.push_str(&format!("<link rel=\"stylesheet\" href=\"/{sheet}\">\n"));
+        if !out.contains(&format!("{base}{sheet}")) {
+            extra.push_str(&format!("<link rel=\"stylesheet\" href=\"{base}{sheet}\">\n"));
         }
     }
     if refresh {
-        extra.push_str("<script src=\"/__rathkit/react-refresh.js\"></script>\n");
+        extra.push_str(&format!("<script src=\"{base}__rathkit/react-refresh.js\"></script>\n"));
     }
-    extra.push_str("<script type=\"module\" src=\"/__rathkit/client.js\"></script>\n");
+    extra.push_str(&format!("<script type=\"module\" src=\"{base}__rathkit/client.js?at={}\"></script>\n", state.changes_told.load(Ordering::SeqCst)));
     match out.to_ascii_lowercase().find("</head>") {
         Some(at) => out.insert_str(at, &extra),
         None => out = format!("{extra}{out}"),

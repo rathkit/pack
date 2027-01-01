@@ -386,6 +386,8 @@ for (const name of ['rxjs', 'lodash', 'three']) {
       await tab.navigate(`http://127.0.0.1:${port}/`);
       check(await until(async () => (await evaluate("document.getElementById('out')?.textContent")) === 'one|a'), 'the page runs the modules');
       const page = await evaluate('window.__page');
+      // (A page that is not connected yet when the file changes is reloaded, which is right and not what is looked at here.)
+      await new Promise((r) => setTimeout(r, 500));
 
       write2(site, 'view.js', "export const text = () => 'two';\n");
       check(await until(async () => (await evaluate("document.getElementById('out')?.textContent")) === 'two|a'), 'a module its importer accepts is replaced in the page');

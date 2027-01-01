@@ -144,6 +144,18 @@ try {
   await next('full-reload');
   check((await get('/bundle.js')).text.includes('"changed"'), 'the new script is not served');
 
+  // A page that was made before those changes and connects only now has missed them; one that is made now has not.
+  const connects = async (client) => {
+    const late = new AbortController();
+    const { body } = await fetch(new URL(client.replace('client.js', 'events'), base), { signal: late.signal });
+    const { value } = await body.getReader().read();
+    late.abort();
+    return new TextDecoder().decode(value);
+  };
+  const clientOf = (html) => /\/__rathkit\/client\.js[^"]*/.exec(html)[0];
+  check((await connects(clientOf(page.text))).includes('full-reload'), 'a page that missed a change before it was connected is not told');
+  check(!(await connects(clientOf((await get('/')).text))).includes('full-reload'), 'a page that is up to date is reloaded');
+
   write('main.js', 'import "./style.css";\nconsole.log("broken"\n');
   const error = await next('error');
   check(/error|expected|unexpected/i.test(error.message), `error message: ${error.message}`);
