@@ -58,7 +58,7 @@ const programs = {
       { generateScopedName: '[path][local]', localsConvention: 'dashesOnly' }, { generateScopedName: '[local]', localsConvention: (name) => `${name}!` }, { generateScopedName: '2[local]' }]) {
       const { output } = await v.build({ root: dir, configFile: false, css: { modules }, build: { write: false, minify: false, rollupOptions: { input: path.join(dir, 'src/names.js') } }, ...quiet });
       const css = String(output.find((file) => file.fileName.endsWith('.css')).source);
-      const hidden = (whole) => hash(whole.replace(/_[\w-]*case-\w{6}/g, 'DIR'));
+      const hidden = (whole) => hash(whole.replace(/[\w-]*case-\w{6}/g, 'DIR'));
       const hash = (text) => (/hash/.test(modules.generateScopedName) ? text.replace(/_[\w-]{5}(?![\w-])/g, '_HASH') : text);
       const said = JSON.parse(run(dir, output.find((file) => file.type === 'chunk').code));
       answers.push(Object.entries(said).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, value]) => [name, hidden(value)]), [...new Set(hidden(css).match(/\.[a-zA-Z_][\w-]*/g))].sort());

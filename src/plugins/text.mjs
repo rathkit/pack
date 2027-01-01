@@ -734,7 +734,8 @@ async function copied(entry, { read, resolve }) {
       const found = resolve ? await resolve(url, id) : path.join(path.dirname(id), url);
       if (found && typeof found === 'object') continue;
       const to = await visit(found);
-      parts.push(text.slice(done, at), to.split(path.sep).join('/'));
+      // (From here on, not from the root: an address that starts with a drive of Windows reads as one on the network.)
+      parts.push(text.slice(done, at), `./${path.relative(path.dirname(place), to).split(path.sep).join('/')}`);
       done = at + url.length;
     }
     fs.mkdirSync(path.dirname(place), { recursive: true });
@@ -762,10 +763,11 @@ function sheetsOf(entry, seen = new Set(), list = []) {
 /** What is asked for a sheet that is a file. */
 function bundled(options) {
   const { filename } = options;
-  const cwd = path.resolve(options.projectRoot ?? '.');
   const lost = (error) => Object.assign(new SyntaxError(error.message), { data: 'ResolverError' });
   if (!fs.existsSync(filename)) throw lost(new Error('No such file or directory (os error 2)'));
-  const asked = lightning(options, { text: '', file: filename, entry: path.resolve(filename), cwd });
+  // (By their real names, as Pack writes the names in a map: a folder can have two.)
+  const real = (name) => { try { return fs.realpathSync.native(name); } catch { return path.resolve(name); } };
+  const asked = lightning(options, { text: '', file: filename, entry: real(filename), cwd: real(options.projectRoot ?? '.') });
   const { finish } = asked;
   return { ...asked, finish: (made) => finish({ ...made, sheets: options.analyzeDependencies && sheetsOf(filename) }) };
 }
