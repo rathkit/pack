@@ -84,3 +84,15 @@ fn a_global_is_not_hidden_by_a_name_of_the_file() {
         assert_eq!(says(&dir, "const page = { all: { b: 'b' }, react: { deep: 'r' } };\nvm.runInNewContext(text + ';this.said = Lib.own()', page);\nconsole.log(page.said)"), "b,r");
     }
 }
+
+#[test]
+fn a_default_export_alone_is_the_value_itself_when_asked() {
+    let dir = project("default-alone", &[("main.js", "export default function own() { return 'own'; }\n")]);
+    for minify in [&[][..], &["--minify"]] {
+        for (format, want) in [("umd", "own own"), ("iife", "own")] {
+            build(&dir, &[&["main.js", "--outfile", "out.js", "--format", format, "--global-name", "Lib", "--exports=auto"][..], minify].concat());
+            let script = "const page = {}; vm.runInNewContext(text + ';this.said = Lib()', page);\nconst lib = require('./out.js'); console.log(...[page.said, typeof lib === 'function' ? lib() : ''].filter(Boolean))";
+            assert_eq!(says(&dir, script), want);
+        }
+    }
+}

@@ -665,24 +665,25 @@ fn vite_library(package: Option<&Json>, finding: &mut Finding, lib: &str, text: 
                         continue;
                     };
                     let ext = if format == "umd" { if module_type { "umd.cjs" } else { "umd.js" } } else { "iife.js" };
-                    if format == "umd" {
-                        finding.notes.push("build.lib format umd: rkp has no UMD wrapper; the command writes an iife with --global-name under the umd file name (a page loads it, `require` does not work: use the cjs command for that)".to_string());
-                    }
                     // An iife names the global of each external package (`output.globals`).
                     let globals_text = expression_after(text, "globals").unwrap_or_default();
                     let literals = string_literals(&globals_text);
                     let mut globals = String::new();
                     for e in external.as_deref().filter(|e| e.starts_with('[')).map(string_literals).unwrap_or_default() {
                         let global = literals.iter().position(|l| *l == e).and_then(|i| literals.get(i + 1).cloned()).or_else(|| literal_after(&globals_text, &e));
+                        // (A UMD file finds them by `require` too, and its guess for a page may be right.)
+                        if global.is_none() && format == "umd" {
+                            continue;
+                        }
                         if global.is_none() {
                             finding.notes.push(format!("the iife needs the global of the external {e} (rollupOptions.output.globals has none): --global {e}=Name, with the name the page has it under"));
                         }
                         globals.push_str(&format!(" --global {e}={}", global.unwrap_or_else(|| e.clone())));
                     }
-                    (format!(" --format=iife --global-name={name}{globals}"), format!("{stem}.{ext}"))
+                    (format!(" --format={format} --exports=auto --global-name={name}{globals}"), format!("{stem}.{ext}"))
                 }
                 other => {
-                    finding.notes.push(format!("build.lib format {other} is not supported (esm, cjs and iife are)"));
+                    finding.notes.push(format!("build.lib format {other} is not supported (esm, cjs, iife and umd are)"));
                     continue;
                 }
             };
@@ -871,15 +872,12 @@ fn rollup(dir: &Path, package: Option<&Json>, run: bool) -> Option<Finding> {
         finding.commands.push(("build:rkp".to_string(), build));
     }
     let terser = modules.iter().any(|m| m == "@rollup/plugin-terser" || m == "rollup-plugin-terser");
-    let umd = literal_after(text.find("output").map_or("", |i| &text[i..]), "format").is_some_and(|f| f == "umd" || f == "iife");
+    let script = literal_after(text.find("output").map_or("", |i| &text[i..]), "format").filter(|f| f == "umd" || f == "iife");
     let global = text.find("name ||").and_then(|i| string_literals(&text[i..(i + 40).min(text.len())]).into_iter().next());
-    if umd && !driven.is_empty() {
-        finding.notes.push("iife puts the module's exports on the global: a default export is `NAME.default`, where Rollup's umd put the default export itself on the global (`output.exports: 'default'`)".to_string());
-    }
     for (i, (input, file)) in driven.iter().enumerate() {
         let mut command = format!("rkp bundle {input} --outfile {file}");
-        if umd {
-            command.push_str(" --format=iife");
+        if let Some(format) = &script {
+            command.push_str(&format!(" --format={format} --exports=auto"));
             if let Some(name) = &global {
                 command.push_str(&format!(" --global-name={name}"));
             }
@@ -1009,7 +1007,7 @@ fn package_entries(dir: &Path, package: Option<&Json>) -> Option<Finding> {
         }
         for key in ["unpkg", "umd:main", "jsdelivr"] {
             if let Some(file) = pkg.get(key).and_then(Json::as_str) {
-                finding.notes.push(format!("{prefix}package.json {key}: {file} is a umd file, which rkp does not write (esm, cjs and iife are); iife with --global-name is the form for a page"));
+                finding.notes.push(format!("{prefix}package.json {key}: {file} is a umd file: --format=umd with --global-name=NAME, the name that pages know it by"));
             }
         }
         for (file, cjs) in outputs {
@@ -1142,18 +1140,9 @@ fn rolled_commands(item: &Json, minify: bool, notes: &mut Vec<String>) -> Vec<St
             }
             Some("iife") => command.push_str(" --format=iife"),
             Some("es" | "esm" | "module") | None => global_name = None,
-            // UMD is the format of a library that is loaded by a script tag or `require`: the iife with the name is the nearest that rkp writes.
-            Some(other @ ("umd" | "amd" | "system")) => {
-                if global_name.is_some() && other == "umd" {
-                    command.push_str(" --format=iife");
-                    notes.push("output.format 'umd' is written as --format=iife with --global-name (no AMD or CommonJS wrapper); build a second command with --format=cjs when `require` has to work".to_string());
-                } else {
-                    notes.push(format!("output.format '{other}' is not supported (esm, cjs and iife are): no command for {}", text("file").or(text("dir")).unwrap_or("that output")));
-                    continue;
-                }
-            }
+            Some(both @ ("umd" | "amd")) => command.push_str(&format!(" --format={both} --exports=auto")),
             Some(other) => {
-                notes.push(format!("output.format '{other}' is not supported (esm, cjs and iife are): no command for it"));
+                notes.push(format!("output.format '{other}' is not supported (esm, cjs, iife, umd and amd are): no command for it"));
                 continue;
             }
         }

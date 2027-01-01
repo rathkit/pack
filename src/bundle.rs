@@ -7087,7 +7087,7 @@ impl Bundler<'_> {
             let target = if format == Format::Cjs { "exports" } else { "__exports" };
             // An iife with no global name has nobody to hand its exports to.
             // `Auto`: an entry that only has a default export is the value itself, assigned when the modules have run.
-            default_only = format == Format::Cjs && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && links.exports[chunk].is_empty() && !root_stars && matches!(exports, [(name, _)] if name == "default");
+            default_only = (format == Format::Cjs || format == Format::Iife && self.global_name.is_some()) && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && links.exports[chunk].is_empty() && !root_stars && matches!(exports, [(name, _)] if name == "default");
             if default_only {
                 default_value = Some(self.text_of(&exports[0].1, names));
             }
@@ -7481,7 +7481,7 @@ impl Bundler<'_> {
             cuts.push(out.len());
         }
         if let Some(value) = default_value.filter(|_| default_only) {
-            let _ = writeln!(out, "module.exports = {value};");
+            let _ = writeln!(out, "{} {value};", if format == Format::Iife { "return" } else { "module.exports =" });
             cuts.push(out.len());
         }
         // Node finds the names of a CommonJS file by reading it, not by running it; this says them (as other bundlers write it), so
@@ -7512,7 +7512,7 @@ impl Bundler<'_> {
         }
         let mut tail = None;
         if format == Format::Iife {
-            if self.global_name.is_some() && (!exports.is_empty() || root_stars) && cjs_entry.is_none() {
+            if self.global_name.is_some() && (!exports.is_empty() || root_stars) && cjs_entry.is_none() && !default_only {
                 out.push_str("return __exports;\n");
             }
             tail = Some(out.len());

@@ -1503,7 +1503,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 "amd" => Some(rathkit_pack::bundle::Universal::Amd),
                 _ => None,
             };
-            if formats[0] != rathkit_pack::bundle::Format::Esm {
+            if formats[0] == rathkit_pack::bundle::Format::Iife || bundle_options.universal.is_some() {
                 bundle_options.splitting = false;
             }
         }
@@ -1514,6 +1514,9 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             bundle_options.splitting = false;
         }
         bundle_options.unread_entries = host.info.unread_entries;
+        if host.info.default_alone {
+            bundle_options.cjs_exports = rathkit_pack::bundle::CjsExports::Auto;
+        }
         bundle_options.guess_globals = host.info.builds_urls;
         for (spec, name) in &host.info.globals {
             if !bundle_options.globals.iter().any(|(other, _)| other == spec) {

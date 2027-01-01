@@ -293,6 +293,8 @@ export interface ToolOptions {
   rspack: import('@rspack/core').Configuration | import('@rspack/core').MultiRspackOptions;
   // @ts-ignore
   esbuild: import('esbuild').BuildOptions;
+  // @ts-ignore
+  vite: import('vite').InlineConfig;
 }
 
 /** The arguments after that one. */
@@ -302,6 +304,7 @@ export interface ToolRest {
   // @ts-ignore
   rspack: [callback?: (error: Error | null, stats?: import('@rspack/core').Stats & import('@rspack/core').MultiStats) => void];
   esbuild: [];
+  vite: [];
 }
 
 /** What the tool's own function returns for the options `O`. */
@@ -312,6 +315,8 @@ export interface ToolResults<O> {
   rspack: O extends readonly unknown[] ? import('@rspack/core').MultiCompiler : import('@rspack/core').Compiler;
   // @ts-ignore
   esbuild: Promise<import('esbuild').BuildResult<O>>;
+  // @ts-ignore
+  vite: ReturnType<typeof import('vite').build>;
 }
 
 /** The tools that `rkp(tool, …)` takes the place of. */
@@ -351,6 +356,14 @@ export interface Rkp {
   analyzeMetafile(tool: 'esbuild', metafile: import('esbuild').Metafile | string, options?: import('esbuild').AnalyzeMetafileOptions): Promise<string>;
   // @ts-ignore
   analyzeMetafileSync(tool: 'esbuild', metafile: import('esbuild').Metafile | string, options?: import('esbuild').AnalyzeMetafileOptions): string;
+}
+
+/** The functions of Vite: `rkp.createBuilder('vite', config)` in place of `createBuilder(config)`. */
+export interface Rkp {
+  // @ts-ignore
+  build(tool: 'vite', config?: import('vite').InlineConfig): ReturnType<typeof import('vite').build>;
+  // @ts-ignore
+  createBuilder(tool: 'vite', config?: import('vite').InlineConfig): Promise<import('vite').ViteBuilder>;
 }
 export const rkp: Rkp;
 

@@ -18,10 +18,10 @@ const files = {
   '.env': 'VITE_OWN=from-env\n',
 };
 const quiet = { logLevel: 'silent' };
-const inside = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => path.relative(dir, path.join(one.parentPath, one.name)).replaceAll('\\', '/').replace(/-[\w-]{8}\./, '-HASH.')).sort();
+const inside = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => path.relative(dir, path.join(one.parentPath, one.name)).replaceAll('\\', '/').replace(/-[\w-]{8}\./, '-HASH.')).filter((name) => !/^rolldown-runtime/.test(name)).sort();
 const plain = (name) => name.replace(/-[\w-]{8}\./, '-HASH.');
-// (Pack writes a source map for style sheets as well.)
-const shape = ({ output }) => output.filter((file) => !/\.css\.map$/.test(file.fileName)).map((file) => [file.type, plain(file.fileName), file.type === 'chunk' ? [file.isEntry, file.isDynamicEntry, file.name, file.exports, file.dynamicImports.map(plain), typeof file.code] : [file.names ?? [], typeof file.source === 'string']]).sort((a, b) => (a[1] < b[1] ? -1 : 1));
+// (Pack writes a source map for style sheets as well, and Vite a file of helpers for CommonJS. What the files of one build call the things they share is their own.)
+const shape = ({ output }) => output.filter((file) => !/\.css\.map$|^rolldown-runtime/.test(file.fileName)).map((file) => [file.type, plain(file.fileName), file.type === 'chunk' ? [file.isEntry, file.isDynamicEntry, file.name, file.isEntry || file.isDynamicEntry ? file.exports : [], file.dynamicImports.map(plain), typeof file.code] : [file.names ?? [], typeof file.source === 'string']]).sort((a, b) => (a[1] < b[1] ? -1 : 1));
 const caught = (call) => Promise.resolve().then(call).then(() => 'went well', (error) => error);
 const run = (dir, text, more = ['--input-type=module']) => { const { stdout, stderr } = spawnSync(process.execPath, [...more, '-e', text], { cwd: dir, encoding: 'utf8' }); return (stdout + stderr.split('\n').filter((line) => /Error/.test(line)).join()).trim(); };
 const until = async (true_) => { for (const end = Date.now() + 9000; Date.now() < end; await new Promise((done) => setTimeout(done, 20))) if (true_()) return true; return false; };
@@ -60,8 +60,9 @@ const programs = {
   'a library with two entries': async (v, dir) => {
     const result = await v.build({ root: dir, configFile: false, publicDir: false, ...quiet, build: { lib: { entry: { one: 'src/lib.js', 'deep/two': 'src/server.js' } }, rolldownOptions: { external: /^node:/ } } });
     const wrong = await caught(() => v.build({ root: dir, configFile: false, ...quiet, build: { write: false, lib: { entry: ['src/lib.js', 'src/name.ts'], formats: ['umd'], name: 'A' } } }));
+    await v.build({ root: dir, configFile: false, publicDir: false, ...quiet, build: { outDir: 'single', lib: { entry: 'src/lazy.js', name: 'Lazy', formats: ['cjs', 'umd', 'iife'], fileName: 'lazy' } } });
     const nameless = await caught(() => v.build({ root: dir, configFile: false, ...quiet, build: { write: false, lib: { entry: 'src/lib.js' } } }));
-    return [result.map(shape), inside(path.join(dir, 'dist')), wrong.message, nameless.message];
+    return [result.map(shape), inside(path.join(dir, 'dist')), wrong.message, nameless.message, run(dir, "console.log(typeof require('./single/lazy.js'), typeof require('./single/lazy.umd.js')); const c = {}; for (const f of ['umd', 'iife']) require('vm').runInNewContext(require('fs').readFileSync(`./single/lazy.${f}.js`, 'utf8') + ';this.r = typeof Lazy', c), console.log(c.r)", ['--input-type=commonjs'])];
   },
   'two pages, and two outputs': async (v, dir, page) => {
     fs.mkdirSync(path.join(dir, 'admin'));
