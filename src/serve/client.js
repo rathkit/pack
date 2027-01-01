@@ -1,5 +1,7 @@
 // The page side of `rkp serve`: reloads when the build changes, swaps style sheets without a reload,
 // shows build errors, and gives code written for Vite its `import.meta.hot` (see src/serve.rs for its limits).
+// Where the server's files are: `/`, or the `base` of a server that this one is behind.
+const base = new URL('..', import.meta.url).pathname;
 const listeners = new Map();
 const disposers = [];
 let overlay = null;
@@ -29,17 +31,17 @@ const reload = () => {
 };
 const swapStyles = (files, t) => {
   for (const file of files) {
-    const link = [...document.querySelectorAll('link[rel="stylesheet"]')].find((l) => new URL(l.href, location.href).pathname === '/' + file);
+    const link = [...document.querySelectorAll('link[rel="stylesheet"]')].find((l) => new URL(l.href, location.href).pathname === base + file);
     if (!link) return reload();
     const next = link.cloneNode();
-    next.href = `/${file}?t=${t}`;
+    next.href = `${base}${file}?t=${t}`;
     next.addEventListener('load', () => link.remove());
     next.addEventListener('error', () => next.remove());
     link.after(next);
   }
 };
 
-const source = new EventSource('/__rathkit/events');
+const source = new EventSource(`${base}__rathkit/events`);
 let opened = false;
 source.onmessage = (event) => {
   const message = JSON.parse(event.data);
@@ -94,6 +96,6 @@ globalThis.__rathkit_hot = (id) => ({
     listeners.set(event, (listeners.get(event) ?? []).filter((f) => f !== callback));
   },
   send(event, data) {
-    fetch('/__rathkit/send', { method: 'POST', body: JSON.stringify({ event, data }) });
+    fetch(`${base}__rathkit/send`, { method: 'POST', body: JSON.stringify({ event, data }) });
   },
 });

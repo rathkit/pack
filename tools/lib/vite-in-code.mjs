@@ -2,6 +2,7 @@
 // the same.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -102,6 +103,86 @@ const programs = {
     await until(() => events.filter((code) => code === 'END').length > 1);
     await watcher.close();
     return [typeof watcher.on, first, second, events.slice(0, 4)];
+  },
+  'the development server': async (v, dir, { visit }) => {
+    fs.writeFileSync(path.join(dir, 'src/main.js'), "import { name } from './name.ts';\nimport './a.css';\nimport image from './big.svg';\nimport own from 'virtual:own';\nconst show = (value) => { document.title = [value, own, import.meta.env.MODE, import.meta.env.DEV, import.meta.env.VITE_OWN, NAME].join(); };\nshow(name);\nglobalThis.loads = (globalThis.loads ?? 0) + 1;\nimport('./lazy.js').then((m) => m.default());\nfetch(image).then((r) => r.text()).then((text) => { globalThis.image = text.length; });\nfetch('/api/one').then((r) => r.text()).then((text) => { globalThis.api = text; });\nif (import.meta.hot) { import.meta.hot.accept('./name.ts', (m) => show(m.name)); import.meta.hot.on('own:hello', (data) => { globalThis.hello = data; import.meta.hot.send('own:back', data + 1); }); }\n");
+    const said = [];
+    let back;
+    const plugin = {
+      name: 'own', configResolved: (config) => void said.push(config.command, config.server.hmr !== false), buildStart: () => void said.push('start'), closeBundle: () => void said.push('end'),
+      resolveId: (id) => (id === 'virtual:own' ? '\0own' : null), load: (id) => (id === '\0own' ? "export default 'own'" : null),
+      transform: (code, id) => (id.endsWith('lazy.js') ? code.replace('lazy', 'changed') : null),
+      transformIndexHtml: (html, { path: url, originalUrl, server }) => html.replace('</body>', `<i>${url} ${originalUrl} ${typeof server.listen}</i></body>`),
+      configureServer(server) {
+        server.middlewares.use('/api', (req, res) => res.end(`api ${req.url}`));
+        server.ws.on('own:back', (data) => { back = data; });
+        return () => void server.middlewares.use('/after', (_req, res) => res.end('after'));
+      },
+      hotUpdate({ file, modules, type }) { if (this.environment.name === 'client') said.push([path.basename(file), modules.map(({ id }) => path.basename(id)), type]); },
+    };
+    const server = await v.createServer({ root: dir, configFile: false, define: { NAME: '"defined"' }, plugins: [plugin], server: { port: 0, host: '127.0.0.1', headers: { 'x-own': 'yes' } }, ...quiet });
+    await server.listen();
+    const { port } = server.httpServer.address();
+    const at = `http://127.0.0.1:${port}`;
+    const get = (url, headers = {}) => new Promise((done) => http.get(at + url, { headers }, async (r) => { let text = ''; for await (const part of r) text += part; done([r.statusCode, r.headers['x-own'], text]); }));
+    const look = await visit(`${at}/some/where?a=1`);
+    const first = await look("document.title + '|' + document.body.innerText.replace(/\\s+/g, ' ') + '|' + globalThis.image + '|' + globalThis.api + '|' + getComputedStyle(document.body).color", 'changed', 'api /one');
+    await look('globalThis.kept = 1');
+    await new Promise((done) => setTimeout(done, 300));
+    server.ws.send('own:hello', 7);
+    const hello = await look('globalThis.hello', '7');
+    await until(() => back);
+    fs.writeFileSync(path.join(dir, 'src/name.ts'), "export const name: string = 'second';\n");
+    const second = await look("document.title + globalThis.kept + globalThis.loads", 'second');
+    fs.writeFileSync(path.join(dir, 'src/a.css'), 'body { color: blue }\n');
+    const style = await look("getComputedStyle(document.body).color + globalThis.kept", '255');
+    fs.writeFileSync(path.join(dir, 'src/main.js'), "document.title = 'third';\n");
+    const third = await look("document.title + globalThis.kept", 'third');
+    const others = [await get('/robots.txt'), await get('/after'), (await get('/nothing.txt'))[0], (await get('/src/server.js'))[2].includes('render')];
+    const { render } = await server.ssrLoadModule('/src/server.js');
+    const made = [render(), server.resolvedUrls.local[0] === `${at}/`, server.config.root === dir];
+    await server.close();
+    return [first, hello, back, second, style, third, others, made, said];
+  },
+  'a server as a middleware': async (v, dir, { visit }) => {
+    const server = await v.createServer({ root: dir, configFile: false, base: '/app/', appType: 'custom', define: { NAME: '1' }, server: { middlewareMode: true, ws: false }, ...quiet });
+    const front = http.createServer((req, res) => server.middlewares(req, res, async () => {
+      try {
+        const html = await server.transformIndexHtml(req.url, fs.readFileSync(path.join(dir, 'index.html'), 'utf8').replace('</body>', `<b>${(await server.ssrLoadModule('/src/server.js')).render()}</b></body>`));
+        res.setHeader('content-type', 'text/html');
+        res.end(html);
+      } catch (error) { res.statusCode = 500; res.end(error.stack); }
+    }));
+    await new Promise((done) => front.listen(0, '127.0.0.1', done));
+    const look = await visit(`http://127.0.0.1:${front.address().port}/app/`);
+    const first = await look("document.title + '|' + document.body.innerText.replace(/\\s+/g, ' ') + '|' + getComputedStyle(document.body).color", 'lazy');
+    await server.close();
+    front.closeAllConnections();
+    front.close();
+    return [first, server.httpServer];
+  },
+  'two servers, a restart and a page that is not named': async (v, dir, { visit }) => {
+    fs.writeFileSync(path.join(dir, 'about.html'), '<!doctype html><html><body><script type="module" src="/src/about.ts"></script></body></html>\n');
+    fs.writeFileSync(path.join(dir, 'src/about.ts'), "import { name } from './name.ts';\ndocument.title = `about ${name}`;\n");
+    fs.writeFileSync(path.join(dir, 'vite.config.js'), "export default { define: { NAME: '\"one\"' }, server: { host: '127.0.0.1' } };\n");
+    const open = async () => { const server = await v.createServer({ root: dir, server: { port: 0 }, ...quiet }); await server.listen(); return server; };
+    const [one, two] = await Promise.all([open(), open()]);
+    const address = (server) => `http://127.0.0.1:${server.httpServer.address().port}/`;
+    const title = async (url, word) => (await visit(url))('document.title', word);
+    const first = [await title(address(one), 'one'), await title(address(two), 'one'), await title(`${address(one)}about.html`, 'about')];
+    await two.close();
+    fs.writeFileSync(path.join(dir, 'vite.config.js'), "export default { define: { NAME: '\"other\"' }, server: { host: '127.0.0.1' } };\n");
+    await until(() => one.config.define.NAME === '"other"');
+    const second = await title(address(one), 'other');
+    await one.close();
+    return [first, second];
+  },
+  'preview': async (v, dir, { visit }) => {
+    await v.build({ root: dir, configFile: false, define: { NAME: '1' }, ...quiet });
+    const server = await v.preview({ root: dir, configFile: false, preview: { port: 0, host: '127.0.0.1' }, ...quiet });
+    const first = await (await visit(`http://127.0.0.1:${server.httpServer.address().port}/`))('document.title + document.body.innerText.trim()', 'lazy');
+    await server.close();
+    return [first];
   },
 };
 

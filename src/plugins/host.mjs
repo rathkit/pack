@@ -2117,7 +2117,7 @@ async function init(params) {
     federation: federationOptions ? JSON.parse(JSON.stringify(federationOptions, (key, value) => (typeof value === 'function' && key === 'afterGenerate' ? String(value) : typeof value === 'function' || value instanceof Promise ? undefined : value instanceof RegExp ? { __regexp: value.source, flags: value.flags } : value))) : null,
     plugins: plugins.map((p) => p.name ?? 'anonymous'),
     styleOnly: !params.config,
-    serve: cli.serve ? serverSettings(settings.server) : null,
+    serve: !cli.serve ? null : hosted?.dev ? { ...serverSettings({ hmr: settings.server?.hmr, publicDirs: [] }), behind: hosted.dev.open({ send, moduleGraph, transformIndexHtml }) } : serverSettings(settings.server),
     server: environment.server,
     emitAssets: environment.server && own.build?.emitAssets === true,
     packageRules: environment.server && (own.resolve?.external === true || own.resolve?.noExternal === true || toArray(own.resolve?.external ?? []).length + toArray(own.resolve?.noExternal ?? []).length > 0),

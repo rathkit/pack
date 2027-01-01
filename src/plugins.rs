@@ -1497,6 +1497,8 @@ pub struct ServerSettings {
     pub open: Option<String>,
     /// The folders whose files are served as they are; without a config it is `public`.
     pub public_dirs: Option<Vec<std::path::PathBuf>>,
+    /// The server is behind one of Vite's in another process, which has pages under this address: it answers for what is built, and nothing else.
+    pub behind: Option<String>,
 }
 
 impl ServerSettings {
@@ -1516,6 +1518,7 @@ impl ServerSettings {
             cors: list("cors"),
             no_overlay: json.get("overlay").and_then(Json::as_bool) == Some(false),
             open: text("open"),
+            behind: json.get("behind").and_then(Json::as_str).map(str::to_string),
             public_dirs: json.get("publicDirs").map(|_| list("publicDirs").into_iter().map(std::path::PathBuf::from).collect()),
         }
     }

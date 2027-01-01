@@ -198,6 +198,11 @@ const moduleGraph = {
 
 const ensureServer = () => {
   if (dev.server) return dev.server;
+  // (Vite's own server is in front: see vite.mjs.)
+  if (hosted?.dev) {
+    dev.messageListeners = hosted.dev.listeners;
+    return (dev.server = hosted.dev.server);
+  }
   const middlewares = makeMiddlewares();
   const watcher = makeEmitter();
   watcher.add = () => watcher;
@@ -275,6 +280,7 @@ function serverSettings(given = {}) {
 /** `configureServer`: plugins add middlewares; a function they return runs after the built-in ones. */
 async function configureServer({ port, host }) {
   const server = ensureServer();
+  if (hosted?.dev) return { middlewares: false, proxy: null };
   server.config.server = { hmr: true, ...settings.server, port, host, middlewareMode: false };
   for (const plugin of plugins) {
     const fn = handlerOf(plugin.configureServer);
@@ -333,7 +339,7 @@ const injectTags = (html, tags) => {
  * Vite's `transformIndexHtml`: functions, `{ order, handler }`, results as a string, `{ html, tags }` or a list of tags. In a build, the hooks with
  * the order `pre` run before the scripts of the page are looked for (`stage` is `source`), and the others once all is built (`built`).
  */
-async function transformIndexHtml(html, url = '/', stage = null) {
+async function transformIndexHtml(html, url = '/', stage = null, originalUrl = url) {
   const built = stage === 'built';
   const hooks = plugins
     .map((p) => ({ plugin: p, hook: p.transformIndexHtml }))
@@ -342,7 +348,7 @@ async function transformIndexHtml(html, url = '/', stage = null) {
     .filter((h) => typeof h.fn === 'function');
   const early = hooks.filter((h) => h.order === 'pre');
   const sorted = stage === 'source' ? early : [...(built ? [] : early), ...hooks.filter((h) => !h.order || (h.order !== 'pre' && h.order !== 'post')), ...hooks.filter((h) => h.order === 'post')];
-  const ctx = { path: url, filename: path.join(root, url.split('?')[0].replace(/^\//, '') || 'index.html'), server: dev.server ?? undefined, originalUrl: url };
+  const ctx = { path: url, filename: path.join(root, url.split('?')[0].replace(/^\//, '') || 'index.html'), server: dev.server ?? undefined, originalUrl };
   // After a build the hooks see what was built, as in Vite: every file of the output, and the page's entry chunk.
   if (built && lastBundle) {
     ctx.bundle = lastBundle;
@@ -367,6 +373,7 @@ async function transformIndexHtml(html, url = '/', stage = null) {
  * them did, and else the ids they left: none keeps the page as it is.
  */
 async function hotUpdate({ file, event }) {
+  if (hosted?.dev) return { modules: await hosted.dev.hotUpdate(file) };
   const server = ensureServer();
   server.watcher.emit(event === 'delete' ? 'unlink' : event === 'create' ? 'add' : 'change', file);
   let modules = [...(moduleGraph.getModulesByFile(file) ?? [])];

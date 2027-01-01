@@ -938,6 +938,18 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
             state.clients.lock().unwrap().push(stream);
             return Ok(());
         }
+        // A page whose html the server in front has, and has had the plugins change. One with a script that is not built here is not for us.
+        "/__rathkit/page" if request.method == "POST" && state.settings.behind.is_some() => {
+            let name = request.target.split_once('?').map_or("", |(_, name)| name);
+            let file = state.cwd.join(percent_decode(name).trim_start_matches('/'));
+            let html = String::from_utf8_lossy(&request.body);
+            let folder = file.parent().unwrap_or(&state.cwd);
+            state.wait_for_files();
+            if !builds_all(&html, folder, state) {
+                return respond(connection, 404, &[], b"");
+            }
+            return respond(connection, 200, &[("content-type".into(), "text/html; charset=utf-8".into())], prepare_page(&html, folder, state, false).as_bytes());
+        }
         "/__rathkit/send" if request.method == "POST" => {
             if let Some(host) = &state.host {
                 let _ = host.page_message(&String::from_utf8_lossy(&request.body));
@@ -992,6 +1004,12 @@ fn answer(request: &Request, connection: &mut Connection, state: &Arc<ServeState
         None if state.ask_for_map(name) => state.files.lock().unwrap().get(name).cloned(),
         other => other,
     };
+    if state.settings.behind.is_some() {
+        return match found {
+            Some(bytes) => respond(connection, 200, &[("content-type".into(), content_type(name).into()), ("cache-control".into(), "no-store".into())], &bytes),
+            None => respond(connection, 404, &[], b""),
+        };
+    }
     // A page that a plugin made (`HtmlWebpackPlugin`, Rsbuild) is prepared as any other: `/`, `/about.html`, `/about`.
     let opened = request.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && v.contains("text/html"));
     let made = |name: String| state.files.lock().unwrap().get(&name).cloned().map(|bytes| (name, bytes));
@@ -1092,9 +1110,17 @@ fn default_page(state: &ServeState) -> String {
     format!("<!doctype html>\n<html>\n<head>\n{head}</head>\n<body>\n{body}</body>\n</html>\n")
 }
 
+/// Whether every module script of the project's that a page names is built.
+fn builds_all(html: &str, page_dir: &Path, state: &ServeState) -> bool {
+    let real_path = |p: &Path| std::fs::canonicalize(p).ok();
+    let built: Vec<PathBuf> = state.entries.lock().unwrap().iter().filter_map(|(entry, _)| real_path(entry)).collect();
+    crate::html::module_scripts(html).iter().filter_map(|script| real_path(&crate::html::target(&script.src, page_dir, &state.cwd))).all(|file| built.contains(&file))
+}
+
 /// Points an html file's scripts at the built files, and adds the style sheets and the reload client.
 fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> String {
     let entries = state.entries.lock().unwrap().clone();
+    let base = state.settings.behind.as_deref().unwrap_or("/");
     let mut out = html.to_string();
     // What the page names, from where the page is. A style sheet that is built is among those added below, so its own tag goes.
     let real_path = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -1103,7 +1129,7 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
         let wanted = real_path(&crate::html::target(src, page_dir, &state.cwd));
         built.iter().find(|(entry, _)| *entry == wanted).map(|(_, file)| *file)
     };
-    let scripts = crate::html::module_scripts(&out).into_iter().filter_map(|s| find(&s.src).map(|file| (s.start, s.end, format!("/{file}"))));
+    let scripts = crate::html::module_scripts(&out).into_iter().filter_map(|s| find(&s.src).map(|file| (s.start, s.end, format!("{base}{file}"))));
     let sheets = crate::html::style_sheets(&out).into_iter().filter(|s| find(&s.src).is_some()).map(|s| (s.tag_start, s.tag_end, String::new()));
     let mut edits: Vec<(usize, usize, String)> = scripts.chain(sheets).collect();
     edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
@@ -1118,7 +1144,7 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
         let relative = relative.trim_start_matches("./").to_string();
         for needle in [format!("/{relative}"), format!("./{relative}"), relative.clone()] {
             for quote in ['"', '\''] {
-                out = out.replace(&format!("src={quote}{needle}{quote}"), &format!("src={quote}/{file}{quote}"));
+                out = out.replace(&format!("src={quote}{needle}{quote}"), &format!("src={quote}{base}{file}{quote}"));
             }
         }
     }
@@ -1133,14 +1159,14 @@ fn prepare_page(html: &str, page_dir: &Path, state: &ServeState, made: bool) -> 
     }
     let mut extra = String::new();
     for sheet in state.style_sheets().into_iter().filter(|_| !made) {
-        if !out.contains(&format!("/{sheet}")) {
-            extra.push_str(&format!("<link rel=\"stylesheet\" href=\"/{sheet}\">\n"));
+        if !out.contains(&format!("{base}{sheet}")) {
+            extra.push_str(&format!("<link rel=\"stylesheet\" href=\"{base}{sheet}\">\n"));
         }
     }
     if refresh {
-        extra.push_str("<script src=\"/__rathkit/react-refresh.js\"></script>\n");
+        extra.push_str(&format!("<script src=\"{base}__rathkit/react-refresh.js\"></script>\n"));
     }
-    extra.push_str("<script type=\"module\" src=\"/__rathkit/client.js\"></script>\n");
+    extra.push_str(&format!("<script type=\"module\" src=\"{base}__rathkit/client.js\"></script>\n"));
     match out.to_ascii_lowercase().find("</head>") {
         Some(at) => out.insert_str(at, &extra),
         None => out = format!("{extra}{out}"),

@@ -214,6 +214,20 @@ async function shown(dir, expression, word) {
   return said + uncaught.join();
 }
 
+/** Opens an address, and gives what asks the page: the value of an expression once all the words are in it. */
+shown.visit = async (url) => {
+  if (!page) return async () => 'no browser';
+  await page.navigate(url);
+  return async (expression, ...words) => {
+    let said = '';
+    for (const end = Date.now() + 9000; Date.now() < end; await new Promise((done) => setTimeout(done, 15))) {
+      said = String(await page.evaluate(expression));
+      if (words.every((word) => said.includes(word))) break;
+    }
+    return said;
+  };
+};
+
 let failed = 0;
 let count = 0;
 for (const [name, tool] of Object.entries(tools)) {
