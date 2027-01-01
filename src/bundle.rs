@@ -2695,11 +2695,31 @@ impl<'a> Bundler<'a> {
         Some(scripts::around(scripts, &file, options.minify.whitespace, self.legacy))
     }
 
+    /// The `#!` line of an entry, which says what runs the file: it stays the first line, before a banner too (unless that brings its own).
+    fn hashbang(&self, c: usize, options: &Options) -> Option<&str> {
+        let chunk = &self.plan.chunks[c];
+        if !chunk.is_entry || self.scripts.is_some() || options.banner_js.as_ref().is_some_and(|banner| banner.starts_with("#!")) {
+            return None;
+        }
+        let source = &self.graph.module(*chunk.roots.first()?).source;
+        source.starts_with("#!").then(|| source.lines().next().unwrap_or_default().trim_end())
+    }
+
     /// Minifies one chunk's text and builds its map, as asked for.
     fn finish_chunk(&self, c: usize, raw: String, mut layout: crate::minify::Layout, options: &Options, settings: &crate::minify::Options, marks: &[Mark]) -> Result<OutputFile, Vec<Diagnostic>> {
         let timing = std::env::var_os("RATHKIT_TIMING").is_some();
         let fail = |message: String| vec![Diagnostic { severity: crate::graph::Severity::Error, message: format!("{}: {message}", self.plan.chunks[c].file), file: None, pos: None }];
         let file = self.plan.chunks[c].file.clone();
+        let started;
+        let options = match self.hashbang(c, options) {
+            Some(line) => {
+                let mut changed = options.clone();
+                changed.banner_js = Some([Some(line.to_string()), options.banner_js.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+                started = changed;
+                &started
+            }
+            None => options,
+        };
         let wrapped;
         let options = match self.script_around(c, &raw, options).or_else(|| options.entry_footer.clone().filter(|_| self.plan.chunks[c].is_entry).map(|after| (String::new(), after))) {
             Some((before, after)) => {

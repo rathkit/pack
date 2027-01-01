@@ -862,15 +862,22 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--minify-identifiers" => bundle_options.minify.identifiers = true,
             "--keep-names" => bundle_options.minify.keep_names = Some(true),
             "--no-keep-names" => bundle_options.minify.keep_names = Some(false),
-            // --keep-name=NAME: a name that is not shortened, and that nothing else is given.
-            arg if arg.starts_with("--keep-name=") => kept_names.push(arg["--keep-name=".len()..].to_string()),
+            // --keep-name NAME: a name that is not shortened, and that nothing else is given.
+            "--keep-name" => kept_names.extend(it.next().cloned()),
             // --top-level: what a script declares at its top is for that script alone.
             "--top-level" => bundle_options.minify.top_level = true,
-            "--charset=ascii" => bundle_options.escape.non_ascii = true,
+            "--charset" => match it.next().map(String::as_str) {
+                Some("ascii") => bundle_options.escape.non_ascii = true,
+                Some("utf8") => bundle_options.escape.non_ascii = false,
+                other => {
+                    eprintln!("error: --charset is utf8 or ascii, not '{}'", other.unwrap_or_default());
+                    return Done::Exit(ExitCode::from(2));
+                }
+            },
             "--inline-script" => bundle_options.escape.end_of_script = true,
             "--all-comments" => bundle_options.all_comments = true,
-            // --minify-target=LIST: syntax that the minifier may write, where the sources are not to be rewritten for it.
-            arg if arg.starts_with("--minify-target=") => match rathkit_pack::target::Target::parse(&arg["--minify-target=".len()..]) {
+            // --minify-target LIST: syntax that the minifier may write, where the sources are not to be rewritten for it.
+            "--minify-target" => match rathkit_pack::target::Target::parse(it.next().map_or("", String::as_str)) {
                 Ok(target) => bundle_options.minify_target = Some(target),
                 Err(message) => {
                     eprintln!("error: {message}");
@@ -1268,7 +1275,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             return Done::Exit(ExitCode::from(2));
         }
         // (What nothing in it uses may be for others, unless they cannot see it.)
-        treeshake &= bundle_options.minify.top_level && bundle_options.minify.syntax;
+        options.keeps_names = !bundle_options.minify.top_level;
+        treeshake &= bundle_options.minify.syntax;
     }
     let cwd = working_dir();
     // No --target: the project's browserslist (a variable, a file, or package.json) says which engines the output must run in.

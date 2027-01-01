@@ -82,7 +82,8 @@ When the entry points and the `outfile` or `outdir` and `format` of the `build()
 
 - **Several entries.** Without `--splitting` they become one file, and with `--outdir` and one entry the file is named `bundle.js`, not
   after the entry. With `--splitting` (ES modules) each entry has its own file. `--outbase` and `entryPoints` as an object are not done.
-- **`--charset`.** esbuild escapes non-ASCII text by default; `rkp` keeps it as written (`--charset=utf8`); `--charset=ascii` is an error.
+- **`--charset`.** esbuild escapes non-ASCII text by default; `rkp` keeps it as written (`--charset=utf8`) unless it
+  is given `--charset=ascii`, which is for scripts: style sheets keep it.
 - **`--loader`.** All but `copy`.
 - **`transform`, `context`, `write: false`, `stdin`.** In a program these are `rkp('esbuild', …)`, as above. On the command line there are `--no-bundle`, `--stdin FILE`, `--watch`
   and `rkp serve`.

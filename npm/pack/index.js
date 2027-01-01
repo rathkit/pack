@@ -50,7 +50,7 @@ class BuildError extends Error {
   }
 }
 
-const KEYS = new Set(['entries', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'chunkGlobal', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'supported', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
+const KEYS = new Set(['entries', 'charset', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'chunkGlobal', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'supported', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
 
 /**
  * esbuild's spellings of options that mean what this program's do: `entryPoints` (file names, `{ name: file }`, `{ in, out }`),
@@ -74,8 +74,8 @@ function esbuildNames(options) {
     rest.cwd = absWorkingDir;
   }
   if (bundle === false) throw new TypeError('rkp: bundle: false is not supported, this program always bundles');
-  if (charset !== undefined && charset !== 'utf8') throw new TypeError(`rkp: charset: '${charset}' is not supported, the output keeps non-ASCII characters as they are ('utf8')`);
-  return rest;
+  if (charset !== undefined && charset !== 'utf8' && charset !== 'ascii') throw new TypeError(`rkp: charset is 'utf8' or 'ascii', not '${charset}'`);
+  return charset === 'ascii' ? { ...rest, charset } : rest;
 }
 
 /** The command line for options. A key that is not an option is an error, so a typo is not ignored. */
@@ -110,6 +110,7 @@ function toArgs(options, cleanups) {
     if (m.identifiers) args.push('--minify-identifiers');
     if (m.syntax) args.push('--minify-syntax');
   }
+  if (options.charset === 'ascii') args.push('--charset=ascii');
   if (options.keepNames === true) args.push('--keep-names');
   if (options.keepNames === false) args.push('--no-keep-names');
   if (options.sourcemap === true) args.push('--sourcemap');
@@ -332,7 +333,8 @@ function toolOf(name) {
  */
 function rkp(first, ...rest) {
   if (typeof first === 'string') {
-    const { main } = toolOf(first);
+    const { main, functions } = toolOf(first);
+    if (!main) throw new TypeError(`rkp: ${first} has no build function. Its functions are ${Object.keys(functions).map((name) => `rkp.${name}('${first}', …)`).join(', ')}`);
     if (rest.length === 0) throw new TypeError(`rkp: rkp('${first}', …) needs the arguments of ${first}'s own function after the name`);
     return main(...rest);
   }

@@ -1,7 +1,7 @@
 //! esbuild's spellings of command line options, rewritten into the ones `rkp bundle` reads: `--outfile=FILE` for `--outfile FILE`,
 //! `--external:NAME`, `--alias:NAME=PATH`, `--conditions=a,b`, `--main-fields=a,b`, `--platform=browser`, `--jsx=automatic`,
 //! `--tree-shaking=false`, `--sources-content=false`, and the options that name a setting this program has no switch for (`--bundle`,
-//! `--log-level=`, `--color=`, `--log-limit=`, `--charset=utf8`), which are accepted. See docs/esbuild-conformance.md for what each does.
+//! `--log-level=`, `--color=`, `--log-limit=`), which are accepted. See docs/esbuild-conformance.md for what each does.
 
 /// Whether an option takes the next word as its value, whatever that looks like: what the list of options says, and the texts of `--banner` and `--footer`.
 fn takes_next(name: &str) -> bool {
@@ -67,12 +67,6 @@ pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
                 other => return Err(format!("--sources-content is true or false, not '{other}'")),
             },
             ("keep-names", '=') => out.push(if value == "false" { "--no-keep-names" } else { "--keep-names" }.to_string()),
-            // The output keeps non-ASCII text as it is (esbuild's `utf8`) unless it is asked to escape it (`ascii`, esbuild's default).
-            ("charset", '=') => match value {
-                "utf8" => {}
-                "ascii" => out.push(arg.clone()),
-                other => return Err(format!("--charset is utf8 or ascii, not '{other}'")),
-            },
             // Settings of how messages are shown: nothing in the output depends on them.
             ("log-level" | "color" | "log-limit", '=') => {}
             // The rest as the list of options has them: `--name=VALUE`, and `--name:VALUE` for what can be given more than once.
@@ -110,8 +104,6 @@ mod tests {
         assert_eq!(run(&["--jsx=preserve"]).unwrap(), ["--jsx", "preserve"]);
         assert!(run(&["--platform=deno"]).is_err());
         assert!(run(&["--bundle=false"]).is_err());
-        assert_eq!(run(&["--charset=ascii"]).unwrap(), ["--charset=ascii"]);
-        assert!(run(&["--charset=latin1"]).is_err());
-        assert!(run(&["--charset=utf8"]).unwrap().is_empty());
+        assert_eq!(run(&["--charset=ascii"]).unwrap(), ["--charset", "ascii"]);
     }
 }

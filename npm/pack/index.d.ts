@@ -9,8 +9,8 @@ export interface Options {
   absWorkingDir?: string;
   /** Accepted when `true`: this program always bundles. */
   bundle?: true;
-  /** Accepted when `'utf8'`: the output keeps non-ASCII characters as they are. */
-  charset?: 'utf8';
+  /** `'ascii'` writes other characters as escapes in scripts. The default, `'utf8'`, keeps them as they are. */
+  charset?: 'utf8' | 'ascii';
   /** Accepted and ignored: what is reported is in the result's `warnings` and `errors`. */
   logLevel?: 'verbose' | 'debug' | 'info' | 'warning' | 'error' | 'silent';
   color?: boolean;

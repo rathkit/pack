@@ -80,6 +80,8 @@ impl Escape {
                     let what = match c {
                         '\u{2028}' | '\u{2029}' if escaped && token.kind != Kind::Regex => String::new(),
                         _ if name && c as u32 > 0xffff => format!("\\u{{{:x}}}", c as u32),
+                        // (A name has no such form.)
+                        _ if !name && c as u32 <= 0xff => format!("\\x{:02x}", c as u32),
                         _ => c.encode_utf16(&mut units).iter().map(|unit| format!("\\u{unit:04x}")).collect(),
                     };
                     put(here - escaped as usize, next, &what);
@@ -111,12 +113,12 @@ mod tests {
 
     #[test]
     fn names_strings_templates_and_expressions() {
-        assert_eq!(all("let é='ü😀',b=`ö${é}ä`,c=/[ß]/u;"), r"let \u00e9='\u00fc\ud83d\ude00',b=`\u00f6${\u00e9}\u00e4`,c=/[\u00df]/u;");
+        assert_eq!(all("let é='ü😀',b=`ö${é}ä`,c=/[ß]/u;"), r"let \u00e9='\xfc\ud83d\ude00',b=`\xf6${\u00e9}\xe4`,c=/[\xdf]/u;");
         assert_eq!(all("let 𠮷=1;"), r"let \u{20bb7}=1;");
-        assert_eq!(all("a='\\é\\\\é'"), r"a='\u00e9\\\u00e9'");
-        assert_eq!(all("a=/\\é/"), r"a=/\u00e9/");
+        assert_eq!(all("a='\\é\\\\é'"), r"a='\xe9\\\xe9'");
+        assert_eq!(all("a=/\\é/"), r"a=/\xe9/");
         // What a tag can read as it is written.
-        assert_eq!(all("a=String.raw`é`+`é`"), "a=String.raw`é`+`\\u00e9`");
+        assert_eq!(all("a=String.raw`é`+`é`"), "a=String.raw`é`+`\\xe9`");
     }
 
     #[test]
@@ -132,6 +134,6 @@ mod tests {
         let mut anchors: Anchors = spots.iter().map(|&(out, out_len)| Anchor { out, out_len, inp: out, in_len: out_len }).collect::<Vec<_>>().into();
         let new = Escape { non_ascii: true, end_of_script: false }.apply(code.to_string(), Some(&mut anchors));
         let texts: Vec<&str> = anchors.iter().map(|a| &new[a.out as usize..(a.out + a.out_len) as usize]).collect();
-        assert_eq!(texts, [r"\u00e9", r"'\u00fc'", "f", r"\u00e9"]);
+        assert_eq!(texts, [r"\u00e9", r"'\xfc'", "f", r"\u00e9"]);
     }
 }

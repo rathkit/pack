@@ -131,6 +131,11 @@ const programs = {
       Object.keys(mapped).sort(), JSON.parse(mapped.map).sources, /sourceMappingURL/.test(mapped.code), (await e.transform('x', { sourcemap: 'inline' })).map, await caught(() => e.transform('let x = ;', { sourcefile: 'f.js' })), (await code('x(process.env.NODE_ENV)')).trim(), (await code('a { b: c }', { loader: 'css', minify: true })).trim(), run(await code('console.log(globalThis.x ?? 3)', { target: 'es2019' })), /\?\?/.test(await code('x = a ?? 3', { target: 'es2019' })),
     ];
   },
+  'text that is safe in any file': async (e) => {
+    const text = 'let é = "ü😀</script>"; console.log(é, `ö${é}</script>`, String.raw`é`.length, /[ß]/.test("ß"))';
+    const of = async (options) => { const { code } = await e.transform(text, options); return [run(code), /^[\x00-\x7f]*$/.test(code.replace('String.raw`é`', '').replace('/[ß]/', '')), code.includes('</script')]; };
+    return [await of({}), await of({ minify: true }), await of({ charset: 'utf8' }), await of({ platform: 'node' }), await of({ supported: { 'inline-script': false } })];
+  },
   'messages and the table of a build': async (e, dir) => {
     const list = [{ text: 'with a place', location: { file: 'a.js', line: 12, column: 4, length: 3, lineText: 'let xyz = 1', suggestion: 'foo' }, notes: [{ text: 'a note' }, { text: 'another', location: { file: 'b.js', line: 1, column: 0, length: 1, lineText: 'b' } }] }, { text: 'without', pluginName: 'own' }];
     const metafile = { inputs: { 'src/a.js': { bytes: 10, imports: [{ path: 'src/long-name.js', kind: 'import-statement' }] }, 'src/long-name.js': { bytes: 2000, imports: [] } }, outputs: { 'out/a.js': { bytes: 1500, entryPoint: 'src/a.js', imports: [], exports: [], inputs: { 'src/a.js': { bytesInOutput: 9 }, 'src/long-name.js': { bytesInOutput: 1400 } } } } };

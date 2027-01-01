@@ -38,10 +38,14 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--minify-syntax` | `minify` | Write the same thing in fewer characters. In the API: `minify: { syntax: true }`. |
 | `--keep-names` | `keepNames` | Do not shorten the names of functions and classes, for a program that reads `.name`. |
 | `--no-keep-names` | `keepNames` | Shorten them although the project has decorators (there they are kept by default). |
+| `--keep-name NAME...` |  | Do not shorten this name, whatever it belongs to, and give it to nothing else. |
+| `--top-level` |  | With `--no-bundle`: what a script declares at its top is used by that script alone, so it may be shortened or left out. |
+| `--minify-target LIST` |  | Engines that the minifier may write newer syntax for, as in `--target`, when the sources are not to be rewritten for them. |
 | `--no-treeshake` | `treeShaking` | Keep code that is not used. In the API: `treeShaking: false`. |
 | `--pure NAME...` | `pure` | Calls of this name have no effect, so an unused one is removed: `styled.div`. |
 | `--drop console\|debugger...` | `drop` | Remove every `console.*(...)` call, or every `debugger` statement. |
 | `--legal-comments WHERE` | `legalComments` | License comments when minifying: `none` (left out, the default), `eof` (at the end of the file), `linked` or `external` (a file beside it, with and without a comment that names it). |
+| `--all-comments` |  | Every comment counts as a license comment. |
 
 ## Modules
 
@@ -90,6 +94,8 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--no-sources-content` | `sourcesContent` | Leave the original text out of the maps. In the API: `sourcesContent: false`. |
 | `--banner[:js\|:css]=TEXT` | `banner` | Text before the code of every script, or of every style sheet. |
 | `--footer[:js\|:css]=TEXT` | `footer` | The same, after the code. |
+| `--charset utf8\|ascii` | `charset` | `ascii` writes every other character of a script as an escape, for a file that is served without an encoding. Default `utf8`. |
+| `--inline-script` |  | Write `</script` in strings so that the code can stand in a page. |
 | `--original-paths` | `originalPaths` | `import.meta.url`, `__dirname` and `__filename` are those of the source files. |
 | `--allow-overwrite` | `allowOverwrite` | Let the build write over one of the files it reads. |
 | `--metafile FILE` | `metafile` | What went in and what came out, as JSON in the shape of esbuild's. `rkp analyze FILE` makes a page of it. |
@@ -152,7 +158,6 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 |  | `entryPoints` | esbuild's name of `entries`. |
 |  | `absWorkingDir` | esbuild's name of `cwd`. |
 |  | `bundle` | Taken when `true`: this program always bundles. |
-|  | `charset` | Taken when `utf8`: other characters stay as they are. |
 |  | `logLevel` | Taken, and has no effect: warnings and errors are in the result. |
 |  | `color` | The same. |
 |  | `logLimit` | The same. |
