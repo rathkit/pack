@@ -465,15 +465,15 @@ mod tests {
         assert_eq!(to_js("const a = <p key=\"k\" id='i' {...r}>x{b}</p>;"), r#"import { jsxs as _jsxs } from "react/jsx-runtime"; const a = _jsxs("p", { id: "i", ...r, children: ["x", b] }, "k");"#);
         assert_eq!(to_js("'use client'\nconst _jsx = <><A.B c={<i/>} d-e/></>"), "'use client'; import { Fragment as _Fragment, jsx as _jsx2 } from \"react/jsx-runtime\"; \nconst _jsx = _jsx2(_Fragment, { children: _jsx2(A.B, { c: _jsx2(\"i\", {  }), \"d-e\": true }) })");
         let classic = JsxOptions { automatic: false, ..JsxOptions::default() };
-        assert_eq!(for_plugins("import React from 'react'; <p a>x</p>", "a.tsx", &classic).unwrap().0, "import React from 'react'; React.createElement(\"p\", { a: true }, \"x\")");
+        assert_eq!(for_plugins("import React from 'react'; <p a>x</p>", "a.tsx", &classic, false).unwrap().0, "import React from 'react'; React.createElement(\"p\", { a: true }, \"x\")");
     }
 
     #[test]
     fn what_only_the_bundler_writes_is_left() {
         for source in ["@a class B {}", "namespace N { export const a = 1 }", "enum E { A = f() }", "enum E { A } enum E { B = 1 }", "let let"] {
-            assert!(for_plugins(source, "a.ts", &JsxOptions::default()).is_none(), "{source}");
+            assert!(for_plugins(source, "a.ts", &JsxOptions::default(), false).is_none(), "{source}");
         }
-        assert!(for_plugins("a", "a.js", &JsxOptions::default()).is_none());
+        assert!(for_plugins("a", "a.js", &JsxOptions::default(), false).is_none());
         // (Two words stay two.)
         assert_eq!(for_plugins("const f=(x)=>{return<any>x}", "a.ts", &JsxOptions::default(), false).unwrap().0, "const f=(x)=>{return x}");
     }

@@ -2017,7 +2017,8 @@ impl<'a> Bundler<'a> {
         // The chunks are independent from here on, so with several they are finished side by side.
         let finish = |c: usize, (raw, layout): (String, crate::minify::Layout)| {
             // A file with no `"use strict"` at its top is minified as what it is.
-            let settings = crate::minify::Options { sloppy: self.is_sloppy_chunk(self.graph, c) && (self.format != Format::Esm || self.graph.modules.iter().any(|m| m.record.script)), ..settings.clone() };
+            let sloppy = self.is_sloppy_chunk(self.graph, c) && (self.format != Format::Esm || self.graph.modules.iter().any(|m| m.record.script));
+            let settings = crate::minify::Options { sloppy, strict: settings.strict && !sloppy, ..settings.clone() };
             self.finish_chunk(c, raw, layout, options, &settings, &marks)
         };
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {

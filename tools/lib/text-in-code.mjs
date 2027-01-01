@@ -168,6 +168,20 @@ Object.assign(programs.swc, {
     ];
   },
 });
+programs.swc.bundle = async (t, dir) => {
+  const at = (name) => path.join(dir, name);
+  fs.writeFileSync(at('a.js'), 'import { b } from "./b.js"; import out from "./c.js"; console.log(b?.x, typeof out); export const c = 1;');
+  fs.writeFileSync(at('b.js'), 'export const b = { x: 1 }, unread = "nobody";');
+  fs.writeFileSync(at('c.js'), 'export default () => {};');
+  const common = { output: { path: at('out'), name: 'x.js' }, module: {} };
+  const one = await t.bundle({ ...common, entry: at('a.js') });
+  const two = await t.bundle({ ...common, entry: { first: at('a.js'), second: at('b.js') }, options: { jsc: { target: 'es2022' }, sourceMaps: true } });
+  const ran = (code) => run(`import(${JSON.stringify(`data:text/javascript,${encodeURIComponent(code)}`)}).then((all) => console.log(Object.keys(all)))`);
+  return [
+    Object.keys(one), ran(one['a.js'].code), /\?\./.test(one['a.js'].code), one['a.js'].code.includes('nobody'), Object.keys(two).sort(), ran(two.first.code), /\?\./.test(two.first.code), ran(two.second.code),
+    JSON.parse(two.first.map).sources.map((file) => path.relative(fs.realpathSync.native(dir), fs.realpathSync.native(file))).sort(), one['a.js'].diagnostics,
+  ];
+};
 programs.typescript = {
   'each module kind and target': async (t) => {
     const of = (module, target, more) => t.transpileModule(typed, { fileName: 'dir/a.ts', compilerOptions: { module, target, ...more } }).outputText;

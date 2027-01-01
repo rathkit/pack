@@ -346,10 +346,32 @@ function rkp(first, ...rest) {
   if (Array.isArray(first)) throw new TypeError(`rkp: a list of configurations is for another tool's options: write rkp('webpack', options), or another name (${names()})`);
   return build(first);
 }
-// The other functions: `rkp.NAME(tool, …)` for the tool's own NAME. With an object first, `build` is Pack's own.
+/** The options of `build` that say something about one text. */
+const TEXT_KEYS = new Set(['code', 'file', 'topLevel', 'format', 'target', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'charset', 'legalComments', 'banner', 'footer', 'drop', 'pure', 'define', 'globalName', 'interop', 'jsx', 'jsxDev', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfigRaw', 'supported']);
+
+/** `rkp.transform({ code, … })`, `rkp.minify({ code, … })` and the same that wait. */
+function ownText(name, options) {
+  const { code, file = 'input.js', topLevel, sourcemap, ...rest } = { ...(name.startsWith('minify') && { minify: true }), ...options };
+  if (typeof code !== 'string') throw new TypeError(`rkp: rkp.${name} needs the text as \`code\`: rkp.${name}({ code, file: 'a.ts' })`);
+  for (const key of Object.keys(options)) if (!TEXT_KEYS.has(key)) throw new TypeError(`rkp: "${key}" is not an option of rkp.${name}`);
+  const { args } = toArgs(rest, []);
+  // The names at the top of an ES module are its own; those of a script belong to the page.
+  if (topLevel ?? (/\.m[jt]s$/.test(file) || rest.format === 'esm')) args.push('--top-level');
+  const answer = ({ errors, ...result }) => {
+    if (errors) throw new BuildError({ status: 1, errors, warnings: result.warnings, stdout: '', stderr: errors.join('\n') });
+    return result;
+  };
+  const { transform, transformSync } = part('text').pack;
+  const given = { code, file, sourcemap, sourcesContent: rest.sourcesContent };
+  return name.endsWith('Sync') ? answer(transformSync(given, args)) : transform(given, args).then(answer);
+}
+const OWN_TEXT = new Set(['transform', 'transformSync', 'minify', 'minifySync']);
+
+// The other functions: `rkp.NAME(tool, …)` for the tool's own NAME. With an object first, they are Pack's own, where it has one of that name.
 for (const name of new Set(Object.values(tools).flatMap((tool) => Object.keys(tool.functions)))) {
   rkp[name] = (tool, ...args) => {
     if (name === 'build' && typeof tool === 'object' && tool) return rkp(tool);
+    if (OWN_TEXT.has(name) && typeof tool === 'object' && tool) return name.endsWith('Sync') ? ownText(name, tool) : (async () => ownText(name, tool))();
     const having = Object.entries(tools).filter(([, { functions }]) => functions[name]).map(([one]) => `'${one}'`).join(', ');
     if (typeof tool !== 'string') throw new TypeError(`rkp: rkp.${name} needs the name of a tool first (${having}), and then what the tool's own ${name} takes`);
     const own = toolOf(tool).functions[name];

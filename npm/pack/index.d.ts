@@ -301,6 +301,8 @@ export interface ToolOptions {
   rollup: import('rollup').RollupOptions;
   // @ts-ignore
   rolldown: import('rolldown').InputOptions;
+  // @ts-ignore
+  swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
 }
 
 /** The arguments after that one. */
@@ -313,6 +315,7 @@ export interface ToolRest {
   vite: [];
   rollup: [];
   rolldown: [];
+  swc: [];
 }
 
 /** What the tool's own function returns for the options `O`. */
@@ -329,6 +332,8 @@ export interface ToolResults<O> {
   rollup: Promise<import('rollup').RollupBuild>;
   // @ts-ignore
   rolldown: Promise<import('rolldown').RolldownBuild>;
+  // @ts-ignore
+  swc: ReturnType<typeof import('@swc/core').bundle>;
 }
 
 /** The tools that `rkp(tool, …)` takes the place of. */
@@ -356,10 +361,6 @@ export interface Rkp {
   buildSync<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): import('esbuild').BuildResult<O>;
   // @ts-ignore
   context<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): Promise<import('esbuild').BuildContext<O>>;
-  // @ts-ignore
-  transform<O extends import('esbuild').TransformOptions>(tool: 'esbuild', input: string | Uint8Array, options?: O & import('esbuild').TransformOptions): Promise<import('esbuild').TransformResult<O>>;
-  // @ts-ignore
-  transformSync<O extends import('esbuild').TransformOptions>(tool: 'esbuild', input: string | Uint8Array, options?: O & import('esbuild').TransformOptions): import('esbuild').TransformResult<O>;
   // @ts-ignore
   formatMessages(tool: 'esbuild', messages: import('esbuild').PartialMessage[], options: import('esbuild').FormatMessagesOptions): Promise<string[]>;
   // @ts-ignore
@@ -392,6 +393,99 @@ export interface Rkp {
   build(tool: 'rolldown', options: import('rolldown').BuildOptions[]): Promise<import('rolldown').RolldownOutput[]>;
   // @ts-ignore
   build(tool: 'rolldown', options: import('rolldown').BuildOptions): Promise<import('rolldown').RolldownOutput>;
+}
+
+/** What `transform` of a tool takes as its options. */
+export interface TransformOptionsOf {
+  // @ts-ignore
+  esbuild: import('esbuild').TransformOptions;
+  // @ts-ignore
+  swc: import('@swc/core').Options;
+}
+/** What it returns for the options `O`. */
+export interface TransformResults<O> {
+  // @ts-ignore
+  esbuild: import('esbuild').TransformResult<O>;
+  // @ts-ignore
+  swc: import('@swc/core').Output;
+}
+/** What `minify` of a tool takes. */
+export interface MinifyArguments {
+  // @ts-ignore
+  terser: [files: string | string[] | Record<string, string>, options?: import('terser').MinifyOptions];
+  // @ts-ignore
+  'uglify-js': [files: string | string[] | Record<string, string>, options?: import('uglify-js').MinifyOptions];
+  // @ts-ignore
+  swc: [code: string | Record<string, string>, options?: import('@swc/core').JsMinifyOptions];
+  // @ts-ignore
+  'oxc-minify': [file: string, code: string, options?: import('oxc-minify').MinifyOptions];
+  // @ts-ignore
+  csso: [css: string, options?: import('csso').MinifyOptions & import('csso').CompressOptions];
+}
+/** What it returns. (`minify` of UglifyJS and csso does not return a promise.) */
+export interface MinifyResults {
+  // @ts-ignore
+  terser: Promise<import('terser').MinifyOutput>;
+  // @ts-ignore
+  'uglify-js': import('uglify-js').MinifyOutput;
+  // @ts-ignore
+  swc: Promise<import('@swc/core').Output>;
+  // @ts-ignore
+  'oxc-minify': Promise<import('oxc-minify').MinifyResult>;
+  // @ts-ignore
+  csso: import('csso').Result;
+}
+
+/** More functions of tools that work on a text: `rkp.transpileModule('typescript', code, options)` in place of `ts.transpileModule(code, options)`. */
+export interface Rkp {
+  // @ts-ignore
+  bundle(tool: 'swc', options?: Parameters<typeof import('@swc/core').bundle>[0]): ReturnType<typeof import('@swc/core').bundle>;
+  // @ts-ignore
+  transformFile(tool: 'swc', file: string, options?: import('@swc/core').Options): Promise<import('@swc/core').Output>;
+  // @ts-ignore
+  transformFileSync(tool: 'swc', file: string, options?: import('@swc/core').Options): import('@swc/core').Output;
+  // @ts-ignore
+  transpileModule(tool: 'typescript', code: string, options: import('typescript').TranspileOptions): import('typescript').TranspileOutput;
+  // @ts-ignore
+  minify_sync(tool: 'terser', ...rest: MinifyArguments['terser']): import('terser').MinifyOutput;
+}
+
+/** What {@link Rkp.transform} takes when no tool is named: one text, and the options of {@link build} that say something about it. */
+export interface TextOptions
+  extends Pick<
+    Options,
+    'format' | 'target' | 'minify' | 'keepNames' | 'sourcesContent' | 'charset' | 'banner' | 'footer' | 'drop' | 'pure' | 'define' | 'globalName' | 'interop' | 'jsx' | 'jsxDev' | 'jsxImportSource' | 'jsxFactory' | 'jsxFragment' | 'decoratorMetadata' | 'experimentalDecorators' | 'strictNullChecks' | 'tsconfigRaw' | 'supported'
+  > {
+  /** The text. Its imports stay as they are. */
+  code: string;
+  /** What the text is called: the ending says what it is written in (`a.ts`, `a.tsx`, `a.css`), and messages and source maps have the name. Default `input.js`. */
+  file?: string;
+  /** `true` gives the map as `map`, `'inline'` puts it at the end of the code. */
+  sourcemap?: boolean | 'inline';
+  legalComments?: 'eof' | 'none';
+  /** Shorten the names at the top of the text too. On for an ES module (a file that ends with `.mjs` or `.mts`, or `format: 'esm'`), off for anything else, where a page may use them. */
+  topLevel?: boolean;
+}
+export interface TextResult {
+  code: string;
+  /** The source map, as JSON. */
+  map?: string;
+  warnings: string[];
+}
+/**
+ * With an object: Pack's own functions for one text, which reject with, or throw, a {@link BuildError}. With the name of a tool first: that tool's function,
+ * `rkp.minify('terser', code, options)` in place of `terser.minify(code, options)`.
+ */
+export interface Rkp {
+  transform(options: TextOptions): Promise<TextResult>;
+  transform<T extends keyof TransformOptionsOf, O extends TransformOptionsOf[T]>(tool: T, code: string | (T extends 'esbuild' ? Uint8Array : never), options?: O & TransformOptionsOf[T]): Promise<TransformResults<O>[T]>;
+  transformSync(options: TextOptions): TextResult;
+  transformSync<T extends keyof TransformOptionsOf, O extends TransformOptionsOf[T]>(tool: T, code: string | (T extends 'esbuild' ? Uint8Array : never), options?: O & TransformOptionsOf[T]): TransformResults<O>[T];
+  /** {@link Rkp.transform} with `minify: true`. */
+  minify(options: TextOptions): Promise<TextResult>;
+  minify<T extends keyof MinifyArguments>(tool: T, ...rest: MinifyArguments[T]): MinifyResults[T];
+  minifySync(options: TextOptions): TextResult;
+  minifySync<T extends 'swc' | 'oxc-minify'>(tool: T, ...rest: MinifyArguments[T]): Awaited<MinifyResults[T]>;
 }
 export const rkp: Rkp;
 

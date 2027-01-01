@@ -314,7 +314,7 @@ impl Scanner<'_, '_> {
         let NodeKind::VarDecl { kind, decls } = ast[node].kind else { return Vec::new() };
         let head = self.es5_in_head(node);
         let for_init = self.blocks().for_inits.contains(&node);
-        let statement = statement && !for_init;
+        let statement = statement && !for_init && !head;
         let mut items: Vec<Vec<Piece>> = Vec::new();
         for &d in ast.list(decls) {
             let NodeKind::VarDeclarator { target, init } = ast[d].kind else { continue };
@@ -345,7 +345,10 @@ impl Scanner<'_, '_> {
                 }
                 None if kind == VarKind::Let && matches!(ast[target].kind, NodeKind::BindingIdent(_)) => {
                     let mut item = self.rng(target);
-                    item.push(text(" = void 0"));
+                    // (In a loop `lower_blocks` writes the value behind the name.)
+                    if !(self.blocks().loop_decls.contains(&node) && self.lowers(Feature::LetConst)) {
+                        item.push(text(" = void 0"));
+                    }
                     items.push(item);
                 }
                 None => {}
@@ -391,6 +394,12 @@ impl Scanner<'_, '_> {
         self.gprepare(g, node);
         let (a, b) = self.span(node);
         g.emit(vec![Piece::Range(a, b)]);
+        // (The source may leave the `;` out, and what comes next is on the same line.)
+        let simple = matches!(self.ast[node].kind, NodeKind::ExprStmt(_) | NodeKind::VarDecl { .. } | NodeKind::Throw(_) | NodeKind::Return(_));
+        let text_of = self.source_between(a, b);
+        if !text_of.ends_with(';') && (simple || !text_of.ends_with('}')) {
+            g.say(";");
+        }
     }
 
     // ---- statements ----

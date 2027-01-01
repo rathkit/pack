@@ -40,7 +40,8 @@ about stability.
 - `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
-- `rkp.minify` replaces `minify` of Terser, UglifyJS, swc, `oxc-minify` and csso: `rkp.minify('terser', code, options)`. `rkp.transform('swc', code, options)` replaces `transform` of swc, and `rkp.transpileModule('typescript', code, options)` replaces `ts.transpileModule`.
+- `rkp.minify` replaces `minify` of Terser, UglifyJS, swc, `oxc-minify` and csso: `rkp.minify('terser', code, options)`. `rkp.transform('swc', code, options)` replaces `transform` of swc, and `rkp.transpileModule('typescript', code, options)` replaces `ts.transpileModule`. What is different is in [the guide](docs/migrate/text-tools.md).
+- `rkp.transform({ code, file: 'a.ts' })` and `rkp.minify({ code })` compile and minify one text with Pack's own options. `transformSync` and `minifySync` wait for the answer.
 - `--interop auto|default|compat` (API: `interop`) says what the default import of an external module is, and `output.interop` of a Rollup or Rolldown configuration is read.
 - `--keep-name`, `--top-level`, `--minify-target`, `--all-comments`, `--charset ascii` and `--inline-script`. See the [options](docs/options.md).
 
@@ -86,6 +87,8 @@ about stability.
 - Plugins get the attributes of an import (`with { type: 'text' }`) in `resolveId`. They were always empty.
 - A component (`App.vue`) in a package with `"type": "module"` that imports CommonJS with `__esModule` gets its `default`, as in webpack. Node's rule is for JavaScript and TypeScript files.
 - The `#!` line of an entry was left out of the output.
+- `--target es5`: generators and async functions gave code that does not parse for `for (var name in object)`, for a `let` without a value in a loop, and for some statements without a `;`.
+- `--no-bundle --minify` of a script removed `"use strict"` from functions, so `this` was the global object in them.
 - Decorators with `experimentalDecorators` were left in the code of a class in a function, in a namespace, or in a file without `import` and `export`.
 - With `--target es5`, a parameter property of a class with a parent was set on the wrong object, and a constructor that did not end with `;` gave code that does not parse.
 

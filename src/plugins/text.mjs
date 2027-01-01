@@ -5,14 +5,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // ---- the program --------------------------------------------------------------------------------
 
 /** A folder for the answer to one text, and the command that writes it there. `name` says what kind of text it is. */
-function job(text, { name = 'input.js', args = [], map = false, shown }) {
+function job(text, { name = 'input.js', args = [], map = false, shown, entry, cwd }) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-text-')));
-  const command = ['bundle', '--stdin', `out=${path.join(dir, name)}`, '--no-bundle', '--no-config', '--no-env-files', '--outdir', path.join(dir, 'out'), ...(map ? ['--sourcemap=external'] : []), ...args];
-  const settings = { cwd: dir, env: { ...process.env, RATHKIT_APP: '', RATHKIT_MAP_BASE: dir, NODE_ENV: process.env.NODE_ENV ?? 'production' } };
+  // (`entry`: a file that is built with all it imports, in place of a text.)
+  const command = ['bundle', ...(entry ? [`out=${path.resolve(cwd, entry)}`] : ['--stdin', `out=${path.join(dir, name)}`, '--no-bundle']), '--no-config', '--no-env-files', '--outdir', path.join(dir, 'out'), ...(map ? ['--sourcemap=external'] : []), ...args];
+  const settings = { cwd: cwd ?? dir, env: { ...process.env, RATHKIT_APP: '', RATHKIT_MAP_BASE: cwd ?? dir, NODE_ENV: process.env.NODE_ENV ?? 'production' } };
   const end = (status, said) => {
     try {
       const messages = [...said.matchAll(/^(?:(.+?):(\d+):(\d+): )?(error|warning): (.*)$/gm)].map(([, file, line, column, kind, message]) => ({ kind, message, line: file && Number(line), column: file && Number(column) - 1 }));
@@ -413,7 +415,32 @@ function swcTransform(text, options = {}) {
 }
 const fileOf = (file, options) => swcTransform(fs.readFileSync(path.resolve(options?.cwd ?? '.', file), 'utf8'), { ...options, filename: path.resolve(options?.cwd ?? '.', file) });
 
+/** The configuration of `bundle()`: what it is given, or the file of that name, or `spack.config.js`. */
+async function spackConfig(given) {
+  if (given && typeof given === 'object') return [given].flat();
+  const file = path.resolve(given ?? 'spack.config.js');
+  const read = await import(pathToFileURL(file).href);
+  return [read.default?.default ?? read.default ?? read].flat();
+}
+async function swcBundle(config) {
+  const made = {};
+  for (const { entry, options = {}, externalModules = [], target, workingDir } of await spackConfig(config)) {
+    const cwd = path.resolve(workingDir ?? '.');
+    const entries = typeof entry === 'string' ? { [path.basename(entry)]: entry } : Array.isArray(entry) ? Object.fromEntries(entry.map((one) => [path.basename(one), one])) : entry;
+    await Promise.all(Object.entries(entries).map(async ([name, file]) => {
+      const args = swcTransform('', { swcrc: false, ...options, filename: undefined }).how.args;
+      args.splice(args.indexOf('--format'), 2, '--format', 'esm');
+      const done = await later('', { entry: file, cwd, args: [...args, ...(target === 'browser' ? ['--platform-browser'] : []), ...externalModules.flatMap((one) => ['--external', one])], map: given(options.sourceMaps) });
+      if (done.errors.length) throw Object.assign(new Error(done.errors.map((one) => one.message).join('\n')), { code: 'GenericFailure' });
+      const map = done.map && JSON.stringify({ ...done.map, sources: done.map.sources.map((one) => path.resolve(cwd, one)) });
+      made[name] = { code: `${done.code}\n`, ...(map && { map }), diagnostics: [] };
+    }));
+  }
+  return made;
+}
+
 export const swc = {
+  bundle: swcBundle,
   transform: async (source, options) => awaited(swcTransform(source, options)),
   transformSync: (source, options) => waited(swcTransform(source, options)),
   transformFile: async (file, options) => awaited(fileOf(file, options)),
@@ -518,6 +545,30 @@ export const oxc = {
   minify: async (file, text, options) => awaited(oxcMinify(file, text, options)),
   minifySync: (file, text, options) => waited(oxcMinify(file, text, options)),
 };
+
+// ---- Pack's own ---------------------------------------------------------------------------------
+
+/** `rkp.transform({ code, … })`: `args` is the command line that the package made of the options. */
+function own({ code, file = 'input.js', sourcemap, sourcesContent }, args) {
+  const short = path.basename(file);
+  return {
+    text: code,
+    how: { name: /\.\w+$/.test(short) ? `input${/(\.module)?\.\w+$/.exec(short)[0]}` : 'input.js', args, map: given(sourcemap), shown: file },
+    finish(made) {
+      const place = ({ message, line, column }) => `${file}${line === undefined ? '' : `:${line}:${column + 1}`}: ${message}`;
+      const warnings = made.warnings.map(place);
+      if (made.errors.length) return { errors: made.errors.map(place), warnings };
+      const result = { code: made.code && `${made.code}\n`, warnings };
+      if (made.map) {
+        const map = { version: 3, sources: [file], ...(sourcesContent !== false && { sourcesContent: [code] }), names: made.map.names, mappings: made.map.mappings };
+        if (sourcemap === 'inline') result.code += short.endsWith('.css') ? `/*# sourceMappingURL=${inline(map)} */\n` : `//# sourceMappingURL=${inline(map)}\n`;
+        else result.map = JSON.stringify(map);
+      }
+      return result;
+    },
+  };
+}
+export const pack = { transform: async (options, args) => awaited(own(options, args)), transformSync: (options, args) => waited(own(options, args)) };
 
 // ---- csso ---------------------------------------------------------------------------------------
 
