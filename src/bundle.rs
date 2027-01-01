@@ -1271,6 +1271,11 @@ const TAG_REPLACEMENT: u8 = 0x81;
 const TAG_CLOSE: u8 = 0x82;
 const TAG_NUMBER_END: u8 = 0x83;
 
+/// Whether `c` can be a part of a name, a keyword or a number.
+pub(crate) fn in_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '\\') || (!c.is_ascii() && c.is_alphanumeric())
+}
+
 impl Tags {
     /// Tags that none of `texts` has. `None` when every block has one of its characters in use.
     fn not_in<'t>(texts: impl Iterator<Item = &'t str>) -> Option<Tags> {
@@ -1298,6 +1303,37 @@ impl Tags {
             Some(&[0xEE, block, tag @ 0x80..=0x83]) if block == self.0 => Some(tag),
             _ => None,
         }
+    }
+
+    /// The first character of `text` that is no tag.
+    fn first(self, text: &str) -> Option<char> {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while let Some(tag) = self.at(bytes, i) {
+            i += 3;
+            if tag == TAG_COPY || tag == TAG_REPLACEMENT {
+                i += bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count() + 3;
+            }
+        }
+        text[i..].chars().next()
+    }
+
+    /// The last character of `text` that is no tag.
+    fn last(self, text: &str) -> Option<char> {
+        let bytes = text.as_bytes();
+        let mut end = text.len();
+        while let Some(tag) = end.checked_sub(3).and_then(|i| self.at(bytes, i)) {
+            end -= 3;
+            if tag == TAG_NUMBER_END {
+                end -= bytes[..end].iter().rev().take_while(|b| b.is_ascii_digit()).count() + 3;
+            }
+        }
+        text[..end].chars().next_back()
+    }
+
+    /// Whether the last word of `before` and the first of `after` would be one word, as in `return"a"===NODE_ENV?x:y` where `x` is what stays.
+    fn would_join(self, before: &str, after: &str) -> bool {
+        self.first(after).is_some_and(in_word) && self.last(before).is_some_and(in_word)
     }
 
     fn is_in(self, text: &str) -> bool {
@@ -1336,6 +1372,16 @@ impl Tags {
 #[cfg(test)]
 mod tag_tests {
     use super::*;
+
+    #[test]
+    fn words_are_seen_through_tags() {
+        let tags = Tags::default();
+        let [copy, close, end] = [TAG_COPY, TAG_CLOSE, TAG_NUMBER_END].map(|tag| tags.char(tag));
+        for (before, after, joins) in [("return", "x", true), ("return", "(x", false), ("a ", "x", false), ("", "x", false), ("1", "in", true), ("é", "é", true), ("a", "", false)] {
+            assert_eq!(tags.would_join(before, after), joins, "{before:?} {after:?}");
+            assert_eq!(tags.would_join(&format!("{copy}12{end}{before}{close}{copy}7{end}"), &format!("{close}{copy}305{end}{after}{close}")), joins, "{before:?} {after:?} with tags");
+        }
+    }
 
     #[test]
     fn tag_characters_are_found_wherever_they_stand() {
@@ -6285,7 +6331,7 @@ impl Bundler<'_> {
                     continue;
                 }
             }
-            self.copy(&mut out, id, at, edit.start);
+            self.copy_after(&mut out, id, at, edit.start);
             let mut inner_skip: Vec<*const Edit> = skip.to_vec();
             inner_skip.push(edit as *const Edit);
             let mut text = String::new();
@@ -6294,6 +6340,9 @@ impl Bundler<'_> {
                     Piece::Range(from, to) => text.push_str(&self.render_skipping(id, *from, *to, edits, names, &inner_skip, Some((edit.start, edit.end)))),
                     other => text.push_str(&self.text_of(std::slice::from_ref(other), names)),
                 }
+            }
+            if edit.shorthand.is_none() && self.tags.would_join(&out, &text) {
+                out.push(' ');
             }
             let opened = self.open_replacement(&mut out, id, edit.start, edit.end);
             match &edit.shorthand {
@@ -6309,8 +6358,17 @@ impl Bundler<'_> {
             }
             at = edit.end;
         }
-        self.copy(&mut out, id, at, end);
+        self.copy_after(&mut out, id, at, end);
         out
+    }
+
+    /// `copy`, with a space before it where its first word would be one with what stands there: that is the text of an edit, or the text before one.
+    fn copy_after(&self, out: &mut String, id: ModuleId, from: u32, to: u32) {
+        let length = out.len();
+        self.copy(out, id, from, to);
+        if length > 0 && length < out.len() && self.tags.would_join(&out[..length], &out[length..]) {
+            out.insert(length, ' ');
+        }
     }
 
     /// Appends the source text between `from` and `to`, tagged with where it came from when
