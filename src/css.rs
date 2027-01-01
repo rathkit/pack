@@ -61,7 +61,7 @@ pub struct Parsed {
     pub values: Vec<(String, String)>,
 }
 
-fn is_ident_char(c: char) -> bool {
+pub(crate) fn is_ident_char(c: char) -> bool {
     c == '-' || c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii()
 }
 
@@ -709,11 +709,11 @@ pub struct Rendered {
 /// Writes the sheet with `replacements` applied. `seed` is mixed into local names so two
 /// sheets with the same class do not collide.
 pub fn render(text: &str, parsed: &Parsed, replacements: &[Replacement], local: Option<&str>, minify: bool) -> Rendered {
-    render_mapped(text, parsed, replacements, local, minify, false, crate::css_fold::Support::default())
+    render_mapped(text, parsed, replacements, local, minify, false, crate::css_fold::Support::default(), None)
 }
 
 /// `render`, and with `want_map` also the places in the output that stand for places in `text`.
-pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], local: Option<&str>, minify: bool, want_map: bool, support: crate::css_fold::Support) -> Rendered {
+pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], local: Option<&str>, minify: bool, want_map: bool, support: crate::css_fold::Support, engines: Option<&crate::css_lower::Engines>) -> Rendered {
     let mut anchors: Vec<(usize, u32)> = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut hoisted = Vec::new();
@@ -759,7 +759,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     // Names composed from other files are already in their final form.
     let mut extra_final: HashMap<String, Vec<String>> = HashMap::new();
     let mut last_local: Vec<String> = Vec::new();
-    for piece in &parsed.pieces {
+    for (at, piece) in parsed.pieces.iter().enumerate() {
         match piece {
             Piece::Raw(s, e) => {
                 let chunk = &text[*s..*e];
@@ -785,7 +785,8 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                     // Inside a string or an unquoted `url(...)` nothing is a token start.
                     let mut quote: Option<u8> = None;
                     let mut in_url = false;
-                    let mut k = 0;
+                    // (A chunk after the address of a `url("...")` starts with the quote that ends it.)
+                    let mut k = usize::from(at > 0 && matches!(parsed.pieces[at - 1], Piece::Ref(..)) && matches!(b.first(), Some(b'"' | b'\'')));
                     while k < b.len() {
                         match quote {
                             Some(q) => {
@@ -919,11 +920,14 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
             None => exports.push((name, value)),
         }
     }
+    let (out, anchors) = engines.and_then(|engines| crate::css_lower::lower(&out, &anchors, engines)).unwrap_or((out, anchors));
     let (css, anchors) = if minify {
         let offsets: Vec<usize> = anchors.iter().map(|a| a.0).collect();
         let (css, moved) = minify_mapped(&out, &offsets);
-        let css = if want_map { css } else { shorten_values(&css, support) };
-        (css, moved.into_iter().zip(anchors.iter().map(|a| a.1)).collect())
+        let anchors: Vec<(usize, u32)> = moved.into_iter().zip(anchors.iter().map(|a| a.1)).collect();
+        let short = shorten_values(&css, support);
+        let anchors = if want_map { crate::css_places::find(&css, &anchors, &short) } else { anchors };
+        (short, anchors)
     } else {
         (out, anchors)
     };
@@ -941,8 +945,8 @@ pub fn minify_text_for(text: &str, support: crate::css_fold::Support) -> String 
 }
 
 /// Shorter spellings of what stands in declarations of minified text: `#ffffff` is `#fff`, `0.5` is `.5`. Strings and `url()` are copied
-/// as they are, as is a declaration that holds `progid` (an old filter that reads colors as text). Only text without a source map goes
-/// through this: it moves the positions that a map points to.
+/// as they are, as is a declaration that holds `progid` (an old filter that reads colors as text). The places for a source map are found
+/// again afterwards (`css_places`).
 fn shorten_values(css: &str, support: crate::css_fold::Support) -> String {
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
@@ -2182,6 +2186,11 @@ fn transparent_as_hex(value: &str) -> String {
     out
 }
 
+/// The value of a named color (in small letters).
+pub(crate) fn named_color(name: &str) -> Option<u32> {
+    NAMED_COLORS.binary_search_by(|(n, _)| (*n).cmp(name)).ok().map(|at| NAMED_COLORS[at].1)
+}
+
 /// The named colors of CSS and their values, by name.
 const NAMED_COLORS: [(&str, u32); 148] = [
     ("aliceblue", 0xf0f8ff), ("antiquewhite", 0xfaebd7), ("aqua", 0x00ffff), ("aquamarine", 0x7fffd4), ("azure", 0xf0ffff),
@@ -2351,7 +2360,7 @@ fn tight_areas(value: &str) -> String {
 }
 
 /// The parts of `text` between the bytes `by` that stand outside any call and string.
-fn split_at_top(text: &str, by: u8) -> Vec<&str> {
+pub(crate) fn split_at_top(text: &str, by: u8) -> Vec<&str> {
     let bytes = text.as_bytes();
     let (mut parts, mut depth, mut start, mut i) = (Vec::new(), 0usize, 0, 0);
     while i < bytes.len() {

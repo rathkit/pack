@@ -96,6 +96,12 @@ pub struct HostInfo {
     pub globals: Vec<(String, String)>,
     pub one_sheet: bool,
     pub css_minify: Option<bool>,
+    /// What a Vite config says the output must run in: `build.target` when it has one, and the browsers of the style sheets, which Vite has a
+    /// default for.
+    pub target: Option<String>,
+    pub css_target: Option<String>,
+    /// The browsers are Vite's default.
+    pub default_target: bool,
     /// `worker.rolldownOptions.output.entryFileNames`, and whether workers are minified: they are programs of a page, whatever is built.
     pub worker_names: Option<String>,
     pub worker_minify: Option<bool>,
@@ -682,6 +688,11 @@ impl PluginHost {
             host.info.jsx = JsxSettings { automatic: text("mode").map(|m| m == "automatic"), import_source: text("importSource"), factory: text("factory"), fragment: text("fragment") };
         }
         host.info.extensions = strings("extensions");
+        if let Some(targets) = result.get("targets") {
+            let text = |key: &str| targets.get(key).and_then(Json::as_str).map(str::to_string);
+            (host.info.target, host.info.css_target) = (text("js"), text("css"));
+            host.info.default_target = targets.get("byDefault").and_then(Json::as_bool).unwrap_or(false);
+        }
         host.info.sourcemap = result.get("sourcemap").and_then(Json::as_str).map(str::to_string);
         host.info.public_path = result.get("publicPath").and_then(Json::as_str).map(str::to_string);
         if let Some(list) = result.get("splitGroups").and_then(Json::as_array) {

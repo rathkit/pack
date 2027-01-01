@@ -1564,6 +1564,19 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
         }
         bundle_options.css_minify = host.info.css_minify;
+        // What the command line says counts for all of it, and a browserslist is asked before the default of Vite.
+        if !target_given {
+            let parse = |text: &str| rathkit_pack::target::Target::parse(text).map_err(|message| eprintln!("warning: build.target: {message}; it is left out")).ok();
+            if let Some(mut target) = host.info.target.as_deref().and_then(parse) {
+                for (name, value) in &supported {
+                    let _ = target.set_supported(name, *value);
+                }
+                bundle_options.target = target;
+            }
+            if !host.info.default_target || bundle_options.target == rathkit_pack::target::Target::ESNEXT {
+                bundle_options.css_target = host.info.css_target.as_deref().and_then(parse);
+            }
+        }
         // (A page has the sheets of its scripts put in it.)
         bundle_options.one_sheet = host.info.one_sheet && !entries.iter().any(|e| e.to_ascii_lowercase().ends_with(".html"));
         bundle_options.load_sheets &= !bundle_options.one_sheet;
@@ -1985,6 +1998,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     worker_bundle.one_sheet = false;
     // (The names of copied files get their extension by themselves.)
     options.minify_inline_css = bundle_options.css_minify.unwrap_or(bundle_options.minify.whitespace);
+    options.css_target = Some(bundle_options.css_target.unwrap_or(bundle_options.target));
     options.worker_names = plugin_host.as_ref().and_then(|h| h.info.worker_names.as_deref()).map(|names| names.strip_suffix(".js").unwrap_or(names).to_string());
     for_workers.worker_names = options.worker_names.clone();
     let worker_chunks = plugin_host.as_ref().and_then(|h| h.info.worker_chunks.clone()).map(|names| names.strip_suffix(".js").unwrap_or(&names).to_string());

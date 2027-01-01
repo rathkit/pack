@@ -1,8 +1,11 @@
 pub mod ast;
 pub mod cache;
 pub mod css;
+mod css_color;
 mod css_fold;
+mod css_lower;
 mod css_order;
+mod css_places;
 mod gzip_size;
 pub mod define;
 pub mod dts;

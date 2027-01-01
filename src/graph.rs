@@ -544,6 +544,8 @@ pub struct GraphOptions {
     pub worker_names: Option<String>,
     /// Whether the text of a style sheet that a script imports (`./a.css?inline`) is minified.
     pub minify_inline_css: bool,
+    /// The browsers that the style sheets in scripts are written for.
+    pub css_target: Option<crate::target::Target>,
     /// What copied files' addresses start with.
     pub public_path: String,
     /// The command line gave it.
@@ -592,7 +594,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, css_target: None, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -1818,7 +1820,12 @@ impl<'a> Context<'a> {
         let rendered = crate::css::render(text, &parsed, &replacements, seed.as_deref(), false);
         let css = format!("{}{before}{}", rendered.hoisted.iter().map(|rule| format!("{rule}\n")).collect::<String>(), rendered.css);
         // (Once, for all of it.)
-        Ok(if self.options.minify_inline_css && within.len() == 1 { crate::css::minify_text(&css) } else { css })
+        if within.len() > 1 {
+            return Ok(css);
+        }
+        let target = self.options.css_target;
+        let css = target.and_then(crate::css_lower::Engines::of).and_then(|engines| crate::css_lower::lower(&css, &[], &engines)).map_or(css, |l| l.0);
+        Ok(if self.options.minify_inline_css { crate::css::minify_text_for(&css, target.map_or_else(Default::default, crate::css_fold::Support::of)) } else { css })
     }
 
     /// `new URL("x.wasm", import.meta.url)`: a plugin says what the name is, or it is a file beside the module. Anything else stays as written.

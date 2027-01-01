@@ -2146,6 +2146,7 @@ async function init(params) {
     conditions: resolveExtras.conditions,
     mainFields: resolveExtras.mainFields,
     jsx: config.native?.jsx ?? jsxSettings(config),
+    targets: isVite && !cli.serve && !environment.server ? buildTargets({ ...settings.build, ...own.build }) : null,
     extensions: Array.isArray(config.resolve?.extensions) ? config.resolve.extensions.filter((e) => typeof e === 'string') : [],
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
@@ -2271,6 +2272,16 @@ function matchCodeGroups(paths) {
     });
   });
   return { groups, matches: matches.flatMap((list, index) => (list.length > 0 ? [[index, list]] : [])), withImports: codeGroups.every((g) => g.includeDependenciesRecursively !== false), takesEntry: mayExportMore() };
+}
+
+/** The browsers that Vite writes for when its config says nothing, or `baseline-widely-available`. */
+const WIDELY_AVAILABLE = ['chrome111', 'edge111', 'firefox114', 'safari16.4', 'ios16.4'];
+
+/** `build.target` and `build.cssTarget` of a Vite config, as `--target` takes them. */
+function buildTargets(build) {
+  const list = (target) => (target === false ? ['esnext'] : toArray(target ?? 'baseline-widely-available').flatMap((one) => (one === 'baseline-widely-available' || one === 'modules' ? WIDELY_AVAILABLE : [String(one)])));
+  const js = build.target === undefined ? null : list(build.target).join();
+  return { js, css: list(build.cssTarget ?? build.target).join(), byDefault: build.target === undefined && build.cssTarget === undefined };
 }
 
 /** How a Vite config has JSX compiled: `esbuild: { jsx, jsxImportSource, jsxFactory, jsxFragment }`, or `oxc: { jsx: { runtime, importSource, pragma, pragmaFrag } }`. */

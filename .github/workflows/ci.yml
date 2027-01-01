@@ -117,6 +117,7 @@ jobs:
       - run: pnpm install --dir test-deps-commands --frozen-lockfile --ignore-scripts
       - run: node tools/run-commands.mjs
       - run: node tools/run-scripts.mjs
+      - run: node tools/run-css-engines.mjs
       - run: node tools/run-in-code.mjs
       - run: node tools/check-types.mjs
       - run: node tools/run-hot-update.mjs
@@ -297,6 +298,7 @@ jobs:
       - run: pnpm install --dir test-deps-commands --frozen-lockfile --ignore-scripts
       - run: node tools/run-commands.mjs
       - run: node tools/run-scripts.mjs
+      - run: node tools/run-css-engines.mjs
       - run: node tools/run-in-code.mjs
         env:
           # (The Chrome that the Windows machines come with.)
