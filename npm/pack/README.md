@@ -63,7 +63,7 @@ await server.close();
   declarations into one file.
 - `target` is a year (`es2020`, `esnext`) or engines (`chrome80,safari14,node18`); syntax an engine lacks is lowered.
 
-### In place of `webpack(options)` or `rspack(options)`
+### In place of `webpack(options)`, `rspack(options)` or esbuild's `build(options)`
 
 Put the tool's name first and leave everything else as it is:
 
@@ -74,18 +74,23 @@ webpack(options, callback); // before
 rkp('webpack', options, callback); // after
 ```
 
-`rkp('rspack', …)` does the same for Rspack. You get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
+`rkp('rspack', …)` and `rkp('esbuild', …)` do the same for those. With webpack and Rspack you get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
 `webpack` or `@rspack/core` that your project has. The files are plain scripts, CommonJS or ES modules, as your configuration asks.
 
 The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build`, `rkp exec rspack serve`.
 
+esbuild's other functions keep their names: `rkp.transform('esbuild', code, options)`, and so on for `context`, `formatMessages`, `analyzeMetafile`, `buildSync`,
+`transformSync`, `formatMessagesSync` and `analyzeMetafileSync`.
+
 This is meant for the move. Without a name, `rkp(options)` takes Pack's own options and is the same as `build(options)`.
 
-What is different:
+What is different with webpack and Rspack:
 
 - A change reloads the page. Hot updates that keep its state do not work yet.
 - License comments are in `main.js.LEGAL.txt`, not `main.js.LICENSE.txt`.
 - `lazyCompilation` does nothing: every file is built before it is asked for.
+
+With esbuild, `mangleProps`, `dropLabels` and [a few other options](https://github.com/rathkit/pack/blob/main/docs/esbuild-conformance.md) have no effect, and a warning names them.
 
 This, and a config that lists plugins, needs Node 22.15 or later.
 

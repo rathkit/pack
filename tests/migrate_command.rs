@@ -107,7 +107,7 @@ fn esbuild_api_files_and_unsupported_flags_are_named() {
     assert!(out.contains("b:rkp: rkp bundle a.js --outdir=out"), "{out}");
     assert!(out.contains("--mangle-props is not supported") && out.contains("--serve is not supported"), "{out}");
     assert!(out.contains("watch.mjs:1: `import * as esbuild from 'esbuild';` becomes `import * as esbuild from '@rathkit/pack';`"), "{out}");
-    assert!(out.contains("watch.mjs:2: `context()` has no equivalent: there is no context object"), "{out}");
+    assert!(out.contains("watch.mjs:2: `context(…)` becomes `rkp.context('esbuild', …)`"), "{out}");
     assert!(out.contains("without --bundle"), "{out}");
 }
 
@@ -293,8 +293,8 @@ fn esbuild_api_scripts_get_the_lines_that_change() {
     assert!(out.starts_with("esbuild (dependency esbuild, API in scripts/build.mjs)"), "{out}");
     assert!(out.contains("note: scripts/build.mjs:1: `import * as esbuild from 'esbuild';` becomes `import * as esbuild from '@rathkit/pack';`"), "{out}");
     assert!(out.contains("note: scripts/build.mjs: build() at lines 4, 5 is the same call in @rathkit/pack"), "{out}");
-    assert!(out.contains("note: scripts/build.mjs:5: `write: false` and `outputFiles` are not done"), "{out}");
-    assert!(out.contains("note: scripts/build.mjs:6: `transformSync()` has no equivalent: there is no transform API"), "{out}");
+    assert!(out.contains("note: scripts/build.mjs:5: a build with `write: false` is `rkp('esbuild', options)`"), "{out}");
+    assert!(out.contains("note: scripts/build.mjs:6: `transformSync(…)` becomes `rkp.transformSync('esbuild', …)`"), "{out}");
     assert!(out.contains("note: scripts/build.mjs:2: the plugin esbuild-plugin-umd-wrapper stays in `plugins`"), "{out}");
     assert!(!out.contains("build.mjs:3"), "{out}");
 }

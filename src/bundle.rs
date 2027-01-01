@@ -781,7 +781,8 @@ fn prepare<'a>(graph: &'a Graph, linked: &'a Linked, shaken: &'a Shaken, options
     let mut b = Bundler::new(graph, linked, shaken);
     if options.minify.any() {
         let on = |name: &str| std::env::var_os(name).is_none_or(|v| v != "off");
-        let whole = options.minify.syntax && !options.preserve_modules && !options.hmr && options.federation.is_none();
+        // (Other scripts of the page may use and change what the top level of a script declares.)
+        let whole = options.minify.syntax && !graph.modules.iter().any(|m| m.record.script) && !options.preserve_modules && !options.hmr && options.federation.is_none();
         let tops = whole && on("RATHKIT_TOPCONST");
         let one_file = graph.entries.len() == 1 && !options.splitting;
         let cjs = whole && options.format == Format::Esm && on("RATHKIT_CJS_SHAKE");
@@ -1901,7 +1902,7 @@ impl<'a> Bundler<'a> {
         // Frameworks that use decorators read class names at run time (Nest builds its module
         // tokens from them), so shortening them breaks those programs unless asked for.
         let keep_names = options.minify.keep_names.unwrap_or(graph.decorator_metadata || graph.experimental_decorators);
-        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife, keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), old_assign: !self.target.supports(crate::target::Feature::LogicalAssignment), old_null: !self.target.supports(crate::target::Feature::OptionalChain) || !self.target.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
+        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife || graph.modules.iter().any(|m| m.record.script), keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), old_assign: !self.target.supports(crate::target::Feature::LogicalAssignment), old_null: !self.target.supports(crate::target::Feature::OptionalChain) || !self.target.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
@@ -1924,7 +1925,7 @@ impl<'a> Bundler<'a> {
         // The chunks are independent from here on, so with several they are finished side by side.
         let finish = |c: usize, (raw, layout): (String, crate::minify::Layout)| {
             // A file with no `"use strict"` at its top is minified as what it is.
-            let settings = crate::minify::Options { sloppy: self.format != Format::Esm && self.is_sloppy_chunk(self.graph, c), ..settings.clone() };
+            let settings = crate::minify::Options { sloppy: self.is_sloppy_chunk(self.graph, c) && (self.format != Format::Esm || self.graph.modules.iter().any(|m| m.record.script)), ..settings.clone() };
             self.finish_chunk(c, raw, layout, options, &settings, &marks)
         };
         let results: Vec<Result<OutputFile, Vec<Diagnostic>>> = if raws.len() < 2 {
@@ -2575,7 +2576,9 @@ impl<'a> Bundler<'a> {
     /// The minifier on a chunk's text. A build that is not kept for the next one (no watch, no dev server) keeps its answer in the
     /// persistent cache instead (`cache.rs`); one that is kept reuses the pieces it still holds.
     fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut crate::minify::Anchors>) -> Result<String, String> {
-        if self.keep_scans {
+        if self.graph.modules.iter().any(|m| m.record.script) {
+            crate::minify::minify_script(text, settings, anchors)
+        } else if self.keep_scans {
             crate::minify::minify_chunk(text, layout, settings, anchors)
         } else {
             crate::cache::minify_chunk(text, layout, settings, anchors)
@@ -5444,7 +5447,7 @@ impl<'a> Scanner<'_, 'a> {
                 }
             }
             NodeKind::This => {
-                if !wrapped && !this_bound {
+                if !wrapped && !this_bound && !self.module.record.script {
                     self.push(node, vec![Piece::Text("(void 0)".into())]);
                 }
                 return;
@@ -6719,6 +6722,7 @@ impl Bundler<'_> {
                 continue;
             }
             match module.kind {
+                ModuleKind::Esm if module.record.script => sloppy |= !starts_with_strict_directive(&module.source),
                 ModuleKind::Esm => return false,
                 ModuleKind::CommonJs => sloppy |= !starts_with_strict_directive(&module.source),
                 _ => {}

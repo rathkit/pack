@@ -167,6 +167,17 @@ pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec
     run(source, options, anchors, if shared.is_some() { &[u32::MAX] } else { &[] }, None, more_follows, shared)
 }
 
+/// As `minify_chunk`, for a script on its own: what its top level declares is global, or in reach of a page's other scripts, so it stays and keeps its
+/// name. It may also be a CommonJS module, which can `return` at its top.
+pub fn minify_script(source: &str, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
+    let mut found = anchors.is_some().then(Vec::new);
+    let out = run_text(source, options, found.as_mut(), Some(&crate::compress::Outside::default()), false)?;
+    if let (Some(anchors), Some(found)) = (anchors, found) {
+        *anchors = found.into();
+    }
+    Ok(out)
+}
+
 /// The places of a text made from the one `first` describes: `second` says where its tokens came from in that text, and `first` where
 /// the tokens of that text came from. A token with no place of its own stands where the one before it does.
 pub(crate) fn compose_anchors(first: &[Anchor], second: &mut Vec<Anchor>) {

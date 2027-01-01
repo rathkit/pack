@@ -291,6 +291,8 @@ export interface ToolOptions {
   webpack: import('webpack').Configuration | import('webpack').MultiConfiguration;
   // @ts-ignore
   rspack: import('@rspack/core').Configuration | import('@rspack/core').MultiRspackOptions;
+  // @ts-ignore
+  esbuild: import('esbuild').BuildOptions;
 }
 
 /** The arguments after that one. */
@@ -299,6 +301,7 @@ export interface ToolRest {
   webpack: [callback?: (error: Error | null, stats?: import('webpack').Stats & import('webpack').MultiStats) => void];
   // @ts-ignore
   rspack: [callback?: (error: Error | null, stats?: import('@rspack/core').Stats & import('@rspack/core').MultiStats) => void];
+  esbuild: [];
 }
 
 /** What the tool's own function returns for the options `O`. */
@@ -307,6 +310,8 @@ export interface ToolResults<O> {
   webpack: O extends readonly unknown[] ? import('webpack').MultiCompiler : import('webpack').Compiler;
   // @ts-ignore
   rspack: O extends readonly unknown[] ? import('@rspack/core').MultiCompiler : import('@rspack/core').Compiler;
+  // @ts-ignore
+  esbuild: Promise<import('esbuild').BuildResult<O>>;
 }
 
 /** The tools that `rkp(tool, …)` takes the place of. */
@@ -320,8 +325,32 @@ export interface Rkp {
   <T extends Tool, O extends ToolOptions[T]>(tool: T, options: O & ToolOptions[T], ...rest: ToolRest[T]): ToolResults<O>[T];
   /** Pack's own options: the same as {@link build}. */
   (options: Options): Promise<BuildResult>;
+  /** The same as {@link build}. */
+  build(options: Options): Promise<BuildResult>;
   /** The same as {@link serve}. */
   serve(options: Options): Promise<Server>;
+}
+
+/** The functions of esbuild: `rkp.transform('esbuild', code, options)` in place of `esbuild.transform(code, options)`. */
+export interface Rkp {
+  // @ts-ignore
+  build<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): Promise<import('esbuild').BuildResult<O>>;
+  // @ts-ignore
+  buildSync<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): import('esbuild').BuildResult<O>;
+  // @ts-ignore
+  context<O extends import('esbuild').BuildOptions>(tool: 'esbuild', options: O & import('esbuild').BuildOptions): Promise<import('esbuild').BuildContext<O>>;
+  // @ts-ignore
+  transform<O extends import('esbuild').TransformOptions>(tool: 'esbuild', input: string | Uint8Array, options?: O & import('esbuild').TransformOptions): Promise<import('esbuild').TransformResult<O>>;
+  // @ts-ignore
+  transformSync<O extends import('esbuild').TransformOptions>(tool: 'esbuild', input: string | Uint8Array, options?: O & import('esbuild').TransformOptions): import('esbuild').TransformResult<O>;
+  // @ts-ignore
+  formatMessages(tool: 'esbuild', messages: import('esbuild').PartialMessage[], options: import('esbuild').FormatMessagesOptions): Promise<string[]>;
+  // @ts-ignore
+  formatMessagesSync(tool: 'esbuild', messages: import('esbuild').PartialMessage[], options: import('esbuild').FormatMessagesOptions): string[];
+  // @ts-ignore
+  analyzeMetafile(tool: 'esbuild', metafile: import('esbuild').Metafile | string, options?: import('esbuild').AnalyzeMetafileOptions): Promise<string>;
+  // @ts-ignore
+  analyzeMetafileSync(tool: 'esbuild', metafile: import('esbuild').Metafile | string, options?: import('esbuild').AnalyzeMetafileOptions): string;
 }
 export const rkp: Rkp;
 

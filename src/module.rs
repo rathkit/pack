@@ -167,6 +167,8 @@ pub struct ModuleRecord {
     pub star_exports: Vec<usize>,
     /// The file has ES module syntax (`import`, `export`, or top-level `await`).
     pub is_esm: bool,
+    /// Compiled by itself, and not an ES module: its top level is that of the page, or of a CommonJS module.
+    pub script: bool,
     /// The file uses `module`, `exports` or `require` freely, as CommonJS does.
     pub uses_commonjs_globals: bool,
     /// For JSX compiled to the automatic runtime: the request for `jsx-runtime`.

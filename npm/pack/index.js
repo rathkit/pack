@@ -297,24 +297,24 @@ async function serve(options = {}) {
   };
 }
 
-/** The part of the program that runs plugins, loaded into this process the first time it is needed. */
-let host = null;
-function pluginHost() {
-  if (host) return host;
+/** The parts of the program that run in this process, written to a folder the first time one is needed: `host` runs plugins, `esbuild` has esbuild's functions. */
+let parts = null;
+function part(name) {
+  if (parts) return require(join(parts, `${name}.mjs`));
   if (typeof require('node:module').registerHooks !== 'function') throw new Error(`rkp: rkp(tool, options) with another tool's options needs Node.js 22.15 or later, and this is ${process.version}`);
   const exe = binaryPath();
-  const made = spawnSync(exe, ['--plugin-host'], { encoding: 'utf8', maxBuffer: 1 << 26 });
-  if (made.status !== 0 || !made.stdout) throw new Error(`rkp: cannot start ${exe}: ${made.error?.message ?? made.stderr}`);
+  const made = ['host', 'esbuild'].map((one) => [one, spawnSync(exe, ['--plugin-host', ...(one === 'host' ? [] : [one])], { encoding: 'utf8', maxBuffer: 1 << 26 })]);
+  for (const [, { status, stdout, stderr, error }] of made) if (status !== 0 || !stdout) throw new Error(`rkp: cannot start ${exe}: ${error?.message ?? stderr}`);
   const dir = mkdtempSync(join(tmpdir(), 'rathkit-host-'));
   process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
-  const file = join(dir, 'host.mjs');
-  writeFileSync(file, made.stdout, { mode: 0o600 });
+  for (const [one, { stdout }] of made) writeFileSync(join(dir, `${one}.mjs`), stdout, { mode: 0o600 });
   process.env.RATHKIT_EXE = exe;
   globalThis[Symbol.for('rathkit.guest')] = true;
-  return (host = require(file));
+  parts = dir;
+  return part(name);
 }
 
-const tools = require('./tools.js').tools(pluginHost);
+const tools = require('./tools.js').tools(part);
 const names = () => Object.keys(tools).map((name) => `'${name}'`).join(', ');
 
 /** The entry of a tool in the list, or a TypeError that says what is there. */
@@ -339,6 +339,17 @@ function rkp(first, ...rest) {
   if (name) throw new TypeError(`rkp: "${foreign.find((key) => tools[name].only.includes(key))}" is an option of ${name}, not of Pack: write rkp('${name}', options)`);
   if (Array.isArray(first)) throw new TypeError(`rkp: a list of configurations is for another tool's options: write rkp('webpack', options), or another name (${names()})`);
   return build(first);
+}
+// The other functions: `rkp.NAME(tool, …)` for the tool's own NAME. With an object first, `build` is Pack's own.
+for (const name of new Set(Object.values(tools).flatMap((tool) => Object.keys(tool.functions)))) {
+  rkp[name] = (tool, ...args) => {
+    if (name === 'build' && typeof tool === 'object' && tool) return rkp(tool);
+    const having = Object.entries(tools).filter(([, { functions }]) => functions[name]).map(([one]) => `'${one}'`).join(', ');
+    if (typeof tool !== 'string') throw new TypeError(`rkp: rkp.${name} needs the name of a tool first (${having}), and then what the tool's own ${name} takes`);
+    const own = toolOf(tool).functions[name];
+    if (!own) throw new TypeError(`rkp: ${tool} has no function ${name}. rkp.${name} is for ${having}`);
+    return own(...args);
+  };
 }
 rkp.serve = (options) => serve(options);
 

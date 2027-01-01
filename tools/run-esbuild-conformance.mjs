@@ -25,13 +25,13 @@ const FILES = {
 };
 
 /** A fresh project with the common files and `files`, then `rkp bundle ...args`. */
-function run(files, args, { cwd = '.' } = {}) {
+function run(files, args, { cwd = '.', input } = {}) {
   const dir = join(tmp, String(counter++));
   for (const [name, text] of Object.entries({ ...FILES, ...files })) {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
     writeFileSync(join(dir, name), text);
   }
-  const r = spawnSync(bin, ['bundle', ...args], { cwd: join(dir, cwd), encoding: 'utf8', timeout: 30000 });
+  const r = spawnSync(bin, ['bundle', ...args], { cwd: join(dir, cwd), encoding: 'utf8', timeout: 30000, input });
   const read = (name) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), 'utf8') : null);
   const list = (sub = '.') => (existsSync(join(dir, sub)) ? readdirSync(join(dir, sub)).sort() : []);
   return { ...r, dir, read, list, ok: r.status === 0 };
@@ -41,6 +41,9 @@ const M = 'src/main.js';
 
 // id: [files, args, check(result) -> true or a message]
 const supported = {
+  'loader-ts': [{ 'src/l.js': "import a from './a.x'; console.log(a);\n", 'src/a.x': 'const v: number = 1; export default v;\n' }, ['src/l.js', '--outfile=o.js', '--loader:.x=ts'], (r) => r.ok && node(r.dir, r.read('o.js')).stdout === '1\n'],
+  'loader-global-css': [{ 'src/g.js': "import './a.css';\n", 'src/a.css': '.kept{color:red}\n' }, ['src/g.js', '--outfile=o.js', '--loader:.css=global-css'], (r) => r.ok && /\.kept/.test(r.read('o.css') ?? '')],
+  stdin: [{}, ['--stdin', 'src/typed.ts', '--outfile=o.js'], (r) => r.ok && node(r.dir, r.read('o.js')).stdout === 'bee\n', "import { b } from './b.js';\nconst own: string = b;\nconsole.log(own);\n"],
   'entry-points': [{ 'src/two.js': 'console.log(2)\n' }, [M, 'src/two.js', '--outdir=out', '--splitting'], (r) => r.list('out').includes('main.js') && r.list('out').includes('two.js')],
   bundle: [{}, [M, '--bundle', '--outfile=out.js'], (r) => r.ok && /bee/.test(r.read('out.js'))],
   outfile: [{}, [M, '--outfile=out/x.js'], (r) => r.ok && r.read('out/x.js')?.includes('bee')],
@@ -142,8 +145,6 @@ const gaps = {
   'gap-serve-fallback': [{}, [M, '--outfile=o.js', '--serve-fallback=index.html']],
   'gap-keyfile': [{}, [M, '--outfile=o.js', '--keyfile=k.pem']],
   'gap-certfile': [{}, [M, '--outfile=o.js', '--certfile=c.pem']],
-  'gap-loader-ts': [{ 'src/l.js': "import a from './a.x'; console.log(a);\n", 'src/a.x': 'const v: number = 1; export default v;\n' }, ['src/l.js', '--outfile=o.js', '--loader:.x=ts']],
-  'gap-global-css-loader': [{ 'src/g.js': "import './a.css';\n", 'src/a.css': 'a{}\n' }, ['src/g.js', '--outfile=o.js', '--loader:.css=global-css']],
   'gap-copy-loader': [{ 'src/g.js': "import u from './a.dat'; console.log(u);\n", 'src/a.dat': 'D' }, ['src/g.js', '--outdir=out', '--loader:.dat=copy']],
 };
 
@@ -188,11 +189,12 @@ for (const [id, options, expectError] of [
   ran++;
   failed += await apiProbe(id, options, expectError);
 }
-for (const name of ['transform', 'transformSync', 'context', 'buildSync', 'analyzeMetafile', 'analyzeMetafileSync', 'formatMessages']) {
+// (What they do is compared in tools/run-in-code.mjs.)
+for (const name of ['build', 'transform', 'transformSync', 'context', 'buildSync', 'analyzeMetafile', 'analyzeMetafileSync', 'formatMessages', 'formatMessagesSync']) {
   ran++;
-  if (name in api) {
+  if (typeof api.rkp[name] !== 'function') {
     failed++;
-    console.log(`FAIL gap-api-${name}: now exists; move it out of the gaps in docs/esbuild-conformance.md`);
+    console.log(`FAIL api ${name}: rkp.${name} is not there`);
   }
 }
 
@@ -201,10 +203,10 @@ for (const [group, rows] of [['supported', supported], ['partly', partly]]) {
   for (const [id, row] of Object.entries(rows)) {
     if (!row || !want(id)) continue;
     ran++;
-    const [files, args, check] = row;
+    const [files, args, check, input] = row;
     let r, verdict;
     try {
-      r = run(files, args);
+      r = run(files, args, { input });
       verdict = check(r);
     } catch (e) {
       verdict = `threw ${e.message}`;

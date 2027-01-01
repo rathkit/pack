@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
+import { esbuildCases } from './lib/esbuild-in-code.mjs';
 
 const root = path.dirname(import.meta.dirname);
 process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2] ?? process.env.RATHKIT_PACK_BIN ?? path.join(root, 'target', 'release', process.platform === 'win32' ? 'rkp.exe' : 'rkp'));
@@ -33,7 +34,7 @@ const load = async (name) => {
   const module = await import(pathToFileURL(path.join(dir, typeof start === 'string' ? start : main)).href);
   return module.rspack ?? module.default ?? module;
 };
-const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core') };
+const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild') };
 const Html = await load('html-webpack-plugin');
 const Css = await load('mini-css-extract-plugin');
 const cssLoader = find('css-loader') && createRequire(import.meta.url).resolve(find('css-loader'));
@@ -208,11 +209,13 @@ for (const [name, tool] of Object.entries(tools)) {
     console.log(`in code: ${name} is not installed; it is not compared`);
     continue;
   }
-  for (const [title, test] of Object.entries(cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && !test.node && !test.use) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];
-    for (const call of [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })]) {
+    // (A tool that is several functions: each is `rkp.NAME(tool, …)` in its place.)
+    const calls = name === 'esbuild' ? [{ esbuild: tool }, { esbuild: new Proxy({}, { get: (_, one) => (...args) => (one === 'build' ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
+    for (const call of calls) {
       const dir = fs.mkdtempSync(path.join(work, 'case-'));
       for (const [file, text] of Object.entries(test.files)) {
         fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
