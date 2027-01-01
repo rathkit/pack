@@ -9,7 +9,7 @@ const run = (text, more = []) => {
   const { stdout, stderr } = spawnSync(process.execPath, [...more, '-'], { input: text, encoding: 'utf8' });
   return stdout.trim().split('\n').join(' | ') + stderr.split('\n').filter((line) => /Error/.test(line)).join();
 };
-const names = (code, words) => words.filter((word) => new RegExp(`(?<![\\w$])${word.replace('$', '\\$')}(?![\\w$])`).test(code));
+const names = (code, words) => words.filter((word) => new RegExp(`(?<![\\w$])${word.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')}(?![\\w$])`).test(code));
 const comments = (code) => code.match(/\/\*[^]*?\*\/|\/\/ @.*/g) ?? [];
 const caught = (call) => Promise.resolve().then(call).then((value) => value?.error ?? 'went well', (error) => error).then((error) => [error.name, error.filename, error.line, error.col, error.pos, /supported option/.test(error.message) && error.message]);
 /** Where the map of `code` says that `word` comes from. */
