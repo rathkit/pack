@@ -88,6 +88,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--entry-names TEMPLATE` | `entryNames` | The names of entry files, with `[name]` and `[hash]`: `js/[name].[hash]`. Default `[name]`. |
 | `--chunk-names TEMPLATE` | `chunkNames` | The names of the other scripts. Default `[name]-[hash]`. |
 | `--asset-names TEMPLATE` | `assetNames` | The names of copied files, with `[name]`, `[hash]` and `[ext]` (without a dot). |
+| `--css-module-names PATTERN` | `cssModuleNames` | What the classes of CSS modules are called: a pattern with `[local]` (the class), `[name]` (the file) and `[hash]`. By default `[hash]_[local]`. |
 | `--out-extension .js=.EXT...` | `outExtension` | Another extension for scripts, or for style sheets with `.css=.EXT`. |
 | `--public-path PATH` | `publicPath` | What the addresses of copied files start with, `https://cdn.example.com/`. |
 | `--sourcemap[=linked\|inline\|external]` | `sourcemap` | Source maps: a file and a comment that names it (`linked`, the default), in the script, or a file alone. |

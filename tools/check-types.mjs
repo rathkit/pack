@@ -11,12 +11,12 @@ const root = path.dirname(import.meta.dirname);
 const stores = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')].map((dir) => path.join(dir, 'node_modules', '.pnpm')).filter((dir) => fs.existsSync(dir));
 const versions = (name) => stores.flatMap((store) => fs.readdirSync(store).filter((one) => one.startsWith(`${name.replace('/', '+')}@`)).map((one) => path.join(store, one, 'node_modules', name))).filter((dir) => fs.existsSync(dir));
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'types-'));
-const both = ['webpack', '@rspack/core', 'esbuild', 'vite', 'rollup', 'rolldown', '@swc/core', 'terser', 'typescript'];
+const both = ['webpack', '@rspack/core', 'esbuild', 'vite', 'rollup', 'rolldown', '@swc/core', 'terser', 'typescript', 'lightningcss'];
 let failed = 0;
 const fail = (text) => (failed++, console.log(`FAIL types: ${text}`));
 const compilers = new Map(versions('typescript').map((dir) => [JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version, dir]));
 if (compilers.size === 0 || both.some((name) => !versions(name)[0])) {
-  console.log('types: TypeScript, webpack, Rspack, esbuild, Vite, Rollup, Rolldown, swc or Terser is not installed (test-deps, test-deps-rsbuild); skipped');
+  console.log('types: TypeScript, webpack, Rspack, esbuild, Vite, Rollup, Rolldown, swc, Terser or Lightning CSS is not installed (test-deps, test-deps-rsbuild); skipped');
   process.exit(0);
 }
 /** A project with the package of this repository and those `packages`. */

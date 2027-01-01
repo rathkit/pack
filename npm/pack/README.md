@@ -89,7 +89,7 @@ Your project's own Vite reads the configuration, and the files have the names Vi
 `rkp.build('rolldown', options)` that of Rolldown's `build`.
 
 Tools that work on a text have their functions too: `rkp.minify('terser', code, options)`, and the same for `uglify-js`, `swc`, `oxc-minify` and `csso`;
-`rkp.transform('swc', code, options)`; and `rkp.transpileModule('typescript', code, options)`. Pack's own are `rkp.transform({ code, file: 'a.ts' })` and
+`rkp.transform('swc', code, options)`; `rkp.transform('lightningcss', options)`; and `rkp.transpileModule('typescript', code, options)`. Pack's own are `rkp.transform({ code, file: 'a.ts' })` and
 `rkp.minify({ code })`.
 
 This is meant for the move. Without a name, `rkp(options)` takes Pack's own options and is the same as `build(options)`.

@@ -379,6 +379,8 @@ pub struct Options {
     pub escape: crate::escape::Escape,
     /// The engines that the minifier may write newer syntax for, when they are not `target` (which also rewrites what the sources have).
     pub minify_target: Option<crate::target::Target>,
+    /// The browsers of the style sheets, when they are others than those of `target` (`build.cssTarget` of Vite).
+    pub css_target: Option<crate::target::Target>,
     /// The version of JavaScript the output may use; newer syntax is rewritten (or refused).
     pub target: crate::target::Target,
     /// For `Cjs`: how an entry's exports are written. `Auto` makes an entry whose only export is `default` the `module.exports` itself.
@@ -467,7 +469,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { all_comments: false, escape: Default::default(), minify_target: None, first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, interop: Interop::Auto, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { all_comments: false, escape: Default::default(), minify_target: None, css_target: None, first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, interop: Interop::Auto, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -2443,9 +2445,12 @@ impl<'a> Bundler<'a> {
                 // Places in the body that stand for places in a sheet: (offset, sheet, byte in the sheet's text).
                 let mut anchors: Vec<(usize, ModuleId, u32)> = Vec::new();
                 let mapping = options.sourcemap != SourceMapMode::None;
-                // Minified sheets need nothing between them. (With a map the lines stay as its positions count them.)
-                let mappable = mapping || options.map_later;
-                let tight = settings.whitespace && !mappable;
+                // Minified sheets need nothing between them.
+                let tight = settings.whitespace;
+                let browsers = options.css_target.unwrap_or(self.target);
+                let engines = crate::css_lower::Engines::of(browsers);
+                // (For `rkp.transform('lightningcss', …)`, which says what each name is made of.)
+                let mut parts: Option<Vec<String>> = std::env::var_os("RATHKIT_CSS_PARTS").map(|_| Vec::new());
                 for &id in &sheets {
                     let module = graph.module(id);
                     let sheet = module.css.as_ref().expect("a sheet");
@@ -2471,7 +2476,10 @@ impl<'a> Bundler<'a> {
                             }
                         })
                         .collect();
-                    let rendered = css::render_mapped(&sheet.text, &sheet.parsed, &replacements, sheet.local.then_some(sheet.seed.as_str()), settings.whitespace, mappable, crate::css_fold::Support::of(self.target));
+                    let rendered = css::render_mapped(&sheet.text, &sheet.parsed, &replacements, sheet.local.then_some(sheet.seed.as_str()), settings.whitespace, mapping, crate::css_fold::Support::of(browsers), engines.as_ref());
+                    if let Some(parts) = &mut parts {
+                        parts.push(css_parts(&module.path.to_string_lossy(), &rendered.scopes));
+                    }
                     for h in rendered.hoisted {
                         if !hoisted.contains(&h) {
                             hoisted.push(h);
@@ -2502,7 +2510,12 @@ impl<'a> Bundler<'a> {
                 }
                 // Of all sheets together: that is the text that is compressed.
                 if tight {
+                    let written = if mapping { body.clone() } else { String::new() };
                     body = crate::css_order::order(body);
+                    if mapping && written != body {
+                        let places: Vec<(usize, (ModuleId, u32))> = anchors.iter().map(|&(at, id, source)| (at, (id, source))).collect();
+                        anchors = crate::css_places::find(&written, &places, &body).into_iter().map(|(at, (id, source))| (at, id, source)).collect();
+                    }
                 }
                 let mut out = String::new();
                 // `@charset` has to be the first thing in the file.
@@ -2579,6 +2592,9 @@ impl<'a> Bundler<'a> {
                     let _ = write!(out, "/*# sourceMappingURL={own_name}.map */\n");
                 }
                 // (A build for a server says what the files would be, for its manifest, and leaves them to the build of the page.)
+                if let Some(parts) = parts {
+                    files.push(OutputFile { name: format!("{name}.parts.json"), code: format!("[{}]", parts.join(",")), map: None, data: None, original: None, title: None });
+                }
                 if options.emit_assets {
                     files.push(OutputFile { name, code: out, map, data: None, original: None, title: Some(format!("{own_base}{extension}")) });
                 }
@@ -6261,6 +6277,17 @@ fn mark_names(text: &str, at: usize, names: &mut Vec<(std::ops::Range<usize>, us
 /// Whether a text is only white space and comments.
 fn blank(text: &str) -> bool {
     crate::minify::skip_blank(text) == text.len()
+}
+
+/// The names of a CSS module as JSON: of each its name in the page and what it takes along with `composes`.
+fn css_parts(path: &str, scopes: &[crate::css::Scope]) -> String {
+    let composed = |c: &crate::css::Composed| match c {
+        crate::css::Composed::Own(name) | crate::css::Composed::Local(name) => format!("{{\"type\":\"local\",\"name\":{}}}", json_string(name)),
+        crate::css::Composed::Global(name) => format!("{{\"type\":\"global\",\"name\":{}}}", json_string(name)),
+        crate::css::Composed::File(name, file) => format!("{{\"type\":\"dependency\",\"name\":{},\"specifier\":{}}}", json_string(name), json_string(file)),
+    };
+    let names: Vec<String> = scopes.iter().map(|s| format!("[{},{},[{}]]", json_string(&s.raw), json_string(&s.name), s.composes.iter().map(composed).collect::<Vec<_>>().join(","))).collect();
+    format!("{{\"file\":{},\"names\":[{}]}}", json_string(path), names.join(","))
 }
 
 pub(crate) fn json_string(text: &str) -> String {

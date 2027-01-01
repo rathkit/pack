@@ -68,6 +68,10 @@ pub struct HostInfo {
     /// Files smaller than this are data URLs in what refers to them (Vite's `build.assetsInlineLimit`), and whether a function decides first (`inline_asset`).
     pub inline_limit: usize,
     pub asks_inline: bool,
+    /// The config says what the classes of CSS modules are called (`class_names`).
+    pub names_classes: bool,
+    /// Names of a CSS module that are no identifiers are named exports too (webpack and Rspack).
+    pub exports_every_name: bool,
     /// The options of a module federation plugin in the config, as JSON.
     pub federation: Option<Json>,
     /// `resolve.conditions` and `resolve.mainFields` the plugins ask for (Vite's `config` and `configEnvironment` hooks).
@@ -96,6 +100,12 @@ pub struct HostInfo {
     pub globals: Vec<(String, String)>,
     pub one_sheet: bool,
     pub css_minify: Option<bool>,
+    /// What a Vite config says the output must run in: `build.target` when it has one, and the browsers of the style sheets, which Vite has a
+    /// default for.
+    pub target: Option<String>,
+    pub css_target: Option<String>,
+    /// The browsers are Vite's default.
+    pub default_target: bool,
     /// `worker.rolldownOptions.output.entryFileNames`, and whether workers are minified: they are programs of a page, whatever is built.
     pub worker_names: Option<String>,
     pub worker_minify: Option<bool>,
@@ -674,6 +684,8 @@ impl PluginHost {
         host.info.for_browser = flag("forBrowser");
         host.info.loads_sheets = flag("loadsSheets");
         host.info.asks_inline = flag("asksInline");
+        host.info.names_classes = flag("namesClasses");
+        host.info.exports_every_name = flag("exportsEveryName");
         host.info.inline_limit = result.get("inlineLimit").and_then(Json::as_f64).map_or(0, |n| n.max(0.0) as usize);
         host.info.conditions = strings("conditions");
         host.info.main_fields = strings("mainFields");
@@ -682,6 +694,11 @@ impl PluginHost {
             host.info.jsx = JsxSettings { automatic: text("mode").map(|m| m == "automatic"), import_source: text("importSource"), factory: text("factory"), fragment: text("fragment") };
         }
         host.info.extensions = strings("extensions");
+        if let Some(targets) = result.get("targets") {
+            let text = |key: &str| targets.get(key).and_then(Json::as_str).map(str::to_string);
+            (host.info.target, host.info.css_target) = (text("js"), text("css"));
+            host.info.default_target = targets.get("byDefault").and_then(Json::as_bool).unwrap_or(false);
+        }
         host.info.sourcemap = result.get("sourcemap").and_then(Json::as_str).map(str::to_string);
         host.info.public_path = result.get("publicPath").and_then(Json::as_str).map(str::to_string);
         if let Some(list) = result.get("splitGroups").and_then(Json::as_array) {
@@ -880,6 +897,15 @@ impl PluginHost {
             let text = |key: &str| answer.get(kind).and_then(|a| a.get(key)).and_then(Json::as_str).map(str::to_string);
             text("runtime").map(AssetUrl::Code).or_else(|| text("url").map(AssetUrl::Text)).unwrap_or(AssetUrl::Relative)
         }))
+    }
+
+    /// What the config calls the `names` of a CSS module, and its `@value`s, which keep their name: of each the name in the page, and the names that scripts find it by.
+    pub fn class_names(&self, file: &str, code: &str, names: &[String], values: &[(String, String)]) -> Result<Vec<(String, String, Vec<String>)>, String> {
+        let list = names.iter().map(|n| quote(n)).collect::<Vec<_>>().join(",");
+        let values = values.iter().filter(|v| !names.contains(&v.0)).map(|v| quote(&v.0)).collect::<Vec<_>>().join(",");
+        let answer = self.call("classNames", &format!("{{\"file\":{},\"code\":{},\"names\":[{list}],\"values\":[{values}]}}", quote(file), quote(code)))?;
+        let text = |v: Option<&Json>| v.and_then(Json::as_str).unwrap_or_default().to_string();
+        Ok(answer.as_array().unwrap_or(&[]).iter().filter_map(Json::as_array).map(|one| (text(one.first()), text(one.get(1)), one.get(2).and_then(Json::as_array).unwrap_or(&[]).iter().map(|n| text(Some(n))).collect())).collect())
     }
 
     /// Whether the config wants `file` as a data URL; `None` leaves it to the size.

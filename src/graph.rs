@@ -544,6 +544,12 @@ pub struct GraphOptions {
     pub worker_names: Option<String>,
     /// Whether the text of a style sheet that a script imports (`./a.css?inline`) is minified.
     pub minify_inline_css: bool,
+    /// What classes of CSS modules are called: a pattern with `[local]`, `[name]` and `[hash]`.
+    pub css_module_names: Option<String>,
+    /// `url()` stays as it is written, and no file is looked for.
+    pub keep_css_urls: bool,
+    /// The browsers that the style sheets in scripts are written for.
+    pub css_target: Option<crate::target::Target>,
     /// What copied files' addresses start with.
     pub public_path: String,
     /// The command line gave it.
@@ -592,7 +598,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, css_target: None, css_module_names: None, keep_css_urls: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -1470,7 +1476,7 @@ impl<'a> Context<'a> {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     let local = loader == Loader::LocalCss;
                     let parsed = crate::css::parse(&text, local).map_err(|e| error(format!("{e}"), None))?;
-                    let seed = self.css_seed(path);
+                    let (seed, exported) = if local { self.css_names(path, &text, &parsed).map_err(|m| error(m, None))? } else { (self.css_seed(path), None) };
                     let js = if let Some(face) = js_face.take() {
                         face
                     } else if local {
@@ -1482,15 +1488,30 @@ impl<'a> Context<'a> {
                             }
                             let request = Request { specifier: r.specifier.clone(), kind: RequestKind::Static, attrs: Vec::new(), span: crate::ast::Span { start: 0, end: 0 } };
                             if let Target::Path(other) = self.resolve_request(path.parent().unwrap_or(Path::new("/")), path, &request, true, &mut diagnostics) {
-                                let values = self.resolver.read_to_string(&other).ok().and_then(|t| crate::css::parse(&t, true).ok()).map(|p| p.values).unwrap_or_default();
-                                *slot = crate::css::Replacement::Sheet(self.css_seed(&other), values);
+                                *slot = self.other_sheet(&other).map_err(|m| error(m, None))?;
                             }
                         }
-                        crate::loader::local_names_module(&crate::css::render(&text, &parsed, &replacements, Some(&seed), false).exports)
+                        let mut exports = crate::css::render(&text, &parsed, &replacements, Some(&seed), false).exports;
+                        if let Some(exported) = exported {
+                            let mut list: Vec<(String, String)> = Vec::new();
+                            for (raw, value) in exports {
+                                for name in exported.get(&raw).unwrap_or(&vec![raw]) {
+                                    match list.iter_mut().find(|(n, _)| n == name) {
+                                        Some(slot) => slot.1.clone_from(&value),
+                                        None => list.push((name.clone(), value.clone())),
+                                    }
+                                }
+                            }
+                            exports = list;
+                        }
+                        crate::loader::local_names_module(&exports, self.options.plugins.as_ref().is_some_and(|host| host.info.exports_every_name))
                     } else {
                         crate::loader::synthesize(loader, &[], &file_name, None)
                     };
                     for r in &parsed.refs {
+                        if r.kind == crate::css::RefKind::Url && self.options.keep_css_urls {
+                            continue;
+                        }
                         if !css_requests.iter().any(|q| q.specifier == r.specifier) {
                             css_requests.push(Request { specifier: r.specifier.clone(), kind: RequestKind::Static, attrs: Vec::new(), span: crate::ast::Span { start: 0, end: 0 } });
                         }
@@ -1801,8 +1822,7 @@ impl<'a> Context<'a> {
                 }
                 (RefKind::Import, Target::External(_)) => Replacement::Keep,
                 (RefKind::Compose, Target::Path(file)) => {
-                    let values = self.resolver.read_to_string(&file).ok().and_then(|t| crate::css::parse(&t, true).ok()).map(|p| p.values).unwrap_or_default();
-                    Replacement::Sheet(self.css_seed(&file), values)
+                    self.other_sheet(&file)?
                 }
                 (RefKind::Url, Target::Path(file) | Target::Asset(file)) => {
                     let shown = file.to_string_lossy().into_owned();
@@ -1814,11 +1834,16 @@ impl<'a> Context<'a> {
                 _ => Replacement::Leave,
             });
         }
-        let seed = local.then(|| self.css_seed(path));
+        let seed = if local { Some(self.css_names(path, text, &parsed)?.0) } else { None };
         let rendered = crate::css::render(text, &parsed, &replacements, seed.as_deref(), false);
         let css = format!("{}{before}{}", rendered.hoisted.iter().map(|rule| format!("{rule}\n")).collect::<String>(), rendered.css);
         // (Once, for all of it.)
-        Ok(if self.options.minify_inline_css && within.len() == 1 { crate::css::minify_text(&css) } else { css })
+        if within.len() > 1 {
+            return Ok(css);
+        }
+        let target = self.options.css_target;
+        let css = target.and_then(crate::css_lower::Engines::of).and_then(|engines| crate::css_lower::lower(&css, &[], &engines)).map_or(css, |l| l.0);
+        Ok(if self.options.minify_inline_css { crate::css::minify_text_for(&css, target.map_or_else(Default::default, crate::css_fold::Support::of)) } else { css })
     }
 
     /// `new URL("x.wasm", import.meta.url)`: a plugin says what the name is, or it is a file beside the module. Anything else stays as written.
@@ -1995,6 +2020,23 @@ impl<'a> Context<'a> {
         Ok(Some(crate::loader::inline_url(file_name, bytes)))
     }
 
+    /// What the names of a CSS module are in the page (a seed for `css::render`), and the names that scripts find each by when the config says it.
+    fn css_names(&self, path: &Path, text: &str, parsed: &crate::css::Parsed) -> Result<(String, Option<HashMap<String, Vec<String>>>), String> {
+        let Some(host) = self.options.plugins.as_ref().filter(|host| host.info.names_classes) else { return Ok((self.css_seed(path), None)) };
+        let names = host.class_names(&path.to_string_lossy(), text, &parsed.own_names(text), &parsed.values)?;
+        let seed = crate::css::table_seed(names.iter().map(|(raw, name, _)| (raw.as_str(), name.as_str())));
+        Ok((seed, Some(names.into_iter().map(|(raw, _, exported)| (raw, exported)).collect())))
+    }
+
+    /// What a `composes: … from` of another sheet needs of it: its names and its `@value`s.
+    fn other_sheet(&self, file: &Path) -> Result<crate::css::Replacement, String> {
+        let text = self.resolver.read_to_string(file).unwrap_or_default();
+        Ok(match crate::css::parse(&text, true) {
+            Ok(parsed) => crate::css::Replacement::Sheet(self.css_names(file, &text, &parsed)?.0, parsed.values),
+            Err(_) => crate::css::Replacement::Sheet(self.css_seed(file), Vec::new()),
+        })
+    }
+
     /// What goes in front of a style sheet's local class names so two sheets never share one:
     /// a hash of the file's place in the project.
     fn css_seed(&self, path: &Path) -> String {
@@ -2003,6 +2045,12 @@ impl<'a> Context<'a> {
         // The name is a CSS identifier (`.2hnx2_card` is not one), so it starts with a letter.
         if let Some(first) = seed.chars().next().filter(char::is_ascii_digit) {
             seed.replace_range(0..1, &char::from(b'u' + (first as u8 - b'2') % 6).to_string());
+        }
+        if let Some(pattern) = &self.options.css_module_names {
+            let file = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let file = file.strip_suffix(".module").unwrap_or(&file);
+            let word = |text: &str| text.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect::<String>();
+            return pattern.replace("[name]", &word(file)).replace("[hash]", &seed).replace("[local]", "\0");
         }
         seed
     }

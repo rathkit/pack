@@ -22,16 +22,18 @@ pub struct Support {
     pub logical: bool,
     pub gap: bool,
     pub overflow: bool,
+    /// Some browser of the build does not know `#ff000080`, so such a color is `rgba(255,0,0,.5)`.
+    pub no_hex_alpha: bool,
 }
 
 impl Support {
     pub fn of(target: Target) -> Support {
-        Support { inset: target.css_supports(Feature::CssInset), logical: target.css_supports(Feature::CssLogical), gap: target.css_supports(Feature::CssGap), overflow: target.css_supports(Feature::CssOverflow) }
+        Support { inset: target.css_supports(Feature::CssInset), logical: target.css_supports(Feature::CssLogical), gap: target.css_supports(Feature::CssGap), overflow: target.css_supports(Feature::CssOverflow), no_hex_alpha: crate::css_lower::Engines::of(target).is_some_and(|e| !e.hex_alpha()) }
     }
 
     /// What the browsers have that read the rules in an `@layer` or `@container` block: both came after all of these shorthands.
     pub fn all() -> Support {
-        Support { inset: true, logical: true, gap: true, overflow: true }
+        Support { inset: true, logical: true, gap: true, overflow: true, no_hex_alpha: false }
     }
 
     fn any(self) -> bool {
@@ -565,7 +567,7 @@ mod tests {
     }
 
     fn all(body: &str) -> String {
-        fold_with(body, Support { inset: true, logical: true, gap: true, overflow: true })
+        fold_with(body, Support::all())
     }
 
     #[test]

@@ -1,0 +1,30 @@
+/* Rules for browsers of all ages: the same page with this sheet and with the one that is made of it looks the same. */
+:root { --plain: 4px; --wide: oklch(0.7 0.2 50); --gray: oklch(0.5 0.01 50); --half: rgb(1 2 3 / 50%); }
+body { margin: 0; font: 16px/1.5 serif; }
+
+.card, main > .panel {
+  color: hwb(120 10% 20%); inset: 1px 2px;
+  position: relative;
+  & .title { padding-inline: 3px 5px; .dark & { color: color-mix(in oklab, red 30%, blue); } }
+  &.open, > .row { margin-block: 7px; border-inline: 2px solid var(--wide); }
+  + .card { top: 9px; }
+  &:not(.open, .panel) { border-block-width: 3px; border-block-style: solid; border-color: #1234; }
+  &::before { content: "&.card{}"; color: var(--gray); }
+  background: linear-gradient(red, lab(50% 20 30));
+  @media (width >= 600px) { letter-spacing: 1px; .title { overflow: hidden auto; } }
+  @media (width < 600px) { letter-spacing: 2px; }
+  @media (400px < width <= 900px) and (height > 100px) { word-spacing: 3px; }
+  @supports (display: grid) { .row { display: inline grid; gap: 2px 3px; } }
+}
+ul { &.list { ul& { color: red } & & { color: rgb(9 8 7); } > li:nth-child(2n + 1 of .odd) { color: blue } } }
+div { .row & { text-indent: 2px } .p& { color: red } &.deep { .row & { text-indent: 4px } } }
+:is(.list, #named) li { border-left: 3px solid color-mix(in srgb, var(--plain, red), blue); text-indent: 6px }
+li:is(.odd, [title="a, b"]):not(:is(.no, .never)) { text-transform: uppercase; }
+:where(.list) li { text-indent: 12px; letter-spacing: 3px; }
+@layer low, high;
+@layer high { .panel { .title { font-weight: 700 } } }
+@layer low { .panel .title { font-weight: 300; font-style: italic } }
+.stick { position: sticky; top: 0; user-select: none; backdrop-filter: blur(2px); width: fit-content; mask: linear-gradient(red, transparent) no-repeat exclude; }
+@keyframes fade { from { color: hwb(0 10% 20%); inset: 1px } to { color: blue } }
+.card { --own: oklch(0.9 0.3 150); .row { color: var(--own); animation: fade 1s paused; animation-delay: -.5s; } }
+.a\&b { .c\:d & { color: teal } & .c\:d { color: navy } }

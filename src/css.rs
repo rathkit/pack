@@ -44,6 +44,8 @@ enum Piece {
     /// An `@import` of a URL: the browser loads it, so it goes first in the output.
     Hoist(usize, usize),
     Composes(Vec<(usize, usize)>),
+    /// `composes: a from global`: names that are written as they are.
+    ComposesGlobal(Vec<(usize, usize)>),
     /// `composes: a b from "file"`: the words, and the reference to the file.
     ComposesFrom(Vec<(usize, usize)>, usize),
     /// A use of a name `@value` defines.
@@ -61,7 +63,21 @@ pub struct Parsed {
     pub values: Vec<(String, String)>,
 }
 
-fn is_ident_char(c: char) -> bool {
+impl Parsed {
+    /// The names a CSS module has: its classes, ids and keyframes, each once. `text` is the sheet.
+    pub fn own_names(&self, text: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let found = self.pieces.iter().filter_map(|p| match p { Piece::Local(s, e) | Piece::Keyframes(s, e) => Some(text[*s..*e].to_string()), _ => None });
+        for name in found {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+pub(crate) fn is_ident_char(c: char) -> bool {
     c == '-' || c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii()
 }
 
@@ -560,6 +576,7 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
                     let end = value_end(text, colon + 1);
                     let mut words: Vec<(usize, usize)> = Vec::new();
                     let mut from_file: Option<String> = None;
+                    let mut from_global = false;
                     let mut k = colon + 1;
                     while k < end {
                         if (bytes[k] as char).is_whitespace() {
@@ -572,7 +589,8 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
                         }
                         if &text[start..k] == "from" {
                             let target = text[k..end].trim().trim_start_matches("from").trim().trim_matches(|ch| ch == '"' || ch == '\'');
-                            if target != "global" {
+                            from_global = target == "global";
+                            if !from_global {
                                 from_file = Some(target.to_string());
                             }
                             break;
@@ -586,6 +604,7 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
                             refs.push(Ref { kind: RefKind::Compose, specifier, conditions: String::new(), suffix: String::new() });
                             pieces.push(Piece::ComposesFrom(words, refs.len() - 1));
                         }
+                        None if from_global => pieces.push(Piece::ComposesGlobal(words)),
                         None => pieces.push(Piece::Composes(words)),
                     }
                     raw_from = stop;
@@ -696,7 +715,54 @@ pub enum Replacement {
     Sheet(String, Vec<(String, String)>),
 }
 
+/// The name of a class of a CSS module in the page. `seed` says of which sheet it is: what stands before the name and an underscore, or a pattern
+/// in which NUL stands for the name.
+/// Or, after a U+0001, each name with what it is called (`table_seed`).
+fn scoped(seed: &str, name: &str) -> String {
+    if let Some(table) = seed.strip_prefix('\u{1}') {
+        return table.split('\u{1}').filter_map(|one| one.split_once('\u{2}')).find(|(raw, _)| *raw == name).map_or(name, |(_, to)| to).to_string();
+    }
+    match seed.split_once('\0') {
+        Some((before, after)) => format!("{before}{name}{after}"),
+        None => format!("{seed}_{name}"),
+    }
+}
+
+/// A name as a style sheet has it: `card.module__box` is `card\.module__box`.
+fn written(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.chars().all(|c| is_ident_char(c) || c == '\\') {
+        return name.into();
+    }
+    name.chars().flat_map(|c| if is_ident_char(c) || c == '\\' { [None, Some(c)] } else { [Some('\\'), Some(c)] }).flatten().collect::<String>().into()
+}
+
+/// A seed for `scoped` that says of each name what it is called.
+pub fn table_seed<'a>(names: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    names.map(|(raw, name)| format!("\u{1}{raw}\u{2}{name}")).collect::<String>() + "\u{1}"
+}
+
+/// What a class takes along with `composes`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Composed {
+    /// A class of the same sheet, by the name it has there; in what is given back, `Local`.
+    Own(String),
+    /// Its name in the page.
+    Local(String),
+    Global(String),
+    /// A name of a sheet that is not part of the build, and what the sheet is called.
+    File(String, String),
+}
+
+/// A name of a CSS module, what it is in the page, and what it takes along.
+#[derive(Debug)]
+pub struct Scope {
+    pub raw: String,
+    pub name: String,
+    pub composes: Vec<Composed>,
+}
+
 pub struct Rendered {
+    pub scopes: Vec<Scope>,
     pub css: String,
     /// `@import` rules to hoist to the top of the output.
     pub hoisted: Vec<String>,
@@ -709,11 +775,11 @@ pub struct Rendered {
 /// Writes the sheet with `replacements` applied. `seed` is mixed into local names so two
 /// sheets with the same class do not collide.
 pub fn render(text: &str, parsed: &Parsed, replacements: &[Replacement], local: Option<&str>, minify: bool) -> Rendered {
-    render_mapped(text, parsed, replacements, local, minify, false, crate::css_fold::Support::default())
+    render_mapped(text, parsed, replacements, local, minify, false, crate::css_fold::Support::default(), None)
 }
 
 /// `render`, and with `want_map` also the places in the output that stand for places in `text`.
-pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], local: Option<&str>, minify: bool, want_map: bool, support: crate::css_fold::Support) -> Rendered {
+pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], local: Option<&str>, minify: bool, want_map: bool, support: crate::css_fold::Support, engines: Option<&crate::css_lower::Engines>) -> Rendered {
     let mut anchors: Vec<(usize, u32)> = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut hoisted = Vec::new();
@@ -724,7 +790,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
         if let Some(n) = names.get(raw) {
             return n.clone();
         }
-        let n = format!("{}_{}", local.unwrap_or(""), raw);
+        let n = scoped(local.unwrap_or(""), raw);
         names.insert(raw.to_string(), n.clone());
         order.push(raw.to_string());
         n
@@ -733,7 +799,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     for piece in &parsed.pieces {
         if let Piece::Keyframes(s, e) = piece {
             let raw = &text[*s..*e];
-            let n = format!("{}_{}", local.unwrap_or(""), raw);
+            let n = scoped(local.unwrap_or(""), raw);
             keyframes.insert(raw.to_string(), n);
         }
     }
@@ -758,8 +824,9 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     let mut extra: HashMap<String, Vec<String>> = HashMap::new();
     // Names composed from other files are already in their final form.
     let mut extra_final: HashMap<String, Vec<String>> = HashMap::new();
+    let mut composes: HashMap<String, Vec<Composed>> = HashMap::new();
     let mut last_local: Vec<String> = Vec::new();
-    for piece in &parsed.pieces {
+    for (at, piece) in parsed.pieces.iter().enumerate() {
         match piece {
             Piece::Raw(s, e) => {
                 let chunk = &text[*s..*e];
@@ -785,7 +852,8 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                     // Inside a string or an unquoted `url(...)` nothing is a token start.
                     let mut quote: Option<u8> = None;
                     let mut in_url = false;
-                    let mut k = 0;
+                    // (A chunk after the address of a `url("...")` starts with the quote that ends it.)
+                    let mut k = usize::from(at > 0 && matches!(parsed.pieces[at - 1], Piece::Ref(..)) && matches!(b.first(), Some(b'"' | b'\'')));
                     while k < b.len() {
                         match quote {
                             Some(q) => {
@@ -854,21 +922,21 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                 }
                 let raw = &text[*s..*e];
                 let n = mapped(&mut names, &mut order, raw);
-                out.push_str(&n);
+                out.push_str(&written(&n));
                 last_local.push(raw.to_string());
             }
             Piece::Keyframes(s, e) => {
                 if want_map {
                     anchors.push((out.len(), *s as u32));
                 }
-                out.push_str(&keyframes[&text[*s..*e]])
+                out.push_str(&written(&keyframes[&text[*s..*e]]))
             }
             Piece::Animation(s, e) => {
                 if want_map {
                     anchors.push((out.len(), *s as u32));
                 }
                 let raw = &text[*s..*e];
-                out.push_str(keyframes.get(raw).map(String::as_str).unwrap_or(raw));
+                out.push_str(&keyframes.get(raw).map_or(raw.into(), |name| written(name)));
             }
             Piece::Drop(..) | Piece::ValueFrom(..) => {}
             Piece::Value(s, e) => out.push_str(value_map.get(&text[*s..*e]).map_or(&text[*s..*e], String::as_str)),
@@ -880,9 +948,19 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                     _ => None,
                 };
                 let owners = rule_stack.last().cloned().unwrap_or_default();
-                let list: Vec<String> = composed.iter().map(|(s, e)| match seed { Some(seed) => format!("{seed}_{}", &text[*s..*e]), None => text[*s..*e].to_string() }).collect();
+                let list: Vec<String> = composed.iter().map(|(s, e)| match seed { Some(seed) => scoped(seed, &text[*s..*e]), None => text[*s..*e].to_string() }).collect();
                 for owner in owners {
+                    composes.entry(owner.clone()).or_default().extend(composed.iter().zip(&list).map(|((s, e), name)| match seed {
+                        Some(_) => Composed::Local(name.clone()),
+                        None => Composed::File(text[*s..*e].to_string(), parsed.refs[*index].specifier.clone()),
+                    }));
                     extra_final.entry(owner).or_default().extend(list.clone());
+                }
+            }
+            Piece::ComposesGlobal(composed) => {
+                for owner in rule_stack.last().cloned().unwrap_or_default() {
+                    composes.entry(owner.clone()).or_default().extend(composed.iter().map(|(s, e)| Composed::Global(text[*s..*e].to_string())));
+                    extra_final.entry(owner).or_default().extend(composed.iter().map(|(s, e)| text[*s..*e].to_string()));
                 }
             }
             Piece::Composes(composed) => {
@@ -890,6 +968,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                 let owners = rule_stack.last().cloned().unwrap_or_default();
                 let list: Vec<String> = composed.iter().map(|(s, e)| text[*s..*e].to_string()).collect();
                 for owner in owners {
+                    composes.entry(owner.clone()).or_default().extend(list.iter().map(|name| Composed::Own(name.clone())));
                     extra.entry(owner).or_default().extend(list.clone());
                 }
             }
@@ -897,8 +976,11 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     }
     // Class names that only a `composes` mentions still get a local name.
     let mut exports = Vec::new();
+    let mut scopes: Vec<Scope> = Vec::new();
     for raw in order {
         let mut value = names[&raw].clone();
+        let list = composes.remove(&raw).unwrap_or_default().into_iter().map(|c| match c { Composed::Own(name) => Composed::Local(names.get(&name).cloned().unwrap_or(name)), c => c }).collect();
+        scopes.push(Scope { raw: raw.clone(), name: value.clone(), composes: list });
         if let Some(more) = extra.get(&raw) {
             for m in more {
                 value.push(' ');
@@ -913,21 +995,34 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
         }
         exports.push((raw, value));
     }
+    for piece in &parsed.pieces {
+        if let Piece::Keyframes(s, e) = piece {
+            let raw = &text[*s..*e];
+            // (A script that sets `style.animation` finds the name here, as with every other bundler.)
+            if local.is_some() && !exports.iter().any(|(n, _)| n == raw) {
+                exports.push((raw.to_string(), keyframes[raw].clone()));
+            }
+            scopes.push(Scope { raw: raw.to_string(), name: keyframes[raw].clone(), composes: Vec::new() });
+        }
+    }
     for (name, value) in value_exports.into_iter().chain(export_pairs) {
         match exports.iter_mut().find(|(n, _)| *n == name) {
             Some(slot) => slot.1 = value,
             None => exports.push((name, value)),
         }
     }
+    let (out, anchors) = engines.and_then(|engines| crate::css_lower::lower(&out, &anchors, engines)).unwrap_or((out, anchors));
     let (css, anchors) = if minify {
         let offsets: Vec<usize> = anchors.iter().map(|a| a.0).collect();
         let (css, moved) = minify_mapped(&out, &offsets);
-        let css = if want_map { css } else { shorten_values(&css, support) };
-        (css, moved.into_iter().zip(anchors.iter().map(|a| a.1)).collect())
+        let anchors: Vec<(usize, u32)> = moved.into_iter().zip(anchors.iter().map(|a| a.1)).collect();
+        let short = shorten_values(&css, support);
+        let anchors = if want_map { crate::css_places::find(&css, &anchors, &short) } else { anchors };
+        (short, anchors)
     } else {
         (out, anchors)
     };
-    Rendered { css, hoisted, exports, anchors }
+    Rendered { css, hoisted, exports, anchors, scopes }
 }
 
 /// Removes comments (but not `/*! ... */`) and whitespace that does not matter.
@@ -941,8 +1036,8 @@ pub fn minify_text_for(text: &str, support: crate::css_fold::Support) -> String 
 }
 
 /// Shorter spellings of what stands in declarations of minified text: `#ffffff` is `#fff`, `0.5` is `.5`. Strings and `url()` are copied
-/// as they are, as is a declaration that holds `progid` (an old filter that reads colors as text). Only text without a source map goes
-/// through this: it moves the positions that a map points to.
+/// as they are, as is a declaration that holds `progid` (an old filter that reads colors as text). The places for a source map are found
+/// again afterwards (`css_places`).
 fn shorten_values(css: &str, support: crate::css_fold::Support) -> String {
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
@@ -977,7 +1072,8 @@ fn shorten_values(css: &str, support: crate::css_fold::Support) -> String {
             b';' | b'}' => {
                 let segment = &css[start..i];
                 if segment.contains(':') && !segment.to_ascii_lowercase().contains("progid") {
-                    out.push_str(&shorten_declaration(segment));
+                    let short = shorten_declaration(segment);
+                    out.push_str(&if support.no_hex_alpha && short.contains('#') { without_hex_alpha(&short) } else { short });
                 } else {
                     out.push_str(segment);
                 }
@@ -1444,7 +1540,7 @@ const NTH: [(&str, &str); 12] = [
 
 /// Selector spelling: `*:hover` is `:hover`, `:nth-child(1)` is `:first-child`, `a ~ b` and `a + b` lose their spaces, `::before` (and `::after`, `::first-line`, `::first-letter`) is the old `:before`,
 /// and `[a="b"]` is `[a=b]` when `b` is an identifier. Strings are not touched.
-fn tighten_combinators(prelude: &str) -> String {
+pub(crate) fn tighten_combinators(prelude: &str) -> String {
     let b = prelude.as_bytes();
     let mut out = String::with_capacity(prelude.len());
     let mut i = 0;
@@ -1689,6 +1785,40 @@ fn trim_numbers(value: &str) -> String {
             i += ch.len_utf8();
         }
     }
+    out
+}
+
+/// A declaration for browsers that do not know a color of four or eight digits: `#ff000080` is `rgba(255,0,0,.5)`, `#0000` is `transparent`.
+fn without_hex_alpha(declaration: &str) -> String {
+    let bytes = declaration.as_bytes();
+    let mut out = String::with_capacity(declaration.len() + 16);
+    let (mut from, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'(' if after_word(declaration, i, "url") => i = url_end(declaration, i),
+            b'#' => {
+                let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                let end = i + 1 + digits;
+                let whole = bytes.get(end).is_none_or(|b| !is_ident_char(*b as char));
+                if let Some(color) = crate::css_color::Color::parse(&declaration[i..end]).filter(|_| whole && matches!(digits, 4 | 8)) {
+                    out.push_str(&declaration[from..i]);
+                    let text = color.write(false);
+                    out.push_str(&if text == "rgba(0,0,0,0)" { "transparent".to_string() } else { text.replace(",0.", ",.") });
+                    from = end;
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&declaration[from.min(declaration.len())..]);
     out
 }
 
@@ -2182,6 +2312,11 @@ fn transparent_as_hex(value: &str) -> String {
     out
 }
 
+/// The value of a named color (in small letters).
+pub(crate) fn named_color(name: &str) -> Option<u32> {
+    NAMED_COLORS.binary_search_by(|(n, _)| (*n).cmp(name)).ok().map(|at| NAMED_COLORS[at].1)
+}
+
 /// The named colors of CSS and their values, by name.
 const NAMED_COLORS: [(&str, u32); 148] = [
     ("aliceblue", 0xf0f8ff), ("antiquewhite", 0xfaebd7), ("aqua", 0x00ffff), ("aquamarine", 0x7fffd4), ("azure", 0xf0ffff),
@@ -2351,7 +2486,7 @@ fn tight_areas(value: &str) -> String {
 }
 
 /// The parts of `text` between the bytes `by` that stand outside any call and string.
-fn split_at_top(text: &str, by: u8) -> Vec<&str> {
+pub(crate) fn split_at_top(text: &str, by: u8) -> Vec<&str> {
     let bytes = text.as_bytes();
     let (mut parts, mut depth, mut start, mut i) = (Vec::new(), 0usize, 0, 0);
     while i < bytes.len() {
@@ -2793,7 +2928,7 @@ mod tests {
         let r = modules(".btn { color: red } .btn:hover, #id > .a-b::after { x: .5em } :global(.keep) .btn { y: 1 } @keyframes spin { to { x: 1 } } .s { animation: spin 1s; }");
         assert_eq!(r.css, "h_btn { color: red } h_btn:hover, h_id > h_a-b::after { x: .5em } .keep h_btn { y: 1 } @keyframes h_spin { to { x: 1 } } h_s { animation: h_spin 1s; }".replace("h_btn", ".h_btn").replace("h_id", "#h_id").replace("h_a-b", ".h_a-b").replace("h_s {", ".h_s {").replace(" .h_s {", " .h_s {"));
         let names: Vec<&str> = r.exports.iter().map(|(a, _)| a.as_str()).collect();
-        assert_eq!(names, vec!["btn", "id", "a-b", "s"]);
+        assert_eq!(names, vec!["btn", "id", "a-b", "s", "spin"]);
     }
 
     #[test]
@@ -2822,6 +2957,25 @@ mod tests {
         assert_eq!(css, "a{color:red}b{margin:0}");
         let words: Vec<&str> = moved.iter().map(|&m| &css[m..m + 1]).collect();
         assert_eq!(words, vec!["a", "c", "b", "m"]);
+    }
+
+    #[test]
+    fn shortened_colors_are_ones_the_browsers_know() {
+        let text = "a { color: rgba(255, 0, 0, .5); background: transparent; border: 1px solid rgb(1 2 3 / 20%); fill: url(#abcd); stroke: #ff0000 }\n#abcd { content: '#abcd'; box-shadow: 0 0 1px rgba(0,0,0,0) }";
+        let of = |target: &str| minify_text_for(text, crate::css_fold::Support::of(crate::target::Target::parse(target).unwrap()));
+        assert_eq!(of("chrome100"), "a{color:#ff000080;background:0 0;border:1px solid #01020333;fill:url(#abcd);stroke:red}#abcd{content:'#abcd';box-shadow:0 0 1px #0000}");
+        assert_eq!(of("chrome100,ie11"), "a{color:rgba(255,0,0,.5);background:0 0;border:1px solid rgba(1,2,3,.2);fill:url(#abcd);stroke:red}#abcd{content:'#abcd';box-shadow:0 0 1px transparent}");
+    }
+
+    #[test]
+    fn names_from_a_table_are_escaped_in_the_sheet_only() {
+        let text = ".box { animation: turn 1s } .free { top: 0 } @keyframes turn { to { top: 0 } }";
+        let parsed = parse(text, true).unwrap();
+        assert_eq!(parsed.own_names(text), ["box", "free", "turn"]);
+        let seed = table_seed([("box", "card.module__box"), ("turn", "card.module__turn")].into_iter());
+        let made = render(text, &parsed, &[], Some(&seed), false);
+        assert_eq!(made.css, ".card\\.module__box { animation: card\\.module__turn 1s } .free { top: 0 } @keyframes card\\.module__turn { to { top: 0 } }");
+        assert_eq!(made.exports, [("box", "card.module__box"), ("free", "free"), ("turn", "card.module__turn")].map(|(a, b)| (a.to_string(), b.to_string())));
     }
 
     #[test]

@@ -29,5 +29,6 @@ exports.tools = (load) => {
     typescript: text('typescript', ['transpileModule']),
     'oxc-minify': text('oxc', ['minify', 'minifySync']),
     csso: text('csso', ['minify']),
+    lightningcss: text('lightningcss', ['transform', 'transformStyleAttribute', 'bundle', 'bundleAsync', 'browserslistToTargets']),
   };
 };

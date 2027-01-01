@@ -85,7 +85,8 @@ Read: `define`, `resolve.alias`, the JSX settings (`esbuild.jsx`, `jsxImportSour
 | `build.outDir` | `--outdir DIR` (required for a page: it is written next to its scripts) |
 | `build.minify` (on by default in Vite) | `--minify` |
 | `build.sourcemap` | `--sourcemap`, `--sourcemap=inline` |
-| `build.target` | `--target=es2020,chrome80`, or a `browserslist` |
+| `build.target`, `build.cssTarget` | read from the config when the project is built with it. On the command line `--target=es2020,chrome80`, or a `browserslist` |
+| `css.modules` (`generateScopedName`, `localsConvention`, `hashPrefix`, `globalModulePaths`, `scopeBehaviour`) | read from the config. `getJSON` and `exportGlobals` are not used. On the command line `--css-module-names='[name]__[local]'` |
 | `base` | `--public-path=/app/` (also `import.meta.env.BASE_URL`). `rkp migrate` takes the value when the config writes it, or names a constant of the config or of a file it imports, or a variable (`process.env.NAME`, `import.meta.env.NAME`, `loadEnv`) that a `.env`, `.env.local`, `.env.production` or `.env.production.local` file of the project sets; when it cannot know, its note names the variable and asks for the value. A `base` of `/` is kept as `--public-path=/`; without a `base`, nothing is added |
 | `build.lib` | one `rkp bundle ENTRY --outfile OUTDIR/FILE` for each format, with the file name Vite gives (`fileName`, or the package name; `.js` or `.mjs`, `.cjs`, `.umd.cjs`, `.iife.js`), `--external` for `rollupOptions.external` and `--global` for `output.globals`. `umd` is `--format=umd` with `--global-name`. Several entries are one `--format esm,cjs --outdir` command, named after the entries |
 | `build.rollupOptions.input` (several pages) | `rkp bundle index.html about.html ... --outdir dist`. Pages in different folders keep their folders in the output (`dist/nested/index.html`). |

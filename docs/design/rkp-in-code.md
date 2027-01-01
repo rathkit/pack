@@ -60,7 +60,7 @@ formatMessages(messages, options);    rkp.formatMessages('esbuild', messages, op
 | `terser` | none | `minify`, `minify_sync` |
 | `uglify-js`, `csso` | none | `minify` (both return a plain value) |
 | `oxc-minify` | none | `minify`, `minifySync` (the file name comes before the code) |
-| `lightningcss` | none | `transform` (the code is one of the options), `bundle`, `bundleAsync` |
+| `lightningcss` | none | `transform` (the code is one of the options), `transformStyleAttribute`, `bundle`, `bundleAsync`, `browserslistToTargets` |
 
 The main function has its own name too: `rkp.build('vite', options)` is `rkp('vite', options)`. For Rolldown the two differ, as they do in Rolldown:
 
