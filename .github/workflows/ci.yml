@@ -298,6 +298,9 @@ jobs:
       - run: node tools/run-commands.mjs
       - run: node tools/run-scripts.mjs
       - run: node tools/run-in-code.mjs
+        env:
+          # (The Chrome that the Windows machines come with.)
+          CHROME: ${{ runner.os == 'Windows' && 'C:\Program Files\Google\Chrome\Application\chrome.exe' || '' }}
       - run: node tools/check-types.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
