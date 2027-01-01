@@ -2114,7 +2114,7 @@ async function init(params) {
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
     splitGroups: codeGroups.length > 0 ? codeGroups.map((g) => g.spec) : readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
-    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, oneSheet: own.build?.cssCodeSplit === false, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
+    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife', umd: 'umd', amd: 'amd' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, oneSheet: own.build?.cssCodeSplit === false, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
     // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.

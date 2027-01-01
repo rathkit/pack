@@ -25,7 +25,7 @@ export interface Options {
   /** A folder of output files (needed for splitting, pages and federation). */
   outdir?: string;
   /** Default `esm`. A page cannot be `cjs`. */
-  format?: 'esm' | 'cjs' | 'iife';
+  format?: 'esm' | 'cjs' | 'iife' | 'umd' | 'amd';
   /** The global an `iife` assigns its exports to. */
   globalName?: string;
   /** For an `iife`: the global each external module is read from, `{ react: 'React' }`. */

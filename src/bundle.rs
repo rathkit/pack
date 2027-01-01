@@ -31,6 +31,7 @@ mod registry;
 mod runner;
 mod scripts;
 mod std_decorators;
+mod universal;
 
 use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
 use crate::json::Json;
@@ -250,6 +251,7 @@ pub enum Format {
 }
 
 pub use scripts::Scripts;
+pub use universal::Universal;
 
 #[derive(Clone)]
 pub struct Options {
@@ -263,6 +265,8 @@ pub struct Options {
     /// With `splitting` and `Format::Iife`: how the scripts find one another on the page.
     pub scripts: Option<Scripts>,
     pub format: Format,
+    /// With `Format::Cjs`: the one file is written for other loaders too.
+    pub universal: Option<Universal>,
     /// For `Iife`: the global variable the entry's exports are assigned to.
     pub global_name: Option<String>,
     /// For `Iife`: which global holds each external module, as `(specifier, global)`.
@@ -436,7 +440,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -447,7 +451,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, wrapped, splitting, scripts, script_links,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -1057,6 +1061,7 @@ struct Bundler<'a> {
     format: Format,
     global_name: Option<String>,
     globals: Vec<(String, String)>,
+    universal: Option<Universal>,
     /// ES modules that run when first loaded, not at startup.
     wrapped: HashSet<ModuleId>,
     splitting: bool,
@@ -1584,6 +1589,7 @@ impl<'a> Bundler<'a> {
             format: Format::Esm,
             global_name: None,
             globals: Vec::new(),
+            universal: None,
             wrapped: HashSet::default(),
             splitting: false,
             scripts: None,
@@ -1639,6 +1645,7 @@ impl<'a> Bundler<'a> {
         self.global_name = options.global_name.clone();
         self.module_groups = options.module_groups.clone();
         self.globals = options.globals.clone();
+        self.universal = options.universal;
         let graph = self.graph;
         self.mapping = options.sourcemap != SourceMapMode::None;
         if let Some(name) = &options.file_name {
@@ -4232,6 +4239,7 @@ impl<'a> Bundler<'a> {
         fork.format = self.format;
         fork.global_name = self.global_name.clone();
         fork.globals = self.globals.clone();
+        fork.universal = self.universal;
         fork.splitting = self.splitting;
         fork.scripts = self.scripts.clone();
         fork.apart = self.apart.clone();
@@ -6802,6 +6810,24 @@ impl Bundler<'_> {
         // directive at the top; a module that has its own keeps it in its wrapper. The ES modules of such a file run sloppy too: the one
         // difference they can notice is a write to a name that was never declared, which makes a global instead of throwing.
         let sloppy_only = format != Format::Esm && self.is_sloppy_chunk(graph, chunk);
+        let universal = self.universal.filter(|_| format == Format::Cjs).map(|kind| {
+            // All that the file may require.
+            let mut externals: Vec<String> = Vec::new();
+            for module in graph.modules.iter().filter(|m| self.included(m.id) && self.in_chunk(m.id, chunk)) {
+                for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+                    if let (Edge::External(spec), RequestKind::Static | RequestKind::Require) = (edge, request.kind) {
+                        if !externals.iter().any(|other| *other == **spec) {
+                            externals.push(spec.to_string());
+                        }
+                    }
+                }
+            }
+            universal::around(kind, self.global_name.as_deref(), &self.globals, &externals)
+        });
+        if let Some((before, _)) = &universal {
+            out.push_str(before);
+            head = out.len();
+        }
         match format {
             Format::Cjs if sloppy_only => {}
             Format::Cjs => out.push_str("\"use strict\";\n"),
@@ -7471,6 +7497,10 @@ impl Bundler<'_> {
             }
             tail = Some(out.len());
             out.push_str("})();\n");
+        }
+        if let Some((_, after)) = universal {
+            tail = Some(out.len());
+            out.push_str(after);
         }
         if format == Format::Esm && (!exports.is_empty() || !links.exports[chunk].is_empty()) {
             // The root's own exports, then the names other chunks take from this one.

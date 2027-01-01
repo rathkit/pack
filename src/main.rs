@@ -871,13 +871,19 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 let value = if arg == "--format" { it.next().cloned().unwrap_or_default() } else { arg["--format=".len()..].to_string() };
                 formats.clear();
                 format_given = true;
+                bundle_options.universal = None;
+                let listed = value.contains(',');
                 for name in value.split(',') {
                     let format = match name {
                         "cjs" => rathkit_pack::bundle::Format::Cjs,
+                        "umd" | "amd" => {
+                            bundle_options.universal = Some(if name == "umd" { rathkit_pack::bundle::Universal::Umd } else { rathkit_pack::bundle::Universal::Amd });
+                            rathkit_pack::bundle::Format::Cjs
+                        }
                         "iife" => rathkit_pack::bundle::Format::Iife,
                         "esm" | "es" => rathkit_pack::bundle::Format::Esm,
                         _ => {
-                            eprintln!("error: --format is esm, cjs or iife (or a list of esm and cjs), not '{name}' (umd, amd and system are not supported)");
+                            eprintln!("error: --format is esm, cjs, iife, umd or amd (or a list of esm and cjs), not '{name}'");
                             return Done::Exit(ExitCode::from(2));
                         }
                     };
@@ -885,8 +891,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                         formats.push(format);
                     }
                 }
-                if formats.len() > 1 && formats.contains(&rathkit_pack::bundle::Format::Iife) {
-                    eprintln!("error: --format iife is for a page and cannot be listed with another format");
+                if listed && (formats.contains(&rathkit_pack::bundle::Format::Iife) || bundle_options.universal.is_some()) {
+                    eprintln!("error: --format iife, umd and amd cannot be listed with another format");
                     return Done::Exit(ExitCode::from(2));
                 }
                 bundle_options.format = formats[0];
@@ -1383,6 +1389,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 outdir: outdir.clone(),
                 outfile: outfile.clone(),
                 format: match bundle_options.format {
+                    _ if bundle_options.universal == Some(rathkit_pack::bundle::Universal::Umd) => "umd",
+                    _ if bundle_options.universal == Some(rathkit_pack::bundle::Universal::Amd) => "amd",
                     rathkit_pack::bundle::Format::Esm => "es",
                     rathkit_pack::bundle::Format::Cjs => "cjs",
                     rathkit_pack::bundle::Format::Iife => "iife",
@@ -1485,16 +1493,21 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         // The format of an environment, and whether all of it is one file.
         if let Some(format) = host.info.format.as_deref().filter(|_| !format_given) {
             formats = vec![match format {
-                "cjs" => rathkit_pack::bundle::Format::Cjs,
+                "cjs" | "umd" | "amd" => rathkit_pack::bundle::Format::Cjs,
                 "iife" => rathkit_pack::bundle::Format::Iife,
                 _ => rathkit_pack::bundle::Format::Esm,
             }];
             bundle_options.format = formats[0];
+            bundle_options.universal = match format {
+                "umd" => Some(rathkit_pack::bundle::Universal::Umd),
+                "amd" => Some(rathkit_pack::bundle::Universal::Amd),
+                _ => None,
+            };
             if formats[0] != rathkit_pack::bundle::Format::Esm {
                 bundle_options.splitting = false;
             }
         }
-        if bundle_options.global_name.is_none() && bundle_options.format == rathkit_pack::bundle::Format::Iife {
+        if bundle_options.global_name.is_none() && (bundle_options.format == rathkit_pack::bundle::Format::Iife || bundle_options.universal.is_some()) {
             bundle_options.global_name = host.info.global_name.clone();
         }
         if host.info.one_file {
@@ -1870,6 +1883,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let part = |name: &str| around.as_ref().and_then(|json| json.get(name)).and_then(|value| value.as_str()).map(str::to_string);
     bundle_options.entry_footer = part("footer");
     bundle_options.chunk_comments = around.is_some();
+    if bundle_options.universal.is_some() && (bundle_options.splitting || bundle_options.preserve_modules) {
+        eprintln!("error: --format umd and amd write one file: not with --splitting or --preserve-modules");
+        return Done::Exit(ExitCode::from(2));
+    }
     if bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.splitting {
         bundle_options.scripts = Some(rathkit_pack::bundle::Scripts {
             name: chunk_global.unwrap_or_else(|| "rkpChunks".to_string()),
