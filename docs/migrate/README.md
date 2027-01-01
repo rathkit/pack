@@ -8,7 +8,7 @@ and lists what is different. Both builds were run and print the same line when t
 - [From Vite](vite.md): `rkp bundle index.html`, with the Vite config read for `define` and `resolve.alias`.
 - [From webpack](webpack.md): `--config webpack.config.js` is read for the entry, `resolve.alias`, `DefinePlugin` and `module.rules`.
 - [From Rollup](rollup.md): the resolve, CommonJS, replace and minify plugins are built in; your own plugins stay in a config file.
-- [From Terser, UglifyJS, swc, oxc-minify, csso and `ts.transpileModule`](text-tools.md): in a program, `rkp.minify('terser', code, options)` and the like.
+- [From Terser, UglifyJS, swc, oxc-minify, csso, Lightning CSS and `ts.transpileModule`](text-tools.md): in a program, `rkp.minify('terser', code, options)` and the like.
 
 The commands of the guides are run by `node tools/run-migrate.mjs`, on every change, against the build under test. The tools' versions
 when the guides were written: esbuild 0.28.2, Vite 8.3.5, webpack 5.112.2, Rollup 4.67.5, `rkp` 0.3.0-beta.0. The list of every esbuild

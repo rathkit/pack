@@ -140,6 +140,11 @@ impl Engines {
         Some(engines)
     }
 
+    /// Whether all of them know `#ff000080`.
+    pub fn hex_alpha(&self) -> bool {
+        !self.lacks(&HEX_ALPHA)
+    }
+
     /// Whether one of the browsers is older than the versions say.
     fn lacks(&self, first: &Versions) -> bool {
         self.old && first.iter().any(|v| *v != NONE) || self.before(first)
@@ -1189,7 +1194,7 @@ fn lower_colors(value: &str, engines: &Engines) -> Option<(String, Option<&'stat
     if !value.contains(['#', '(']) {
         return None;
     }
-    let hex_alpha = !engines.lacks(&HEX_ALPHA);
+    let hex_alpha = engines.hex_alpha();
     let mut out = String::with_capacity(value.len());
     let (mut i, mut changed, mut wide) = (0, false, None);
     while i < b.len() {

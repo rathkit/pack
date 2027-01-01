@@ -2449,6 +2449,8 @@ impl<'a> Bundler<'a> {
                 let tight = settings.whitespace;
                 let browsers = options.css_target.unwrap_or(self.target);
                 let engines = crate::css_lower::Engines::of(browsers);
+                // (For `rkp.transform('lightningcss', …)`, which says what each name is made of.)
+                let mut parts: Option<Vec<String>> = std::env::var_os("RATHKIT_CSS_PARTS").map(|_| Vec::new());
                 for &id in &sheets {
                     let module = graph.module(id);
                     let sheet = module.css.as_ref().expect("a sheet");
@@ -2475,6 +2477,9 @@ impl<'a> Bundler<'a> {
                         })
                         .collect();
                     let rendered = css::render_mapped(&sheet.text, &sheet.parsed, &replacements, sheet.local.then_some(sheet.seed.as_str()), settings.whitespace, mapping, crate::css_fold::Support::of(browsers), engines.as_ref());
+                    if let Some(parts) = &mut parts {
+                        parts.push(css_parts(&module.path.to_string_lossy(), &rendered.scopes));
+                    }
                     for h in rendered.hoisted {
                         if !hoisted.contains(&h) {
                             hoisted.push(h);
@@ -2587,6 +2592,9 @@ impl<'a> Bundler<'a> {
                     let _ = write!(out, "/*# sourceMappingURL={own_name}.map */\n");
                 }
                 // (A build for a server says what the files would be, for its manifest, and leaves them to the build of the page.)
+                if let Some(parts) = parts {
+                    files.push(OutputFile { name: format!("{name}.parts.json"), code: format!("[{}]", parts.join(",")), map: None, data: None, original: None, title: None });
+                }
                 if options.emit_assets {
                     files.push(OutputFile { name, code: out, map, data: None, original: None, title: Some(format!("{own_base}{extension}")) });
                 }
@@ -6269,6 +6277,17 @@ fn mark_names(text: &str, at: usize, names: &mut Vec<(std::ops::Range<usize>, us
 /// Whether a text is only white space and comments.
 fn blank(text: &str) -> bool {
     crate::minify::skip_blank(text) == text.len()
+}
+
+/// The names of a CSS module as JSON: of each its name in the page and what it takes along with `composes`.
+fn css_parts(path: &str, scopes: &[crate::css::Scope]) -> String {
+    let composed = |c: &crate::css::Composed| match c {
+        crate::css::Composed::Own(name) | crate::css::Composed::Local(name) => format!("{{\"type\":\"local\",\"name\":{}}}", json_string(name)),
+        crate::css::Composed::Global(name) => format!("{{\"type\":\"global\",\"name\":{}}}", json_string(name)),
+        crate::css::Composed::File(name, file) => format!("{{\"type\":\"dependency\",\"name\":{},\"specifier\":{}}}", json_string(name), json_string(file)),
+    };
+    let names: Vec<String> = scopes.iter().map(|s| format!("[{},{},[{}]]", json_string(&s.raw), json_string(&s.name), s.composes.iter().map(composed).collect::<Vec<_>>().join(","))).collect();
+    format!("{{\"file\":{},\"names\":[{}]}}", json_string(path), names.join(","))
 }
 
 pub(crate) fn json_string(text: &str) -> String {

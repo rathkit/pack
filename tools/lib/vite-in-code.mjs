@@ -47,6 +47,16 @@ const programs = {
     const script = fs.readdirSync(path.join(dir, 'from-file/assets')).filter((name) => name.endsWith('.js')).map((name) => fs.readFileSync(path.join(dir, 'from-file/assets', name), 'utf8')).join('');
     return [said, /src="\/app\/assets\//.test(html), /<title>b/.test(html), /changed/.test(script), /buildstaging/.test(script), fs.readFileSync(path.join(dir, 'from-file/own.txt'), 'utf8')];
   },
+  'the browsers a style sheet is for': async (v, dir) => {
+    fs.writeFileSync(path.join(dir, 'src/a.css'), '.a { & .b { top: 0 } } @media (width >= 600px) { .c { top: 1px } } .d { user-select: none }\n');
+    const answers = [];
+    for (const build of [{}, { target: 'chrome80' }, { target: 'esnext' }, { target: 'esnext', cssTarget: 'chrome100' }]) {
+      const { output } = await v.build({ root: dir, configFile: false, define: { NAME: '1' }, build: { write: false, ...build }, ...quiet });
+      const css = String(output.find((file) => file.fileName.endsWith('.css')).source);
+      answers.push([/\.a \.b/.test(css), /min-width/.test(css), /-webkit-user-select/.test(css)]);
+    }
+    return answers;
+  },
   'a library in two formats': async (v, dir) => {
     const result = await v.build({ root: dir, configFile: false, publicDir: false, build: { lib: { entry: 'src/lib.js', name: 'Own', formats: ['es', 'cjs'], fileName: 'own' }, rolldownOptions: { external: ['node:path'] } }, ...quiet });
     return [Array.isArray(result), result.map(shape), inside(path.join(dir, 'dist')), run(dir, `import five, { own } from './dist/${fs.existsSync(path.join(dir, 'dist/own.mjs')) ? 'own.mjs' : 'own.js'}'; console.log(own(1), five)`), run(dir, "const own = require('./dist/own.js'); console.log(own.own(2), own.default)", ['--input-type=commonjs'])];

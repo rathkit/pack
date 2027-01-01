@@ -2,6 +2,7 @@
 // Each text is a program of its own: the program reads it from standard input, as `rkp bundle --stdin FILE --no-bundle` does, and writes to a folder
 // that lives as long as that takes. An option that says how the work is done changes nothing here; one that says what may change is kept to.
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,23 +11,24 @@ import { pathToFileURL } from 'node:url';
 // ---- the program --------------------------------------------------------------------------------
 
 /** A folder for the answer to one text, and the command that writes it there. `name` says what kind of text it is. */
-function job(text, { name = 'input.js', args = [], map = false, shown, entry, cwd }) {
+function job(text, { name = 'input.js', args = [], map = false, shown, entry, cwd, env }) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-text-')));
   // (`entry`: a file that is built with all it imports, in place of a text.)
   const command = ['bundle', ...(entry ? [`out=${path.resolve(cwd, entry)}`] : ['--stdin', `out=${path.join(dir, name)}`, '--no-bundle']), '--no-config', '--no-env-files', '--outdir', path.join(dir, 'out'), ...(map ? ['--sourcemap=external'] : []), ...args];
-  const settings = { cwd: cwd ?? dir, env: { ...process.env, RATHKIT_APP: '', RATHKIT_MAP_BASE: cwd ?? dir, NODE_ENV: process.env.NODE_ENV ?? 'production' } };
+  const settings = { cwd: cwd ?? dir, env: { ...process.env, RATHKIT_APP: '', RATHKIT_MAP_BASE: cwd ?? dir, NODE_ENV: process.env.NODE_ENV ?? 'production', ...env } };
   const end = (status, said) => {
     try {
       const messages = [...said.matchAll(/^(?:(.+?):(\d+):(\d+): )?(error|warning): (.*)$/gm)].map(([, file, line, column, kind, message]) => ({ kind, message, line: file && Number(line), column: file && Number(column) - 1 }));
       const errors = messages.filter(({ kind }) => kind === 'error');
       if (status !== 0) return { errors: errors.length ? errors : [{ message: said.trim() || 'rkp ended without a word' }], warnings: [] };
       const read = (ending) => { const file = path.join(dir, 'out', ending); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined; };
-      const own = name.endsWith('.css') ? 'out.css' : 'out.js';
+      const own = (entry ?? name).endsWith('.css') ? 'out.css' : 'out.js';
       let found = read(own) ?? '';
       // (JSX for development says which file it is in.)
       if (shown && found.includes('jsxDEV')) found = found.replaceAll(JSON.stringify(path.join(dir, name)), JSON.stringify(shown));
       const made = read(`${own}.map`);
-      return { code: found.replace(/\n$/, ''), map: made && JSON.parse(made), comments: commentsOf(read(`${own}.LEGAL.txt`) ?? ''), errors: [], warnings: messages };
+      const parts = read(`${own}.parts.json`);
+      return { code: found.replace(/\n$/, ''), map: made && JSON.parse(made), parts: parts && JSON.parse(parts), comments: commentsOf(read(`${own}.LEGAL.txt`) ?? ''), errors: [], warnings: messages };
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -544,6 +546,259 @@ function oxcMinify(file, text, options) {
 export const oxc = {
   minify: async (file, text, options) => awaited(oxcMinify(file, text, options)),
   minifySync: (file, text, options) => waited(oxcMinify(file, text, options)),
+};
+
+// ---- Lightning CSS ------------------------------------------------------------------------------
+
+/** The first versions of Chrome that the browsers built on it are. */
+const SAMSUNG = [[4, 44], [5, 51], [6, 56], [7, 59], [8, 63], [9, 67], [10, 71], [11, 75], [12, 79], [13, 83], [14, 87], [15, 90], [16, 92], [17, 96], [18, 99], [19, 102], [20, 106], [21, 110], [22, 111], [23, 115], [24, 117], [25, 121], [26, 122], [27, 125], [28, 130]];
+/** `{ chrome: 80 << 16 }` as `--target` takes it. */
+function browsersOf(targets) {
+  return Object.entries(targets ?? {}).flatMap(([name, version]) => {
+    if (typeof version !== 'number') return [];
+    const [major, minor] = [version >> 16, (version >> 8) & 255];
+    if (name === 'samsung') return [`chrome${SAMSUNG.findLast(([from]) => from <= major)?.[1] ?? 44}`];
+    const engine = { android: 'chrome', and_chr: 'chrome', and_ff: 'firefox', ie_mob: 'ie', op_mob: 'opera', ios_saf: 'ios' }[name] ?? name;
+    return ['chrome', 'edge', 'firefox', 'safari', 'ios', 'opera', 'ie'].includes(engine) ? [`${engine}${major}.${minor}`] : [];
+  }).join();
+}
+
+/** A word for a text, as the placeholders and names of Lightning CSS are. */
+const wordOf = (text) => createHash('sha256').update(text).digest('base64url').slice(0, 6).replace(/^[\d-]/, (c) => `_${c}`);
+
+/** The comments, strings and addresses of a sheet, and `@import` rules: each with its place. */
+function* addressesIn(text) {
+  for (const match of text.matchAll(/\/\*[^]*?\*\/|@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)'|([^\s"');]+))\s*\)?([^;]*);?|\burl\(\s*(?:"((?:\\[^]|[^"\\])*)"|'((?:\\[^]|[^'\\])*)'|((?:\\[^]|[^\s"')\\])*))\s*\)|"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'/gi)) {
+    const [all] = match;
+    if (/^@/.test(all)) yield { kind: 'import', all, at: match.index, url: match[1] ?? match[2] ?? match[3], rest: match[4].trim() };
+    else if (/^url/i.test(all)) yield { kind: 'url', all, at: match.index, url: match[5] ?? match[6] ?? match[7] };
+  }
+}
+
+/**
+ * What Lightning CSS refuses in a sheet and Pack would write as it is, as a browser drops only that part: a declaration without a colon, a rule
+ * without a selector, and brackets that close nothing. Each with its place and the text that `errorRecovery` leaves out.
+ */
+function refused(text) {
+  const found = [];
+  const open = [];
+  let start = 0;
+  let parens = 0;
+  const say = (at, message, type, from, to) => found.push({ at, message, type, from, to });
+  const bare = (from, to) => text.slice(from, to).replace(/\/\*[^]*?\*\//g, ' ').trim();
+  for (const { 0: token, index: at } of text.matchAll(/\/\*[^]*?(?:\*\/|$)|"(?:\\[^]|[^"\\\n])*"?|'(?:\\[^]|[^'\\\n])*'?|\burl\(\s*(?!["'\s])(?:\\[^]|[^)\\])*\)?|\\[^]|[(){};]/gi)) {
+    if (token === '(') parens++;
+    else if (token === ')' && parens-- === 0) {
+      parens = 0;
+      const end = at + /^[^;}]*;?/.exec(text.slice(at))[0].length;
+      say(at, 'Unexpected token CloseParenthesis', 'UnexpectedToken', start, end);
+    } else if (token === '{') {
+      const head = bare(start, at);
+      const rule = !head.startsWith('@') && !head.startsWith('--');
+      const lost = rule && (/^$|^,|,\s*(?:,|$)/.test(head) ? 'Invalid empty selector' : /\.(?![\w\\-]|[^\0-\x7f])/.test(head.replace(/"[^"]*"|'[^']*'|\[[^\]]*\]|\d*\.\d+%/g, '')) && 'Expected identifier in class selector');
+      open.push({ rule: rule && !open.at(-1)?.custom, custom: head.startsWith('--') || open.at(-1)?.custom, lost, start, at });
+      start = at + 1;
+      parens = 0;
+    } else if (token === '}' || token === ';') {
+      const inside = open.at(-1);
+      const words = bare(start, at);
+      if (inside && !inside.custom && (inside.rule || token === ';') && words && !words.startsWith('@') && !words.includes(':')) say(at, token === '}' ? 'Unexpected end of input' : 'Unexpected token Semicolon', token === '}' ? 'EndOfInput' : 'UnexpectedToken', start, token === ';' ? at + 1 : at);
+      if (token === '}') {
+        if (!inside) say(at, 'Unexpected end of input', 'EndOfInput', at, at + 1);
+        else if (inside.lost) say(inside.at, inside.lost, 'SelectorError', inside.start, at + 1);
+        open.pop();
+      }
+      start = at + 1;
+      parens = 0;
+    }
+  }
+  if (!open.length && bare(start) && !bare(start).startsWith('@')) say(text.length, 'Unexpected end of input', 'EndOfInput', start, text.length);
+  return found.sort((a, b) => a.at - b.at);
+}
+const lineOf = (text, at) => { const lines = text.slice(0, at).split('\n'); return { line: lines.length, column: lines.at(-1).length + 1 }; };
+/** The sheet without what `refused` finds, or an error for the first of it. */
+function accepted(text, file, options, warnings) {
+  let done = 0;
+  const parts = [];
+  for (const { at, message, type, from, to } of refused(text)) {
+    const loc = lineOf(text, at);
+    if (!options.errorRecovery) throw Object.assign(new SyntaxError(message), { fileName: file, source: text, loc, data: { type } });
+    warnings.push({ message, type, loc: { filename: file, ...loc } });
+    // (White space in its place: a map still leads to the right line.)
+    if (from >= done) { parts.push(text.slice(done, from), text.slice(from, to).replace(/[^\n]/g, ' ')); done = to; }
+  }
+  return parts.join('') + text.slice(done);
+}
+
+const OF_THE_TREE = ['visitor', 'customAtRules'];
+/** What the functions have in common: the command line, and the answer made of what the program wrote. */
+function lightning(options, { text, file, entry, cwd, realName = (one) => one, done = () => {} }) {
+  for (const key of OF_THE_TREE) if (options[key] && (key !== 'visitor' || Object.keys(options[key]).length)) { done(); throw new Error(`rkp: the option "${key}" of lightningcss works on the syntax tree of Lightning CSS, which Pack does not have. Use lightningcss itself for this sheet.`); }
+  for (const key of ['include', 'exclude', 'unusedSymbols']) if (options[key]?.length ?? options[key]) leftOut('lightningcss', key);
+  if (options.drafts?.customMedia || options.nonStandard?.deepSelectorCombinator) leftOut('lightningcss', options.drafts?.customMedia ? 'drafts.customMedia' : 'nonStandard.deepSelectorCombinator');
+  const modules = options.cssModules ? (options.cssModules === true ? {} : options.cssModules) : null;
+  for (const key of ['dashedIdents', 'pure', 'grid', 'container', 'customIdents']) if (modules?.[key]) leftOut('lightningcss', `cssModules.${key}`);
+  const targets = browsersOf(options.targets);
+  const args = ['--loader', `.css=${modules ? 'local-css' : 'css'}`, '--target', targets || 'esnext', ...(options.minify ? ['--minify'] : [])];
+  if (modules) {
+    let pattern = modules.pattern ?? '[hash]_[local]';
+    if (!entry) {
+      pattern = pattern.replaceAll('[hash]', wordOf(file)).replaceAll('[content-hash]', wordOf(text)).replaceAll('[name]', path.basename(file).replace(/\.[^.]*$/, '').replaceAll('.', '-'));
+    }
+    args.push('--css-module-names', pattern);
+  }
+  const warnings = [];
+  let source = text;
+  try { if (!entry) source = accepted(text, file, options, warnings); } catch (error) { done(); throw error; }
+  return {
+    text: source,
+    how: { name: 'input.css', entry, cwd, args, map: !!options.sourceMap, env: { RATHKIT_CSS_PARTS: '1' } },
+    finish(made) {
+      done();
+      if (made.errors.length) {
+        const [{ message, line, column }] = made.errors;
+        throw Object.assign(new SyntaxError(message), { fileName: file, source: text, loc: line === undefined ? undefined : { line, column: column + 1 }, data: entry ? 'ResolverError' : { type: 'InvalidDeclaration' } });
+      }
+      let { code } = made;
+      for (const [name, to] of Object.entries(options.pseudoClasses ?? {})) {
+        const from = `:${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+        code = code.replace(new RegExp(`("(?:\\\\[^]|[^"\\\\])*"|'(?:\\\\[^]|[^'\\\\])*')|${from}(?![\\w(-])`, 'g'), (all, string) => string ?? `.${to}`);
+      }
+      let dependencies = null;
+      if (options.analyzeDependencies) ({ code, dependencies } = analyzed(code, made.sheets ?? [[file, text]], options.analyzeDependencies.preserveImports));
+      let exports = null;
+      if (modules) {
+        exports = {};
+        const own = made.parts?.at(-1)?.names ?? [];
+        for (const [local, name, composes] of own) {
+          const isReferenced = code.includes(`@keyframes ${name}`) && new RegExp(`animation(?:-name)?:[^;}]*(?<![\\w-])${name.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`).test(code);
+          exports[local] = { name, composes, isReferenced };
+        }
+      }
+      const map = made.map && { version: 3, sourceRoot: null, mappings: made.map.mappings, sources: made.map.sources.map((one) => (entry ? realName(one) : file)), sourcesContent: entry ? made.map.sourcesContent : [text], names: made.map.names };
+      return { code: Buffer.from(options.minify ? code : `${code}\n`), map: map ? Buffer.from(JSON.stringify(map)) : null, exports, references: modules ? {} : null, dependencies, warnings };
+    },
+  };
+}
+
+/** The sheet with a placeholder for every address in it, and the list of them. `sheets`: the files it was made of, with their texts. */
+function analyzed(code, sheets, keepImports) {
+  const dependencies = [];
+  const words = new Map();
+  for (const [filePath, text] of sheets) {
+    const starts = [0, ...[...text.matchAll(/\n/g)].map((match) => match.index + 1)];
+    const place = (at) => { const line = starts.findLastIndex((start) => start <= at); return { line: line + 1, column: at - starts[line] + 1 }; };
+    for (const { kind, all, at, url, rest } of addressesIn(text)) {
+      if (kind === 'import' && sheets.length > 1 && !/^(?:https?:)?\/\//.test(url)) continue;
+      const placeholder = wordOf(`${filePath}_${url}`);
+      words.set(`${kind} ${url}`, placeholder);
+      // (Lightning CSS counts from the quote, and for an import from `url(`.)
+      const start = at + (kind === 'url' ? /^url\(\s*/i : /^@import\s+/i).exec(all)[0].length;
+      const loc = { filePath, start: place(start), end: place(start + url.length + (kind === 'url' ? -1 : 1)) };
+      if (kind === 'url') dependencies.push({ type: 'url', url, placeholder, loc });
+      else {
+        const supports = /(?:^|\s)supports\(((?:[^()]|\([^()]*\))*)\)/.exec(rest);
+        const media = rest.replace(supports?.[0] ?? '', '').replace(/(?:^|\s)layer(?:\([^)]*\))?/, '').trim();
+        dependencies.push({ type: 'import', url, placeholder, supports: supports ? `(${supports[1]})` : null, media: media || null, loc });
+      }
+    }
+  }
+  const parts = [];
+  let done = 0;
+  for (const { kind, all, at, url } of addressesIn(code)) {
+    const placeholder = words.get(`${kind} ${url}`);
+    if (!placeholder) continue;
+    parts.push(code.slice(done, at), kind === 'url' ? `url("${placeholder}")` : keepImports ? all.replace(url, () => placeholder) : '');
+    done = at + all.length;
+  }
+  return { code: parts.join('') + code.slice(done), dependencies };
+}
+
+const textOf = (code) => (typeof code === 'string' ? code : Buffer.from(code).toString());
+
+/** The files of a sheet with all it imports, when the caller reads or finds them: copies in a folder, in which each has its own name. */
+async function copied(entry, { read, resolve }) {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-sheets-')));
+  const placeOf = (id) => path.join(dir, path.resolve('/', id).replace(/^([a-z]):/i, '$1'));
+  const ids = new Map();
+  const visit = async (id) => {
+    const place = placeOf(id);
+    if (ids.has(place)) return place;
+    ids.set(place, id);
+    const text = textOf(read ? await read(id) : fs.readFileSync(id));
+    const parts = [];
+    let done = 0;
+    const imports = [...addressesIn(text)].filter(({ kind, url }) => kind === 'import' && !/^(?:https?:)?\/\//.test(url)).map(({ all, at, url }) => ({ at: at + all.indexOf(url, 7), url }));
+    for (const match of text.matchAll(/\/\*[^]*?\*\/|(\bcomposes\s*:[^;}]*?\bfrom\s+)(["'])(.*?)\2/g)) if (match[3]) imports.push({ at: match.index + match[1].length + 1, url: match[3] });
+    for (const { at, url } of imports.sort((a, b) => a.at - b.at)) {
+      const found = resolve ? await resolve(url, id) : path.join(path.dirname(id), url);
+      if (found && typeof found === 'object') continue;
+      const to = await visit(found);
+      parts.push(text.slice(done, at), to.split(path.sep).join('/'));
+      done = at + url.length;
+    }
+    fs.mkdirSync(path.dirname(place), { recursive: true });
+    fs.writeFileSync(place, parts.join('') + text.slice(done));
+    return place;
+  };
+  try {
+    return { dir, entry: await visit(entry), ids, remove: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw Object.assign(error, { data: 'ResolverError' });
+  }
+}
+
+/** The files of a sheet, in the order they are written: for `analyzeDependencies`. */
+function sheetsOf(entry, seen = new Set(), list = []) {
+  if (seen.has(path.resolve(entry))) return list;
+  seen.add(path.resolve(entry));
+  const text = fs.readFileSync(entry, 'utf8');
+  for (const { kind, url } of addressesIn(text)) if (kind === 'import' && !/^(?:https?:)?\/\//.test(url)) sheetsOf(path.join(path.dirname(entry), url), seen, list);
+  list.push([entry, text]);
+  return list;
+}
+
+/** What is asked for a sheet that is a file. */
+function bundled(options) {
+  const { filename } = options;
+  const cwd = path.resolve(options.projectRoot ?? '.');
+  const lost = (error) => Object.assign(new SyntaxError(error.message), { data: 'ResolverError' });
+  if (!fs.existsSync(filename)) throw lost(new Error('No such file or directory (os error 2)'));
+  const asked = lightning(options, { text: '', file: filename, entry: path.resolve(filename), cwd });
+  const { finish } = asked;
+  return { ...asked, finish: (made) => finish({ ...made, sheets: options.analyzeDependencies && sheetsOf(filename) }) };
+}
+
+export const lightningcss = {
+  transform: (options) => waited(lightning(options, { text: textOf(options.code), file: options.filename ?? '' })),
+  transformStyleAttribute(options) {
+    const text = `a{${textOf(options.code)}}`;
+    const { code, dependencies, warnings } = waited(lightning({ ...options, sourceMap: false, cssModules: false, analyzeDependencies: false }, { text, file: options.filename ?? '' }));
+    const inner = code.toString().trim().replace(/^a\s*\{\s*|\s*;?\s*\}$/g, '');
+    const list = options.minify ? inner : inner.replace(/\s*\n\s*/g, ' ');
+    const found = options.analyzeDependencies ? analyzed(list, [[options.filename ?? '', textOf(options.code)]]) : { code: list, dependencies };
+    return { code: Buffer.from(found.code), dependencies: found.dependencies, warnings };
+  },
+  bundle: (options) => waited(bundled(options)),
+  async bundleAsync(options) {
+    const { resolver } = options;
+    if (!resolver?.read && !resolver?.resolve) return awaited(bundled(options));
+    const { dir, entry, ids, remove } = await copied(options.filename, resolver);
+    return awaited(lightning(options, { text: '', file: options.filename, entry, cwd: dir, realName: (one) => (ids.get(path.join(dir, one)) ?? one).replace(/^\//, ''), done: remove }));
+  },
+  /** `['chrome 80', 'safari 13.1']`, as a browserslist gives them, as `targets`. */
+  browserslistToTargets(list) {
+    const targets = {};
+    for (const one of list) {
+      const [name, version] = one.split(' ');
+      const [major, minor = 0, patch = 0] = version.split('-')[0].split('.').map((n) => parseInt(n, 10));
+      if (Number.isNaN(major) || Number.isNaN(minor) || Number.isNaN(patch)) continue;
+      const number = (major << 16) | (minor << 8) | patch;
+      if (!(targets[name] <= number)) targets[name] = number;
+    }
+    return targets;
+  },
 };
 
 // ---- Pack's own ---------------------------------------------------------------------------------

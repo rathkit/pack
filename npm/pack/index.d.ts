@@ -110,6 +110,8 @@ export interface Options {
   outExtension?: { '.js'?: string; '.css'?: string };
   /** The names of copied files; `[name]`, `[hash]` and `[ext]` (no dot) are filled in. */
   assetNames?: string;
+  /** What the classes of CSS modules are called: a pattern with `[local]`, `[name]` and `[hash]`. Default `[hash]_[local]`. */
+  cssModuleNames?: string;
   /** What copied files' addresses start with. */
   publicPath?: string;
   jsx?: 'automatic' | 'classic' | 'preserve';
@@ -444,6 +446,17 @@ export interface Rkp {
   transformFile(tool: 'swc', file: string, options?: import('@swc/core').Options): Promise<import('@swc/core').Output>;
   // @ts-ignore
   transformFileSync(tool: 'swc', file: string, options?: import('@swc/core').Options): import('@swc/core').Output;
+  /** In place of `transform(options)` of Lightning CSS: the sheet is `options.code`. */
+  // @ts-ignore
+  transform(tool: 'lightningcss', options: import('lightningcss').TransformOptions<import('lightningcss').CustomAtRules>): import('lightningcss').TransformResult;
+  // @ts-ignore
+  transformStyleAttribute(tool: 'lightningcss', options: import('lightningcss').TransformAttributeOptions): import('lightningcss').TransformAttributeResult;
+  // @ts-ignore
+  bundle(tool: 'lightningcss', options: import('lightningcss').BundleOptions<import('lightningcss').CustomAtRules>): import('lightningcss').TransformResult;
+  // @ts-ignore
+  bundleAsync(tool: 'lightningcss', options: import('lightningcss').BundleAsyncOptions<import('lightningcss').CustomAtRules>): Promise<import('lightningcss').TransformResult>;
+  // @ts-ignore
+  browserslistToTargets(tool: 'lightningcss', browserslist: string[]): import('lightningcss').Targets;
   // @ts-ignore
   transpileModule(tool: 'typescript', code: string, options: import('typescript').TranspileOptions): import('typescript').TranspileOutput;
   // @ts-ignore

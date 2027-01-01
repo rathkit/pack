@@ -544,6 +544,10 @@ pub struct GraphOptions {
     pub worker_names: Option<String>,
     /// Whether the text of a style sheet that a script imports (`./a.css?inline`) is minified.
     pub minify_inline_css: bool,
+    /// What classes of CSS modules are called: a pattern with `[local]`, `[name]` and `[hash]`.
+    pub css_module_names: Option<String>,
+    /// `url()` stays as it is written, and no file is looked for.
+    pub keep_css_urls: bool,
     /// The browsers that the style sheets in scripts are written for.
     pub css_target: Option<crate::target::Target>,
     /// What copied files' addresses start with.
@@ -594,7 +598,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, css_target: None, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, css_target: None, css_module_names: None, keep_css_urls: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -1493,6 +1497,9 @@ impl<'a> Context<'a> {
                         crate::loader::synthesize(loader, &[], &file_name, None)
                     };
                     for r in &parsed.refs {
+                        if r.kind == crate::css::RefKind::Url && self.options.keep_css_urls {
+                            continue;
+                        }
                         if !css_requests.iter().any(|q| q.specifier == r.specifier) {
                             css_requests.push(Request { specifier: r.specifier.clone(), kind: RequestKind::Static, attrs: Vec::new(), span: crate::ast::Span { start: 0, end: 0 } });
                         }
@@ -2010,6 +2017,12 @@ impl<'a> Context<'a> {
         // The name is a CSS identifier (`.2hnx2_card` is not one), so it starts with a letter.
         if let Some(first) = seed.chars().next().filter(char::is_ascii_digit) {
             seed.replace_range(0..1, &char::from(b'u' + (first as u8 - b'2') % 6).to_string());
+        }
+        if let Some(pattern) = &self.options.css_module_names {
+            let file = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let file = file.strip_suffix(".module").unwrap_or(&file);
+            let word = |text: &str| text.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect::<String>();
+            return pattern.replace("[name]", &word(file)).replace("[hash]", &seed).replace("[local]", "\0");
         }
         seed
     }

@@ -1041,6 +1041,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 }
             }
             "--asset-names" => options.asset_names = it.next().cloned().unwrap_or_default(),
+            // --css-module-names='[name]__[local]': what the classes of CSS modules are called in the page.
+            arg if arg == "--css-module-names" || arg.starts_with("--css-module-names=") => {
+                let value = if arg == "--css-module-names" { it.next().cloned().unwrap_or_default() } else { arg["--css-module-names=".len()..].to_string() };
+                if value.matches("[local]").count() != 1 {
+                    eprintln!("error: --css-module-names needs [local], which stands for the name of the class, once; [name] is the file and [hash] tells files apart");
+                    return Done::Exit(ExitCode::from(2));
+                }
+                options.css_module_names = Some(value);
+            }
             "--public-path" => {
                 options.public_path = it.next().cloned().unwrap_or_default();
                 public_path_given = true;
@@ -1998,6 +2007,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     worker_bundle.one_sheet = false;
     // (The names of copied files get their extension by themselves.)
     options.minify_inline_css = bundle_options.css_minify.unwrap_or(bundle_options.minify.whitespace);
+    // (For `rkp.transform('lightningcss', …)`: the addresses in a sheet are the caller's.)
+    options.keep_css_urls = std::env::var_os("RATHKIT_CSS_PARTS").is_some();
     options.css_target = Some(bundle_options.css_target.unwrap_or(bundle_options.target));
     options.worker_names = plugin_host.as_ref().and_then(|h| h.info.worker_names.as_deref()).map(|names| names.strip_suffix(".js").unwrap_or(names).to_string());
     for_workers.worker_names = options.worker_names.clone();

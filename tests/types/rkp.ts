@@ -35,6 +35,9 @@ export async function right() {
   (await rkp('swc', { entry: 'a.js', output: { name: 'a', path: 'b' }, module: {} })).main.code.length;
   (await rkp.minify('terser', { 'a.js': 'a' }, { toplevel: true, compress: { passes: 2 } })).code?.length;
   rkp.transpileModule('typescript', 'let a: 1', { compilerOptions: { target: 9 }, reportDiagnostics: true }).diagnostics?.length;
+  const sheet = rkp.transform('lightningcss', { filename: 'a.css', code: new Uint8Array(), cssModules: true, targets: rkp.browserslistToTargets('lightningcss', ['chrome 80']) });
+  sheet.code.length + Object.values(sheet.exports || {})[0].name.length + rkp.bundle('lightningcss', { filename: 'a.css' }).warnings.length;
+  (await rkp.bundleAsync('lightningcss', { filename: 'a.css', resolver: { read: () => '' } })).code.length + rkp.transformStyleAttribute('lightningcss', { code: new Uint8Array() }).code.length;
   (await rkp.transform({ code: 'let a: 1', file: 'a.ts', target: 'es2020', sourcemap: 'inline' })).map?.length;
   rkp.minifySync({ code: 'a', topLevel: true }).warnings.join();
   const { files } = await rkp({ entries: 'src/main.ts', outdir: 'dist' });
@@ -65,6 +68,8 @@ export function wrong() {
   rkp.build('rolldown', { input: 'a.js', treeShake: true });
   // @ts-expect-error 'mangel' does not exist
   rkp.minify('terser', 'a', { mangel: true });
+  // @ts-expect-error 'minfy' does not exist
+  rkp.bundle('lightningcss', { filename: 'a.css', minfy: true });
   // @ts-expect-error 'outdir' does not exist
   rkp.transform({ code: 'a', outdir: 'dist' });
   // @ts-expect-error '"webpack"' is not assignable

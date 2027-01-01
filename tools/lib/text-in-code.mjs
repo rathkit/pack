@@ -241,6 +241,75 @@ programs.csso = {
   },
 };
 
+/** The rules of a sheet without what two writers may do differently: white space, the order of declarations, the last semicolon, quotes of an address. */
+const rules = (css) => String(css).replace(/\/\*[^]*?\*\//g, '').replace(/\s+/g, ' ').replace(/url\("([^"() ]*)"\)/g, 'url($1)').replace(/ ?([{};:,>]) ?/g, '$1').replace(/\{([^{}]*)\}/g, (_, list) => `{${list.split(';').filter(Boolean).sort().join(';')}}`).trim();
+/** What a call gives, or what its error says of itself. */
+const said = async (call) => { try { await call(); return 'went well'; } catch (error) { return [error.name, error.fileName, error.loc?.line, typeof error.data === 'string' ? error.data : typeof error.data?.type]; } };
+/** The exports of a CSS module, with `#` for what stands in a name beside the local one; and whether the sheet has every name. */
+const exported = ({ code, exports }) => Object.entries(exports).sort(([a], [b]) => (a < b ? -1 : 1)).map(([local, { name, composes, isReferenced }]) => [
+  local, name.endsWith(`_${local}`), String(code).includes(name), isReferenced, composes.map((one) => (one.type === 'local' ? ['local', Object.entries(exports).find(([, other]) => other.name === one.name)?.[0] ?? String(code).includes(one.name)] : one)),
+]);
+/** The dependencies, with the placeholder replaced by how often the sheet has it. */
+const needed = ({ code, dependencies }) => dependencies.map(({ placeholder, ...rest }) => ({ ...rest, times: String(code).split(placeholder).length - 1 }));
+programs.lightningcss = {
+  'one sheet': async (t) => {
+    const of = (code, options) => t.transform({ filename: 'src/a.css', code: Buffer.from(code), ...options });
+    const sheet = '.a { color: red; margin: 0px }\n\n.b { top: 0 }\n';
+    const mapped = of(sheet, { minify: true, sourceMap: true });
+    const { version, sources, sourcesContent } = JSON.parse(mapped.map);
+    const plain = of(sheet);
+    return [
+      Object.keys(plain).sort(), Buffer.isBuffer(plain.code), plain.map, plain.exports, plain.references, plain.dependencies, plain.warnings, String(plain.code).endsWith('}\n'), String(mapped.code),
+      version, sources, sourcesContent[0] === sheet, origin(String(mapped.code), String(mapped.map), '.b'),
+      rules(of('.a { inset: 0; & .b { color: #ff000080 } }', { targets: { chrome: 80 << 16 }, minify: true }).code),
+      rules(of('.a { user-select: none }', { targets: { safari: 14 << 16 }, minify: true }).code), rules(of('@media (width >= 600px) { .a { top: 0 } }', { targets: { firefox: 60 << 16 } }).code),
+      rules(of('.a:hover { top: 1px } .a:focus-visible { top: 2px }', { pseudoClasses: { hover: 'is-hovered', focusVisible: 'focus-ring' } }).code),
+    ];
+  },
+  'a CSS module': async (t) => {
+    const sheet = '.a { composes: b; composes: g from global; composes: d from "./o.css"; color: red } .b { top: 0 } .b:hover { left: 0 } #i { top: 0 } @keyframes k { to { top: 0 } } .c { animation: k 1s } :global(.z) .c { top: 1px } .q { composes: a }';
+    const of = (options, filename = 'src/a.module.css') => t.transform({ filename, code: Buffer.from(sheet), ...options });
+    const made = of({ cssModules: true });
+    const named = of({ cssModules: { pattern: 'x-[name]-[local]' }, minify: true });
+    return [exported(made), made.references, String(made.code).includes('composes'), String(made.code).includes('.z '), made.exports.a.name === of({ cssModules: true }).exports.a.name, made.exports.a.name === of({ cssModules: true }, 'src/b.module.css').exports.a.name, named.exports.a, named.exports.k.name, String(named.code).includes('.x-a-module-b:hover')];
+  },
+  'what a sheet needs': async (t) => {
+    const of = (code, analyzeDependencies = true) => t.transform({ filename: 'a.css', code: Buffer.from(code), analyzeDependencies });
+    const made = of('.a { background: url(a.png) }\n.b { background: url("b c.png#x") }\n/* url(no.png) */ .c::before { content: "url(no.png)" }');
+    const imports = '@import "x.css" screen;\n@import url(y.css);\n@import "z.css" supports(display: grid) print;\n.a { top: 0 }';
+    return [needed(made), needed(of(imports)), rules(of(imports).code), needed(of(imports, { preserveImports: true })), of('.a { top: 0 }').dependencies];
+  },
+  'a style attribute': async (t) => {
+    const of = (code, options) => t.transformStyleAttribute({ code: Buffer.from(code), ...options });
+    const made = of('color: yellow; background: url(a.png)', { analyzeDependencies: true });
+    return [Object.keys(made).sort(), String(of('color: #ff0000; margin: 0px', { minify: true }).code), String(of('color: red; top: 1px').code), rules(`a{${of('color: #ff000080; user-select: none', { minify: true, targets: { chrome: 50 << 16 } }).code}}`), made.dependencies.map(({ type, url, loc }) => [type, url, loc]), String(made.code).includes(made.dependencies[0].placeholder)];
+  },
+  'sheets that import others': async (t, dir) => {
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    const at = (name) => path.join(dir, name);
+    fs.writeFileSync(at('m.css'), '@import "./sub/o.css" screen;\n.a { top: 0; background: url(i.png) }\n');
+    fs.writeFileSync(at('sub/o.css'), '.o { left: 0 }\n');
+    fs.writeFileSync(at('c.css'), '.a { composes: o from "./sub/o.css"; top: 0 }\n');
+    fs.writeFileSync(at('n.css'), '@import "./nope.css";\n.a { top: 0 }\n');
+    const made = t.bundle({ filename: at('m.css'), minify: true, sourceMap: true, projectRoot: dir });
+    const map = JSON.parse(made.map);
+    const files = { '/v/main.css': '@import "x:y"; .v { top: 0 }', '/v/y.css': '.y { top: 0 }' };
+    const asked = [];
+    const own = await t.bundleAsync({ filename: '/v/main.css', minify: true, sourceMap: true, resolver: { read: (file) => { asked.push(['read', file]); return files[file]; }, resolve: async (specifier, from) => { asked.push([specifier, from]); return '/v/y.css'; } } });
+    return [
+      rules(made.code), map.sources.sort(), origin(String(made.code), String(made.map), '.o'), exported(t.bundle({ filename: at('c.css'), cssModules: true })), rules((await t.bundleAsync({ filename: at('m.css') })).code),
+      asked, String(own.code), JSON.parse(own.map).sources.sort(), await said(() => t.bundle({ filename: at('none.css') })), (await said(() => t.bundle({ filename: at('n.css') })))[0],
+      await said(() => t.bundleAsync({ filename: 'a.css', resolver: { read() { throw new Error('mine'); } } })),
+    ];
+  },
+  'browsers and errors': async (t) => [
+    t.browserslistToTargets(['chrome 80', 'chrome 90', 'safari 13.1', 'ios_saf 14.5-14.8', 'and_chr 100', 'op_mini all', 'ie 11', 'samsung 20', 'android 4.4', 'and_ff 99']),
+    await Promise.all(['.a { top: 0 }\n.b { c }', '.a { top: 0', '}', '.a { color: red;; top 0 }', '.a { top: 0 ) }', '.a, { top: 0 }', '{ top: 0 }', '. { top: 0 }', '.a { top: 0 } .b', '.a { --x: { b } ; top: 0 }', '@media print { .a { top: 0 } }', '.a { &:hover { top: 0 } .b { left: 0 } }', '@font-face { font-family: x; src: url(a;b.woff) }', '@keyframes k { 0.5% { top: 0 } }', '.a[href=".x, "] { top: 0 } /* } */']
+      .map((code) => said(() => t.transform({ filename: 'e.css', code: Buffer.from(code) })))),
+    (({ code, warnings }) => [rules(code).endsWith('.c{top:0}'), /top 0/.test(code), warnings.length, warnings[0].loc.filename, warnings[0].loc.line])(t.transform({ filename: 'e.css', code: Buffer.from('.a { color: red;\n top 0; left: 0 }\n.c { top: 0 }'), errorRecovery: true })),
+  ],
+};
+
 /** The programs of a tool, by their names. */
 export const textCases = (tool) => Object.fromEntries(Object.entries(programs[tool]).map(([title, program]) => [title, { files: {}, use: async ({ own }, dir) => (await program(own, dir)).map((one) => JSON.stringify(one)).join('\n') }]));
 export const textTools = Object.keys(programs);

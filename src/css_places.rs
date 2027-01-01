@@ -19,7 +19,10 @@ struct Rule<'a> {
 }
 
 fn hash(path: u64, text: &str) -> u64 {
-    // (Spaces and the case of letters are what shortening changes in a header.)
+    // (A selector that shortening spells in another way, `::before` as `:before`, is the same one.)
+    let short = if text.contains([':', '*', '"', '\'']) && !text.starts_with('@') { crate::css::tighten_combinators(text) } else { String::new() };
+    let text = if short.is_empty() { text } else { &short };
+    // (Spaces and the case of letters are what it changes besides.)
     text.bytes().filter(|b| !b.is_ascii_whitespace()).fold(path ^ 0xcbf29ce484222325, |h, b| (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100000001b3))
 }
 
@@ -159,6 +162,13 @@ mod tests {
         assert_eq!(run(".a{top:0}.b{top:0}"), ".a<.a@0 .b<.b@9 top<top@3");
         // The same selector twice, with something between.
         assert_eq!(run(".a{top:0}.b{left:0}.a{top:1px}"), ".a<.a@0 top<top@3 .b<.b@9 left<left@12 .a<.a@19 top<top@22");
+        // Selectors that are spelled in another way.
+        for (long, short) in [(".a::before", ".a:before"), ("*.b", ".b"), ("li:nth-child(1)", "li:first-child"), ("[a=\"b\"]", "[a=b]")] {
+            let old = format!(".z{{left:0}}{long}{{top:0}}");
+            let new = crate::css::minify_text(&old);
+            assert_eq!(new, format!(".z{{left:0}}{short}{{top:0}}"));
+            assert!(find(&old, &[(0, 0), (3, 3), (10, 10), (11 + long.len(), 50)], &new).contains(&(10, 10)), "{long}");
+        }
         // A block that two were joined into.
         assert_eq!(run("@media print{.a{top:0}}@media print{.b{top:1px}}"), "@media print<@media print@0 .a<.a@13 top<top@16 .b<.b@36 top<top@39");
         assert_eq!(run("@import \"x.css\";@font-face{font-family:x}"), "@import \"x.css\"<@import \"x.css\"@0 @font-face<@font-face@16 font-family<font-family@27");

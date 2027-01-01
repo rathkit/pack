@@ -248,11 +248,13 @@ impl Color {
             }
             let digit = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| f64::from(v * 17) / 255.0);
             let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|v| f64::from(v) / 255.0);
+            // (Two digits say a 255th when they round to it: `#…80` is `.5`, which is what a browser says of it too.)
+            let short = |alpha: f64| { let two = (alpha * 100.0).round() / 100.0; if (two * 255.0 + 1e-7).round() == (alpha * 255.0).round() { two } else { alpha } };
             let (rgb, alpha) = match hex.len() {
                 3 => ([digit(0)?, digit(1)?, digit(2)?], 1.0),
-                4 => ([digit(0)?, digit(1)?, digit(2)?], digit(3)?),
+                4 => ([digit(0)?, digit(1)?, digit(2)?], short(digit(3)?)),
                 6 => ([pair(0)?, pair(2)?, pair(4)?], 1.0),
-                8 => ([pair(0)?, pair(2)?, pair(4)?], pair(6)?),
+                8 => ([pair(0)?, pair(2)?, pair(4)?], short(pair(6)?)),
                 _ => return None,
             };
             return Some(Color::of(Space::Srgb, rgb, alpha));
@@ -422,6 +424,18 @@ mod tests {
 
     fn hex(text: &str) -> String {
         Color::parse(text).map_or("none".to_string(), |c| c.write(true))
+    }
+
+    #[test]
+    fn the_alpha_of_a_hex_color_is_short() {
+        for (text, want) in [("#ff000080", "rgba(255,0,0,0.5)"), ("#0001", "rgba(0,0,0,0.067)"), ("#00000033", "rgba(0,0,0,0.2)"), ("#000000fe", "rgba(0,0,0,0.996)")] {
+            assert_eq!(Color::parse(text).unwrap().write(false), want, "{text}");
+        }
+        for byte in 0..=255u8 {
+            let text = format!("#010203{byte:02x}");
+            let want = if byte == 255 { "#010203".to_string() } else { text.clone() };
+            assert_eq!(hex(&text), want);
+        }
     }
 
     #[test]

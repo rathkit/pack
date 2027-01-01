@@ -1,4 +1,4 @@
-# From Terser, UglifyJS, swc, oxc-minify, csso and `ts.transpileModule`
+# From Terser, UglifyJS, swc, oxc-minify, csso, Lightning CSS and `ts.transpileModule`
 
 These tools take a text and give one back. In a program, change the call and keep the arguments:
 
@@ -20,6 +20,7 @@ rkp.transpileModule('typescript', code, options);      // after
 | `typescript` | `transpileModule` |
 | `oxc-minify` | `minify`, `minifySync` |
 | `csso` | `minify` |
+| `lightningcss` | `transform`, `transformStyleAttribute`, `bundle`, `bundleAsync`, `browserslistToTargets` |
 
 The options and the answer are those of the tool, and so are their types when it is installed. Node.js 22.15 or later is needed.
 `tools/run-in-code.mjs` runs the same programs with each tool and with Pack and compares what the code does.
@@ -41,7 +42,12 @@ pretty printer.
 **TypeScript.** `transpileModule` finds no type errors, and neither does TypeScript's. When the text does not parse, TypeScript gives back a guess; Pack gives the message in
 `diagnostics` with `reportDiagnostics`, and throws it without. The module kind `System` is an error.
 
-**csso.** `usage` is not carried out. With `sourceMap` the output is larger than without ([#474](https://github.com/rathkit/pack/issues/474)).
+**csso.** `usage` is not carried out.
+
+**Lightning CSS.** What `targets` lead to is in [what a target does to style sheets](../building.md). Class names and placeholders have the form that Lightning CSS gives them, with another hash.
+`visitor` and `customAtRules` work on its syntax tree and are an error. `include`, `exclude`, `unusedSymbols`, `drafts.customMedia`, `nonStandard.deepSelectorCombinator` and the `dashedIdents`,
+`pure`, `grid`, `container` and `customIdents` of `cssModules` are not carried out (a warning). A declaration without a colon, a rule without a selector and a stray bracket are an error, or a
+warning with `errorRecovery`. The values of properties are not checked.
 
 ## Pack's own functions
 

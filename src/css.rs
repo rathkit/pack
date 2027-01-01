@@ -44,6 +44,8 @@ enum Piece {
     /// An `@import` of a URL: the browser loads it, so it goes first in the output.
     Hoist(usize, usize),
     Composes(Vec<(usize, usize)>),
+    /// `composes: a from global`: names that are written as they are.
+    ComposesGlobal(Vec<(usize, usize)>),
     /// `composes: a b from "file"`: the words, and the reference to the file.
     ComposesFrom(Vec<(usize, usize)>, usize),
     /// A use of a name `@value` defines.
@@ -560,6 +562,7 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
                     let end = value_end(text, colon + 1);
                     let mut words: Vec<(usize, usize)> = Vec::new();
                     let mut from_file: Option<String> = None;
+                    let mut from_global = false;
                     let mut k = colon + 1;
                     while k < end {
                         if (bytes[k] as char).is_whitespace() {
@@ -572,7 +575,8 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
                         }
                         if &text[start..k] == "from" {
                             let target = text[k..end].trim().trim_start_matches("from").trim().trim_matches(|ch| ch == '"' || ch == '\'');
-                            if target != "global" {
+                            from_global = target == "global";
+                            if !from_global {
                                 from_file = Some(target.to_string());
                             }
                             break;
@@ -586,6 +590,7 @@ pub fn parse(text: &str, local: bool) -> Result<Parsed, String> {
                             refs.push(Ref { kind: RefKind::Compose, specifier, conditions: String::new(), suffix: String::new() });
                             pieces.push(Piece::ComposesFrom(words, refs.len() - 1));
                         }
+                        None if from_global => pieces.push(Piece::ComposesGlobal(words)),
                         None => pieces.push(Piece::Composes(words)),
                     }
                     raw_from = stop;
@@ -696,7 +701,37 @@ pub enum Replacement {
     Sheet(String, Vec<(String, String)>),
 }
 
+/// The name of a class of a CSS module in the page. `seed` says of which sheet it is: what stands before the name and an underscore, or a pattern
+/// in which NUL stands for the name.
+fn scoped(seed: &str, name: &str) -> String {
+    match seed.split_once('\0') {
+        Some((before, after)) => format!("{before}{name}{after}"),
+        None => format!("{seed}_{name}"),
+    }
+}
+
+/// What a class takes along with `composes`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Composed {
+    /// A class of the same sheet, by the name it has there; in what is given back, `Local`.
+    Own(String),
+    /// Its name in the page.
+    Local(String),
+    Global(String),
+    /// A name of a sheet that is not part of the build, and what the sheet is called.
+    File(String, String),
+}
+
+/// A name of a CSS module, what it is in the page, and what it takes along.
+#[derive(Debug)]
+pub struct Scope {
+    pub raw: String,
+    pub name: String,
+    pub composes: Vec<Composed>,
+}
+
 pub struct Rendered {
+    pub scopes: Vec<Scope>,
     pub css: String,
     /// `@import` rules to hoist to the top of the output.
     pub hoisted: Vec<String>,
@@ -724,7 +759,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
         if let Some(n) = names.get(raw) {
             return n.clone();
         }
-        let n = format!("{}_{}", local.unwrap_or(""), raw);
+        let n = scoped(local.unwrap_or(""), raw);
         names.insert(raw.to_string(), n.clone());
         order.push(raw.to_string());
         n
@@ -733,7 +768,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     for piece in &parsed.pieces {
         if let Piece::Keyframes(s, e) = piece {
             let raw = &text[*s..*e];
-            let n = format!("{}_{}", local.unwrap_or(""), raw);
+            let n = scoped(local.unwrap_or(""), raw);
             keyframes.insert(raw.to_string(), n);
         }
     }
@@ -758,6 +793,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     let mut extra: HashMap<String, Vec<String>> = HashMap::new();
     // Names composed from other files are already in their final form.
     let mut extra_final: HashMap<String, Vec<String>> = HashMap::new();
+    let mut composes: HashMap<String, Vec<Composed>> = HashMap::new();
     let mut last_local: Vec<String> = Vec::new();
     for (at, piece) in parsed.pieces.iter().enumerate() {
         match piece {
@@ -881,9 +917,19 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                     _ => None,
                 };
                 let owners = rule_stack.last().cloned().unwrap_or_default();
-                let list: Vec<String> = composed.iter().map(|(s, e)| match seed { Some(seed) => format!("{seed}_{}", &text[*s..*e]), None => text[*s..*e].to_string() }).collect();
+                let list: Vec<String> = composed.iter().map(|(s, e)| match seed { Some(seed) => scoped(seed, &text[*s..*e]), None => text[*s..*e].to_string() }).collect();
                 for owner in owners {
+                    composes.entry(owner.clone()).or_default().extend(composed.iter().zip(&list).map(|((s, e), name)| match seed {
+                        Some(_) => Composed::Local(name.clone()),
+                        None => Composed::File(text[*s..*e].to_string(), parsed.refs[*index].specifier.clone()),
+                    }));
                     extra_final.entry(owner).or_default().extend(list.clone());
+                }
+            }
+            Piece::ComposesGlobal(composed) => {
+                for owner in rule_stack.last().cloned().unwrap_or_default() {
+                    composes.entry(owner.clone()).or_default().extend(composed.iter().map(|(s, e)| Composed::Global(text[*s..*e].to_string())));
+                    extra_final.entry(owner).or_default().extend(composed.iter().map(|(s, e)| text[*s..*e].to_string()));
                 }
             }
             Piece::Composes(composed) => {
@@ -891,6 +937,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
                 let owners = rule_stack.last().cloned().unwrap_or_default();
                 let list: Vec<String> = composed.iter().map(|(s, e)| text[*s..*e].to_string()).collect();
                 for owner in owners {
+                    composes.entry(owner.clone()).or_default().extend(list.iter().map(|name| Composed::Own(name.clone())));
                     extra.entry(owner).or_default().extend(list.clone());
                 }
             }
@@ -898,8 +945,11 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     }
     // Class names that only a `composes` mentions still get a local name.
     let mut exports = Vec::new();
+    let mut scopes: Vec<Scope> = Vec::new();
     for raw in order {
         let mut value = names[&raw].clone();
+        let list = composes.remove(&raw).unwrap_or_default().into_iter().map(|c| match c { Composed::Own(name) => Composed::Local(names.get(&name).cloned().unwrap_or(name)), c => c }).collect();
+        scopes.push(Scope { raw: raw.clone(), name: value.clone(), composes: list });
         if let Some(more) = extra.get(&raw) {
             for m in more {
                 value.push(' ');
@@ -913,6 +963,12 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
             }
         }
         exports.push((raw, value));
+    }
+    for piece in &parsed.pieces {
+        if let Piece::Keyframes(s, e) = piece {
+            let raw = &text[*s..*e];
+            scopes.push(Scope { raw: raw.to_string(), name: keyframes[raw].clone(), composes: Vec::new() });
+        }
     }
     for (name, value) in value_exports.into_iter().chain(export_pairs) {
         match exports.iter_mut().find(|(n, _)| *n == name) {
@@ -931,7 +987,7 @@ pub fn render_mapped(text: &str, parsed: &Parsed, replacements: &[Replacement], 
     } else {
         (out, anchors)
     };
-    Rendered { css, hoisted, exports, anchors }
+    Rendered { css, hoisted, exports, anchors, scopes }
 }
 
 /// Removes comments (but not `/*! ... */`) and whitespace that does not matter.
@@ -981,7 +1037,8 @@ fn shorten_values(css: &str, support: crate::css_fold::Support) -> String {
             b';' | b'}' => {
                 let segment = &css[start..i];
                 if segment.contains(':') && !segment.to_ascii_lowercase().contains("progid") {
-                    out.push_str(&shorten_declaration(segment));
+                    let short = shorten_declaration(segment);
+                    out.push_str(&if support.no_hex_alpha && short.contains('#') { without_hex_alpha(&short) } else { short });
                 } else {
                     out.push_str(segment);
                 }
@@ -1448,7 +1505,7 @@ const NTH: [(&str, &str); 12] = [
 
 /// Selector spelling: `*:hover` is `:hover`, `:nth-child(1)` is `:first-child`, `a ~ b` and `a + b` lose their spaces, `::before` (and `::after`, `::first-line`, `::first-letter`) is the old `:before`,
 /// and `[a="b"]` is `[a=b]` when `b` is an identifier. Strings are not touched.
-fn tighten_combinators(prelude: &str) -> String {
+pub(crate) fn tighten_combinators(prelude: &str) -> String {
     let b = prelude.as_bytes();
     let mut out = String::with_capacity(prelude.len());
     let mut i = 0;
@@ -1693,6 +1750,40 @@ fn trim_numbers(value: &str) -> String {
             i += ch.len_utf8();
         }
     }
+    out
+}
+
+/// A declaration for browsers that do not know a color of four or eight digits: `#ff000080` is `rgba(255,0,0,.5)`, `#0000` is `transparent`.
+fn without_hex_alpha(declaration: &str) -> String {
+    let bytes = declaration.as_bytes();
+    let mut out = String::with_capacity(declaration.len() + 16);
+    let (mut from, mut i) = (0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'(' if after_word(declaration, i, "url") => i = url_end(declaration, i),
+            b'#' => {
+                let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                let end = i + 1 + digits;
+                let whole = bytes.get(end).is_none_or(|b| !is_ident_char(*b as char));
+                if let Some(color) = crate::css_color::Color::parse(&declaration[i..end]).filter(|_| whole && matches!(digits, 4 | 8)) {
+                    out.push_str(&declaration[from..i]);
+                    let text = color.write(false);
+                    out.push_str(&if text == "rgba(0,0,0,0)" { "transparent".to_string() } else { text.replace(",0.", ",.") });
+                    from = end;
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&declaration[from.min(declaration.len())..]);
     out
 }
 
@@ -2831,6 +2922,14 @@ mod tests {
         assert_eq!(css, "a{color:red}b{margin:0}");
         let words: Vec<&str> = moved.iter().map(|&m| &css[m..m + 1]).collect();
         assert_eq!(words, vec!["a", "c", "b", "m"]);
+    }
+
+    #[test]
+    fn shortened_colors_are_ones_the_browsers_know() {
+        let text = "a { color: rgba(255, 0, 0, .5); background: transparent; border: 1px solid rgb(1 2 3 / 20%); fill: url(#abcd); stroke: #ff0000 }\n#abcd { content: '#abcd'; box-shadow: 0 0 1px rgba(0,0,0,0) }";
+        let of = |target: &str| minify_text_for(text, crate::css_fold::Support::of(crate::target::Target::parse(target).unwrap()));
+        assert_eq!(of("chrome100"), "a{color:#ff000080;background:0 0;border:1px solid #01020333;fill:url(#abcd);stroke:red}#abcd{content:'#abcd';box-shadow:0 0 1px #0000}");
+        assert_eq!(of("chrome100,ie11"), "a{color:rgba(255,0,0,.5);background:0 0;border:1px solid rgba(1,2,3,.2);fill:url(#abcd);stroke:red}#abcd{content:'#abcd';box-shadow:0 0 1px transparent}");
     }
 
     #[test]
