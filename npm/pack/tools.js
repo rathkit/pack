@@ -32,6 +32,7 @@ exports.tools = (load) => {
     unbuild: above('unbuild', 'build', 'esbuild', 'rollup'),
     bunchee: above('bunchee', 'bundle', 'rollup'),
     bun: { main: (...args) => { load('esbuild'); return load('bun').bun.build(...args); }, functions: {}, only: ['entrypoints', 'naming'] },
+    ncc: { main: (...args) => { load('esbuild'); return load('ncc').ncc(...args); }, functions: {}, only: ['filterAssetBase', 'sourceMapRegister', 'sourceMapBasePrefix', 'assetBuilds', 'v8cache'] },
     terser: text('terser', ['minify', 'minify_sync']),
     'uglify-js': text('uglify', ['minify']),
     swc: { ...swc, main: swc.functions.bundle },

@@ -97,6 +97,9 @@ do `rkp exec tsdown` and the others. Declaration files are made by the tool.
 `rkp('bun', options)` is `Bun.build(options)`, for a program that runs in Bun or in Node. It does not make executables (`compile`), bytecode or declaration files, and has no `check` and
 no React Compiler. TOML, YAML and JSON5 files, and what Bun has for Node's modules in a browser, need the program to run in Bun.
 
+`rkp('ncc', file, options)` is `ncc(file, options)` of `@vercel/ncc`: a program for Node in one file, with the files it reads by their place (`path.join(__dirname, 'a.txt')`) and its native
+addons beside it. `rkp exec ncc build` runs its command. Types are not checked.
+
 Tools that work on a text have their functions too: `rkp.minify('terser', code, options)`, and the same for `uglify-js`, `swc`, `oxc-minify` and `csso`;
 `rkp.transform('swc', code, options)`; `rkp.transform('lightningcss', options)`; and `rkp.transpileModule('typescript', code, options)`. Pack's own are `rkp.transform({ code, file: 'a.ts' })` and
 `rkp.minify({ code })`.

@@ -5806,10 +5806,10 @@ impl<'a> Scanner<'_, 'a> {
                                 self.push(node, pieces);
                                 return;
                             }
-                            // A file left outside the bundle (a native addon) is loaded from where it is.
+                            // A file left outside the bundle (a native addon) is loaded from where it is, and a package under the name that a plugin gave it.
                             let external = self.module.record.request_index(&spec, RequestKind::Require).map(|i| &self.module.edges[i]);
                             if let Some(Edge::External(path)) = external {
-                                if *path != spec && std::path::Path::new(path).is_absolute() {
+                                if *path != spec {
                                     self.bundler.helpers.require_shim = true;
                                     self.push(list[0], vec![Piece::Outside(path.clone())]);
                                     return;
@@ -5831,7 +5831,7 @@ impl<'a> Scanner<'_, 'a> {
                         return;
                     }
                     let at = self.module.record.request_index(ast.atom(spec), RequestKind::Dynamic);
-                    if let Some(Edge::External(path)) = at.map(|i| &self.module.edges[i]).filter(|edge| matches!(edge, Edge::External(path) if self.bundler.copied.contains_key(path.as_str()))) {
+                    if let Some(Edge::External(path)) = at.map(|i| &self.module.edges[i]).filter(|edge| matches!(edge, Edge::External(path) if path != ast.atom(spec) || self.bundler.copied.contains_key(path.as_str()))) {
                         self.push(source, vec![Piece::Outside(path.clone())]);
                     }
                 }

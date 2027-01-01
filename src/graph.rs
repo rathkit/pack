@@ -457,6 +457,10 @@ impl Module {
         if self.path.to_str().is_some_and(|path| path.ends_with(".d.ts")) {
             return false;
         }
+        // (A function in a block is known around it in a script. In a bundle that is strict code it is written out for that, as in CommonJS: `hoist_block_functions`.)
+        if parsed.semantic.scope(parsed.semantic.root_scope()).flags & crate::semantic::scope_flags::BLOCK_FUNCTIONS != 0 {
+            return false;
+        }
         let ast = &parsed.ast;
         if ast.ts_commonjs || parsed.semantic.unresolved().iter().any(|&id| matches!(ast[id].kind, NodeKind::Ident(name) if ast.atom(name) == "arguments")) {
             return false;

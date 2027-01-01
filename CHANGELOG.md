@@ -40,6 +40,7 @@ about stability.
 - `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
+- `rkp('ncc', file, options)` replaces `ncc(file, options)` of `@vercel/ncc`, and `rkp exec ncc build` its command: a program in one file, with the files it reads by their place and its native addons beside it.
 - `rkp('bun', options)` replaces `Bun.build(options)`, in Bun and in Node: entries, pages, splitting, names, maps, plugins, `define`, `env`, `features`, `files` and the rest. Executables, bytecode and declaration files are not made.
 - `--external ./src/big.js`, a file of the project, leaves that file outside, and the output imports it from where it is.
 - `--drop NAME` removes the calls of a function, and `--drop-labels` the statements with a label (API: `drop`, `dropLabels`, also in `rkp('esbuild', …)`, where `dropLabels` had no effect).
@@ -69,6 +70,7 @@ about stability.
 
 ### Fixed
 
+- A package that a plugin leaves outside under another name had its old name in `require()` and `import()`.
 - Two different files with one name in the output (`--asset-names '[name]'` with `a/logo.svg` and `b/logo.svg`) were written over each other. That is an error now.
 - Scripts that Rsbuild's, webpack's and Rspack's commands have Pack write carried a loader for style sheets that nothing loads later, and exports that nothing can read. A small script with a style sheet is 46 bytes, and was 675. A file that is loaded later is about 135 bytes smaller.
 - `let a, b;` and other declarations of several names at the top of an ES module stayed `let` or `const` with `--target es5`.

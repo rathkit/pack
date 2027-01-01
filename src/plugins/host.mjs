@@ -341,7 +341,7 @@ const askParser = (kind, code) => {
   return receiveMessageOnPort(port).message;
 };
 
-const parseModule = (code, options = {}) => {
+export const parseModule = (code, options = {}) => {
   const script = !!options.allowReturnOutsideFunction || options.sourceType === 'script';
   if (options.jsx) throw new Error('this.parse() does not read JSX');
   const key = `${script ? 's' : 'm'}${code}`;

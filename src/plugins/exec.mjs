@@ -108,6 +108,21 @@ function answer(url, context, next) {
     const source = fs.readFileSync(new URL(file), 'utf8').replace(/require\("esbuild"\)/, `((real) => ({ ...real, build: async (options) => (await import(${JSON.stringify(angular)})).build(real, options), context: async (options) => (await import(${JSON.stringify(angular)})).context(real, options) }))(require("esbuild"))`);
     return { format: 'commonjs', shortCircuit: true, source };
   }
+  // (Loaded when it is called: Node 22 does not give an ES module to `require` while there are hooks. The command waits for a watcher at once.)
+  if (/\/@vercel\/ncc\/dist\/ncc\/index\.js$/.test(file)) {
+    return {
+      format: 'commonjs',
+      shortCircuit: true,
+      source: `globalThis[Symbol.for('rathkit.guest')] = true;
+const load = () => import(${JSON.stringify(new URL('./ncc.mjs', import.meta.url).href)});
+module.exports = (input, options = {}) => {
+  if (!options.watch) return load().then(({ ncc }) => ncc(input, options));
+  const made = load().then(({ ncc }) => ncc(input, options));
+  const later = (name) => (...args) => { made.then((watcher) => watcher[name](...args)); };
+  return { handler: later('handler'), rebuild: later('rebuild'), close: later('close') };
+};`,
+    };
+  }
   // (Rspack 2 is an ES module; Rspack 1 and webpack are CommonJS ones.)
   if (query !== 'rathkit-real' && /\/(?:@rspack\/core\/dist|webpack\/lib)\/index\.js$/.test(file)) {
     const tool = file.endsWith('/webpack/lib/index.js') ? 'webpack' : 'rspack';

@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { esbuildCases } from './lib/esbuild-in-code.mjs';
 import { libraryCases, libraryTools } from './lib/library-in-code.mjs';
+import { nccCases } from './lib/ncc-in-code.mjs';
 import { rollupCases } from './lib/rollup-in-code.mjs';
 import { rsbuildCases } from './lib/rsbuild-in-code.mjs';
 import { textCases, textTools } from './lib/text-in-code.mjs';
@@ -51,12 +52,15 @@ for (const [name, build] of Object.entries(libraryTools)) {
   const own = dir && (await import(pathToFileURL([path.join(dir, 'dist', 'index.mjs'), path.join(dir, 'dist', 'index.js')].find((file) => fs.existsSync(file))).href));
   tools[name] = own && { [build]: own[build] ?? own.default?.[build] };
 }
+const nccIn = find('@vercel/ncc');
+tools.ncc = nccIn && { ncc: createRequire(import.meta.url)(nccIn) };
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
-const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
+const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...libraryTools, ncc: 'ncc', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
 /** The file that the command of a tool is. */
 const commandOf = (name) => {
-  const { bin } = find(name) ? JSON.parse(fs.readFileSync(path.join(find(name), 'package.json'), 'utf8')) : {};
-  return path.join(find(name) ?? '', bin?.[name] ?? (typeof bin === 'string' ? bin : ''));
+  const dir = name === 'ncc' ? nccIn : find(name);
+  const { bin } = dir ? JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) : {};
+  return path.join(dir ?? '', bin?.[name] ?? (typeof bin === 'string' ? bin : ''));
 };
 const Html = await load('html-webpack-plugin');
 const Css = await load('mini-css-extract-plugin');
@@ -273,7 +277,7 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : name === 'ncc' ? nccCases : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];

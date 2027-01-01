@@ -36,6 +36,8 @@ export async function right() {
   await rkp('tsup', { entry: ['a.ts'], format: 'cjs', splitting: true });
   await rkp('unbuild', '.', false, { entries: ['a'], rollup: { emitCJS: true } });
   (await rkp('bun', { entrypoints: ['a.ts'], outdir: 'dist', target: 'browser', naming: { entry: '[name].[ext]' } })).outputs[0]!.kind === 'entry-point';
+  Object.keys((await rkp('ncc', 'a.ts', { externals: ['b'], license: 'l.txt' })).assets).length + (await rkp('ncc', 'a.ts')).code.length;
+  rkp('ncc', 'a.ts', { watch: true }).handler(({ err, code }) => void (err?.message ?? code.length));
   await rkp('bunchee', 'a.ts', { format: 'esm', dts: { respectExternal: true } });
   (await (await rkp('rslib', { config: { lib: [{ format: 'esm', dts: true }] } })).build({ lib: ['esm'] })).close();
   (await rkp.transform('swc', 'let a', { jsc: { target: 'es2022', parser: { syntax: 'typescript' } } })).code.length + rkp.minifySync('swc', 'a', { mangle: true }).code.length;
@@ -89,6 +91,8 @@ export function wrong() {
   rkp('tsdown', { entry: 'a.ts', formt: 'esm' });
   // @ts-expect-error 'outDir' does not exist
   rkp('bun', { entrypoints: ['a.ts'], outDir: 'dist' });
+  // @ts-expect-error 'minfy' does not exist
+  rkp('ncc', 'a.ts', { minfy: true });
   // @ts-expect-error 'entri' does not exist
   rkp('tsup', { entri: ['a.ts'] });
   // @ts-expect-error No overload matches this call

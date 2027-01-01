@@ -291,6 +291,52 @@ export function run(args: string[], options?: { cwd?: string; env?: Record<strin
 // The options and results of other tools are typed by their own packages, as the project has them installed. Without a package they are `any`.
 // (The comments keep a missing package from being an error of a project that checks declaration files.)
 
+/** The options of `@vercel/ncc`, which has no types of its own. */
+export interface NccOptions {
+  /** Packages that stay outside, or what is asked for in place of each. A key like `/^name/` is a pattern. */
+  externals?: string[] | Record<string, string>;
+  /** Only files below this folder are taken along. */
+  filterAssetBase?: string;
+  minify?: boolean;
+  sourceMap?: boolean;
+  /** With a map: errors name the places in the sources. On unless it is `false`. */
+  sourceMapRegister?: boolean;
+  /** What the names in the map start with: `../`. */
+  sourceMapBasePrefix?: string;
+  /** Scripts that are taken along as files are put together too. */
+  assetBuilds?: boolean;
+  watch?: boolean;
+  /** The file for the licenses of all packages. */
+  license?: string;
+  target?: string;
+  v8cache?: boolean;
+  /** An ES module. By default it is what the entry is. */
+  esm?: boolean;
+  filename?: string;
+  mainFields?: string[];
+  /** These change nothing here. */
+  cache?: string | false;
+  quiet?: boolean;
+  debugLog?: boolean;
+  transpileOnly?: boolean;
+  production?: boolean;
+}
+
+export interface NccResult {
+  code: string;
+  map: string | undefined;
+  /** The files that belong beside the program. */
+  assets: Record<string, { source: Uint8Array | string; permissions: number }>;
+  symlinks: Record<string, string>;
+  stats: { toJson(): { modules: { name: string; identifier: string; size: number }[] } };
+}
+
+export interface NccWatcher {
+  handler(call: (answer: NccResult & { err?: Error }) => void): void;
+  rebuild(call: () => void): void;
+  close(): void;
+}
+
 /** What comes after the name of each tool in `rkp(tool, …)`: the first argument of the tool's own function. */
 export interface ToolOptions {
   // @ts-ignore
@@ -318,6 +364,7 @@ export interface ToolOptions {
   /** The entry file; `''` for what `package.json` asks for. */
   // @ts-ignore
   bun: import('bun').BuildConfig;
+  ncc: string;
   bunchee: string;
   // @ts-ignore
   swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
@@ -342,6 +389,7 @@ export interface ToolRest {
   // @ts-ignore
   bunchee: Parameters<typeof import('bunchee').bundle> extends [unknown, ...infer Rest] ? Rest : never;
   bun: [];
+  ncc: [options?: NccOptions];
   swc: [];
 }
 
@@ -373,6 +421,7 @@ export interface ToolResults<O> {
   bunchee: ReturnType<typeof import('bunchee').bundle>;
   // @ts-ignore
   bun: Promise<import('bun').BuildOutput>;
+  ncc: Promise<NccResult>;
   // @ts-ignore
   swc: ReturnType<typeof import('@swc/core').bundle>;
 }
@@ -391,6 +440,7 @@ export interface Rkp {
   <O extends ToolOptions['esbuild']>(tool: 'esbuild', options: Known<O, ToolOptions['esbuild']>): ToolResults<O>['esbuild'];
   <T extends 'webpack' | 'rspack'>(tool: T, options: Extract<ToolOptions[T], readonly unknown[]>, ...rest: ToolRest[T]): ToolResults<[]>[T];
   (tool: 'tsdown', options: ToolOptions['tsdown'] & { watch: true | string | string[] }): ToolResults<{ watch: true }>['tsdown'];
+  (tool: 'ncc', file: string, options: NccOptions & { watch: true }): NccWatcher;
   <T extends Tool>(tool: T, options: ToolOptions[T], ...rest: ToolRest[T]): ToolResults<{}>[T];
   /** Pack's own options: the same as {@link build}. */
   (options: Options): Promise<BuildResult>;
