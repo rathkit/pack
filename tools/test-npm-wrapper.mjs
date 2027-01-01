@@ -3,6 +3,7 @@
 //   node tools/test-npm-wrapper.mjs
 import { mkdtempSync, mkdirSync, cpSync, readFileSync, writeFileSync, rmSync, readdirSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -70,6 +71,10 @@ for (const file of ['bridge.js', 'tools.js']) cpSync(join(scope, 'pack', file), 
 const none = run(process.execPath, [join(lonely, 'bin', 'rkp.js'), '--version'], { cwd: lonely });
 if (none.status === 0 || !/there is no build for/.test(none.stderr)) fail(`a missing platform package gave ${none.status} ${none.stderr}`);
 
+// (A free port: another copy of this test may run on the same machine.)
+const port = await new Promise((done) => {
+  const server = createServer().listen(0, '127.0.0.1', () => { const { port: free } = server.address(); server.close(() => done(free)); });
+});
 // The API: the same program, started with options. It is imported as installed, from an ES module.
 writeFileSync(join(project, 'package.json'), JSON.stringify({ type: 'module' }));
 writeFileSync(join(project, 'api-main.js'), 'import note from "./note.txt";\nimport "./style.css";\nconsole.log(__ANSWER__, note.trim());\n');
@@ -157,7 +162,7 @@ const raw = await run(['--version']);
 check(raw.status === 0 && raw.stdout.startsWith('rkp '), 'run');
 
 // The server answers and stops.
-const server = await serve({ entries: 'api-main.js', port: 43917 });
+const server = await serve({ entries: 'api-main.js', port: ${port} });
 const page2 = await fetch(server.url).then((r) => r.text());
 check(/<script/.test(page2), 'the server served a page');
 await server.close();
