@@ -88,6 +88,9 @@ Your project's own Vite reads the configuration, and the files have the names Vi
 `rkp('rollup', options)` and `rkp('rolldown', options)` return a bundle with `generate`, `write` and `close`. `rkp.watch` takes the place of `watch` of both, and
 `rkp.build('rolldown', options)` that of Rolldown's `build`.
 
+`rkp('rsbuild', options)` and `rkp('rslib', options)` stand for `createRsbuild` and `createRslib`. Your project's own package makes the instance, with your plugins, hooks and
+server, and Pack compiles. `watch` of Rslib's `build` is not carried out.
+
 Tools that work on a text have their functions too: `rkp.minify('terser', code, options)`, and the same for `uglify-js`, `swc`, `oxc-minify` and `csso`;
 `rkp.transform('swc', code, options)`; `rkp.transform('lightningcss', options)`; and `rkp.transpileModule('typescript', code, options)`. Pack's own are `rkp.transform({ code, file: 'a.ts' })` and
 `rkp.minify({ code })`.

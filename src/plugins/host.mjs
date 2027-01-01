@@ -2086,7 +2086,7 @@ async function init(params) {
   const ruleLoaders = flatten(rules ?? []).flatMap(function expand(r) { return [r, ...flatten(r.rules ?? []).flatMap(expand), ...flatten(r.oneOf ?? []).flatMap(expand)]; }).flatMap((r) => normalizeUse(r).map((u) => String(u.loader ?? '')));
   const ownPreprocessor = [...pre, ...list, ...post].some((plugin) => /less|sass|scss|stylus/i.test(plugin?.name ?? '')) || ruleLoaders.some((l) => /(?:^|[\\/])(?:sass|less|stylus)-loader(?:[\\/]|$)/.test(l));
   // (Plugins of esbuild's do that themselves.)
-  const preprocessors = hosted?.object && !hosted.compiler ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
+  const preprocessors = hosted?.object && !hosted.compiler && !config.rslib ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
   // (Rollup's plugin for CommonJS turns such modules into ES modules with names that only Rollup can look up. The program reads CommonJS itself.)
   const isForCommonjs = (plugin) => plugin.name === 'commonjs' && handlerOf(plugin.transform);

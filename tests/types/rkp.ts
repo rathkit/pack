@@ -31,6 +31,8 @@ export async function right() {
   (await (await rkp('rolldown', { input: 'a.ts', platform: 'node' })).generate({ minify: true })).output[0].code.length;
   (await rkp.build('rolldown', { input: 'a.ts', write: false, output: { format: 'cjs' } })).output.length + (await rkp.build('rolldown', [{ input: 'a.ts' }])).length;
   await rkp.watch('rolldown', { input: 'a.ts' }).close();
+  (await (await rkp('rsbuild', { cwd: '.', config: { source: { entry: { index: './a.ts' } }, output: { target: 'web' } } })).build()).stats?.hasErrors();
+  (await (await rkp('rslib', { config: { lib: [{ format: 'esm', dts: true }] } })).build({ lib: ['esm'] })).close();
   (await rkp.transform('swc', 'let a', { jsc: { target: 'es2022', parser: { syntax: 'typescript' } } })).code.length + rkp.minifySync('swc', 'a', { mangle: true }).code.length;
   (await rkp('swc', { entry: 'a.js', output: { name: 'a', path: 'b' }, module: {} })).main.code.length;
   (await rkp.minify('terser', { 'a.js': 'a' }, { toplevel: true, compress: { passes: 2 } })).code?.length;
@@ -66,6 +68,10 @@ export function wrong() {
   rkp('rollup', { inputs: 'a.js' });
   // @ts-expect-error 'treeShake' does not exist
   rkp.build('rolldown', { input: 'a.js', treeShake: true });
+  // @ts-expect-error 'targt' does not exist
+  rkp('rsbuild', { config: { output: { targt: 'web' } } });
+  // @ts-expect-error '"es"' is not assignable
+  rkp('rslib', { config: { lib: [{ format: 'es' }] } });
   // @ts-expect-error 'mangel' does not exist
   rkp.minify('terser', 'a', { mangel: true });
   // @ts-expect-error 'minfy' does not exist

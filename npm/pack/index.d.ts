@@ -304,6 +304,10 @@ export interface ToolOptions {
   // @ts-ignore
   rolldown: import('rolldown').InputOptions;
   // @ts-ignore
+  rsbuild: NonNullable<Parameters<typeof import('@rsbuild/core').createRsbuild>[0]>;
+  // @ts-ignore
+  rslib: NonNullable<Parameters<typeof import('@rslib/core').createRslib>[0]>;
+  // @ts-ignore
   swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
 }
 
@@ -317,6 +321,8 @@ export interface ToolRest {
   vite: [];
   rollup: [];
   rolldown: [];
+  rsbuild: [];
+  rslib: [];
   swc: [];
 }
 
@@ -334,6 +340,10 @@ export interface ToolResults<O> {
   rollup: Promise<import('rollup').RollupBuild>;
   // @ts-ignore
   rolldown: Promise<import('rolldown').RolldownBuild>;
+  // @ts-ignore
+  rsbuild: ReturnType<typeof import('@rsbuild/core').createRsbuild>;
+  // @ts-ignore
+  rslib: ReturnType<typeof import('@rslib/core').createRslib>;
   // @ts-ignore
   swc: ReturnType<typeof import('@swc/core').bundle>;
 }

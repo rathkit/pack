@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { esbuildCases } from './lib/esbuild-in-code.mjs';
 import { rollupCases } from './lib/rollup-in-code.mjs';
+import { rsbuildCases } from './lib/rsbuild-in-code.mjs';
 import { textCases, textTools } from './lib/text-in-code.mjs';
 import { viteCases } from './lib/vite-in-code.mjs';
 
@@ -40,8 +41,12 @@ const load = async (name, part = '.', version = '') => {
 };
 const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild'), vite: await load('vite'), rollup: await load('rollup'), rolldown: await load('rolldown') };
 for (const name of textTools) tools[name] = name === 'swc' ? await load('@swc/core') : name === 'typescript' ? await load(name, '.', '5.') : name === 'oxc-minify' ? (await load(name)) ?? (await load('rolldown', './utils')) : await load(name);
+for (const [name, create] of [['rsbuild', 'createRsbuild'], ['rslib', 'createRslib']]) {
+  const dir = find(`@${name}/core`);
+  tools[name] = dir && { create: (await import(pathToFileURL(path.join(dir, 'dist', 'index.js')).href))[create] };
+}
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
-const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
+const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', rsbuild: 'create', rslib: 'create', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
 /** The file that the command of a tool is. */
 const commandOf = (name) => {
   const { bin } = find(name) ? JSON.parse(fs.readFileSync(path.join(find(name), 'package.json'), 'utf8')) : {};
@@ -262,7 +267,7 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];
@@ -278,6 +283,12 @@ for (const [name, tool] of Object.entries(tools)) {
       if (/^(?:vite|rollup|rolldown)$/.test(name)) {
         fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
         fs.symlinkSync(find(name), path.join(dir, 'node_modules', name), 'junction');
+      }
+      if (/^rs(?:build|lib)$/.test(name)) {
+        for (const one of ['rsbuild', 'rslib']) {
+          fs.mkdirSync(path.join(dir, 'node_modules', `@${one}`), { recursive: true });
+          fs.symlinkSync(find(`@${one}/core`), path.join(dir, 'node_modules', `@${one}`, 'core'), 'junction');
+        }
       }
       said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
       clearTimeout(late);

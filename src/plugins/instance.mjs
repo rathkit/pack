@@ -49,4 +49,18 @@ const made = (name, create) => async (options = {}) => {
 };
 
 export const rsbuild = { createRsbuild: made('@rsbuild/core', 'createRsbuild') };
-export const rslib = { createRslib: made('@rslib/core', 'createRslib') };
+
+/** Rslib's settings for Rspack are about its own output. What a library is made of is said to Pack instead, as for `rkp bundle --config rslib.config.ts`. */
+async function createRslib(options = {}) {
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const core = await import(pathToFileURL(entryOf('@rslib/core', cwd)).href);
+  const instance = await core.createRslib(options);
+  const build = async ({ watch, ...how } = {}) => {
+    if (watch) throw new Error('rkp: `watch` of Rslib is not carried out. Run the build again when a file changes.');
+    const { failed, errors, warnings, said } = await (await import(host)).buildLibraries(core, instance.getRslibConfig(), cwd, how);
+    if (failed.length > 0) throw new Error(`The build of ${failed.map(({ id }) => id).join(', ')} failed.\n${said.trim()}`);
+    return { stats: { hasErrors: () => false, hasWarnings: () => warnings.length > 0, toJson: () => ({ errors, warnings }), toString: () => said.trim() }, close: async () => {} };
+  };
+  return { ...instance, build };
+}
+export const rslib = { createRslib };
