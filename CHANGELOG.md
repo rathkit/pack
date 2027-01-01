@@ -50,6 +50,7 @@ about stability.
 ### Fixed
 
 - Two words could become one where the source has no space between them, as code that was minified before often has none: `return"production"===process.env.NODE_ENV?x:y` became `returnx`. It happened with definitions, type casts (`return<T>x`), JSX, lowered syntax and members of a namespace, mostly without `--minify`.
+- `rkp serve --hmr`: a style sheet that a plugin's `handleHotUpdate` names, or that changes together with another file, is swapped in the page. The page was loaded again.
 - `rkp exec` passes a signal to stop on to the command that it runs.
 - A page of `rkp serve` that loaded while a file changed could miss the change, and stayed as it was until the next one. It now hears of it when it connects.
 - In an `iife`, a variable of the program could hide the global that an external module is read from.

@@ -224,13 +224,16 @@ shown.install = (dir, names) => names.every((name) => {
 /** Opens an address, and gives what asks the page: the value of an expression once all the words are in it. */
 shown.visit = async (url) => {
   if (!page) return async () => 'no browser';
-  await page.navigate(url);
+  // (The browser waits for the first of an answer, for as long as it takes.)
+  const opened = await Promise.race([page.navigate(url), new Promise((done) => setTimeout(done, 9000, 'late'))]);
+  if (opened === 'late') console.log(`in code: ${url} gave no answer in 9 seconds`);
   return async (expression, ...words) => {
     let said = '';
     for (const end = Date.now() + 9000; Date.now() < end; await new Promise((done) => setTimeout(done, 15))) {
       said = String(await page.evaluate(expression));
-      if (words.every((word) => said.includes(word))) break;
+      if (words.every((word) => said.includes(word))) return said;
     }
+    console.log(`in code: ${url} did not say ${words.join(' and ')} in 9 seconds: ${said.slice(0, 200)}\n${String(await page.evaluate('document.documentElement.outerHTML')).slice(0, 600)}`);
     return said;
   };
 };
@@ -250,6 +253,7 @@ for (const [name, tool] of Object.entries(tools)) {
     // (A tool that is several functions: each is `rkp.NAME(tool, …)` in its place.)
     const calls = name === 'esbuild' || name === 'vite' ? [{ own: tool }, { own: new Proxy({}, { get: (_, one) => (...args) => (one === 'build' ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
     for (const call of calls) {
+      const late = setTimeout(() => { console.log(`FAIL ${name}: ${title}: no end after two minutes${call === calls[0] ? '' : ', with Pack'}`); process.exit(1); }, 120000);
       const dir = fs.mkdtempSync(path.join(work, 'case-'));
       for (const [file, text] of Object.entries(test.files)) {
         fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
@@ -260,6 +264,7 @@ for (const [name, tool] of Object.entries(tools)) {
         fs.symlinkSync(find('vite'), path.join(dir, 'node_modules', 'vite'), 'junction');
       }
       said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
+      clearTimeout(late);
     }
     if (process.env.RATHKIT_SHOW) console.log(`${title}\n${said[1]}`);
     if (said[0] === said[1] && said[0].trim()) continue;

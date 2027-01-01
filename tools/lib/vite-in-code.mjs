@@ -127,7 +127,7 @@ const programs = {
     const at = `http://127.0.0.1:${port}`;
     const get = (url, headers = {}) => new Promise((done) => http.get(at + url, { headers }, async (r) => { let text = ''; for await (const part of r) text += part; done([r.statusCode, r.headers['x-own'], text]); }));
     const look = await visit(`${at}/some/where?a=1`);
-    const first = await look("document.title + '|' + document.body.innerText.replace(/\\s+/g, ' ') + '|' + globalThis.image + '|' + globalThis.api + '|' + getComputedStyle(document.body).color", 'changed', 'api /one');
+    const first = await look("document.title + '|' + document.body.innerText.replace(/\\s+/g, ' ') + '|' + globalThis.image + '|' + globalThis.api + '|' + getComputedStyle(document.body).color", 'changed', 'api /one', '12046');
     await look('globalThis.kept = 1');
     await new Promise((done) => setTimeout(done, 300));
     server.ws.send('own:hello', 7);
@@ -136,7 +136,10 @@ const programs = {
     fs.writeFileSync(path.join(dir, 'src/name.ts'), "export const name: string = 'second';\n");
     const second = await look("document.title + globalThis.kept + globalThis.loads", 'second');
     fs.writeFileSync(path.join(dir, 'src/a.css'), 'body { color: blue }\n');
-    const style = await look("getComputedStyle(document.body).color + globalThis.kept", '255');
+    await look('getComputedStyle(document.body).color', '0, 0, 255');
+    // (A page that is loaded again for it would do so now.)
+    await new Promise((done) => setTimeout(done, 300));
+    const style = await look('getComputedStyle(document.body).color + globalThis.kept', '0, 0, 255');
     fs.writeFileSync(path.join(dir, 'src/main.js'), "document.title = 'third';\n");
     const third = await look("document.title + globalThis.kept", 'third');
     const others = [await get('/robots.txt'), (await get('/after'))[2].includes('<i>/index.html /after function</i>'), (await get('/nothing.txt'))[0], (await get('/src/server.js'))[2].includes('render')];
@@ -231,7 +234,9 @@ const programs = {
     await two.close();
     fs.writeFileSync(path.join(dir, 'vite.config.js'), "export default { define: { NAME: '\"other\"' }, server: { host: '127.0.0.1' } };\n");
     await until(() => one.config.define.NAME === '"other"' && one.httpServer.address());
-    const second = await title(address(one), 'other');
+    // (The server that ends may still have taken the page's request.)
+    let second = '';
+    for (let i = 0; i < 3 && !second.includes('other'); i++) second = await title(address(one), 'other');
     await one.close();
     return [first, second];
   },

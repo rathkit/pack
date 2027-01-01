@@ -309,7 +309,8 @@ impl ServeState {
         let mut update = None;
         if let Some(before) = known.as_ref() {
             let same_rest = |m: &HmrModule| m.passes.is_some() && before.get(&m.id).is_some_and(|old| without_passes(m) == without_passes(old));
-            let is_chosen = |m: &HmrModule| chosen.as_ref().is_some_and(|c| c.ids.contains(&m.id));
+            // (A style sheet is swapped by a message of its own: its module has nothing that the page could take.)
+            let is_chosen = |m: &HmrModule| !m.id.ends_with(".css") && chosen.as_ref().is_some_and(|c| c.ids.contains(&m.id));
             let changed = modules.iter().filter(|m| is_chosen(m) || !before.get(&m.id).is_some_and(|old| same_code(old, m)));
             // What is left out is still the page's old module: the next update that may have it does.
             let left_out: Vec<String> = chosen.iter().flat_map(|c| before.keys().filter(|id| next.contains_key(*id) && c.leaves_out(id, &next))).cloned().collect();

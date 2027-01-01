@@ -123,7 +123,7 @@ function behind(server, known) {
     const own = config.environments.client;
     const environment = { name: 'client', server: false, options: { ...own, define: { ...define, ...own.define } } };
     const target = { name: 'client', config: { ...config, ...own, define: { ...define, ...own.define } } };
-    line = net.createServer({ noDelay: true }, (socket) => {
+    const local = line = net.createServer({ noDelay: true }, (socket) => {
       sockets.add(socket);
       socket.on('error', () => {});
       socket.pause();
@@ -131,7 +131,8 @@ function behind(server, known) {
       builds.set(copy, { key, socket, token, target, environment, list, shared, dev });
       import(`${host}?build=${copy}`).catch((error) => { config.logger.error(String(error?.stack ?? error)); socket.destroy(); });
     });
-    await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
+    await new Promise((resolve, reject) => local.once('error', reject).once('close', resolve).listen(0, '127.0.0.1', resolve));
+    if (closed) throw new Error('The server is closed');
     fs.writeFileSync(signal, '');
     const file = config.configFile ?? path.join(config.root, 'vite.config.mjs');
     const args = ['serve', ...pages, '--config', file, '--mode', config.mode, '--platform-browser', '--host', '127.0.0.1', '--port', '0', ...(config.server.hmr === false ? [] : ['--hmr', ...(config.isProduction ? ['--no-react-refresh'] : [])])];
@@ -218,14 +219,13 @@ function behind(server, known) {
       answer.once('error', () => res.destroy()).pipe(res);
     },
     /** What the last of the `hotUpdate` hooks is given: `null` when they left the modules as they were. */
-    told(file, modules) {
-      const all = [...(inside?.moduleGraph.getModulesByFile(file) ?? [])];
-      const same = all.length === modules.length && all.every((module) => modules.some(({ id }) => id === module.id));
+    told(file, modules, before) {
+      const same = before.length === modules.length && before.every((module) => modules.some(({ id }) => id === module.id));
       const [{ tell }, name] = verdict(file);
       const ids = modules.map(({ id }) => id).filter(Boolean);
       tell(same ? null : ids);
       // (A file that Pack has not read: nothing but the hook says what it means.)
-      if (all.length === 0 && ids.length > 0) again(ids);
+      if (!same && ids.length > 0 && !inside?.moduleGraph.getModulesByFile(file)?.size) again(ids);
       setTimeout(() => waiting.delete(name), 1000).unref();
     },
     graph: () => inside?.moduleGraph,
@@ -235,7 +235,10 @@ function behind(server, known) {
       const builds = globalThis[Symbol.for('rathkit.hosted-builds')];
       const ended = child && child.exitCode === null && child.signalCode === null ? new Promise((resolve) => child.once('close', resolve)) : null;
       child?.kill('SIGINT');
+      // (One that does not end by itself is not waited for.)
+      const late = setTimeout(() => child?.kill('SIGKILL'), 5000);
       await ended;
+      clearTimeout(late);
       for (const socket of sockets) socket.destroy();
       line?.close();
       for (const copy of builds?.keys() ?? []) if (copy.startsWith(`${key}-`)) builds.delete(copy);
@@ -248,9 +251,17 @@ function serverPlugins(known) {
   let pack = null;
   // (Vite makes the new server before it closes the old one when it starts again, with these same plugins.)
   const open = [];
+  // The modules of a changed file as Vite found them, before the hooks of the other plugins. (A build may have made them anew by the time of the last hook.)
+  const found = new Map();
   const first = {
     name: 'rathkit:before',
     enforce: 'pre',
+    hotUpdate: {
+      order: 'pre',
+      handler({ file, modules }) {
+        if (this.environment.name === 'client') found.set(file, modules);
+      },
+    },
     configResolved(config) {
       // (Before the plugins of the configuration file as well: they are handed the server with our listeners in it.)
       const { plugins } = config;
@@ -289,13 +300,20 @@ function serverPlugins(known) {
             return found.then((module) => module ?? byVite(value));
           };
         }
+        // (That a file changed is no news to Pack, which watches them itself.)
+        let isOfFile = false;
+        const changed = graph.onFileChange.bind(graph);
+        graph.onFileChange = (file) => {
+          isOfFile = true;
+          try { changed(file); } finally { isOfFile = false; }
+        };
         for (const name of ['invalidateModule', 'invalidateAll']) {
           const byVite = graph[name].bind(graph);
           graph[name] = (...args) => {
             const ours = own.graph();
             if (ours && (name === 'invalidateAll' || ours.getModuleById(args[0]?.id))) {
               ours[name](...args);
-              own.again();
+              if (!isOfFile) own.again();
             }
             if (name === 'invalidateAll' || graph.idToModuleMap.get(args[0]?.id) === args[0]) byVite(...args);
           };
@@ -334,8 +352,11 @@ function serverPlugins(known) {
       order: 'post',
       handler({ file, modules }) {
         if (this.environment.name !== 'client' || !pack?.isNeeded) return;
-        const byPack = modules.filter((module) => pack.graph()?.getModuleById(module.id) === module);
-        pack.told(file, byPack);
+        const { idToModuleMap } = this.environment.moduleGraph;
+        const isOurs = (module) => idToModuleMap.get(module.id) !== module;
+        const byPack = modules.filter(isOurs);
+        pack.told(file, byPack, (found.get(file) ?? modules).filter(isOurs));
+        found.delete(file);
         // (Vite updates what it has made itself.)
         return modules.filter((module) => !byPack.includes(module));
       },
