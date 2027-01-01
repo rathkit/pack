@@ -2,11 +2,18 @@
 // The tools whose functions `rkp(tool, …)` takes the place of. A name is here when the same program does the same with the tool and with Pack
 // (tools/run-in-code.mjs in the repository). Design: docs/design/rkp-in-code.md.
 
+/** Functions that a part of the program has under these names, each found when it is called. */
+const all = (part, names) => Object.fromEntries(names.map((name) => [name, (...args) => part()[name](...args)]));
+
 /**
- * name → `main`, the build function that `rkp(name, …)` stands for; `functions`, the others, each called as `rkp.NAME(name, …)`; and `only`, options
- * that no other tool here and Pack itself do not have, to say which name is missing when they are given without one.
+ * name → `main`, the build function that `rkp(name, …)` stands for; `functions`, each called as `rkp.NAME(name, …)`; and `only`, options that no other
+ * tool here and Pack itself do not have, to say which name is missing when they are given without one.
  */
-exports.tools = (host) => ({
-  webpack: { main: (...args) => host().tools.webpack(...args), functions: {}, only: ['module', 'optimization', 'output', 'devServer', 'devtool', 'experiments', 'resolve', 'entry', 'externals', 'performance'] },
-  rspack: { main: (...args) => host().tools.rspack(...args), functions: {}, only: [] },
-});
+exports.tools = (load) => {
+  const esbuild = all(() => load('esbuild').esbuild, ['build', 'context', 'transform', 'formatMessages', 'analyzeMetafile', 'buildSync', 'transformSync', 'formatMessagesSync', 'analyzeMetafileSync']);
+  return {
+    webpack: { main: (...args) => load('host').tools.webpack(...args), functions: {}, only: ['module', 'optimization', 'output', 'devServer', 'devtool', 'experiments', 'resolve', 'entry', 'externals', 'performance'] },
+    rspack: { main: (...args) => load('host').tools.rspack(...args), functions: {}, only: [] },
+    esbuild: { main: esbuild.build, functions: esbuild, only: ['outbase', 'stdin', 'write', 'mangleProps', 'reserveProps', 'dropLabels', 'nodePaths', 'sourceRoot', 'logOverride', 'absPaths'] },
+  };
+};

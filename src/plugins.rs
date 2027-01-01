@@ -366,6 +366,11 @@ pub fn host_source() -> &'static str {
     HOST
 }
 
+/// The functions of esbuild, a file beside that one (`--plugin-host esbuild`).
+pub fn esbuild_source() -> &'static str {
+    include_str!("plugins/esbuild.mjs")
+}
+
 /// `rkp exec COMMAND ARGS`: runs a command of the project (`astro build`) with Vite's `createBuilder` and `build` answered by this program.
 /// The command is one of `node_modules/.bin`, or a file for Node.
 ///
@@ -381,7 +386,7 @@ pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'stat
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs"))] {
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", esbuild_source())] {
             std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
         }
     }

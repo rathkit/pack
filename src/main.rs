@@ -117,6 +117,7 @@ fn real_main() -> ExitCode {
             }
         },
         // For `rkp(options)` of the npm package.
+        Some((cmd, [part])) if cmd == "--plugin-host" && part == "esbuild" => help(rathkit_pack::plugins::esbuild_source()),
         Some((cmd, [])) if cmd == "--plugin-host" => help(rathkit_pack::plugins::host_source()),
         // For Vitest under `rkp exec` (src/plugins/exec.mjs): the modules that its tests need, made ready for Vite's module runner.
         Some((cmd, [])) if cmd == "--runner-modules" => {
@@ -742,6 +743,10 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     use rathkit_pack::graph::GraphOptions;
     let mut entries = Vec::new();
     let mut options = GraphOptions::default();
+    // In the place of esbuild, JSX that nothing is said about calls `React.createElement`.
+    if std::env::var_os("RATHKIT_PLACE_OF").is_some_and(|tool| tool == "esbuild") {
+        options.jsx.automatic = false;
+    }
     let mut outfile: Option<String> = None;
     let mut treeshake = true;
     let mut allow_overwrite = false;
@@ -902,6 +907,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                         eprintln!("error: --stdin: {e}");
                         return Done::Exit(ExitCode::FAILURE);
                     }
+                    // (`--stdin NAME=FILE`, as with an entry.)
+                    let file = match file.split_once('=').filter(|(name, _)| !name.is_empty()) {
+                        Some((name, file)) => {
+                            bundle_options.entry_bases.resize(entries.len(), None);
+                            bundle_options.entry_bases.push(Some(name.to_string()));
+                            file.to_string()
+                        }
+                        None => file,
+                    };
                     let path = rathkit_pack::resolve::normalize(&working_dir().join(&file));
                     entries.push(path.to_string_lossy().into_owned());
                     options.typed = Some(std::sync::Arc::new((path, text)));
@@ -969,17 +983,25 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                     }
                 }
             }
-            // .ext=NAME: files with this extension are loaded as NAME (text, base64, dataurl, binary, file, empty, css, local-css).
+            // .ext=NAME: files with this extension are loaded as NAME (js, jsx, ts, tsx, json, text, base64, dataurl, binary, file, empty, css, local-css, default).
             arg if arg == "--loader" || arg.starts_with("--loader:") => {
                 let spec = if arg == "--loader" { it.next().cloned() } else { Some(arg["--loader:".len()..].to_string()) };
                 match spec.as_deref().and_then(|s| s.split_once('=')) {
-                    Some((ext, name)) => match rathkit_pack::loader::Loader::parse(name) {
-                        Some(loader) => options.loaders.push((format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase()), loader)),
-                        None => {
-                            eprintln!("error: --loader: '{name}' is not a loader (text, base64, dataurl, binary, file, empty, css, local-css)");
-                            return Done::Exit(ExitCode::from(2));
+                    Some((ext, name)) => {
+                        let ext = format!(".{}", ext.trim_start_matches('.').to_ascii_lowercase());
+                        // (The last word on an extension counts.)
+                        options.loaders.retain(|(e, _)| *e != ext);
+                        options.languages.retain(|(e, _)| *e != ext);
+                        match (rathkit_pack::loader::Loader::parse(name), rathkit_pack::loader::Language::parse(name)) {
+                            (Some(loader), _) => options.loaders.push((ext, loader)),
+                            (_, Some(language)) => options.languages.push((ext, language)),
+                            _ if name == "default" => {}
+                            _ => {
+                                eprintln!("error: --loader: '{name}' is not a loader (js, jsx, ts, tsx, json, text, base64, dataurl, binary, file, empty, css, local-css, default)");
+                                return Done::Exit(ExitCode::from(2));
+                            }
                         }
-                    },
+                    }
                     None => {
                         eprintln!("error: --loader needs .ext=name");
                         return Done::Exit(ExitCode::from(2));
@@ -2855,7 +2877,9 @@ fn run_build(job: &Job) -> Outcome {
                     eprintln!("{}: {e}", dir.display());
                     return outcome;
                 }
-                bundle_options.map_base = std::fs::canonicalize(&dir).ok().map(|c| rathkit_pack::resolve::without_verbatim_prefix(&c));
+                // (`RATHKIT_MAP_BASE`: the folder the files go to from here, which need not be there yet.)
+                let base = std::env::var_os("RATHKIT_MAP_BASE").filter(|base| !base.is_empty()).map(std::path::PathBuf::from);
+                bundle_options.map_base = base.or_else(|| std::fs::canonicalize(&dir).ok().map(|c| rathkit_pack::resolve::without_verbatim_prefix(&c)));
             }
             None if bundle_options.sourcemap != rathkit_pack::bundle::SourceMapMode::Inline => {
                 eprintln!("error: --sourcemap writes a file next to the output; give --outfile or --outdir, or use --sourcemap=inline");

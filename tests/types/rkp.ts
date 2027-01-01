@@ -10,6 +10,12 @@ export async function right() {
   rkp('webpack', [{ entry: './x' }, { entry: './y' }]).compilers.length;
   rkp('rspack', { entry: './x', experiments: { css: true } }).hooks.done;
   rkp('rspack', [{ entry: './x' }]).compilers.length;
+  const { outputFiles, metafile } = await rkp('esbuild', { entryPoints: ['a.ts'], write: false, metafile: true });
+  outputFiles[0].text + Object.keys(metafile.inputs);
+  const context = await rkp.context('esbuild', { entryPoints: { a: 'a.ts' }, plugins: [{ name: 'own', setup: (build) => build.onEnd((result) => void result.errors) }] });
+  await context.serve({ port: 8000 });
+  (await rkp.transform('esbuild', 'let a', { loader: 'ts' })).code.length + rkp.transformSync('esbuild', 'let a').map.length;
+  (await rkp.formatMessages('esbuild', [{ text: 'a' }], { kind: 'error' })).join() + rkp.analyzeMetafileSync('esbuild', metafile);
   const { files } = await rkp({ entries: 'src/main.ts', outdir: 'dist' });
   const server = await rkp.serve({ entries: 'src/main.ts', port: 5173 });
   return [files.length, server.url];
@@ -26,6 +32,12 @@ export function wrong() {
   rkp({ entries: 'a', module: {} });
   // @ts-expect-error 'string' is not assignable
   rkp('webpack');
+  // @ts-expect-error Did you mean to write 'entryPoints'?
+  rkp('esbuild', { entryPoint: ['x'] });
+  // @ts-expect-error 'loder' does not exist
+  rkp.transform('esbuild', 'let a', { loder: 'ts' });
+  // @ts-expect-error '"webpack"' is not assignable
+  rkp.context('webpack', { entry: './x' });
   // @ts-expect-error does not exist on type 'Compiler'
   rkp('webpack', { entry: './x' }).compilers;
 }

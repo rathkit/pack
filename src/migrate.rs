@@ -285,26 +285,26 @@ fn mentions(line: &str, what: &str) -> bool {
 }
 
 /// What changes in a script that uses esbuild's JavaScript API, line by line: the import of `esbuild` (the one change `--write` cannot make
-/// for you: the script is yours), and each call or option that `@rathkit/pack` does not have (docs/esbuild-conformance.md).
+/// for you: the script is yours), and each call or option that is not one of `build` (docs/esbuild-conformance.md).
 fn esbuild_api_notes(file: &str, text: &str) -> Vec<String> {
     // (what is written, why it does not carry over)
     const GAPS: &[(&str, &str)] = &[
-        ("context(", "`context()` has no equivalent: there is no context object (`rebuild`, `watch`, `dispose`); use `serve(options)` for a server or `rkp bundle --watch`"),
-        ("transform(", "`transform()` has no equivalent: there is no transform API; the build is `build(options)` on files"),
-        ("transformSync(", "`transformSync()` has no equivalent: there is no transform API; the build is `build(options)` on files"),
-        ("buildSync(", "`buildSync()` has no equivalent: there is no synchronous build; `await build(options)`, or run `rkp bundle`"),
-        ("formatMessages(", "`formatMessages()` is not in the package (`rkp analyze` makes the HTML report of a metafile)"),
-        ("analyzeMetafile(", "`analyzeMetafile()` is not in the package (`rkp analyze` makes the HTML report of a metafile)"),
-        ("analyzeMetafileSync(", "`analyzeMetafileSync()` is not in the package (`rkp analyze` makes the HTML report of a metafile)"),
-        ("write: false", "`write: false` and `outputFiles` are not done: the build always writes"),
-        ("stdin:", "`stdin` is not done: the entry is a file"),
+        ("context(", "`context(…)` becomes `rkp.context('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("transform(", "`transform(…)` becomes `rkp.transform('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("transformSync(", "`transformSync(…)` becomes `rkp.transformSync('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("buildSync(", "`buildSync(…)` becomes `rkp.buildSync('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("formatMessages(", "`formatMessages(…)` becomes `rkp.formatMessages('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("formatMessagesSync(", "`formatMessagesSync(…)` becomes `rkp.formatMessagesSync('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("analyzeMetafile(", "`analyzeMetafile(…)` becomes `rkp.analyzeMetafile('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("analyzeMetafileSync(", "`analyzeMetafileSync(…)` becomes `rkp.analyzeMetafileSync('esbuild', …)`, with `rkp` from @rathkit/pack"),
+        ("write: false", "a build with `write: false` is `rkp('esbuild', options)`, which has `outputFiles`"),
+        ("stdin:", "a build with `stdin` is `rkp('esbuild', options)`"),
         ("mangleProps", "`mangleProps`: mangling properties is not done"),
         ("mangleCache", "`mangleCache`: mangling properties is not done"),
-        ("bundle: false", "`bundle: false` is a TypeError: rkp always bundles"),
-        ("outbase", "`outbase` is not done"),
-        ("supported:", "`supported` is not done"),
+        ("bundle: false", "a build with `bundle: false` is `rkp('esbuild', options)`"),
+        ("outbase", "a build with `outbase` is `rkp('esbuild', options)`"),
         ("dropLabels", "`dropLabels` is not done"),
-        ("metafile: true", "`metafile` is a file name, not `true`"),
+        ("metafile: true", "a build with `metafile: true` is `rkp('esbuild', options)`; `build` takes the name of a file"),
     ];
     let mut notes = Vec::new();
     let mut imports = Vec::new();

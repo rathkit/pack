@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::fxhash::HashedPath;
 use crate::json::Json;
-use crate::loader::{Asset, Loader};
+use crate::loader::{Asset, Language, Loader};
 use crate::module::{ExportSource, ImportName, JsxOptions, ModuleRecord, Request, RequestKind};
 use crate::parser::{ParseError, ParseOptions, Parsed, parse};
 use crate::resolve::{FileSystem, Package, RealFs, ResolveKind, ResolveOptions, Resolver, normalize};
@@ -530,6 +530,8 @@ pub struct GraphOptions {
     pub strict_null_checks: bool,
     /// Loaders chosen by extension (with the dot, lowercase) before the defaults.
     pub loaders: Vec<(String, Loader)>,
+    /// Extensions whose files are read as another language than their name says. An extension is in one of the two lists.
+    pub languages: Vec<(String, Language)>,
     /// Names of copied files: `[name]`, `[hash]` and `[ext]` are filled in.
     pub asset_names: String,
     /// The names of worker scripts, when those are not the names of copied files.
@@ -582,7 +584,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { alone: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { languages: Vec::new(), alone: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -1398,6 +1400,8 @@ impl<'a> Context<'a> {
                 (Some(_), _) if by_plugin && text.is_some_and(looks_like_script) => Kind::Js(None),
                 (Some(l), _) => Kind::Loader(l),
                 (None, Some("json")) if by_plugin && text.is_some_and(|t| !looks_like_json(t)) => Kind::Js(None),
+                _ if !by_plugin && self.language_of(path) == Some(Language::Json) => Kind::Json,
+                _ if !by_plugin && self.language_of(path).is_some() => Kind::Js(None),
                 (None, Some("json")) => Kind::Json,
                 (None, Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cjs" | "cts")) => Kind::Js(None),
                 // A plugin made JavaScript of a file type the bundler does not know (.vue, .svelte).
@@ -1406,7 +1410,7 @@ impl<'a> Context<'a> {
             }
         };
         let kind_now = kind_of(plugin_text.as_deref());
-        if from_type.is_none() && ext_loader.is_none() && !by_plugin && !matches!(extension.as_deref(), Some("json" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cjs" | "cts")) {
+        if from_type.is_none() && ext_loader.is_none() && !by_plugin && self.language_of(path).is_none() && !matches!(extension.as_deref(), Some("json" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cjs" | "cts")) {
             let ext = extension.as_deref().map_or(String::new(), |e| format!(".{e}"));
             let hint = match extension.as_deref() {
                 Some("scss" | "sass") => ": install the package sass (or sass-embedded) in the project to compile it",
@@ -1604,7 +1608,13 @@ impl<'a> Context<'a> {
                     Some(ext) => syntax_for(Path::new(&format!("part.{}", ext.to_ascii_lowercase()))),
                     // (`types.d.ts?url` is a module that exports an address, whatever the file is.)
                     None if loader.is_some() => ParseOptions::new(true),
-                    None => syntax_for(path),
+                    None => match self.language_of(path) {
+                        Some(Language::Jsx) => ParseOptions::new(true).with_jsx(),
+                        Some(Language::Ts) => ParseOptions::new(true).typescript(),
+                        Some(Language::Tsx) => ParseOptions::new(true).typescript().with_jsx(),
+                        Some(Language::Js | Language::Json) => ParseOptions::new(true),
+                        None => syntax_for(path),
+                    },
                 };
                 match syntax_hint {
                     Some("ts") => options = options.typescript(),
@@ -1717,8 +1727,20 @@ impl<'a> Context<'a> {
         Ok(Processed { module, targets, diagnostics })
     }
 
+    /// The language an option gives to files with this one's extension.
+    fn language_of(&self, path: &Path) -> Option<Language> {
+        if self.options.languages.is_empty() {
+            return None;
+        }
+        let ext = format!(".{}", path.extension()?.to_string_lossy().to_ascii_lowercase());
+        self.options.languages.iter().rev().find(|(e, _)| *e == ext).map(|(_, language)| *language)
+    }
+
     /// The loader for a file that is not JavaScript or JSON: an option for its extension, else the default.
     fn loader_for(&self, path: &Path) -> Option<Loader> {
+        if self.language_of(path).is_some() {
+            return None;
+        }
         let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
         let ext = name.rsplit_once('.').map(|(_, e)| format!(".{e}"));
         if let Some(ext) = ext {

@@ -35,7 +35,7 @@ impl Loader {
             "binary" => Loader::Binary,
             "file" => Loader::File,
             "empty" => Loader::Empty,
-            "css" => Loader::Css,
+            "css" | "global-css" => Loader::Css,
             "local-css" => Loader::LocalCss,
             _ => return None,
         })
@@ -63,6 +63,29 @@ impl Loader {
 
     pub fn needs_bytes(self) -> bool {
         matches!(self, Loader::Base64 | Loader::DataUrl | Loader::Binary | Loader::File)
+    }
+}
+
+/// A language that the parser reads, for files whose extension says something else (`--loader .js=jsx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Js,
+    Jsx,
+    Ts,
+    Tsx,
+    Json,
+}
+
+impl Language {
+    pub fn parse(name: &str) -> Option<Language> {
+        Some(match name {
+            "js" => Language::Js,
+            "jsx" => Language::Jsx,
+            "ts" => Language::Ts,
+            "tsx" => Language::Tsx,
+            "json" => Language::Json,
+            _ => return None,
+        })
     }
 }
 
