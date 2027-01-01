@@ -497,6 +497,7 @@ const callHook = async (plugin, name, args, context = createContext(plugin)) => 
       error.plugin ??= plugin.name;
       error.hook ??= name;
     }
+    hosted?.rolled?.failed(error);
     throw error;
   }
 };
@@ -2133,7 +2134,7 @@ async function init(params) {
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
     splitGroups: codeGroups.length > 0 ? codeGroups.map((g) => g.spec) : readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
-    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife', umd: 'umd', amd: 'amd' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, defaultAlone: !!hosted?.target && !hosted.compiler && ownOutput.exports !== 'named', unreadEntries: !!hosted?.target && !hosted.compiler && !environment.server && !own.build?.lib && !(own.build?.rolldownOptions?.preserveEntrySignatures ?? own.build?.rollupOptions?.preserveEntrySignatures), globals: typeof ownOutput.globals === 'function' ? Object.fromEntries(toArray(own.build?.rolldownOptions?.external ?? own.build?.rollupOptions?.external).filter((name) => typeof name === 'string').map((name) => [name, ownOutput.globals(name)])) : ownOutput.globals ?? null, oneSheet: own.build?.cssCodeSplit === false || !!hosted?.output?.cssFileName, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
+    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife', umd: 'umd', amd: 'amd' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, defaultAlone: !!hosted?.target && !hosted.compiler && ownOutput.exports !== 'named', unreadEntries: hosted?.rolled ? own.build.rolldownOptions.preserveEntrySignatures === false : !!hosted?.target && !hosted.compiler && !environment.server && !own.build?.lib && !(own.build?.rolldownOptions?.preserveEntrySignatures ?? own.build?.rollupOptions?.preserveEntrySignatures), globals: typeof ownOutput.globals === 'function' ? Object.fromEntries(toArray(own.build?.rolldownOptions?.external ?? own.build?.rollupOptions?.external).filter((name) => typeof name === 'string').map((name) => [name, ownOutput.globals(name)])) : ownOutput.globals ?? null, oneSheet: own.build?.cssCodeSplit === false || !!hosted?.output?.cssFileName, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
     // (An app's pages and lazy files have the addresses that the `base` of its Vite config gives them.)
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : hosted?.target && !hosted.compiler && !environment.server ? settings.base ?? '/' : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],

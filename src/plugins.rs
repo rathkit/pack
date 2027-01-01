@@ -377,6 +377,7 @@ pub fn functions_source(tool: &str) -> Option<&'static str> {
     match tool {
         "esbuild" => Some(include_str!("plugins/esbuild.mjs")),
         "vite" => Some(include_str!("plugins/vite.mjs")),
+        "rollup" => Some(include_str!("plugins/rollup.mjs")),
         _ => None,
     }
 }
