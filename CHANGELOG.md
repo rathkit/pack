@@ -48,6 +48,7 @@ about stability.
 
 ### Fixed
 
+- Two words could become one where the source has no space between them, as code that was minified before often has none: `return"production"===process.env.NODE_ENV?x:y` became `returnx`. It happened with definitions, type casts (`return<T>x`), JSX, lowered syntax and members of a namespace, mostly without `--minify`.
 - `rkp exec` passes a signal to stop on to the command that it runs.
 - `rkp serve` shows the page that a plugin of the configuration makes (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), and not one of its own; with several entries, each page loads its own script. `publicDir` of a Vite config is used.
 - webpack's `done` and `afterEmit` hooks are called under `rkp serve`.

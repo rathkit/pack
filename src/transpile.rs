@@ -363,6 +363,9 @@ impl Work<'_> {
                 continue; // inside one that was written
             }
             out.copy(self.source, at, edit.start);
+            if let Some(Piece::Text(t)) = edit.pieces.first() {
+                out.keep_apart(t);
+            }
             for piece in &edit.pieces {
                 match piece {
                     Piece::Text(t) => {
@@ -385,9 +388,17 @@ struct Out {
 }
 
 impl Out {
+    /// A space, where the last word so far and the first of `next` would be one (`return<T>x`).
+    fn keep_apart(&mut self, next: &str) {
+        if next.chars().next().is_some_and(crate::bundle::in_word) && self.text.chars().next_back().is_some_and(crate::bundle::in_word) {
+            self.text.push(' ');
+        }
+    }
+
     /// Source text as it is, with a mark at each word.
     fn copy(&mut self, source: &str, from: u32, to: u32) {
         let piece = &source[from as usize..to as usize];
+        self.keep_apart(piece);
         let base = self.text.len() as u32;
         let mut inside = false;
         for (i, b) in piece.bytes().enumerate() {
@@ -451,6 +462,8 @@ mod tests {
             assert!(for_plugins(source, "a.ts", &JsxOptions::default()).is_none(), "{source}");
         }
         assert!(for_plugins("a", "a.js", &JsxOptions::default()).is_none());
+        // (Two words stay two.)
+        assert_eq!(for_plugins("const f=(x)=>{return<any>x}", "a.ts", &JsxOptions::default()).unwrap().0, "const f=(x)=>{return x}");
     }
 
     #[test]
