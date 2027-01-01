@@ -117,7 +117,7 @@ fn real_main() -> ExitCode {
             }
         },
         // For `rkp(options)` of the npm package.
-        Some((cmd, [part])) if cmd == "--plugin-host" && part == "esbuild" => help(rathkit_pack::plugins::esbuild_source()),
+        Some((cmd, [part])) if cmd == "--plugin-host" && rathkit_pack::plugins::functions_source(part).is_some() => help(rathkit_pack::plugins::functions_source(part).unwrap_or_default()),
         Some((cmd, [])) if cmd == "--plugin-host" => help(rathkit_pack::plugins::host_source()),
         // For Vitest under `rkp exec` (src/plugins/exec.mjs): the modules that its tests need, made ready for Vite's module runner.
         Some((cmd, [])) if cmd == "--runner-modules" => {

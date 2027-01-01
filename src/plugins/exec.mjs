@@ -103,8 +103,8 @@ function answer(url, context, next) {
     shortCircuit: true,
     source: `export * from ${real};
 import * as vite from ${real};
-let count = 0;
-const open = async (config) => (await import(${JSON.stringify(host)} + '?app=' + process.pid + '-' + ++count + '-' + Date.now())).openBuilder(vite, config ?? {});
+import { packed } from ${JSON.stringify(new URL('./vite.mjs', import.meta.url).href)};
+const pack = packed(vite);
 const forVitest = async (config) => (await import(${JSON.stringify(runner)})).forVitest(config);
 export const resolveConfig = async (config, ...rest) => vite.resolveConfig(await forVitest(config), ...rest);
 export const createServer = async (config) => {
@@ -112,12 +112,8 @@ export const createServer = async (config) => {
   (await import(${JSON.stringify(runner)})).attach(server);
   return server;
 };
-export const createBuilder = (config) => open(config);
-export const build = async (config) => {
-  if (config?.build?.watch) return vite.build(config);
-  const builder = await open(config);
-  return builder.build(builder.environments[builder.config.build.ssr ? 'ssr' : 'client']);
-};
+export const createBuilder = (config) => pack.createBuilder(config);
+export const build = (config) => (config?.build?.watch ? vite.build(config) : pack.build(config));
 `,
   };
 }

@@ -1,7 +1,7 @@
 // `rkp` in place of another tool in a program: the same options are built with the tool and with Pack, and what the files do is compared, in a
 // browser and in Node.js.
 //
-//   RATHKIT_RSBUILD_DEPS=DIR RATHKIT_TEST_DEPS=DIR node tools/run-in-code.mjs [PATH OF rkp] [CASE]
+//   RATHKIT_RSBUILD_DEPS=DIR RATHKIT_TEST_DEPS=DIR node tools/run-in-code.mjs [PATH OF rkp] [CASE] [TOOL]
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -11,6 +11,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { esbuildCases } from './lib/esbuild-in-code.mjs';
+import { viteCases } from './lib/vite-in-code.mjs';
 
 const root = path.dirname(import.meta.dirname);
 process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2] ?? process.env.RATHKIT_PACK_BIN ?? path.join(root, 'target', 'release', process.platform === 'win32' ? 'rkp.exe' : 'rkp'));
@@ -34,7 +35,7 @@ const load = async (name) => {
   const module = await import(pathToFileURL(path.join(dir, typeof start === 'string' ? start : main)).href);
   return module.rspack ?? module.default ?? module;
 };
-const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild') };
+const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild'), vite: await load('vite') };
 const Html = await load('html-webpack-plugin');
 const Css = await load('mini-css-extract-plugin');
 const cssLoader = find('css-loader') && createRequire(import.meta.url).resolve(find('css-loader'));
@@ -202,6 +203,17 @@ async function used(call, dir) {
   return said.join('\n');
 }
 
+/** What a folder says when it is opened in the browser: the value of `expression`, once `word` is in it. */
+async function shown(dir, expression, word) {
+  if (!page) return 'no browser';
+  here = dir;
+  uncaught = [];
+  await page.navigate(`http://127.0.0.1:${server.address().port}/`);
+  let said = '';
+  for (const end = Date.now() + 5000; Date.now() < end && !said.includes(word); await new Promise((done) => setTimeout(done, 15))) said = String(await page.evaluate(expression));
+  return said + uncaught.join();
+}
+
 let failed = 0;
 let count = 0;
 for (const [name, tool] of Object.entries(tools)) {
@@ -209,17 +221,22 @@ for (const [name, tool] of Object.entries(tools)) {
     console.log(`in code: ${name} is not installed; it is not compared`);
     continue;
   }
-  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : cases)) {
+  if (process.argv[4] && process.argv[4] !== name) continue;
+  for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && !test.node && !test.use) || (test.needs && !test.needs())) continue;
     count++;
     const said = [];
     // (A tool that is several functions: each is `rkp.NAME(tool, …)` in its place.)
-    const calls = name === 'esbuild' ? [{ esbuild: tool }, { esbuild: new Proxy({}, { get: (_, one) => (...args) => (one === 'build' ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
+    const calls = name === 'esbuild' || name === 'vite' ? [{ own: tool }, { own: new Proxy({}, { get: (_, one) => (...args) => (one === 'build' ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
     for (const call of calls) {
       const dir = fs.mkdtempSync(path.join(work, 'case-'));
       for (const [file, text] of Object.entries(test.files)) {
         fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
         fs.writeFileSync(path.join(dir, file), text);
+      }
+      if (name === 'vite') {
+        fs.mkdirSync(path.join(dir, 'node_modules'));
+        fs.symlinkSync(find('vite'), path.join(dir, 'node_modules', 'vite'), 'junction');
       }
       said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
     }

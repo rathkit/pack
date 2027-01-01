@@ -142,4 +142,4 @@ const programs = {
   },
 };
 
-export const esbuildCases = Object.fromEntries(Object.entries(programs).map(([title, program]) => [title, { files, use: async ({ esbuild }, dir) => (await program(esbuild, fs.realpathSync(dir))).map((one) => JSON.stringify(one)).join('\n').replaceAll(fs.realpathSync(dir), 'DIR') }]));
+export const esbuildCases = Object.fromEntries(Object.entries(programs).map(([title, program]) => [title, { files, use: async ({ own }, dir) => (await program(own, fs.realpathSync(dir))).map((one) => JSON.stringify(one)).join('\n').replaceAll(fs.realpathSync(dir), 'DIR') }]));
