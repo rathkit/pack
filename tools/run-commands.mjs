@@ -79,7 +79,13 @@ await Promise.all(Object.entries(tools).map(async ([name, { from, command, main 
       mkdirSync(dirname(join(dir, file)), { recursive: true });
       writeFileSync(join(dir, file), text);
     }
-    symlinkSync(realpathSync(from), join(dir, 'node_modules'), 'junction');
+    // (Each package by its real path: on Windows a relative link, as pnpm makes them, leads elsewhere behind a linked folder.)
+    for (const entry of readdirSync(from).filter((name) => name === '.bin' || !name.startsWith('.'))) {
+      for (const name of entry.startsWith('@') ? readdirSync(join(from, entry)).map((each) => join(entry, each)) : [entry]) {
+        mkdirSync(dirname(join(dir, 'node_modules', name)), { recursive: true });
+        symlinkSync(realpathSync(join(from, name)), join(dir, 'node_modules', name), 'junction');
+      }
+    }
     return dir;
   };
   const ways = [['own', (...args) => [process.execPath, [join(from, main), ...args]]], ['pack', (...args) => [bin, ['exec', command, ...args]]]];
