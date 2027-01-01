@@ -2088,6 +2088,10 @@ async function init(params) {
   // (Plugins of esbuild's do that themselves.)
   const preprocessors = hosted?.object && !hosted.compiler ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
+  // (Rollup's plugin for CommonJS turns such modules into ES modules with names that only Rollup can look up. The program reads CommonJS itself.)
+  const isForCommonjs = (plugin) => plugin.name === 'commonjs' && handlerOf(plugin.transform);
+  const readsCommonjs = plugins.some(isForCommonjs);
+  plugins = plugins.filter((plugin) => !isForCommonjs(plugin));
   if (hosted?.collector) plugins.push(hosted.collector);
   const { manifest } = environment.options.build ?? {};
   // An environment of a Vite config is built (`--environment NAME`, or `--ssr`, which is `ssr`): its files are named and referred to as the config says.
@@ -2131,6 +2135,7 @@ async function init(params) {
     styleOnly: !params.config,
     serve: !cli.serve ? null : hosted?.dev ? { ...serverSettings({ hmr: settings.server?.hmr, publicDirs: [] }), behind: hosted.dev.open({ send, moduleGraph, transformIndexHtml }) } : serverSettings(settings.server),
     server: environment.server,
+    markedDefault: readsCommonjs,
     emitAssets: environment.server && own.build?.emitAssets === true,
     packageRules: environment.server && (own.resolve?.external === true || own.resolve?.noExternal === true || toArray(own.resolve?.external ?? []).length + toArray(own.resolve?.noExternal ?? []).length > 0),
     hooks,

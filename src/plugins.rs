@@ -109,6 +109,8 @@ pub struct HostInfo {
     pub server: bool,
     /// `build.ssrEmitAssets` (or an environment's `build.emitAssets`): a server build writes its style sheets and copied files too.
     pub emit_assets: bool,
+    /// The configuration has Rollup's plugin for CommonJS, which is left out: what `import x` of such a module means is as it says.
+    pub marked_default: bool,
     /// The config has something to say about which packages a server build bundles (see `server_package`).
     package_rules: bool,
 }
@@ -665,6 +667,7 @@ impl PluginHost {
             host.info.asks_names = names.get("asks").and_then(Json::as_bool).unwrap_or(false);
         }
         let flag = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
+        host.info.marked_default = flag("markedDefault");
         (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
         host.info.builds_urls = flag("buildsUrls");
         host.info.for_browser = flag("forBrowser");

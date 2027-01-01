@@ -24,6 +24,13 @@ export async function right() {
   front.middlewares.use((_req, _res, next) => next());
   await front.transformIndexHtml('/', '<html></html>');
   (await rkp.preview('vite', { preview: { port: 1 } })).printUrls();
+  const bundle = await rkp('rollup', { input: 'a.js', plugins: [{ name: 'own', transform: (code, id) => (id ? code : null) }], onwarn: (warning) => void warning.code });
+  (await bundle.write({ dir: 'dist', format: 'umd', name: 'Own' })).output[0].exports.join();
+  await bundle.close();
+  rkp.watch('rollup', { input: 'a.js', output: { file: 'b.js' } }).on('event', (event) => void (event.code === 'BUNDLE_END' && event.result.close()));
+  (await (await rkp('rolldown', { input: 'a.ts', platform: 'node' })).generate({ minify: true })).output[0].code.length;
+  (await rkp.build('rolldown', { input: 'a.ts', write: false, output: { format: 'cjs' } })).output.length + (await rkp.build('rolldown', [{ input: 'a.ts' }])).length;
+  await rkp.watch('rolldown', { input: 'a.ts' }).close();
   const { files } = await rkp({ entries: 'src/main.ts', outdir: 'dist' });
   const server = await rkp.serve({ entries: 'src/main.ts', port: 5173 });
   return [files.length, server.url];
@@ -46,6 +53,10 @@ export function wrong() {
   rkp.transform('esbuild', 'let a', { loder: 'ts' });
   // @ts-expect-error 'outdir' does not exist
   rkp('vite', { build: { outdir: 'x' } });
+  // @ts-expect-error 'inputs' does not exist
+  rkp('rollup', { inputs: 'a.js' });
+  // @ts-expect-error 'treeShake' does not exist
+  rkp.build('rolldown', { input: 'a.js', treeShake: true });
   // @ts-expect-error '"webpack"' is not assignable
   rkp.context('webpack', { entry: './x' });
   // @ts-expect-error does not exist on type 'Compiler'

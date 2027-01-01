@@ -271,6 +271,8 @@ pub struct Options {
     pub guess_globals: bool,
     /// Nobody reads what the entries export, so it is left out (but for an entry that is also loaded with `import()`).
     pub unread_entries: bool,
+    /// A `default` import of CommonJS follows the `__esModule` convention everywhere, as `@rollup/plugin-commonjs` has it, and not Node's rules in a package of ES modules.
+    pub marked_default: bool,
     /// For `Iife`: the global variable the entry's exports are assigned to.
     pub global_name: Option<String>,
     /// For `Iife`: which global holds each external module, as `(specifier, global)`.
@@ -444,7 +446,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -455,7 +457,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, wrapped, splitting, scripts, script_links,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -1067,6 +1069,7 @@ struct Bundler<'a> {
     globals: Vec<(String, String)>,
     universal: Option<Universal>,
     unread_entries: bool,
+    marked_default: bool,
     /// ES modules that run when first loaded, not at startup.
     wrapped: HashSet<ModuleId>,
     splitting: bool,
@@ -1642,6 +1645,7 @@ impl<'a> Bundler<'a> {
             globals: Vec::new(),
             universal: None,
             unread_entries: false,
+            marked_default: false,
             wrapped: HashSet::default(),
             splitting: false,
             scripts: None,
@@ -1699,6 +1703,7 @@ impl<'a> Bundler<'a> {
         self.globals = options.globals.clone();
         self.universal = options.universal;
         self.unread_entries = options.unread_entries;
+        self.marked_default = options.marked_default;
         let graph = self.graph;
         self.mapping = options.sourcemap != SourceMapMode::None;
         if let Some(name) = &options.file_name {
@@ -4201,7 +4206,8 @@ impl<'a> Bundler<'a> {
     fn binding_pieces(&mut self, from: Option<ModuleId>, binding: &Binding) -> Vec<Piece> {
         // What a federated import reads follows the `__esModule` convention, as the other bundlers read it.
         let node = self.node_mode(from);
-        let flag_of = |graph: &Graph, module: ModuleId| if node && !graph.module(module).path.starts_with(crate::federation::ROOT) { ", 1)" } else { ")" };
+        let marked = self.marked_default;
+        let flag_of = |graph: &Graph, module: ModuleId| if node && !marked && !graph.module(module).path.starts_with(crate::federation::ROOT) { ", 1)" } else { ")" };
         match binding {
             Binding::Symbol { module, symbol } => {
                 let key = Key::Symbol(*module, *symbol);
@@ -4296,6 +4302,7 @@ impl<'a> Bundler<'a> {
         fork.globals = self.globals.clone();
         fork.universal = self.universal;
         fork.unread_entries = self.unread_entries;
+        fork.marked_default = self.marked_default;
         fork.splitting = self.splitting;
         fork.scripts = self.scripts.clone();
         fork.apart = self.apart.clone();
@@ -4500,7 +4507,7 @@ impl<'a> Bundler<'a> {
         let graph = self.graph;
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
         (self.preserve, self.preserve_entries, self.splitting, &self.scripts, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
-        format!("{:?}", (self.target, self.cjs_exports, self.format, (self.universal, self.unread_entries, &self.global_name), &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
+        format!("{:?}", (self.target, self.cjs_exports, self.format, (self.universal, self.unread_entries, self.marked_default, &self.global_name), &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
         // (Which modules have a chunk of their own decides how `import()` of them is written.)
         let mut apart: Vec<&std::path::Path> = self.apart.iter().map(|&m| graph.module(m).path.as_path()).collect();

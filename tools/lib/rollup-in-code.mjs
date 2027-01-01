@@ -221,6 +221,29 @@ const ofRollup = {
     return [output.length, /not in it/.test(output[0].code), run(dir, "import { typed } from './out/typed.js'; console.log(typed('x'))")];
   },
 };
+Object.assign(ofRollup, {
+  'CommonJS with its plugin': async ({ make, load }, dir) => {
+    const commonjs = await load('@rollup/plugin-commonjs');
+    fs.writeFileSync(at(dir, 'src/d.cjs'), 'exports.v = 9;\n');
+    const pairs = [
+      ['exports.x = 5;', "import { x } from './c.cjs'; console.log(x);"],
+      ["const o = { x: 5 }; module.exports = o; o['z'] = 7;", "import c, { z } from './c.cjs'; console.log(c.x, z);"],
+      ['module.exports = { x: 5 };', "import * as n from './c.cjs'; console.log(n.x, n.default.x);"],
+      ["const d = require('./d.cjs'); exports.x = d.v;", "import { x } from './c.cjs'; console.log(x);"],
+      ['module.exports = function f() { return 3; }; module.exports.helper = 4;', "import f, { helper } from './c.cjs'; console.log(f(), helper);"],
+      ["Object.defineProperty(exports, '__esModule', { value: true }); exports.default = () => 'compiled'; exports.other = 1;", "import f, { other } from './c.cjs'; console.log(f(), other);"],
+    ];
+    const said = [];
+    for (const [c, entry] of pairs) {
+      fs.writeFileSync(at(dir, 'src/c.cjs'), `${c}\n`);
+      fs.writeFileSync(at(dir, 'src/entry.js'), `${entry}\n`);
+      const bundle = await make({ input: at(dir, 'src/entry.js'), plugins: [commonjs()], ...quiet });
+      await bundle.write({ dir: at(dir, 'out') });
+      said.push(run(dir, "import './out/entry.js'"));
+    }
+    return said;
+  },
+});
 const ofRolldown = {
   'build()': async ({ t }, dir) => {
     fs.writeFileSync(at(dir, 'src/typed.tsx'), "import { d } from 'dep';\nimport data from './data.json';\nconst h = (tag: string) => tag;\nexport const typed = (a: string): string => [a, d, data.version, NAME, <b />].join();\n");

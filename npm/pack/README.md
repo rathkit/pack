@@ -74,7 +74,7 @@ webpack(options, callback); // before
 rkp('webpack', options, callback); // after
 ```
 
-`rkp('rspack', …)`, `rkp('esbuild', …)` and `rkp('vite', …)` do the same for those. With webpack and Rspack you get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
+`rkp('rspack', …)`, `rkp('esbuild', …)`, `rkp('vite', …)`, `rkp('rollup', …)` and `rkp('rolldown', …)` do the same for those. With webpack and Rspack you get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
 `webpack` or `@rspack/core` that your project has. The files are plain scripts, CommonJS or ES modules, as your configuration asks.
 
 The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build`, `rkp exec rspack serve`.
@@ -84,6 +84,9 @@ esbuild's other functions keep their names: `rkp.transform('esbuild', code, opti
 
 `rkp('vite', config)` is `build(config)` of Vite, and `rkp.createBuilder`, `rkp.createServer` and `rkp.preview` take the place of its other functions.
 Your project's own Vite reads the configuration, and the files have the names Vite gives them.
+
+`rkp('rollup', options)` and `rkp('rolldown', options)` return a bundle with `generate`, `write` and `close`. `rkp.watch` takes the place of `watch` of both, and
+`rkp.build('rolldown', options)` that of Rolldown's `build`.
 
 This is meant for the move. Without a name, `rkp(options)` takes Pack's own options and is the same as `build(options)`.
 
