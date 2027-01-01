@@ -1513,6 +1513,11 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         if host.info.one_file {
             bundle_options.splitting = false;
         }
+        for (spec, name) in &host.info.globals {
+            if !bundle_options.globals.iter().any(|(other, _)| other == spec) {
+                bundle_options.globals.push((spec.clone(), name.clone()));
+            }
+        }
         bundle_options.css_minify = host.info.css_minify;
         // (A page has the sheets of its scripts put in it.)
         bundle_options.one_sheet = host.info.one_sheet && !entries.iter().any(|e| e.to_ascii_lowercase().ends_with(".html"));
@@ -1678,9 +1683,15 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         }
     } else {
         let mut expanded = Vec::new();
-        for entry in &entries {
+        // The first script of a page has the name that the page was given, and with a Vite config that of the page itself, as Vite names it.
+        let given = std::mem::take(&mut bundle_options.entry_bases);
+        let of_page = plugin_host.as_ref().is_some_and(|h| h.info.builds_urls);
+        let mut bases: Vec<Option<String>> = Vec::new();
+        for (at, entry) in entries.iter().enumerate() {
+            let base = given.get(at).cloned().flatten();
             if !entry.to_ascii_lowercase().ends_with(".html") {
                 expanded.push(entry.clone());
+                bases.push(base);
                 continue;
             }
             let file = rathkit_pack::graph::absolute(&cwd, entry);
@@ -1725,8 +1736,13 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 eprintln!("error: {entry} has no <script type=\"module\" src=\"...\"> to build");
                 return Done::Exit(ExitCode::FAILURE);
             }
+            bases.push(base.or_else(|| std::path::Path::new(entry).file_stem().filter(|_| of_page).map(|stem| stem.to_string_lossy().into_owned())));
             expanded.extend(scripts.iter().chain(&styles).map(|(s, path)| if by_plugin.contains(path) { s.src.clone() } else { path.to_string_lossy().into_owned() }));
+            bases.resize(expanded.len(), None);
             pages.push(Page { file, html, scripts, styles });
+        }
+        if bases.iter().any(Option::is_some) {
+            bundle_options.entry_bases = bases;
         }
         if !pages.is_empty() && outdir.is_none() {
             eprintln!("error: a page is written next to its scripts; give --outdir");

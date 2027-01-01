@@ -4444,7 +4444,7 @@ impl<'a> Bundler<'a> {
         let graph = self.graph;
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
         (self.preserve, self.preserve_entries, self.splitting, &self.scripts, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
-        format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
+        format!("{:?}", (self.target, self.cjs_exports, self.format, (self.universal, &self.global_name), &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
         // (Which modules have a chunk of their own decides how `import()` of them is written.)
         let mut apart: Vec<&std::path::Path> = self.apart.iter().map(|&m| graph.module(m).path.as_path()).collect();

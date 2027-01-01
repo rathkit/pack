@@ -20,7 +20,8 @@ const files = {
 const quiet = { logLevel: 'silent' };
 const inside = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => path.relative(dir, path.join(one.parentPath, one.name)).replaceAll('\\', '/').replace(/-[\w-]{8}\./, '-HASH.')).sort();
 const plain = (name) => name.replace(/-[\w-]{8}\./, '-HASH.');
-const shape = ({ output }) => output.map((file) => [file.type, plain(file.fileName), file.type === 'chunk' ? [file.isEntry, file.isDynamicEntry, file.name, file.exports, file.dynamicImports.map(plain), typeof file.code] : [file.names ?? [], typeof file.source === 'string']]).sort((a, b) => (a[1] < b[1] ? -1 : 1));
+// (Pack writes a source map for style sheets as well.)
+const shape = ({ output }) => output.filter((file) => !/\.css\.map$/.test(file.fileName)).map((file) => [file.type, plain(file.fileName), file.type === 'chunk' ? [file.isEntry, file.isDynamicEntry, file.name, file.exports, file.dynamicImports.map(plain), typeof file.code] : [file.names ?? [], typeof file.source === 'string']]).sort((a, b) => (a[1] < b[1] ? -1 : 1));
 const caught = (call) => Promise.resolve().then(call).then(() => 'went well', (error) => error);
 const run = (dir, text, more = ['--input-type=module']) => { const { stdout, stderr } = spawnSync(process.execPath, [...more, '-e', text], { cwd: dir, encoding: 'utf8' }); return (stdout + stderr.split('\n').filter((line) => /Error/.test(line)).join()).trim(); };
 const until = async (true_) => { for (const end = Date.now() + 9000; Date.now() < end; await new Promise((done) => setTimeout(done, 20))) if (true_()) return true; return false; };
@@ -37,7 +38,7 @@ const programs = {
   'the configuration of the project, and plugins': async (v, dir) => {
     fs.writeFileSync(path.join(dir, 'vite.config.js'), "export default ({ command, mode }) => ({ base: '/app/', define: { NAME: JSON.stringify(command + mode) }, build: { outDir: 'from-file' } });\n");
     const said = [];
-    const plugin = { name: 'own', config: (config, env) => void said.push(env.command, env.mode), configResolved: (config) => void said.push(config.base, config.build.outDir, config.root === dir), buildStart: () => void said.push('start'), resolveId: (id) => (id === 'virtual:x' ? '\0x' : undefined), load: (id) => (id === '\0x' ? 'export default "virtual"' : undefined), transform: (code, id) => (id.endsWith('/name.ts') ? code.replace("'name'", "'changed'") : undefined), generateBundle(options, bundle) { said.push(options.format, Object.keys(bundle).length); this.emitFile({ type: 'asset', fileName: 'own.txt', source: 'own' }); }, writeBundle: () => void said.push('written'), closeBundle: () => void said.push('closed'), transformIndexHtml: (html) => html.replace('<title>a', '<title>b') };
+    const plugin = { name: 'own', config: (config, env) => void said.push(env.command, env.mode), configResolved: (config) => void said.push(config.base, config.build.outDir, config.root === dir), buildStart: () => void said.push('start'), resolveId: (id) => (id === 'virtual:x' ? '\0x' : undefined), load: (id) => (id === '\0x' ? 'export default "virtual"' : undefined), transform: (code, id) => (id.endsWith('/name.ts') ? code.replace(/(['"])name\1/, '"changed"') : undefined), generateBundle(options, bundle) { said.push(options.format, Object.keys(bundle).length); this.emitFile({ type: 'asset', fileName: 'own.txt', source: 'own' }); }, writeBundle: () => void said.push('written'), closeBundle: () => void said.push('closed'), transformIndexHtml: (html) => html.replace('<title>a', '<title>b') };
     await v.build({ root: dir, mode: 'staging', plugins: [plugin], ...quiet });
     const html = fs.readFileSync(path.join(dir, 'from-file/index.html'), 'utf8');
     const script = fs.readdirSync(path.join(dir, 'from-file/assets')).filter((name) => name.endsWith('.js')).map((name) => fs.readFileSync(path.join(dir, 'from-file/assets', name), 'utf8')).join('');
@@ -45,11 +46,11 @@ const programs = {
   },
   'a library in two formats': async (v, dir) => {
     const result = await v.build({ root: dir, configFile: false, publicDir: false, build: { lib: { entry: 'src/lib.js', name: 'Own', formats: ['es', 'cjs'], fileName: 'own' }, rolldownOptions: { external: ['node:path'] } }, ...quiet });
-    return [Array.isArray(result), result.map(shape), inside(path.join(dir, 'dist')), run(dir, `import five, { own } from './dist/${fs.existsSync(path.join(dir, 'dist/own.mjs')) ? 'own.mjs' : 'own.js'}'; console.log(own(1), five)`), run(dir, "const own = require('./dist/own.cjs'); console.log(own.own(2), own.default)", ['--input-type=commonjs'])];
+    return [Array.isArray(result), result.map(shape), inside(path.join(dir, 'dist')), run(dir, `import five, { own } from './dist/${fs.existsSync(path.join(dir, 'dist/own.mjs')) ? 'own.mjs' : 'own.js'}'; console.log(own(1), five)`), run(dir, "const own = require('./dist/own.js'); console.log(own.own(2), own.default)", ['--input-type=commonjs'])];
   },
   'for a server': async (v, dir) => {
     const result = await v.build({ root: dir, configFile: false, build: { ssr: 'src/server.js', outDir: 'server' }, ...quiet });
-    return [shape(result), inside(path.join(dir, 'server')), run(dir, "import { render } from './server/server.js'; console.log(render())")];
+    return [shape(result), inside(path.join(dir, 'server')), run(dir, "import { render } from './server/server.mjs'; console.log(render())")];
   },
   'an error, and a build beside it': async (v, dir) => {
     const one = (input, outDir) => v.build({ root: dir, configFile: false, build: { outDir, rolldownOptions: { input } }, ...quiet });
@@ -60,9 +61,10 @@ const programs = {
     const builder = await v.createBuilder({ root: dir, configFile: false, define: { NAME: '1' }, environments: { ssr: { build: { outDir: 'dist/ssr', rolldownOptions: { input: 'src/server.js' } } } }, ...quiet });
     const names = Object.keys(builder.environments);
     await builder.buildApp();
-    return [names, builder.config.root === dir, Object.values(builder.environments).map((one) => one.isBuilt), run(dir, "import { render } from './dist/ssr/server.js'; console.log(render())")];
+    return [names, builder.config.root === dir, Object.values(builder.environments).map((one) => one.isBuilt), inside(path.join(dir, 'dist')), run(dir, "import { render } from './dist/ssr/server.mjs'; console.log(render())")];
   },
   'watching': async (v, dir) => {
+    fs.writeFileSync(path.join(dir, 'src/lazy.js'), "document.body.append('lazy');\n");
     const watcher = await v.build({ root: dir, configFile: false, publicDir: false, build: { watch: {}, minify: false, rolldownOptions: { input: 'src/lazy.js', output: { entryFileNames: 'o.js' } } }, ...quiet });
     const events = [];
     watcher.on('event', (event) => { if (events.at(-1) !== event.code) events.push(event.code); if (event.code === 'BUNDLE_END') event.result?.close?.(); });

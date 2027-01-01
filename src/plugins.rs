@@ -88,6 +88,8 @@ pub struct HostInfo {
     pub format: Option<String>,
     pub global_name: Option<String>,
     pub one_file: bool,
+    /// The globals that stand for external modules, as `(specifier, global)`.
+    pub globals: Vec<(String, String)>,
     pub one_sheet: bool,
     pub css_minify: Option<bool>,
     /// `worker.rolldownOptions.output.entryFileNames`, and whether workers are minified: they are programs of a page, whatever is built.
@@ -681,6 +683,9 @@ impl PluginHost {
             let text = |key: &str| output.get(key).and_then(Json::as_str).map(str::to_string);
             let is = |key: &str| output.get(key).and_then(Json::as_bool).unwrap_or(false);
             (host.info.format, host.info.global_name) = (text("format"), text("name"));
+            if let Some(Json::Object(globals)) = output.get("globals") {
+                host.info.globals = globals.iter().filter_map(|(spec, name)| Some((spec.clone(), name.as_str()?.to_string()))).collect();
+            }
             (host.info.one_file, host.info.one_sheet) = (is("oneFile"), is("oneSheet"));
             host.info.css_minify = output.get("cssMinify").and_then(Json::as_bool);
             host.info.worker_names = text("workerNames");

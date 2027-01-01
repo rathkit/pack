@@ -19,13 +19,13 @@ async function viteOf(config) {
 }
 
 /** (A copy of the host for each builder: what it knows of a project is its own.) */
-const open = async (vite, config) => (await import(`${host}?app=${process.pid}-${++count}-${Date.now()}`)).openBuilder(vite, config ?? {});
+const open = async (vite, config, how) => (await import(`${host}?app=${process.pid}-${++count}-${Date.now()}`)).openBuilder(vite, config ?? {}, how);
 
 /** `createBuilder` and `build` of Vite, with `vite` the real one. */
 export const packed = (vite) => ({
   createBuilder: (config) => open(vite, config),
   async build(config) {
-    const builder = await open(vite, config);
+    const builder = await open(vite, config, { single: true });
     return builder.build(builder.environments[builder.config.build.ssr ? 'ssr' : 'client']);
   },
 });
