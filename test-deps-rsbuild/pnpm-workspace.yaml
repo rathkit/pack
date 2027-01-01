@@ -1,2 +1,5 @@
 # Nothing runs when packages are installed.
 ignoreScripts: true
+# (A package here asks for 7, which has a fault that 8.1.1 fixes.)
+overrides:
+  parse5: 8.1.1
