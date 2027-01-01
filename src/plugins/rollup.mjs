@@ -147,6 +147,13 @@ async function render(bundle, given, isWritten) {
   const { files, place } = await run(bundle, { output: shown, list, dir, isWritten });
   fs.rmSync(place, { recursive: true, force: true });
   if (output.file && files.filter((file) => file.type === 'chunk').length > 1) throw failure(tool, 'Invalid value for option "output.file" - when building multiple chunks, the "output.dir" option must be used, not "output.file". To inline dynamic imports, set the "inlineDynamicImports" option.', { code: 'INVALID_OPTION' });
+  // (A map that is in the file is on the chunk as well.)
+  if (output.sourcemap === 'inline') for (const file of files) {
+    const at = file.type === 'chunk' && !file.map ? file.code.lastIndexOf('//# sourceMappingURL=data:') : -1;
+    if (at < 0) continue;
+    const text = Buffer.from(file.code.slice(file.code.indexOf('base64,', at) + 7).trim(), 'base64').toString();
+    file.map = Object.assign(JSON.parse(text), { toString: () => text, toUrl: () => file.code.slice(at + 21).trim() });
+  }
   // (Entries first, then the files that are loaded later, and what is no script last.)
   const rank = (file) => (file.type !== 'chunk' ? 2 : file.isEntry ? 0 : 1);
   return { output: files.sort((a, b) => rank(a) - rank(b)) };

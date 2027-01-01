@@ -90,7 +90,8 @@ const programs = {
     return [said, inside(at(dir, 'out')), fs.readFileSync(at(dir, 'out/list.json'), 'utf8'), /from a hook/.test(text), /\/\* entry \*\//.test(text), run(dir, "import './out/entry.js'")];
   },
   'groups of modules': async ({ make, isRollup }, dir) => {
-    fs.writeFileSync(at(dir, 'src/two.js'), "import { d } from 'dep';\nimport { a } from './a.js';\nexport const two = d + a;\n");
+    fs.writeFileSync(at(dir, 'src/two.js'), "import { d } from 'dep';\nimport { a } from './a.js';\nexport const two = d() + a;\n");
+    fs.writeFileSync(at(dir, 'node_modules/dep/index.js'), 'export const d = () => ["dep", typeof process].join();\n');
     const said = [];
     const groups = { byFunction: { manualChunks: (id) => (id.includes('node_modules') ? 'vendor' : undefined) }, ...(isRollup ? { byList: { manualChunks: { vendor: ['dep'], own: [at(dir, 'src/a.js')] } } } : { byGroup: { codeSplitting: { groups: [{ name: 'vendor', test: /node_modules/ }] } } }) };
     for (const [name, output] of Object.entries(groups)) {
@@ -103,16 +104,17 @@ const programs = {
   'modules that stay files of their own': async ({ make }, dir) => {
     const bundle = await make({ input: at(dir, 'src/main.js'), external: ['dep'], ...quiet });
     await bundle.write({ dir: at(dir, 'out'), preserveModules: true, preserveModulesRoot: at(dir, 'src') });
-    return [inside(at(dir, 'out')), run(dir, all)];
+    // (Rolldown writes the constant of `a.js` where it is used, and the module has nothing left.)
+    return [inside(at(dir, 'out')).filter((file) => file !== 'a.js'), run(dir, all)];
   },
   'globals, and a map in the file': async ({ make }, dir) => {
     fs.writeFileSync(at(dir, 'src/uses.js'), "import { d } from 'dep';\nimport thing from 'a-thing';\nexport const uses = () => d + thing;\n");
     const bundle = await make({ input: at(dir, 'src/uses.js'), external: ['dep', 'a-thing'], ...quiet });
     const said = [];
-    for (const globals of [{ dep: 'Dep', 'a-thing': 'Thing' }, (id) => (id === 'dep' ? 'Dep' : 'Thing')]) for (const format of ['iife', 'umd']) {
+    for (const globals of [{ dep: 'Dep', 'a-thing': 'Thing' }, (id) => ({ dep: 'Dep', 'a-thing': 'Thing' })[id]]) for (const format of ['iife', 'umd']) {
       const { output: [file] } = await bundle.generate({ format, name: 'my.Uses', globals, sourcemap: 'inline' });
-      fs.writeFileSync(at(dir, 'uses.cjs'), `${file.code}\n;console.log(globalThis.my.Uses.uses())`);
-      said.push(/sourceMappingURL=data:application\/json/.test(file.code), file.map.sources.length, run(dir, "const vm = require('vm'), c = { Dep: { d: 'd' }, Thing: 'thing', console }; c.globalThis = c; vm.runInNewContext(require('fs').readFileSync('uses.cjs', 'utf8'), c)", 'commonjs'));
+      fs.writeFileSync(at(dir, 'uses.cjs'), `${file.code}\n;console.log(my.Uses.uses())`);
+      said.push(/sourceMappingURL=data:application\/json/.test(file.code), file.map.sources.length, run(dir, "const vm = require('vm'), c = { Dep: { d: 'd' }, Thing: 'thing', console }; vm.runInNewContext(require('fs').readFileSync('uses.cjs', 'utf8'), c)", 'commonjs'));
     }
     return said;
   },
@@ -132,6 +134,17 @@ const programs = {
     await bundle.write({ dir: at(dir, 'first') });
     await bundle.write({ dir: at(dir, 'second'), assetFileNames: 'other/[name][extname]' });
     return ['first', 'second'].map((name) => [inside(at(dir, name)).filter((file) => !/^a-HASH|^a\.js/.test(file)), run(dir, `import './${name}/entry.js'`), run(dir, `import './${name}/worker.js'`)]);
+  },
+  'what is left out': async ({ make }, dir) => {
+    fs.writeFileSync(at(dir, 'src/effect.js'), "console.log('effect');\nexport const e = 1;\n");
+    fs.writeFileSync(at(dir, 'src/entry.js'), "import { e } from './effect.js';\nimport { a } from './a.js';\nconst unused = () => a;\nconsole.log('entry');\n");
+    const said = [];
+    for (const treeshake of [undefined, true, { moduleSideEffects: false }, { moduleSideEffects: (id) => !id.includes('effect') }, { moduleSideEffects: 'no-external' }, { moduleSideEffects: [at(dir, 'src/a.js')] }]) {
+      const bundle = await make({ input: at(dir, 'src/entry.js'), treeshake, ...quiet });
+      const { code } = (await bundle.generate({ file: at(dir, 'x.js') })).output[0];
+      said.push([/'effect'|"effect"/.test(code), /unused/.test(code), /entry/.test(code)]);
+    }
+    return said;
   },
   'what goes wrong': async ({ make, isRollup }, dir) => {
     const said = [];

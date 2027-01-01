@@ -2094,6 +2094,8 @@ async function init(params) {
   const named = !!(cli.environment || cli.ssr);
   if (named && (manifest ?? settings.build?.manifest)) plugins.push(manifestPlugin(manifest ?? settings.build.manifest));
   const hooks = {};
+  shaking = config.treeshake;
+  if (shakingRule() !== undefined) plugins.push(shakingPlugin);
   for (const name of HOOKS) hooks[name] = hooksOf(name).length > 0;
   hooks.transform = hooksOf('transform').length > 0;
   // (what asks for the graph of the build: the development server's hooks read it as `server.moduleGraph`)
@@ -2208,6 +2210,8 @@ function namePatterns(output) {
   const chunk = output.chunkFileNames ?? inAssets('.js');
   patterns = { entry: output.entryFileNames ?? (startsFromPage ? inAssets('.js') : undefined), chunk, asset: output.assetFileNames ?? inAssets('[extname]'), paths: output.paths };
   if (patterns.asset) cli.assetFileNames = patterns.asset;
+  // (The files that plugins gave while the modules were read have the names of this output.)
+  if (memory?.isRead) for (const file of emitted.values()) if (!file.chunk && !file.prebuilt && !file.explicit && file.source !== undefined) file.fileName = fileNameOf(file.name ?? 'asset', file.source, cli.assetFileNames);
   outputGiven = output;
   const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', rollupFormat(output)) : null);
   return { css: output.cssFileName, entry: text(patterns.entry), chunk: text(patterns.chunk), asset: text(patterns.asset), asks: [patterns.entry, patterns.chunk, patterns.asset].some((value) => typeof value === 'function') };
@@ -2306,6 +2310,8 @@ const cachedTransform = (code, id, moduleType) => {
   return promise;
 };
 
+/** (A style sheet that is imported for itself is wanted, whatever its package says.) */
+const isSheet = (id) => /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss)(?:$|\?)/.test(id);
 /** Vite keeps every style sheet that is imported for itself, whatever a plugin said of its side effects (Nuxt says there are none). */
 const staysAsSheet = (id) => isVite && /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss)(?:$|\?)/.test(id) && !/\.module\.\w+(?:$|\?)|[?&](?:inline|raw|url)\b/.test(id);
 
@@ -2381,6 +2387,41 @@ async function transformModule(code, id, moduleType) {
 
 let lastBundle = {};
 
+/**
+ * `treeshake.moduleSideEffects`: whether a module that nobody uses anything of has to stay. `true` or `false` for all, `'no-external'`, a list of the
+ * modules that have to, a function, or the rules of Rolldown. Nothing when it does not say.
+ */
+function shakingRule() {
+  const build = environment.options?.build ?? {};
+  const given = (build.rolldownOptions ?? build.rollupOptions ?? {}).treeshake ?? shaking;
+  const rule = given === 'smallest' ? false : given?.moduleSideEffects;
+  return rule === true ? undefined : rule;
+}
+function sideEffectsOf(id, external) {
+  const rule = shakingRule();
+  if (rule === undefined) return undefined;
+  if (rule === false) return false;
+  if (rule === 'no-external') return !external;
+  if (typeof rule === 'function') return rule(id, external) ?? undefined;
+  if (!Array.isArray(rule)) return undefined;
+  if (rule.every((one) => typeof one === 'string')) return rule.includes(id);
+  const found = rule.find((one) => (one.test === undefined || one.test.test(id)) && (one.external === undefined || one.external === external));
+  return found?.sideEffects;
+}
+let shaking;
+/** The modules that no other plugin has an answer for. */
+const shakingPlugin = {
+  name: 'rathkit:tree-shaking',
+  resolveId: {
+    order: 'post',
+    async handler(source, importer, options) {
+      const found = importer ? await this.resolve(source, importer, { ...options, skipSelf: true }) : null;
+      const moduleSideEffects = found ? sideEffectsOf(found.id, !!found.external) : undefined;
+      return moduleSideEffects === undefined ? null : { ...found, moduleSideEffects };
+    },
+  },
+};
+
 const handlers = {
   init,
 
@@ -2397,11 +2438,7 @@ const handlers = {
   },
 
   async buildStart() {
-    if (memory?.isRead) {
-      // The names of the files that plugins gave while the modules were read are those of this output.
-      for (const file of emitted.values()) if (!file.chunk && !file.prebuilt && !file.explicit && file.source !== undefined) file.fileName = fileNameOf(file.name ?? 'asset', file.source, cli.assetFileNames);
-      return null;
-    }
+    if (memory?.isRead) return null;
     parsedEarly.clear();
     // A new build forgets what the last one's own hooks emitted; what its modules emitted stays with their cached results.
     for (const [reference, file] of emitted) if (file.owner === 'build' || file.owner === 'generate') emitted.delete(reference);
@@ -2523,7 +2560,7 @@ const handlers = {
     // `output.paths`: what the output imports in place of a module that stays outside.
     const { paths } = patterns;
     const written = result.external && !isEntry ? (typeof paths === 'function' ? paths(result.id) : paths?.[result.id]) : undefined;
-    return { id: written ?? result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: result.moduleSideEffects };
+    return { id: written ?? result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: isSheet(result.id) ? undefined : result.moduleSideEffects ?? (isEntry ? undefined : sideEffectsOf(result.id, !!result.external)) };
   },
 
   /** A package of a server build: `external` or `bundle` when the config names it, `linked` when linked packages stay outside too. */
