@@ -92,8 +92,10 @@ const programs = {
   'groups of modules': async ({ make, isRollup }, dir) => {
     fs.writeFileSync(at(dir, 'src/two.js'), "import { d } from 'dep';\nimport { a } from './a.js';\nexport const two = d() + a;\n");
     fs.writeFileSync(at(dir, 'node_modules/dep/index.js'), 'export const d = () => ["dep", typeof process].join();\n');
+    // (By another name of its folder.)
+    fs.symlinkSync(at(dir, 'src'), at(dir, 'linked'), 'junction');
     const said = [];
-    const groups = { byFunction: { manualChunks: (id) => (id.includes('node_modules') ? 'vendor' : undefined) }, ...(isRollup ? { byList: { manualChunks: { vendor: ['dep'], own: [at(dir, 'src/a.js')] } } } : { byGroup: { codeSplitting: { groups: [{ name: 'vendor', test: /node_modules/ }] } } }) };
+    const groups = { byFunction: { manualChunks: (id) => (id.includes('node_modules') ? 'vendor' : undefined) }, ...(isRollup ? { byList: { manualChunks: { vendor: ['dep'], own: [at(dir, 'src/a.js')] } }, byLink: { manualChunks: { vendor: ['dep'], own: [at(dir, 'linked/a.js')] } } } : { byGroup: { codeSplitting: { groups: [{ name: 'vendor', test: /node_modules/ }] } } }) };
     for (const [name, output] of Object.entries(groups)) {
       const bundle = await make({ input: [at(dir, 'src/two.js')], external: [], plugins: isRollup ? [{ name: 'finds', resolveId: (id) => (id === 'dep' ? at(dir, 'node_modules/dep/index.js') : null) }] : [], ...quiet });
       const result = await bundle.write({ dir: at(dir, name), ...output });

@@ -157,8 +157,9 @@ async function render(bundle, given, isWritten) {
   }
   if (output.file && output.dir) throw failure(tool, 'Invalid value for option "output.dir" - you must set either "output.file" for a single-file builds or "output.dir" when generating multiple chunks.', { code: 'INVALID_OPTION' });
   if (output.manualChunks && typeof output.manualChunks === 'object') {
-    // (A list of modules for each name: files, or packages.)
-    const named = Object.entries(output.manualChunks).flatMap(([name, list]) => list.map((one) => [name, path.resolve(cwd, one), `/node_modules/${one}/`]));
+    // (A list of modules for each name: files, or packages. The id of a module has the real name of its folder, which a link or a short name of Windows is not.)
+    const real = (file) => { try { return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)); } catch { return file; } };
+    const named = Object.entries(output.manualChunks).flatMap(([name, list]) => list.map((one) => [name, real(path.resolve(cwd, one)), `/node_modules/${one}/`]));
     output = { ...output, manualChunks: (id) => named.find(([, file, folder]) => id === file || id.replace(/\.\w+$/, '') === file || id.split(path.sep).join('/').includes(folder))?.[0] };
   }
   const dir = path.resolve(cwd, output.file ? path.dirname(output.file) : output.dir ?? '.');
