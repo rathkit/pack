@@ -40,8 +40,8 @@ const cases = {
     entries: ['a.js'], page: () => tag('a.js'), says: 'entry 1 5',
   },
   'lazy files that share a file': {
-    files: { ...shared, 'a.js': "Promise.all([import('./x.js'), import('./y.js')]).then(([x, y]) => log.push(x.default + y.default, Object.keys(x).join()));\n", 'x.js': "import { next } from './shared.js';\nexport default next() * 10;\n", 'y.js': "import { next } from './shared.js';\nexport default next() * 100;\n" },
-    entries: ['a.js'], page: () => tag('a.js'), says: '210 default',
+    files: { ...shared, 'a.js': "Promise.all([import('./x.js'), import('./y.js')]).then(([x, y]) => log.push([x.default / 10, y.default / 100].sort().join(), Object.keys(x).join()));\n", 'x.js': "import { next } from './shared.js';\nexport default next() * 10;\n", 'y.js': "import { next } from './shared.js';\nexport default next() * 100;\n" },
+    entries: ['a.js'], page: () => tag('a.js'), says: '1,2 default', // (Which of the two comes first is not given.)
   },
   'a lazy CommonJS module': { files: { 'a.js': "import('./old.cjs').then((m) => log.push(m.x, m.default.x));\n", 'old.cjs': 'exports.x = 3;\n' }, entries: ['a.js'], page: () => tag('a.js'), says: '3 3' },
   'a file that does not come, and does later': {
