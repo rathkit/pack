@@ -88,6 +88,8 @@ pub struct HostInfo {
     pub format: Option<String>,
     pub global_name: Option<String>,
     pub one_file: bool,
+    /// Nobody reads what the entries export (Vite's `preserveEntrySignatures: false`).
+    pub unread_entries: bool,
     /// The globals that stand for external modules, as `(specifier, global)`.
     pub globals: Vec<(String, String)>,
     pub one_sheet: bool,
@@ -687,6 +689,7 @@ impl PluginHost {
                 host.info.globals = globals.iter().filter_map(|(spec, name)| Some((spec.clone(), name.as_str()?.to_string()))).collect();
             }
             (host.info.one_file, host.info.one_sheet) = (is("oneFile"), is("oneSheet"));
+            host.info.unread_entries = is("unreadEntries");
             host.info.css_minify = output.get("cssMinify").and_then(Json::as_bool);
             host.info.worker_names = text("workerNames");
             host.info.worker_chunks = text("workerChunks");

@@ -48,6 +48,30 @@ const programs = {
     const result = await v.build({ root: dir, configFile: false, publicDir: false, build: { lib: { entry: 'src/lib.js', name: 'Own', formats: ['es', 'cjs'], fileName: 'own' }, rolldownOptions: { external: ['node:path'] } }, ...quiet });
     return [Array.isArray(result), result.map(shape), inside(path.join(dir, 'dist')), run(dir, `import five, { own } from './dist/${fs.existsSync(path.join(dir, 'dist/own.mjs')) ? 'own.mjs' : 'own.js'}'; console.log(own(1), five)`), run(dir, "const own = require('./dist/own.js'); console.log(own.own(2), own.default)", ['--input-type=commonjs'])];
   },
+  'a library with a name, styles and the default formats': async (v, dir) => {
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"@scope/thing","type":"module"}');
+    fs.writeFileSync(path.join(dir, 'src/styled.js'), "import './a.css';\nimport img from './big.svg';\nimport { join } from 'path-like';\nimport * as all from '@x/all-of-it';\nexport const own = () => [join, all.b, img.slice(0, 15)].join();\n");
+    const options = (more) => ({ root: dir, configFile: false, publicDir: false, ...quiet, build: { emptyOutDir: false, rolldownOptions: { external: ['path-like', '@x/all-of-it'], output: { globals: { 'path-like': 'PathLike' } } }, ...more } });
+    const result = await v.build(options({ lib: { entry: 'src/styled.js', name: 'Thing.own' } }));
+    const script = await v.build(options({ outDir: 'script', lib: { entry: 'src/styled.js', name: 'Thing', formats: ['iife'], fileName: (format, name) => `${name}-${format}.js`, cssFileName: 'look' } }));
+    const page = (file, name) => run(dir, `const c = { PathLike: { join: 'j' }, _x_all_of_it: { b: 'b' } }; const vm = require('vm'); vm.runInNewContext(require('fs').readFileSync('${file}', 'utf8') + ';this.r = ${name}.own()', c); console.log(c.r)`, ['--input-type=commonjs']);
+    return [result.map(shape), inside(path.join(dir, 'dist')), page('dist/thing.umd.cjs', 'Thing.own'), script.map(shape), inside(path.join(dir, 'script')), page('script/styled-iife.js', 'Thing')];
+  },
+  'a library with two entries': async (v, dir) => {
+    const result = await v.build({ root: dir, configFile: false, publicDir: false, ...quiet, build: { lib: { entry: { one: 'src/lib.js', 'deep/two': 'src/server.js' } }, rolldownOptions: { external: /^node:/ } } });
+    const wrong = await caught(() => v.build({ root: dir, configFile: false, ...quiet, build: { write: false, lib: { entry: ['src/lib.js', 'src/name.ts'], formats: ['umd'], name: 'A' } } }));
+    const nameless = await caught(() => v.build({ root: dir, configFile: false, ...quiet, build: { write: false, lib: { entry: 'src/lib.js' } } }));
+    return [result.map(shape), inside(path.join(dir, 'dist')), wrong.message, nameless.message];
+  },
+  'two pages, and two outputs': async (v, dir, page) => {
+    fs.mkdirSync(path.join(dir, 'admin'));
+    fs.writeFileSync(path.join(dir, 'admin/index.html'), '<!doctype html><html><head><title>a</title></head><body><script type="module" src="./own.js"></script></body></html>\n');
+    fs.writeFileSync(path.join(dir, 'admin/own.js'), "import { name } from '../src/name.ts';\ndocument.title = name + location.pathname.length;\nexport const unused = 1;\n");
+    const input = { main: path.join(dir, 'index.html'), 'the/admin': path.join(dir, 'admin/index.html') };
+    const pages = await v.build({ root: dir, configFile: false, define: { NAME: '1' }, base: './', ...quiet, build: { rolldownOptions: { input } } });
+    const outputs = await v.build({ root: dir, configFile: false, publicDir: false, ...quiet, build: { outDir: 'two', minify: false, rolldownOptions: { input: 'src/lazy.js', preserveEntrySignatures: 'strict', output: [{ format: 'es', entryFileNames: '[name].[format].js' }, { format: 'cjs', entryFileNames: '[name].[format].js' }] } } });
+    return [shape(pages).filter(([type, name]) => type === 'chunk' || name.endsWith('.html')).map(([type, name, more]) => [type, name, type === 'chunk' && more.slice(0, 4)]), inside(path.join(dir, 'dist')).filter((name) => !name.endsWith('.js')), await page(path.join(dir, 'dist/admin'), 'document.title', 'name'), outputs.map(shape), inside(path.join(dir, 'two'))];
+  },
   'for a server': async (v, dir) => {
     const result = await v.build({ root: dir, configFile: false, build: { ssr: 'src/server.js', outDir: 'server' }, ...quiet });
     return [shape(result), inside(path.join(dir, 'server')), run(dir, "import { render } from './server/server.mjs'; console.log(render())")];

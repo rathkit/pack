@@ -11,18 +11,9 @@ pub enum Universal {
     Amd,
 }
 
-/// The name of the global for a module that `globals` does not name: `react-dom` is `reactDom`, as Rollup guesses it.
-fn guessed(spec: &str) -> String {
-    let mut name = String::new();
-    let mut upper = false;
-    for c in spec.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-            name.extend(if upper { c.to_uppercase().collect::<Vec<_>>() } else { vec![c] });
-            upper = false;
-        } else {
-            upper = !name.is_empty();
-        }
-    }
+/// The name of the global for a module that `globals` does not name: `react-dom` is `react_dom`, as Rolldown guesses it.
+pub fn guessed(spec: &str) -> String {
+    let mut name: String = spec.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '$' { c } else { '_' }).collect();
     if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
         name.insert(0, '_');
     }

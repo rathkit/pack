@@ -1513,6 +1513,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         if host.info.one_file {
             bundle_options.splitting = false;
         }
+        bundle_options.unread_entries = host.info.unread_entries;
+        bundle_options.guess_globals = host.info.builds_urls;
         for (spec, name) in &host.info.globals {
             if !bundle_options.globals.iter().any(|(other, _)| other == spec) {
                 bundle_options.globals.push((spec.clone(), name.clone()));
@@ -2885,7 +2887,7 @@ fn run_build(job: &Job) -> Outcome {
         return outcome;
     }
     let shake_at = Instant::now();
-    let entry_exports = !(bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none() && bundle_options.scripts.as_ref().is_none_or(|scripts| scripts.around.is_none()));
+    let entry_exports = !bundle_options.unread_entries && !(bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none() && bundle_options.scripts.as_ref().is_none_or(|scripts| scripts.around.is_none()));
     let shaken = if job.treeshake { rathkit_pack::shake::shake_entries(&graph, &linked, entry_exports) } else { rathkit_pack::shake::keep_everything(&graph) };
     if timing {
         eprintln!("  shake: {:.1} ms{}", shake_at.elapsed().as_secs_f64() * 1000.0, rathkit_pack::par::memory_note());

@@ -54,7 +54,7 @@ async function resolveApp({ config, list, hookExternals, environmentNamed }) {
   for (const added of resolved.plugins.slice(list.length)) list.push(...(await normalizePlugin(added)));
   const targets = Object.fromEntries(names.map((name) => {
     const own = resolved.environments[name];
-    const target = { name, mode: 'build', config: { ...resolved, ...own, define: { ...configOptions.define, ...own.define } }, plugins: list, logger: resolved.logger, isBuilt: false, getTopLevelConfig: () => resolved };
+    const target = { name, mode: 'build', config: { ...resolved, ...own, define: { ...configOptions.define, ...own.define } }, plugins: list, logger: resolved.logger ?? viteConfig().logger, isBuilt: false, getTopLevelConfig: () => resolved };
     return [name, target];
   }));
   app = { list, environments, targets, resolved, shared: { config, list, hookExternals, settings, configOptions, resolved } };
@@ -255,7 +255,7 @@ async function buildOutput(target, ownOutput, { mayBeNone, isFirst, watch }) {
   // (Counted for the whole process: a framework may open several builders, and a copy of the host is loaded once for each address.)
   const key = String((globalThis[BUILDS] = (globalThis[BUILDS] ?? 0) + 1));
   const token = crypto.randomBytes(24).toString('hex');
-  const own = fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-built-'));
+  const own = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-built-')));
   const isWritten = build.write !== false;
   const outdir = isWritten ? outdirOf(target) : path.join(own, 'out');
   let output = [];
@@ -311,8 +311,9 @@ async function buildOutput(target, ownOutput, { mayBeNone, isFirst, watch }) {
     if (said.trim()) target.logger.warn(said.trimEnd());
     // The pages and the source maps are files of the result too.
     const there = new Set(output.map((file) => file.fileName));
+    const made = fs.existsSync(outdir) ? fs.realpathSync.native(outdir) : outdir;
     for (const file of fs.existsSync(list) ? fs.readFileSync(list, 'utf8').split('\n') : []) {
-      const fileName = path.relative(outdir, file).split(path.sep).join('/');
+      const fileName = path.relative(made, file).split(path.sep).join('/');
       if (!/\.(?:html|map)$/.test(fileName) || fileName.startsWith('..') || there.has(fileName)) continue;
       output.push({ type: 'asset', fileName, name: undefined, names: [], originalFileName: null, originalFileNames: [], source: fs.readFileSync(file, 'utf8'), needsCodeReference: false });
     }

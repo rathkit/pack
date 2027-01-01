@@ -78,7 +78,7 @@ export const framework = () => {
     const built = app(`shared${flags.length}`, { ...sources, 'framework.js': plugin.replace('BUILD', hook), 'vite.config.js': config }, ...flags);
     check(`an app builds${label}`, built.status === 0, built.stderr);
     check(`each environment has its folder${label}`, built.files.join(' ').replace(/-[0-9a-z]{8}\.css/g, '-HASH.css') === 'client/assets/client-HASH.css client/assets/client-HASH.css.map client/client.js client/client.js.map server/server.js worker/worker.js', built.files.join(' '));
-    check(`the config is read once, and the hooks see every build${label}`, built.log.join('|').replace(/-[0-9a-z]{8}\.css/, '-HASH.css') === 'config 1|configResolved 1 client,ssr,worker vite.config.js|client asset:assets/client-HASH.css,chunk:client.js|seen client:client.js,client:from,client:style.css,ssr:from,ssr:hidden.js,ssr:server.js|post', built.log.join('|'));
+    check(`the config is read once, and the hooks see every build${label}`, built.log.join('|').replace(/-[0-9a-z]{8}\.css/g, '-HASH.css') === 'config 1|configResolved 1 client,ssr,worker vite.config.js|client asset:assets/client-HASH.css,asset:assets/client-HASH.css.map,asset:client.js.map,chunk:client.js|seen client:client.js,client:from,client:style.css,ssr:from,ssr:hidden.js,ssr:server.js|post', built.log.join('|'));
     if (built.status !== 0) continue;
     const said = node(built.dir, "const { page } = await import('./dist/server/server.js'); console.log(page()); await import('./dist/client/client.js'); await import('./dist/worker/worker.js');");
     check(`the builds run, and the page has what the server's build showed${label}`, said.stdout === 'ssr true hidden not yet\nclient false knows from,hidden.js,server.js\nworker worker\n', said.stdout + said.stderr);
@@ -193,14 +193,14 @@ export default { build: { manifest: true }, environments: {
   build: { rolldownOptions: { external: ['#version'], output: { entryFileNames: 'app/[name].js', chunkFileNames: 'app/chunks/[name].js', assetFileNames: 'app/assets/[name][extname]', paths: { '#version': '../../../../version.js' } } } },
   experimental: { renderBuiltUrl: (file, { hostType, ssr }) => (hostType === 'js' && !ssr ? { relative: true } : hostType === 'css' ? '/cdn/' + file : undefined) },
   environments: {
-    client: { build: { outDir: 'dist/client', rolldownOptions: { input: { 'pages/_page+[id]': 'src/start.js', 'pages/other': 'src/other.js' } } } },
+    client: { build: { outDir: 'dist/client', rolldownOptions: { preserveEntrySignatures: 'strict', input: { 'pages/_page+[id]': 'src/start.js', 'pages/other': 'src/other.js' } } } },
     ssr: { build: { outDir: 'dist/server', rolldownOptions: { input: { index: 'src/start.js' } } } },
   },
 };`,
   });
   check("the config's own build settings are those of every environment", built.status === 0 && built.files.includes('client/app/pages/other.js') && built.files.includes('server/app/index.js'), built.stderr + built.files.join(' '));
   check('what a file name may not have is left out of it', built.files.includes('client/app/pages/_page__id_.js'), built.files.join(' '));
-  check('the public folder is copied beside the page, not the server', built.files.includes('client/robots.txt') && built.files.includes('client/deep/icon.txt') && !built.files.some((f) => /^server\/(?:robots|deep)/.test(f)), built.files.join(' '));
+  check('the public folder is copied beside every environment, as in Vite', ['client', 'server'].every((dir) => built.files.includes(`${dir}/robots.txt`) && built.files.includes(`${dir}/deep/icon.txt`)), built.files.join(' '));
   if (built.status === 0) {
     const sheet = built.files.filter((f) => f.endsWith('.css')).map((f) => readFileSync(join(built.dir, 'dist', f), 'utf8')).join('\n');
     check('renderBuiltUrl gives the address in a sheet', sheet.includes('/cdn/app/assets/big.png'), sheet);
@@ -248,7 +248,7 @@ export default { build: { manifest: true }, environments: {
   base: './', build: { rolldownOptions: { output: { ${names} } } },
   plugins: [{ name: 'see', generateBundle(_, bundle) { if (this.environment.name === 'client') console.error('SEEN', Object.values(bundle).filter((f) => f.type === 'asset').map((f) => f.names.join()).sort().join(' ')); } }],
   environments: {
-    client: { build: { outDir: 'dist/client', cssCodeSplit: false, rolldownOptions: { input: 'src/start.js', output: { format: 'iife', name: 'site.app', codeSplitting: false } } } },
+    client: { build: { outDir: 'dist/client', cssCodeSplit: false, rolldownOptions: { preserveEntrySignatures: 'strict', input: 'src/start.js', output: { format: 'iife', name: 'site.app', codeSplitting: false } } } },
     worker: { consumer: 'client', build: { outDir: 'dist/worker', rolldownOptions: { input: { worker: 'src/lib/a.js' }, output: { inlineDynamicImports: true } } } },
     ssr: { build: { outDir: 'dist/server', cssCodeSplit: false, emitAssets: true, rolldownOptions: { input: { index: 'src/start.js' } } } },
   },
@@ -268,7 +268,7 @@ export default { build: { manifest: true }, environments: {
     check('a classic script has a global name with dots and knows its address', said.stdout === 'https://a.b/js/assets/big.png adeep page b\nhttps://a.b/deep/assets/big.png https://a.b/deep/assets/big.png\n', said.stdout + said.stderr);
   }
   const grouped = (name, output) => {
-    const made = app(name, { ...files, 'vite.config.js': `export default { environments: { client: { build: { outDir: 'dist', rolldownOptions: { input: { index: 'src/start.js' }, output: { ${names}, ${output} } } } } } };` });
+    const made = app(name, { ...files, 'vite.config.js': `export default { environments: { client: { build: { outDir: 'dist', rolldownOptions: { preserveEntrySignatures: 'strict', input: { index: 'src/start.js' }, output: { ${names}, ${output} } } } } } };` });
     const said = node(made.dir, "import('./dist/index.js').then(async (m) => console.log(m.a, await m.go()))");
     const holds = Object.fromEntries(made.files.filter((f) => f.endsWith('.js')).map((f) => [f, ['a', 'b', 'deep'].filter((w) => readFileSync(join(made.dir, 'dist', f), 'utf8').includes(`["${w}"]`) || readFileSync(join(made.dir, 'dist', f), 'utf8').includes(`['${w}']`)).join('+')]));
     return `${said.stdout.trim()} ${Object.entries(holds).filter(([, v]) => v).map(([f, v]) => `${f}=${v}`).sort().join(' ')}${made.status === 0 ? '' : made.stderr}`;
@@ -292,7 +292,7 @@ export default { build: { manifest: true }, environments: {
     'shared.js': "export const shared = 'shared by both'.repeat(2);",
     'data.json': '{ "text": "LATE_DATA" }',
   };
-  const config = (worker) => `export default { worker: ${worker}, environments: { client: { build: { outDir: 'dist', rolldownOptions: { input: 'main.js' } } } } };`;
+  const config = (worker) => `export default { worker: ${worker}, environments: { client: { build: { outDir: 'dist', rolldownOptions: { preserveEntrySignatures: 'strict', input: 'main.js' } } } } };`;
   for (const [what, worker, split] of [['', '{ format: "es" }', true], [' unless it is not an ES module', '{}', false], [' unless the config says one file', '{ format: "es", rolldownOptions: { output: { codeSplitting: false } } }', false]]) {
     const built = app(`worker-files-${split}-${what.length}`, { ...files, 'vite.config.js': config(worker) }, '--minify');
     const script = built.files.find((f) => /assets\/w-[0-9a-z]{8}\.js$/.test(f));
@@ -502,7 +502,7 @@ export default { build: { manifest: true }, environments: {
   const alone = only('alone', 'false');
   const listed = alone.files.includes('.vite/manifest.json') ? JSON.parse(readFileSync(join(alone.dir, 'dist/.vite/manifest.json'), 'utf8')) : {};
   check('the only entry is in the file of what it loads at once', alone.status === 0 && alone.files.filter((f) => f.endsWith('.js')).length === 2 && listed['a.js']?.isEntry && listed['a.js'].dynamicImports?.join() === 'later.js' && !listed['a.js'].imports, alone.stderr + alone.files.join() + JSON.stringify(listed));
-  check('it runs once and exports what it did', node(alone.dir, `const m = await import('./dist/${listed['a.js']?.file}'); await new Promise((r) => setTimeout(r, 50)); console.log(Object.keys(m).join(), m.start);`).stdout === 'later loaded at once loaded at once\none,start the entry loaded at once\n', readFileSync(join(alone.dir, 'dist', listed['a.js']?.file ?? 'a.js'), 'utf8'));
+  check('it runs once, and exports only what the rest of the app reads', node(alone.dir, `const m = await import('./dist/${listed['a.js']?.file}'); await new Promise((r) => setTimeout(r, 50)); console.log(Object.keys(m).length, m.start);`).stdout === 'later loaded at once loaded at once\n1 undefined\n', readFileSync(join(alone.dir, 'dist', listed['a.js']?.file ?? 'a.js'), 'utf8'));
   // As Nuxt does, so that the files that import the entry stay the same when only its name changes.
   const renamed = app('renamed', { 'a.js': "import { one } from './one.js'; import('./later.js').then((m) => console.log(m.later, one));", 'one.js': "export const one = 'one';", 'later.js': "import { one } from './one.js'; export const later = 'later ' + one;",
     'vite.config.js': `export default { ${input('a.js').replace("preserveEntrySignatures: 'exports-only'", 'preserveEntrySignatures: false')}, plugins: [{ name: 'entry-name', outputOptions: (options) => ({ ...options, codeSplitting: { groups: [{ name: 'first', tags: ['$initial'] }] } }),
@@ -658,12 +658,12 @@ export default {
 `;
   const made = app('pages', { 'template/view.html': page, 'src/one.js': "export const one = 'one';\n", 'src/more.js': "export const more = 'more';\n", 'vite.config.js': plugin });
   const html = existsSync(join(made.dir, 'dist/pages/view.html')) ? readFileSync(join(made.dir, 'dist/pages/view.html'), 'utf8') : '';
-  const script = html.match(/src="\.\.\/(assets\/[\w-]+-[\w-]+\.js)"/)?.[1];
+  const script = html.match(/src="\/(assets\/view-[\w-]+\.js)"/)?.[1];
   check('a page of a plugin is built, at its place in the project', made.status === 0 && html.includes('<title>/pages/view.html 1</title>') && script && made.files.includes(script), `${made.files.join()} ${html} ${made.stderr}`);
   check('its script is a module of the plugin, and what a hook writes into the config counts', script && node(join(made.dir, 'dist'), `import './${script}'`).stdout.trim() === 'one more into the config of a build', script && readFileSync(join(made.dir, 'dist', script), 'utf8'));
 
   const plain = app('index', { 'index.html': '<!doctype html><script type="module" src="/main.js"></script>\n', 'main.js': "console.log('main');\n", 'public/robots.txt': 'all\n', 'vite.config.js': 'export default { build: { copyPublicDir: false } };\n' });
-  check('without an input, the page of the project is built', plain.status === 0 && plain.files.includes('index.html') && plain.files.some((f) => /^assets\/main-.+\.js$/.test(f)), plain.files.join() + plain.stderr);
+  check('without an input, the page of the project is built', plain.status === 0 && plain.files.includes('index.html') && plain.files.some((f) => /^assets\/index-.+\.js$/.test(f)), plain.files.join() + plain.stderr);
   check('the public folder is left out when the config says so', !plain.files.includes('robots.txt'), plain.files.join());
   const nothing = app('nothing', { 'main.js': '', 'vite.config.js': 'export default {};\n' });
   check('a project with no page and no input fails', nothing.status !== 0 && nothing.stderr.includes('index.html'), nothing.stderr);
@@ -732,7 +732,7 @@ export default { output: { banner: '/* config banner */' }, plugins: [
     const disk = told.files.map((file) => `dist/${slashes(file).replace(/^.*?\bdist\//, '')}`).sort();
     const listed = read('list.txt').split('\n').filter(Boolean).map((file) => slashes(file).slice(slashes(file).lastIndexOf(`told-${order[0]}/`) + `told-${order[0]}/`.length)).sort();
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    check(`--list-files names the files of every environment, ${order[0]} first`, told.status === 0 && disk.length === 5 && same(listed, [...disk, 'deps.json', 'told/meta.json'].sort()), `${listed} | ${disk} ${told.stderr}`);
+    check(`--list-files names the files of every environment, ${order[0]} first`, told.status === 0 && disk.length === 7 && same(listed, [...disk, 'deps.json', 'told/meta.json'].sort()), `${listed} | ${disk} ${told.stderr}`);
     const meta = JSON.parse(read('told/meta.json'));
     check(`--metafile has every environment, ${order[0]} first`, same(Object.keys(meta.outputs ?? {}).sort(), disk) && same(Object.keys(meta.inputs ?? {}).sort(), ['only.js', 'page.js']) && meta.outputs['dist/client/robots.txt'].kind === 'public', JSON.stringify(meta));
     const deps = JSON.parse(read('deps.json'));

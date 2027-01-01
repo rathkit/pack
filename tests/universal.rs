@@ -45,7 +45,7 @@ fn umd_runs_in_node_with_amd_and_as_a_script() {
         assert_eq!(says(&dir, IN_NODE), "1,n,2,old 3,object main");
         assert_eq!(says(&dir, WITH_AMD), "1,n,2,old 3,object main");
         // (`some-dep` has no name given: it is guessed.)
-        let page = "const page = { My: { kept: 1 }, someDep: { v: 1, named: 'n' }, Site: { lib: { x: 2 } }, Third: { t: 3 } };\nvm.runInNewContext(text, page);\nconsole.log(page.My.deep.Lib.sum(), page.My.deep.Lib.default, page.My.kept)";
+        let page = "const page = { My: { kept: 1 }, some_dep: { v: 1, named: 'n' }, Site: { lib: { x: 2 } }, Third: { t: 3 } };\nvm.runInNewContext(text, page);\nconsole.log(page.My.deep.Lib.sum(), page.My.deep.Lib.default, page.My.kept)";
         assert_eq!(says(&dir, page), "1,n,2,old 3,object main 1");
     }
 }
@@ -73,5 +73,14 @@ fn what_needs_several_files_is_refused() {
     for args in [&["main.js", "--outdir", "out", "--format", "umd", "--splitting"][..], &["main.js", "--outdir", "out", "--format", "esm,umd"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_rkp")).arg("bundle").args(args).current_dir(&dir).output().unwrap();
         assert!(!out.status.success());
+    }
+}
+
+#[test]
+fn a_global_is_not_hidden_by_a_name_of_the_file() {
+    let dir = project("same-name", &[("main.js", "import * as all from 'all';\nimport react from 'react';\nexport const own = () => [all.b, react].join();\n")]);
+    for minify in [&[][..], &["--minify"]] {
+        build(&dir, &[&["main.js", "--outfile", "out.js", "--format", "iife", "--global-name", "Lib", "--external", "all", "--external", "react", "--global", "all=all", "--global", "react=react.deep"][..], minify].concat());
+        assert_eq!(says(&dir, "const page = { all: { b: 'b' }, react: { deep: 'r' } };\nvm.runInNewContext(text + ';this.said = Lib.own()', page);\nconsole.log(page.said)"), "b,r");
     }
 }
