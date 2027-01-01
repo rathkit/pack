@@ -157,6 +157,17 @@ const programs = {
     const thrown = await make({ input: at(dir, 'src/a.js'), plugins: [{ name: 'throws', transform() { throw new Error('on purpose'); } }] }).then((bundle) => bundle.generate({})).catch((error) => stripVTControlCharacters(error.message));
     return [said, /on purpose/.test(thrown), /\[plugin throws\]/.test(thrown)];
   },
+  'the command of the tool': async ({ isRollup, command }, dir) => {
+    const name = isRollup ? 'rollup' : 'rolldown';
+    fs.writeFileSync(at(dir, `${name}.config.js`), `export default [{ input: 'src/main.js', external: ['dep'], output: [{ dir: 'out', format: 'es' }, { dir: 'cjs', format: 'cjs', entryFileNames: '[name].cjs', sourcemap: true }], plugins: [{ name: 'own', buildStart() { console.error('a hook ran'); } }] }, { input: 'src/one.js', output: { file: 'one/only.js' } }];\n`);
+    const call = (...args) => spawnSync(command[0], [...command.slice(1), ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' } });
+    const made = call('-c');
+    const failed = call('src/bad.js', '-d', 'bad');
+    // (How what is shared is divided and called differs.)
+    const both = (name) => inside(at(dir, name)).filter((file) => /^(?:main\.c?js|lazy-HASH\.js)(?:\.map)?$/.test(file));
+    const printed = call('src/one.js', ...(isRollup ? ['-f', 'cjs'] : ['--format', 'cjs']));
+    return [made.status, /a hook ran/.test(made.stderr), both('out'), both('cjs'), inside(at(dir, 'one')), run(dir, all), run(dir, "import one from './one/only.js'; console.log(one(1))"), failed.status, /bad\.js/.test(failed.stderr + failed.stdout), /module\.exports/.test(printed.stdout)];
+  },
   'watching': async ({ make, t, isRollup }, dir) => {
     const said = [];
     const plugin = { name: 'own', watchChange: (id, { event }) => void said.push(['watchChange', path.basename(id), event]), closeWatcher: () => void said.push(['closeWatcher']), buildStart() { said.push(['watchMode', this.meta.watchMode]); } };
@@ -255,6 +266,33 @@ const ofRolldown = {
     fs.writeFileSync(at(dir, 'typed.cjs'), both[0].output[0].code);
     return [entries(result), isWritten, both.map(entries), inside(at(dir, 'two')), both[0].output[0].code.trim().split('\n').length < 3, run(dir, "import { typed } from './dist/typed.js'; console.log(typed('x'))"), run(dir, "console.log(require('./typed.cjs').typed('y'))", 'commonjs')];
   },
+  'texts that are edited in place': async ({ make }, dir) => {
+    const own = {
+      name: 'own',
+      transform(code, id, meta) {
+        if (!id.endsWith('a.js')) return null;
+        const [{ declaration }] = meta.ast.body;
+        const { start, end } = declaration.declarations[0].init;
+        meta.magicString.overwrite(start, end, '"edited"');
+        return { code: meta.magicString };
+      },
+      renderChunk: (code, chunk, options, meta) => ({ code: meta.magicString.append(`\n/* ${Object.keys(meta.chunks).length} */`) }),
+    };
+    const bundle = await make({ input: at(dir, 'src/one.js'), experimental: { nativeMagicString: true }, plugins: [own] });
+    const { output: [file] } = await bundle.write({ file: at(dir, 'out/one.js'), sourcemap: true });
+    return [/\/\* 1 \*\//.test(file.code), file.map.sources.map((one) => path.basename(one)).includes('one.js'), run(dir, "import one from './out/one.js'; console.log(one(1))")];
+  },
+  'the environment, and plugins of Rolldown': async ({ make, load }, dir) => {
+    const { replacePlugin } = await load('rolldown', './plugins');
+    fs.writeFileSync(at(dir, 'src/entry.js'), 'console.log([process.env.NODE_ENV, typeof __OWN__ === "undefined" ? "not replaced" : __OWN__].join());\n');
+    const said = [];
+    for (const platform of ['browser', 'node', 'neutral', undefined]) for (const output of [{}, { format: 'cjs' }, { minify: true }]) {
+      const bundle = await make({ input: at(dir, 'src/entry.js'), platform, plugins: [replacePlugin({ __OWN__: '"replaced"' })] });
+      const { code } = (await bundle.generate(output)).output[0];
+      said.push([platform, output, /process\.env/.test(code), /['"`]?replaced/.test(code), /production/.test(code), /development/.test(code)]);
+    }
+    return said;
+  },
   'aliases, platforms and files of other kinds': async ({ make }, dir) => {
     fs.writeFileSync(at(dir, 'src/words.txt'), 'words');
     fs.writeFileSync(at(dir, 'src/entry.js'), "import { a } from '@/a.js';\nimport words from './words.txt';\nimport { readFileSync } from 'fs';\nexport default [a, words, typeof readFileSync].join();\n");
@@ -264,4 +302,4 @@ const ofRolldown = {
   },
 };
 
-export const rollupCases = (tool, load) => Object.fromEntries(Object.entries({ ...programs, ...(tool === 'rollup' ? ofRollup : ofRolldown) }).map(([title, program]) => [title, { files, use: async ({ own }, dir) => JSON.stringify(await program({ make: own[tool], t: own, isRollup: tool === 'rollup', load }, fs.realpathSync.native(dir)), null, 1) }]));
+export const rollupCases = (tool, load) => Object.fromEntries(Object.entries({ ...programs, ...(tool === 'rollup' ? ofRollup : ofRolldown) }).map(([title, program]) => [title, { files, use: async ({ own, command }, dir) => JSON.stringify(await program({ command, make: own[tool], t: own, isRollup: tool === 'rollup', load }, fs.realpathSync.native(dir)), null, 1) }]));

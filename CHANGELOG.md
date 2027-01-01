@@ -29,6 +29,8 @@ about stability.
 - `--format umd` and `--format amd`, for a library that Node, an AMD loader and a plain `<script>` can load. `rkp migrate` writes them for a Rollup or Vite library.
 - `--no-bundle` compiles each file by itself and leaves its imports as they are. `--stdin FILE` reads the text of an entry from standard input.
 - `--loader` takes `js`, `jsx`, `ts`, `tsx`, `json`, `global-css` and `default`, for files with other endings.
+- `rkp exec rollup` and `rkp exec rolldown` run those commands with the builds made by Pack.
+- Plugins for Rolldown get `meta.magicString` and `meta.ast`, and can return the edited text as `code`.
 - `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build` and `rkp exec rspack serve` run those commands with the builds made by Pack.
 - `--splitting` works with `--format cjs` and `--format iife`. With `iife` the files are plain scripts that find one another by a global (`--chunk-global`), so a page needs no `type="module"`.
 - `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands with the builds made by Pack.

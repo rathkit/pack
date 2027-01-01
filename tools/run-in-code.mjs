@@ -28,17 +28,22 @@ function find(name) {
   }
   return null;
 }
-const load = async (name) => {
+const load = async (name, part = '.') => {
   const dir = find(name);
   if (!dir) return null;
   const { main, exports = {} } = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-  const start = exports['.']?.import ?? exports['.']?.default ?? exports['.'] ?? main ?? 'index.js';
+  const start = exports[part]?.import ?? exports[part]?.default ?? exports[part] ?? main ?? 'index.js';
   const module = await import(pathToFileURL(path.join(dir, typeof start === 'string' ? start : main)).href);
   return module.rspack ?? module.default ?? module;
 };
 const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild'), vite: await load('vite'), rollup: await load('rollup'), rolldown: await load('rolldown') };
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
 const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown' };
+/** The file that the command of a tool is. */
+const commandOf = (name) => {
+  const { bin } = JSON.parse(fs.readFileSync(path.join(find(name), 'package.json'), 'utf8'));
+  return path.join(find(name), bin?.[name] ?? bin ?? '');
+};
 const Html = await load('html-webpack-plugin');
 const Css = await load('mini-css-extract-plugin');
 const cssLoader = find('css-loader') && createRequire(import.meta.url).resolve(find('css-loader'));
@@ -255,7 +260,7 @@ for (const [name, tool] of Object.entries(tools)) {
     count++;
     const said = [];
     // (A tool that is several functions: each is `rkp.NAME(tool, …)` in its place.)
-    const calls = main[name] ? [{ own: tool }, { own: new Proxy({}, { get: (_, one) => (...args) => (one === main[name] ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
+    const calls = main[name] ? [{ own: tool, command: [process.execPath, commandOf(name)] }, { command: [process.env.RATHKIT_PACK_BIN, 'exec', commandOf(name)], own: new Proxy({}, { get: (_, one) => (...args) => (one === main[name] ? rkp(name, ...args) : rkp[one](name, ...args)) }) }] : [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })];
     for (const call of calls) {
       const late = setTimeout(() => { console.log(`FAIL ${name}: ${title}: no end after two minutes${call === calls[0] ? '' : ', with Pack'}`); process.exit(1); }, 120000);
       const dir = fs.mkdtempSync(path.join(work, 'case-'));
@@ -263,9 +268,9 @@ for (const [name, tool] of Object.entries(tools)) {
         fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
         fs.writeFileSync(path.join(dir, file), text);
       }
-      if (name === 'vite') {
-        fs.mkdirSync(path.join(dir, 'node_modules'));
-        fs.symlinkSync(find('vite'), path.join(dir, 'node_modules', 'vite'), 'junction');
+      if (/^(?:vite|rollup|rolldown)$/.test(name)) {
+        fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+        fs.symlinkSync(find(name), path.join(dir, 'node_modules', name), 'junction');
       }
       said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
       clearTimeout(late);

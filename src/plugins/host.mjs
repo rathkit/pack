@@ -2331,6 +2331,13 @@ const typeByName = (id) => {
   return { jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', json: 'json', css: 'css', txt: 'text' }[extension] ?? 'js';
 };
 
+/** What a hook returned, when its code is one of the texts that can be edited in place (`meta.magicString` of Rolldown). */
+function written(result, id) {
+  const text = typeof result?.generateMap === 'function' ? result : typeof result?.code?.generateMap === 'function' ? result.code : null;
+  if (!text) return result;
+  return { map: text.generateMap({ hires: true, source: id, includeContent: true }), ...(text === result ? {} : result), code: text.toString() };
+}
+
 async function transformModule(code, id, moduleType) {
   // Rollup knows the module (`getModuleInfo`) while its transform hooks run; @rollup/plugin-commonjs reads its `meta`.
   if (!moduleInfo.has(id)) moduleInfoFor(id, { id });
@@ -2356,7 +2363,8 @@ async function transformModule(code, id, moduleType) {
     if (hook.filter && (!matchesFilter(hook.filter.id, id) || !matchesFilter(hook.filter.code, current))) continue;
     const context = createContext(plugin, id);
     context.getCombinedSourcemap = () => composeAll(maps) ?? { version: 3, sources: [id], names: [], mappings: '' };
-    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type ?? (source ? 'js' : typeByName(id)) }], context);
+    const meta = { ssr: environment.server, moduleType: type ?? (source ? 'js' : typeByName(id)) };
+    const result = written(await callHook(plugin, 'transform', [current, id, hosted?.rolled?.metaOf ? hosted.rolled.metaOf(meta, current, id) : meta], context), id);
     if (result === null || result === undefined) continue;
     const object = typeof result === 'string' ? { code: result } : result;
     if (debug) console.error(`[host]   transform ${JSON.stringify(id.slice(-45))} => ${JSON.stringify(object.code ?? null)?.slice(0, 500)} meta=${JSON.stringify(object.meta)?.slice(0, 200)}`);
@@ -2659,7 +2667,8 @@ const handlers = {
     let combined = parseMap(map);
     let changed = false;
     for (const plugin of hooksOf('renderChunk')) {
-      const result = await callHook(plugin, 'renderChunk', [current, renderedChunks[chunk.fileName] ?? chunk, outputFor(options), { chunks: renderedChunks }]);
+      const meta = { chunks: renderedChunks };
+      const result = written(await callHook(plugin, 'renderChunk', [current, renderedChunks[chunk.fileName] ?? chunk, outputFor(options), hosted?.rolled?.metaOf ? hosted.rolled.metaOf(meta, current, chunk.fileName) : meta]), chunk.fileName);
       if (result === null || result === undefined) continue;
       const object = typeof result === 'string' ? { code: result } : result;
       current = encodeCode(object.code);

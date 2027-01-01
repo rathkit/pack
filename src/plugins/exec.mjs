@@ -71,6 +71,23 @@ async function createBuilder(config, ...rest) {
 `;
 }
 
+/**
+ * The commands of Rollup and Rolldown: what builds and watches in them is Pack's. (The configuration is read by the tool itself, and who imports the tool
+ * otherwise gets the real one: Vite does, for its own work.)
+ */
+function rolledCommand(file) {
+  const text = fs.readFileSync(new URL(file), 'utf8');
+  const part = new URL('./rollup.mjs', import.meta.url);
+  let source;
+  if (file.endsWith('.mjs')) {
+    source = text.replace(/^import \{[^}]*\bas rolldown\b[^}]*\} from "[^"]+";$/m, `import { rolldown as rathkitRolldown } from ${JSON.stringify(part.href)};\nconst { rolldown, watch } = rathkitRolldown;`).replace(/^(import \{[^}]*?)(?:, )?\b[\w$]+ as watch\b([^}]*\} from "[^"]+";)$/m, '$1$2');
+  } else {
+    source = text.replace(/\brollup(?:_js)?\.(rollup|watch)\((?=inputOptions\b|configs\b)/g, `require(${JSON.stringify(fileURLToPath(part))}).rollup.$1(`);
+  }
+  if (source === text) process.stderr.write('warning: rkp exec does not know this version of the command, whose builds are its own. `rkp bundle --config FILE` builds with Pack.\n');
+  return { format: file.endsWith('.mjs') ? 'module' : 'commonjs', shortCircuit: true, source };
+}
+
 nodeModule.registerHooks({
   load(url, context, next) {
     const made = answer(url, context, next);
@@ -83,6 +100,7 @@ nodeModule.registerHooks({
 function answer(url, context, next) {
   const [file, query] = url.split('?');
   if (/\/vite\/dist\/node\/cli\.js$/.test(file)) return { format: 'module', shortCircuit: true, source: commandLine(file) };
+  if (/\/rolldown\/dist\/cli\.mjs$|\/rollup\/dist\/(?:bin\/rollup|shared\/watch-cli\.js)$/.test(file)) return rolledCommand(file);
   if (/\/@angular\/build\/src\/tools\/esbuild\/bundler-context\.js$/.test(file)) {
     const source = fs.readFileSync(new URL(file), 'utf8').replace(/require\("esbuild"\)/, `((real) => ({ ...real, build: async (options) => (await import(${JSON.stringify(angular)})).build(real, options), context: async (options) => (await import(${JSON.stringify(angular)})).context(real, options) }))(require("esbuild"))`);
     return { format: 'commonjs', shortCircuit: true, source };

@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -119,6 +120,25 @@ function argsOf({ tool, input }, output, outdir) {
 /** Options that change what is written and that have no counterpart here. */
 const LEFT_OUT = { input: ['moduleContext', 'context', 'shimMissingExports', 'inject'], output: ['interop', 'outputPlugins', 'noConflict', 'extend', 'sanitizeFileName', 'sourcemapPathTransform', 'sourcemapIgnoreList', 'sourcemapBaseUrl', 'dynamicImportInCjs', 'virtualDirname'] };
 
+const LEFT_OUT_INSIDE = [['input', 'experimental', 'chunkImportMap'], ['input', 'transform', 'plugins']];
+
+/**
+ * `meta.magicString` and `meta.ast` of Rolldown's hooks: both are made by the project's own Rolldown, when a plugin asks for them.
+ */
+function metaFor(cwd) {
+  const part = (name, id) => {
+    for (const from of [cwd, path.dirname(path.resolve(cwd, id.split('?')[0].replaceAll('\0', ''))), process.argv[1] ?? cwd]) {
+      try { return createRequire(path.join(from, 'x.js'))(name); } catch { /* (It is not installed there.) */ }
+    }
+    return {};
+  };
+  const once = (make) => { let made; let isMade = false; return () => { if (!isMade) made = make(); isMade = true; return made; }; };
+  return ({ ssr: _, ...meta }, code, id) => Object.defineProperties(meta, {
+    magicString: { get: once(() => { const { RolldownMagicString: Text } = part('rolldown', id); return Text && new Text(code, { filename: id }); }) },
+    ast: { get: once(() => part('rolldown/parseAst', id).parseAst?.(code, { lang: /^[jt]sx?$/.test(meta.moduleType) ? meta.moduleType : 'js' })) },
+  });
+}
+
 /** One output: Pack builds it, asking the plugins here. `isWritten`: into the folder that the options name. */
 async function render(bundle, given, isWritten) {
   const { tool, input, warn, cwd } = bundle;
@@ -128,6 +148,8 @@ async function render(bundle, given, isWritten) {
   output.format = { esm: 'es', module: 'es', commonjs: 'cjs' }[output.format] ?? output.format;
   if (output.format === 'system' || output.format === 'systemjs') throw failure(tool, "rkp: output.format 'system' is not supported (es, cjs, iife, umd and amd are)", { code: 'INVALID_OPTION' });
   for (const [where, from] of [['input', input], ['output', output]]) for (const name of LEFT_OUT[where]) if (from[name] !== undefined) warn({ code: 'UNSUPPORTED_OPTION', message: `rkp: the option "${where === 'output' ? 'output.' : ''}${name}" has no effect with Pack` });
+  for (const [where, group, name] of LEFT_OUT_INSIDE) if ((where === 'input' ? input : output)[group]?.[name] !== undefined) warn({ code: 'UNSUPPORTED_OPTION', message: `rkp: the option "${group}.${name}" has no effect with Pack` });
+  for (const { name } of bundle.plugins.filter((plugin) => /^builtin:/.test(plugin.name) && !Object.values(plugin).some((value) => typeof value === 'function'))) warn({ code: 'UNSUPPORTED_PLUGIN', message: `rkp: the plugin "${name}" is a part of Rolldown, and has no effect with Pack` });
   if (isWritten && !output.file && !output.dir) {
     if (tool === 'rollup') throw failure(tool, 'You must specify "output.file" or "output.dir" for the build.', { code: 'MISSING_OPTION' });
     output.dir = 'dist';
@@ -140,7 +162,8 @@ async function render(bundle, given, isWritten) {
   }
   const dir = path.resolve(cwd, output.file ? path.dirname(output.file) : output.dir ?? '.');
   const names = { entryFileNames: output.file ? path.basename(output.file) : '[name].js', chunkFileNames: '[name]-[hash].js', assetFileNames: 'assets/[name]-[hash][extname]' };
-  const shown = { ...names, ...output, ...(output.file ? { entryFileNames: names.entryFileNames } : {}) };
+  // (The command of Rollup gives every option, most of them undefined.)
+  const shown = { ...names, ...Object.fromEntries(Object.entries(output).filter(([, value]) => value !== undefined)), ...(output.file ? { entryFileNames: names.entryFileNames } : {}) };
 
   const list = [...bundle.list, ...own.map((plugin) => without(plugin, [...OF_READING, ...CALLED_HERE]))].map((plugin) => (isWritten ? plugin : without(plugin, ['writeBundle'])));
   if (tool === 'rolldown') bundle.memory = {};
@@ -173,7 +196,11 @@ async function run(bundle, { output = {}, list, dir, isWritten = false }) {
   const { alias = {} } = input.resolve ?? {};
   const options = { consumer: 'client', build: { rolldownOptions: { ...input, plugins: undefined, output } } };
   const environment = { name: 'client', server: false, options: { ...options, define: {} } };
-  const shared = { config: { external: input.external, output, oxc: { jsx: input.transform?.jsx ?? input.jsx } }, list, hookExternals: [], settings: { base: './', build: options.build, environments: { client: options } }, configOptions: { define: { ...input.transform?.define }, alias }, resolved: {} };
+  // (A page has no `process`. What is for Node, or for no platform in particular, reads it when it runs.)
+  const platform = input.platform ?? (output.format === 'cjs' ? 'node' : 'browser');
+  const { minify } = output;
+  const known = tool === 'rolldown' && platform === 'browser' && !isReading ? { 'process.env.NODE_ENV': JSON.stringify(minify && minify !== 'dce-only' ? 'production' : 'development') } : {};
+  const shared = { config: { external: input.external, output, oxc: { jsx: input.transform?.jsx ?? input.jsx } }, list, hookExternals: [], settings: { base: './', build: options.build, environments: { client: options } }, configOptions: { define: { ...known, ...input.transform?.define }, alias }, resolved: {} };
   const target = { name: 'client', config: { define: shared.configOptions.define } };
   const builds = (globalThis[Symbol.for('rathkit.hosted-builds')] ??= new Map());
   const sockets = new Set();
@@ -182,7 +209,7 @@ async function run(bundle, { output = {}, list, dir, isWritten = false }) {
     socket.on('error', () => {});
     socket.pause();
     const copy = `${key}-${sockets.size}`;
-    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: bundle.isWatching, environment, list, shared, memory, rolled: { tool, failed: (error) => { thrown ??= error; } } });
+    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: bundle.isWatching, environment, list, shared, memory, rolled: { tool, metaOf: tool === 'rolldown' ? metaFor(cwd) : null, failed: (error) => { thrown ??= error; } } });
     import(`${host}?build=${copy}`).catch((error) => { thrown ??= error; socket.destroy(); });
   });
   await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
@@ -285,6 +312,7 @@ async function bundleOf(tool, given, watching) {
     generate: make(false),
     write: make(true),
     watchFiles: tool === 'rollup' ? filesOf(bundle) : Promise.resolve([]),
+    [Symbol.asyncDispose ?? Symbol.for('Symbol.asyncDispose')]() { return this.close(); },
   };
 }
 
@@ -377,7 +405,8 @@ function watch(tool, given) {
       const entries = [task.input.input ?? []].flat().flatMap((one) => (typeof one === 'string' ? one : Object.values(one))).map((one) => path.resolve(task.input.cwd ?? '.', one));
       const named = [error.id, ...(error.errors ?? []).map((one) => one.id)].filter(Boolean);
       follow(task, [...task.files.keys(), ...entries, ...named, ...(inner ? filesOf(inner) : [])], startedAt);
-      await emitter.emit('event', { code: 'ERROR', error, result });
+      // (Programs for Rolldown close it without a look.)
+      await emitter.emit('event', { code: 'ERROR', error, result: result ?? (tool === 'rolldown' ? { close: async () => {} } : null) });
     } finally {
       task.plugins = inner?.plugins;
       task.context = inner?.context;

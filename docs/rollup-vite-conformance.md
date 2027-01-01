@@ -129,6 +129,13 @@ Vite's own plugins (the CSS, asset, JSON and `import.meta.glob` ones) are built 
 | 49 | `vite-plugin-vue-layouts` | works | `virtual:generated-layouts` | `vite-vue-layouts` |
 | 50 | `vite-plugin-banner` | works |  | `vite-banner` |
 
+## Rolldown's examples
+
+The [examples in Rolldown's repository](https://github.com/rolldown/rolldown/tree/v1.2.19/examples) were built with their own configuration, once by `rolldown -c` and once by
+`rkp exec rolldown -c`, and what the files print was compared. `basic-typescript`, `basic-vue`, `bundle-analyzer-demo`, `chunk-import-map`, `isolated-decl`,
+`native-magic-string`, `rollup-plugin-esbuild`, `styled-components-native` and `watch` build and do the same. The report of `bundle-analyzer-demo` and the import map of
+`chunk-import-map` are not written. Not tried: `hmr-raw` and `lazy-compilation` (they start Rolldown's own development engine), `par-plugin` and `yarn-pnp`.
+
 ## Found and fixed while writing the suite
 
 - `this.getModuleInfo(id)` returned null while a `transform` hook ran, so `@rollup/plugin-commonjs` stopped with "Cannot read properties of null (reading 'meta')".

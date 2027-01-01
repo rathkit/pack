@@ -77,7 +77,7 @@ rkp('webpack', options, callback); // after
 `rkp('rspack', …)`, `rkp('esbuild', …)`, `rkp('vite', …)`, `rkp('rollup', …)` and `rkp('rolldown', …)` do the same for those. With webpack and Rspack you get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
 `webpack` or `@rspack/core` that your project has. The files are plain scripts, CommonJS or ES modules, as your configuration asks.
 
-The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build`, `rkp exec rspack serve`.
+The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build`, `rkp exec rspack serve`, `rkp exec rollup -c`, `rkp exec rolldown -c`.
 
 esbuild's other functions keep their names: `rkp.transform('esbuild', code, options)`, and so on for `context`, `formatMessages`, `analyzeMetafile`, `buildSync`,
 `transformSync`, `formatMessagesSync` and `analyzeMetafileSync`.

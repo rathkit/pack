@@ -88,6 +88,25 @@ What is different:
 - JSON, TypeScript and CommonJS files are read without a plugin. With a plugin for them, the plugin does it, except for `@rollup/plugin-commonjs`, which is left out.
 - Errors have the codes of the tool. The text of a syntax error is Pack's.
 
+Of Rolldown's own parts:
+
+- `meta.ast` and `meta.magicString` in a hook are made by the Rolldown that your project has, when the plugin asks for them.
+- `process.env.NODE_ENV` has the value that Rolldown gives it: `"development"`, or `"production"` with `minify`, unless the platform is `node` or `neutral`.
+- `transform.plugins` (styled-components), `experimental.chunkImportMap` and plugins that are compiled into Rolldown and have no hooks to call
+  (`bundleAnalyzerPlugin`) have no effect, and a warning says so. `replacePlugin` works.
+
+## The command
+
+`rkp exec` runs the command of either tool with its builds made by Pack. It reads the same configuration file and takes the same arguments:
+
+```sh
+rkp exec rollup -c
+rkp exec rollup -c --watch
+rkp exec rolldown -c
+```
+
+The report at the end is the tool's own. `rkp bundle --config rollup.config.js` builds without the tool's command.
+
 ## Options
 
 | Rollup | `rkp` |
@@ -106,7 +125,7 @@ What is different:
 | `external` | `--external:NAME` (a name covers what is inside the package; one `*` is allowed) |
 | `treeshake: false` | `--no-treeshake` |
 | `watch` / `rollup -w` | `--watch` |
-| `output.manualChunks` | not done (dynamic `import()` makes chunks with `--splitting`) |
+| `output.manualChunks` | no flag; the one of a configuration file is used |
 
 ## License comments
 
