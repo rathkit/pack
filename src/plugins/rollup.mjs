@@ -125,9 +125,10 @@ const LEFT_OUT_INSIDE = [['input', 'experimental', 'chunkImportMap'], ['input', 
 /**
  * `meta.magicString` and `meta.ast` of Rolldown's hooks: both are made by the project's own Rolldown, when a plugin asks for them.
  */
-function metaFor(cwd) {
+function metaFor(cwd, input) {
+  const entries = [typeof input === 'string' ? input : Object.values(input ?? {})].flat().filter((entry) => typeof entry === 'string');
   const part = (name, id) => {
-    for (const from of [cwd, path.dirname(path.resolve(cwd, id.split('?')[0].replaceAll('\0', ''))), process.argv[1] ?? cwd]) {
+    for (const from of [cwd, ...[id.split('?')[0].replaceAll('\0', ''), ...entries].map((file) => path.dirname(path.resolve(cwd, file))), process.argv[1] ?? cwd]) {
       try { return createRequire(path.join(from, 'x.js'))(name); } catch { /* (It is not installed there.) */ }
     }
     return {};
@@ -209,7 +210,7 @@ async function run(bundle, { output = {}, list, dir, isWritten = false }) {
     socket.on('error', () => {});
     socket.pause();
     const copy = `${key}-${sockets.size}`;
-    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: bundle.isWatching, environment, list, shared, memory, rolled: { tool, metaOf: tool === 'rolldown' ? metaFor(cwd) : null, failed: (error) => { thrown ??= error; } } });
+    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: bundle.isWatching, environment, list, shared, memory, rolled: { tool, metaOf: tool === 'rolldown' ? metaFor(cwd, input.input) : null, failed: (error) => { thrown ??= error; } } });
     import(`${host}?build=${copy}`).catch((error) => { thrown ??= error; socket.destroy(); });
   });
   await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
