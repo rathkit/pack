@@ -311,7 +311,9 @@ async function buildOutput(target, ownOutput, { mayBeNone, isFirst, watch }) {
     const there = new Set(output.map((file) => file.fileName));
     const made = fs.existsSync(outdir) ? fs.realpathSync.native(outdir) : outdir;
     for (const file of fs.existsSync(list) ? fs.readFileSync(list, 'utf8').split('\n') : []) {
-      const fileName = path.relative(made, file).split(path.sep).join('/');
+      if (!fs.existsSync(file)) continue;
+      // (A folder may have two names, on Windows `RUNNER~1` and the long one.)
+      const fileName = path.relative(made, fs.realpathSync.native(file)).split(path.sep).join('/');
       if (!/\.(?:html|map)$/.test(fileName) || fileName.startsWith('..') || there.has(fileName)) continue;
       output.push({ type: 'asset', fileName, name: undefined, names: [], originalFileName: null, originalFileNames: [], source: fs.readFileSync(file, 'utf8'), needsCodeReference: false });
     }
