@@ -2889,6 +2889,11 @@ fn run_build(job: &Job) -> Outcome {
         }
         return outcome;
     }
+    // (A bundle of Rollup's function is read first, and written later by other runs.)
+    if plugin_host.is_some() && std::env::var_os("RATHKIT_READ_ONLY").is_some_and(|on| on == "1") {
+        outcome.ok = true;
+        return outcome;
+    }
     let shake_at = Instant::now();
     let entry_exports = !bundle_options.unread_entries && !(bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none() && bundle_options.scripts.as_ref().is_none_or(|scripts| scripts.around.is_none()));
     let shaken = if job.treeshake { rathkit_pack::shake::shake_entries(&graph, &linked, entry_exports) } else { rathkit_pack::shake::keep_everything(&graph) };

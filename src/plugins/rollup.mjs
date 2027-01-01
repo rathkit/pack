@@ -30,6 +30,10 @@ const failure = (tool, message, more = {}) => Object.assign(new Error(message), 
 /** Hooks that are called here, or not at all: the host is not to call them for each output. */
 const without = (plugin, names) => Object.create(plugin, Object.fromEntries(names.map((name) => [name, { value: undefined, enumerable: true }])));
 
+/** The hooks that run while modules are read: those of a plugin of one output never do. */
+const OF_READING = ['buildStart', 'resolveId', 'resolveDynamicImport', 'load', 'transform', 'moduleParsed', 'buildEnd'];
+const CALLED_HERE = ['options', 'outputOptions', 'closeBundle'];
+
 /** What the lines of the program say went wrong, as the tool throws it. */
 const CODES = [[/^Could not resolve entry|^Cannot find the entry|^entry /i, 'UNRESOLVED_ENTRY'], [/^Could not resolve|^cannot resolve|^cannot find/i, 'UNRESOLVED_IMPORT'], [/is not exported by|has no export|does not export/i, 'MISSING_EXPORT']];
 function errorOf(tool, cwd, said) {
@@ -124,19 +128,30 @@ async function render(bundle, given, isWritten, report) {
   const names = { entryFileNames: output.file ? path.basename(output.file) : '[name].js', chunkFileNames: '[name]-[hash].js', assetFileNames: 'assets/[name]-[hash][extname]' };
   const shown = { ...names, ...output, ...(output.file ? { entryFileNames: names.entryFileNames } : {}) };
 
+  const list = [...bundle.list, ...own.map((plugin) => without(plugin, [...OF_READING, ...CALLED_HERE]))].map((plugin) => (isWritten ? plugin : without(plugin, ['writeBundle'])));
+  const { files, place } = await run(bundle, { output: shown, list, dir, isWritten, report });
+  fs.rmSync(place, { recursive: true, force: true });
+  if (output.file && files.filter((file) => file.type === 'chunk').length > 1) throw failure(tool, 'Invalid value for option "output.file" - when building multiple chunks, the "output.dir" option must be used, not "output.file". To inline dynamic imports, set the "inlineDynamicImports" option.', { code: 'INVALID_OPTION' });
+  // (Entries first, then the files that are loaded later, and what is no script last.)
+  const rank = (file) => (file.type !== 'chunk' ? 2 : file.isEntry ? 0 : 1);
+  return { output: files.sort((a, b) => rank(a) - rank(b)) };
+}
+
+/** One run of Pack. Without `output` it only reads the modules, and `bundle.memory` has what the plugins said of them. */
+async function run(bundle, { output = {}, list, dir, isWritten = false, report }) {
+  const { tool, input, warn, cwd, memory } = bundle;
+  const isReading = dir === undefined;
   const place = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-rolled-')));
   const outdir = isWritten ? dir : path.join(place, 'out');
   const key = `rollup-${process.pid}-${++count}`;
   const token = crypto.randomBytes(24).toString('hex');
   let files = [];
   let thrown = null;
-  const list = [...bundle.plugins, ...own].map((plugin) => without(plugin, ['options', 'outputOptions', 'closeBundle', ...(isWritten ? [] : ['writeBundle'])]));
-  if (tool === 'rollup') list.push(onlyFiles(bundle));
   const collector = { name: 'rathkit:output', writeBundle(_options, all) { files = Object.values(all); } };
   const { alias = {} } = input.resolve ?? {};
-  const options = { consumer: 'client', build: { rolldownOptions: { ...input, plugins: undefined, output: shown } } };
+  const options = { consumer: 'client', build: { rolldownOptions: { ...input, plugins: undefined, output } } };
   const environment = { name: 'client', server: false, options: { ...options, define: {} } };
-  const shared = { config: { external: input.external, output: shown, oxc: { jsx: input.transform?.jsx ?? input.jsx } }, list, hookExternals: [], settings: { base: './', build: options.build, environments: { client: options } }, configOptions: { define: { ...input.transform?.define }, alias }, resolved: {} };
+  const shared = { config: { external: input.external, output, oxc: { jsx: input.transform?.jsx ?? input.jsx } }, list, hookExternals: [], settings: { base: './', build: options.build, environments: { client: options } }, configOptions: { define: { ...input.transform?.define }, alias }, resolved: {} };
   const target = { name: 'client', config: { define: shared.configOptions.define } };
   const builds = (globalThis[Symbol.for('rathkit.hosted-builds')] ??= new Map());
   const sockets = new Set();
@@ -145,14 +160,15 @@ async function render(bundle, given, isWritten, report) {
     socket.on('error', () => {});
     socket.pause();
     const copy = `${key}-${sockets.size}`;
-    builds.set(copy, { key, socket, token, target, collector, output: shown, unwritten: isWritten ? null : dir, watch: !!report, environment, list, shared, rolled: { tool, failed: (error) => { thrown ??= error; } } });
+    builds.set(copy, { key, socket, token, target, collector, output, unwritten: isWritten || isReading ? null : dir, watch: !!report, environment, list, shared, memory, rolled: { tool, failed: (error) => { thrown ??= error; } } });
     import(`${host}?build=${copy}`).catch((error) => { thrown ??= error; socket.destroy(); });
   });
   await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
+  let isDone = false;
   try {
     const listed = path.join(place, 'files');
-    const args = [...argsOf(bundle, shown, outdir), `--list-files=${listed}`, ...(report ? [`--depfile=${report}`] : [])];
-    const child = spawn(process.env.RATHKIT_EXE, args, { cwd, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${line.address().port}:${token}`, ...(isWritten ? {} : { RATHKIT_MAP_BASE: dir }) } });
+    const args = [...argsOf(bundle, output, outdir), `--list-files=${listed}`, ...(report ? [`--depfile=${report}`] : [])];
+    const child = spawn(process.env.RATHKIT_EXE, args, { cwd, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${line.address().port}:${token}`, RATHKIT_READ_ONLY: isReading ? '1' : '', ...(isWritten || isReading ? {} : { RATHKIT_MAP_BASE: dir }) } });
     let said = '';
     child.stderr.setEncoding('utf8').on('data', (text) => { said += text; });
     const status = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
@@ -163,7 +179,8 @@ async function render(bundle, given, isWritten, report) {
       if (error.plugin && !error.message.startsWith('[plugin ')) error.message = `[plugin ${error.plugin}] ${error.message}`;
       throw Object.assign(error, { code: error.code && error.code !== 'PLUGIN_ERROR' ? error.code : 'PLUGIN_ERROR' });
     }
-    for (const [, message] of said.matchAll(/^(?:\S+: )?warning: (.*)$/gm)) warn({ code: 'WARNING', message });
+    // (What is to be said of the modules was said when they were read.)
+    if (!memory?.isRead) for (const [, message] of said.matchAll(/^(?:\S+: )?warning: (.*)$/gm)) warn({ code: 'WARNING', message });
     const there = new Set(files.map((file) => file.fileName));
     const made = fs.existsSync(outdir) ? fs.realpathSync.native(outdir) : outdir;
     for (const file of fs.existsSync(listed) ? fs.readFileSync(listed, 'utf8').split('\n') : []) {
@@ -173,16 +190,14 @@ async function render(bundle, given, isWritten, report) {
       const source = fs.readFileSync(file);
       files.push({ type: 'asset', fileName, name: undefined, names: [], originalFileName: null, originalFileNames: [], source: /\.map$/.test(fileName) ? source.toString() : source, needsCodeReference: false });
     }
-    if (output.file && files.filter((file) => file.type === 'chunk').length > 1) throw failure(tool, 'Invalid value for option "output.file" - when building multiple chunks, the "output.dir" option must be used, not "output.file". To inline dynamic imports, set the "inlineDynamicImports" option.', { code: 'INVALID_OPTION' });
+    isDone = true;
+    return { files, place };
   } finally {
     line.close();
     for (const socket of sockets) socket.destroy();
     for (const copy of builds.keys()) if (copy.startsWith(`${key}-`)) builds.delete(copy);
-    fs.rmSync(place, { recursive: true, force: true });
+    if (!isDone || isReading) fs.rmSync(place, { recursive: true, force: true });
   }
-  // (Entries first, then the files that are loaded later, and what is no script last.)
-  const rank = (file) => (file.type !== 'chunk' ? 2 : file.isEntry ? 0 : 1);
-  return { output: files.sort((a, b) => rank(a) - rank(b)) };
 }
 
 /** Rollup finds files only: what no plugin has found and is not a path stays outside, and it says so. */
@@ -206,6 +221,15 @@ function onlyFiles({ warn, cwd }) {
 /** The bundle that `rollup()` and `rolldown()` give. */
 async function bundleOf(tool, given) {
   const bundle = await normal(tool, given ?? {});
+  bundle.list = bundle.plugins.map((plugin) => without(plugin, CALLED_HERE));
+  // Rollup reads the modules now, and only then the outputs are asked for. Rolldown reads them for each output.
+  if (tool === 'rollup') {
+    bundle.list.push(onlyFiles(bundle));
+    bundle.memory = {};
+    await run(bundle, { list: bundle.list });
+    bundle.memory.isRead = true;
+  }
+  const watchFiles = () => [...new Set([...(bundle.memory?.moduleInfo ?? [])].filter(([id, info]) => !info.isExternal && !id.startsWith('\0')).map(([id]) => id).concat([...(bundle.memory?.watchFiles ?? [])]))];
   let isClosed = false;
   const make = (isWritten) => async (output = {}) => {
     if (isClosed) throw failure(tool, 'Bundle is already closed, no more calls to "generate" or "write" are allowed.', { code: 'ALREADY_CLOSED' });
@@ -221,7 +245,7 @@ async function bundleOf(tool, given) {
     get closed() { return isClosed; },
     generate: make(false),
     write: make(true),
-    watchFiles: tool === 'rollup' ? [] : Promise.resolve([]),
+    watchFiles: tool === 'rollup' ? watchFiles() : Promise.resolve([]),
   };
 }
 

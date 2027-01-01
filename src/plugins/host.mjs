@@ -113,15 +113,21 @@ const inHookOrder = (list, name) => {
   const place = (plugin) => ({ pre: 0, post: 2 })[plugin[name]?.order] ?? 1;
   return [...list].sort((a, b) => place(a) - place(b));
 };
-const emitted = new Map(); // reference -> { fileName, source, owner }
-const emittedChunks = []; // { reference, id, importer, fileName, owner, resolved }
-const usedChunkNames = new Set();
+/**
+ * A bundle of Rollup is read once and written as often as wanted, each time by a program of its own: what the plugins said while it was read.
+ * (`isRead`: this build only writes. It has copies of what plugins may add to.)
+ */
+const memory = hosted?.memory;
+const fromReading = (name, make, copy = (kept) => kept) => (memory?.isRead ? copy(memory[name]) : memory ? (memory[name] = make()) : make());
+const emitted = fromReading('emitted', () => new Map(), (kept) => new Map([...kept].map(([reference, file]) => [reference, { ...file }]))); // reference -> { fileName, source, owner }
+const emittedChunks = fromReading('emittedChunks', () => [], (kept) => kept.map((chunk) => ({ ...chunk }))); // { reference, id, importer, fileName, owner, resolved }
+const usedChunkNames = fromReading('usedChunkNames', () => new Set(), (kept) => new Set(kept));
 /** Modules whose `moduleParsed` has run in this build, as each was read. */
-const parsedEarly = new Set();
+const parsedEarly = fromReading('parsedEarly', () => new Set());
 const watchDeps = new Map(); // watched file -> ids of the modules that asked for it
 let watchMode = false;
-const moduleInfo = new Map(); // id -> info
-const watchFiles = new Set();
+const moduleInfo = fromReading('moduleInfo', () => new Map()); // id -> info
+const watchFiles = fromReading('watchFiles', () => new Set());
 let outputOptionsSeen = {};
 let outputGiven = {};
 /** The output options hooks read: those of the config, with what this build does about each file's name. */
@@ -502,7 +508,8 @@ const callHook = async (plugin, name, args, context = createContext(plugin)) => 
   }
 };
 
-const resolveCache = new Map();
+/** The answers to the program, for the builds that write what another one read. */
+const resolveCache = fromReading('resolveCache', () => new Map());
 
 /** The bundler's own resolution. In a server build, a package that is left to the server is external under its name, as Vite's resolver says. */
 async function ownResolution(source, importer, options) {
@@ -2279,7 +2286,7 @@ const encodeCode = (code) => (typeof code === 'string' ? code : code === undefin
 
 
 // Plugins may ask for a module (this.load) before the bundler gets to it; both see the same work.
-const loadCache = new Map();
+const loadCache = fromReading('loadCache', () => new Map());
 /** The text of each module as the program got it last, with a number of its own (`again`: when more builds follow). */
 const sentTexts = new Map();
 let sentCount = 0;
@@ -2287,7 +2294,7 @@ const cachedLoad = (id) => {
   if (!loadCache.has(id)) loadCache.set(id, loadModule(id));
   return loadCache.get(id);
 };
-const transformCache = new Map();
+const transformCache = fromReading('transformCache', () => new Map());
 const cachedTransform = (code, id, moduleType) => {
   moduleType = moduleType ?? null;
   const cached = transformCache.get(id);
@@ -2358,7 +2365,8 @@ async function transformModule(code, id, moduleType) {
       type = type === moduleType ? 'js' : type;
     }
   }
-  const withUrls = await replaceFileUrls(current, id);
+  // (Each output has names of its own: see `transform` below.)
+  const withUrls = memory ? current : await replaceFileUrls(current, id);
   if (withUrls !== current) {
     current = withUrls;
     changed = true;
@@ -2381,11 +2389,17 @@ const handlers = {
     const code = (t && (await t.promise)?.code) ?? (await loadCache.get(id))?.code ?? null;
     moduleInfoFor(id, { id, code: typeof code === 'string' ? code : null, importedIds, dynamicallyImportedIds, importedIdResolutions: importedIds.map(resolution), dynamicallyImportedIdResolutions: dynamicallyImportedIds.map(resolution), moduleSideEffects: sideEffects, isEntry: !!isEntry || (moduleInfo.get(id)?.isEntry ?? false), exports, exportedBindings: { '.': exports }, hasDefaultExport: esm ? hasDefaultExport : null, isIncluded: true });
     parsedEarly.add(id);
+    if (memory?.isRead) return null;
     for (const plugin of hooksOf('moduleParsed')) await callHook(plugin, 'moduleParsed', [moduleInfo.get(id)]);
     return null;
   },
 
   async buildStart() {
+    if (memory?.isRead) {
+      // The names of the files that plugins gave while the modules were read are those of this output.
+      for (const file of emitted.values()) if (!file.chunk && !file.prebuilt && !file.explicit && file.source !== undefined) file.fileName = fileNameOf(file.name ?? 'asset', file.source, cli.assetFileNames);
+      return null;
+    }
     parsedEarly.clear();
     // A new build forgets what the last one's own hooks emitted; what its modules emitted stays with their cached results.
     for (const [reference, file] of emitted) if (file.owner === 'build' || file.owner === 'generate') emitted.delete(reference);
@@ -2395,6 +2409,7 @@ const handlers = {
   },
 
   async buildEnd({ error }) {
+    if (memory?.isRead) return null;
     for (const plugin of hooksOf('buildEnd')) await callHook(plugin, 'buildEnd', error ? [new Error(error)] : []);
     return null;
   },
@@ -2448,7 +2463,7 @@ const handlers = {
     }
     for (const id of externals) moduleInfoFor(id, { id, isExternal: true, isEntry: false, importers: modules.filter((m) => m.importedIds.includes(id)).map((m) => m.id), dynamicImporters: modules.filter((m) => m.dynamicallyImportedIds.includes(id)).map((m) => m.id), hasDefaultExport: null });
     if (wp.active) await wpModules(modules);
-    for (const m of modules) if (!parsedEarly.has(m.id)) for (const plugin of hooksOf('moduleParsed')) await callHook(plugin, 'moduleParsed', [moduleInfo.get(m.id)]);
+    if (!memory?.isRead) for (const m of modules) if (!parsedEarly.has(m.id)) for (const plugin of hooksOf('moduleParsed')) await callHook(plugin, 'moduleParsed', [moduleInfo.get(m.id)]);
     return null;
   },
 
@@ -2495,7 +2510,10 @@ const handlers = {
   },
 
   async resolveId({ source, importer, isEntry, kind, attributes, onlyPlugins }) {
-    const result = await resolveId(source, importer ?? undefined, { isEntry: !!isEntry, kind: kind ?? 'import-statement', attributes: attributes ?? {}, custom: {}, onlyPlugins: !!onlyPlugins }, null);
+    const answer = () => resolveId(source, importer ?? undefined, { isEntry: !!isEntry, kind: kind ?? 'import-statement', attributes: attributes ?? {}, custom: {}, onlyPlugins: !!onlyPlugins }, null);
+    const key = memory && JSON.stringify([source, importer ?? null, !!isEntry, kind ?? null, attributes ?? null, !!onlyPlugins]);
+    if (memory && !resolveCache.has(key)) resolveCache.set(key, answer());
+    const result = await (memory ? resolveCache.get(key) : answer());
     // `false`: no hook will ever be asked about this name, so the program need not ask for it again.
     if (!result) return hooksOf('resolveDynamicImport').length || hooksOf('resolveId').some((plugin) => mayResolve(plugin, source)) ? null : false;
     if (isEntry) moduleInfoFor(result.id, { isEntry: true });
@@ -2541,7 +2559,10 @@ const handlers = {
   },
 
   async transform({ code, id, moduleType }) {
-    return cachedTransform(code, id, moduleType);
+    const result = await cachedTransform(code, id, moduleType);
+    if (!memory) return result;
+    const withUrls = await replaceFileUrls(result?.code ?? code, id);
+    return withUrls === (result?.code ?? code) ? result : { moduleType, ...result, code: withUrls };
   },
 
   /** What the config's `build.assetsInlineLimit` function says of a file: a data URL (`true`), a file of its own (`false`), or as its size has it. */
