@@ -11,6 +11,16 @@ import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 import { existsSync, cpSync, symlinkSync } from 'node:fs';
 import { testModules } from './lib/test-deps.mjs';
 
+/** Puts a finished file in the place of another. Windows refuses while somebody reads the old one, which is over in a moment. */
+function replace(from, to) {
+  for (let tries = 0; ; tries++) {
+    try { return renameSync(from, to); } catch (error) {
+      if (tries === 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const bin = process.env.RATHKIT_PACK_BIN ?? join(root, 'target', 'release', 'rkp');
 const dir = mkdtempSync(join(tmpdir(), 'hmr-'));
@@ -21,7 +31,7 @@ const write = (name, text) => {
   mkdirSync(dirname(join(dir, name)), { recursive: true });
   const temporary = join(dir, `.${name.replaceAll('/', '_')}.${process.pid}.tmp`);
   writeFileSync(temporary, text);
-  renameSync(temporary, join(dir, name));
+  replace(temporary, join(dir, name));
 };
 write('index.html', '<!doctype html><html><body><script type="module" src="/main.js"></script></body></html>\n');
 write('main.js', `
@@ -573,7 +583,7 @@ function explainReloadOf(pageEvents) {
 function write2(base, name, text) {
   const temporary = join(base, `.${name}.${process.pid}.tmp`);
   writeFileSync(temporary, text);
-  renameSync(temporary, join(base, name));
+  replace(temporary, join(base, name));
 }
 if (failed) {
   console.log(`${failed} failure(s)`);

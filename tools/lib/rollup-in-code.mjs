@@ -199,6 +199,8 @@ const programs = {
     await until(() => said.at(-1)[0] === 'END');
     const third = value();
     await watcher.close();
+    // (macOS tells of a file that was made a moment ago as made again when it changes, and Rolldown passes that on.)
+    if (process.platform === 'darwin') for (const one of said) if (one[2] === 'create') one[2] = 'update';
     return [isFirst, first, isSecond, second, isThird, isFixed, third, said];
   },
 };
