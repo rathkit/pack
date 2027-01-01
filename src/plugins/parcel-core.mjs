@@ -333,7 +333,7 @@ function sources(build, { asSheets = false } = {}) {
       own.onLoad({ filter: /.*/, namespace: 'parcel-data-url' }, async ({ path: file }) => {
         const { contents, ending } = await compiled(build, file);
         const type = MIME[ending.slice(1)] ?? 'application/octet-stream';
-        const isText = /^text|svg|json|javascript/.test(type);
+        const isText = type.startsWith('text/') || /svg|json|javascript/.test(type);
         return { contents: `export default ${JSON.stringify(isText ? `data:${type},${encodeURIComponent(contents.toString())}` : `data:${type};base64,${contents.toString('base64')}`)};`, loader: 'js', watchFiles: [file] };
       });
       own.onLoad({ filter: /.*/, namespace: 'parcel-bundle-text' }, async ({ path: file }) => ({ contents: `export default ${JSON.stringify((await compiled(build, file)).contents.toString())};`, loader: 'js', watchFiles: [file] }));
@@ -513,7 +513,7 @@ async function posthtml(file, html, plan) {
   const config = above(path.dirname(file), ['.posthtmlrc', '.posthtmlrc.js', '.posthtmlrc.cjs', '.posthtmlrc.mjs', 'posthtml.config.js', 'posthtml.config.cjs', 'posthtml.config.mjs'], plan.root);
   if (!config) return html;
   const require = createRequire(config);
-  const given = /\.[cm]?js$/.test(config) ? await import(config).then((all) => all.default ?? all) : readJson(config);
+  const given = /\.[cm]?js$/.test(config) ? await import(pathToFileURL(config).href).then((all) => all.default ?? all) : readJson(config);
   const plugins = Array.isArray(given.plugins) ? given.plugins : Object.entries(given.plugins ?? {}).map(([name, options]) => (require(name).default ?? require(name))({ root: path.dirname(file), ...options }));
   let run;
   try { run = [require, createRequire(near(plan, '@parcel/transformer-posthtml'))].map((find) => { try { return find('posthtml'); } catch { return undefined; } }).find(Boolean); } catch {} if (!run) { throw wrong(`${path.basename(config)}: "posthtml" is not installed`, { codeFrames: [{ filePath: config, codeHighlights: [] }] }); }
@@ -646,7 +646,7 @@ function finishPage(build, page, built) {
 const shorter = (html) => {
   const kept = [];
   const keep = (text) => `\0${kept.push(text) - 1}\0`;
-  return html.replace(/<(script|style|pre|textarea)\b[\s\S]*?<\/\1\s*>/gi, keep).replace(/<!--(?!\[if|#)[\s\S]*?-->/g, '').replace(/[ \t\r\n]+/g, ' ')
+  return html.replace(/<(script|style|pre|textarea)\b[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->/gi, (text) => (/^<!--(?!\[if|#)/.test(text) ? '' : keep(text))).replace(/[ \t\r\n]+/g, ' ')
     .replace(/\s*(<\/?(?:!doctype|html|head|body|meta|link|title|base|div|p|ul|ol|li|main|section|header|footer|nav|article|aside|h[1-6]|table|tr|td|th|thead|tbody|form|br|hr)\b(?:[^>"']|"[^"]*"|'[^']*')*>)\s*/gi, '$1')
     .replace(/\0(\d+)\0\s*(?=\0)/g, '\0$1\0').replace(/\0(\d+)\0/g, (_, at) => kept[at]).trim();
 };
@@ -971,7 +971,7 @@ async function reportersOf(plan) {
   const all = [];
   for (const [name, dir] of plan.plugins.reporters) {
     const file = createRequire(path.join(dir, 'x.js')).resolve(name);
-    const own = await import(file);
+    const own = await import(pathToFileURL(file).href);
     const plugin = [own.default?.default, own.default, own].map((one) => one?.[Symbol.for('parcel-plugin-config')]).find(Boolean);
     if (!plugin) throw wrong(`Plugin ${name} is not a valid Parcel plugin, should export an instance of a Parcel plugin ex. "export default new Reporter({ ... })".`);
     all.push({ name, plugin });

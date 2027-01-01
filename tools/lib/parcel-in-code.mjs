@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createServer, get } from 'node:http';
 import path from 'node:path';
+import { linkPackages } from './packages.mjs';
 import { freePort } from './ports.mjs';
 
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>';
@@ -62,7 +63,7 @@ const programs = {
   'a page': async ({ build, dir, show }) => {
     const { type, bundleGraph, buildTime } = await build({ entries: 'src/index.html', mode: 'production' });
     const look = "[getComputedStyle(document.body).color, getComputedStyle(document.querySelector('h1')).color, getComputedStyle(document.querySelector('h1')).left, getComputedStyle(document.querySelector('h1')).top, document.querySelector('#p').naturalWidth, document.querySelector('#p').alt, document.querySelector('#other').getAttribute('href'), document.querySelector('#later').getAttribute('href'), document.querySelector('#out').href, document.title].join('|')";
-    return [type, typeof buildTime, bundleGraph.getBundles().filter((bundle) => bundle.needsStableName).map((bundle) => [bundle.name, bundle.type]).sort(), await show('dist', 'index.html', look), await show('dist', 'other/two.html', 'document.title'), named(path.join(dir, 'dist')).filter((name) => /\.(?:html|svg)$/.test(name))];
+    return [type, typeof buildTime, bundleGraph.getBundles().filter((bundle) => bundle.needsStableName).map((bundle) => [bundle.name.replaceAll('\\', '/'), bundle.type]).sort(), await show('dist', 'index.html', look), await show('dist', 'other/two.html', 'document.title'), named(path.join(dir, 'dist')).filter((name) => /\.(?:html|svg)$/.test(name))];
   },
   'a page for development': async ({ build, show }) => { await build({ entries: 'src/index.html' }); return show('dist', 'index.html', 'getComputedStyle(document.body).color'); },
   'scripts that are no modules, and pages without any': async ({ build, show }) => {
@@ -138,7 +139,7 @@ const programs = {
   'what is wrong': async ({ build, dir }) => {
     const all = [];
     for (const options of [{ entries: 'src/wrong.js' }, { entries: 'src/absent.js' }, { entries: 'src/none.js' }, { entries: 'src/strict.html' }, { entries: 'src/a.js', targets: ['nope'] }, { entries: 'src/a.js', targets: { one: {} } }]) {
-      try { await build(options); all.push('built'); } catch (error) { all.push([error.name, error.diagnostics?.length > 0, ...(/wrong/.test(options.entries) ? [error.diagnostics[0].codeFrames[0].codeHighlights[0].start.line] : [error.diagnostics?.[0].message.replaceAll('\\', '/').replaceAll(dir.replaceAll('\\', '/'), '')])]); }
+      try { await build(options); all.push('built'); } catch (error) { all.push([error.name, error.diagnostics?.length > 0, ...(/wrong/.test(options.entries) ? [error.diagnostics[0].codeFrames[0].codeHighlights[0].start.line] : [error.diagnostics?.[0].message.replace(/[\\/]+/g, '/').replaceAll(dir.replaceAll('\\', '/'), '')])]); }
     }
     return all;
   },
@@ -159,7 +160,7 @@ const programs = {
   },
   'a server': async ({ Parcel, options, dir }) => {
     const port = await freePort();
-    const behind = createServer((request, response) => response.end(`behind ${request.url}`));
+    const behind = createServer((request, response) => response.writeHead(200, { 'content-type': 'text/plain' }).end(`behind ${request.url}`));
     await new Promise((done) => behind.listen(0, '127.0.0.1', done));
     fs.writeFileSync(path.join(dir, '.proxyrc'), JSON.stringify({ '/api': { target: `http://127.0.0.1:${behind.address().port}/`, pathRewrite: { '^/api': '' } } }));
     let tell;
@@ -186,8 +187,8 @@ export const parcelCases = { ...programs, 'the command': null };
 export async function runParcel(title, { Parcel, command, dir, modules, config, show }) {
   for (const [name, text] of Object.entries(files)) { const file = path.join(dir, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
   // (Parcel looks for its plugins from the project.)
-  for (const at of [dir, ...['plugin', 'styles', 'babel', 'flow', 'vue'].map((name) => path.join(dir, name))]) { fs.mkdirSync(path.join(at, 'node_modules'), { recursive: true }); fs.symlinkSync(path.join(modules, '@parcel'), path.join(at, 'node_modules', '@parcel'), 'junction'); }
-  for (const name of ['typescript', 'vue', 'postcss', '@babel']) fs.symlinkSync(path.join(modules, name), path.join(dir, 'node_modules', name), 'junction');
+  for (const at of [dir, ...['plugin', 'styles', 'babel', 'flow', 'vue'].map((name) => path.join(dir, name))]) { linkPackages(modules, ['@parcel'], path.join(at, 'node_modules')); }
+  linkPackages(modules, ['typescript', 'vue', 'postcss', '@babel'], path.join(dir, 'node_modules'));
   if (title === 'the command') {
     const call = (...args) => { const { status, stdout, stderr } = spawnSync(command[0], [...command.slice(1), ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, NODE_ENV: undefined, CI: '1' } }); return [status, /Built in/.test(stdout), /index\.html/.test(stdout), /none\.js/.test(stdout + stderr)]; };
     const one = call('build', 'src/index.html', '--no-cache');
