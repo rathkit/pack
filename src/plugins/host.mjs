@@ -109,9 +109,9 @@ let outputOptionsSeen = {};
 let outputGiven = {};
 /** The output options hooks read: those of the config, with what this build does about each file's name. */
 const outputFor = (options) => {
-  const { paths: _, ...given } = outputGiven;
+  const { paths: _, cssFileName: _css, ...given } = outputGiven;
   const names = cli.splitting ? '[name]-[hash].js' : '[name].js';
-  return { ...given, entryFileNames: patterns.entry ?? names, chunkFileNames: patterns.chunk ?? names, assetFileNames: cli.assetFileNames ?? 'assets/[name]-[hash][extname]', ...options };
+  return { ...given, entryFileNames: patterns.entry ?? names, chunkFileNames: patterns.chunk ?? names, assetFileNames: cli.assetFileNames ?? 'assets/[name]-[hash][extname]', ...options, ...(hosted?.unwritten ? { dir: hosted.unwritten } : {}) };
 };
 
 
@@ -2078,7 +2078,8 @@ async function init(params) {
     ?? (hosted && !environment.server && !(hosted.mayBeNone && !fs.existsSync(path.join(root, 'index.html'))) ? 'index.html' : undefined);
   startsFromPage = !environment.server && Object.values(typeof input === 'string' ? [input] : input ?? []).some((file) => typeof file === 'string' && /\.html$/i.test(file));
   // How an environment's output is cut into files. (Settings of the config as a whole are among the environment's.)
-  let ownOutput = [own.build?.rolldownOptions?.output ?? own.build?.rollupOptions?.output].flat()[0] ?? {};
+  let ownOutput = hosted?.output ?? [own.build?.rolldownOptions?.output ?? own.build?.rollupOptions?.output].flat()[0] ?? {};
+  watchMode ||= !!hosted?.watch;
   // (A plugin may say more about it: Nuxt puts what every page needs in one file this way.)
   if (named) for (const plugin of hooksOf('outputOptions')) ownOutput = (await callHook(plugin, 'outputOptions', [ownOutput])) ?? ownOutput;
   inlineLimit = () => own.build?.assetsInlineLimit ?? settings.build?.assetsInlineLimit ?? 4096;
@@ -2114,8 +2115,9 @@ async function init(params) {
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
     splitGroups: codeGroups.length > 0 ? codeGroups.map((g) => g.spec) : readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
-    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, oneSheet: own.build?.cssCodeSplit === false, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
-    publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : null,
+    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife', umd: 'umd', amd: 'amd' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, defaultAlone: !!hosted?.target && !hosted.compiler && ownOutput.exports !== 'named', unreadEntries: !!hosted?.target && !hosted.compiler && !environment.server && !own.build?.lib && !(own.build?.rolldownOptions?.preserveEntrySignatures ?? own.build?.rollupOptions?.preserveEntrySignatures), globals: typeof ownOutput.globals === 'function' ? Object.fromEntries(toArray(own.build?.rolldownOptions?.external ?? own.build?.rollupOptions?.external).filter((name) => typeof name === 'string').map((name) => [name, ownOutput.globals(name)])) : ownOutput.globals ?? null, oneSheet: own.build?.cssCodeSplit === false || !!hosted?.output?.cssFileName, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
+    // (An app's pages and lazy files have the addresses that the `base` of its Vite config gives them.)
+    publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : hosted?.target && !hosted.compiler && !environment.server ? settings.base ?? '/' : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
     // The names of an environment's files are those its config gives: the keys of the input, and the patterns of the output.
     inputNames: config.rsbuild ? webpackEntryNames(config.entry) : named && input && typeof input === 'object' && !Array.isArray(input) ? Object.keys(input).map((name) => name.replace(/[\u0000-\u001f"#$%&*+,:;<=>?[\]^`{|}\u007f]/g, '_')) : [],
@@ -2172,14 +2174,15 @@ let patterns = {};
 const inAssets = (extension) => (cli.environment ? path.posix.join(environment.options.build?.assetsDir ?? 'assets', `[name]-[hash]${extension}`) : undefined);
 /** The entry is a page: its scripts are named like the other files of an app. */
 let startsFromPage = false;
+const rollupFormat = (output) => ({ esm: 'es', module: 'es', commonjs: 'cjs' })[output.format] ?? output.format ?? 'es';
 function namePatterns(output) {
   // (The files of an app are where Vite has them: servers let browsers keep what is in `assets` for good.)
   const chunk = output.chunkFileNames ?? inAssets('.js');
   patterns = { entry: output.entryFileNames ?? (startsFromPage ? inAssets('.js') : undefined), chunk, asset: output.assetFileNames ?? inAssets('[extname]'), paths: output.paths };
   if (patterns.asset) cli.assetFileNames = patterns.asset;
   outputGiven = output;
-  const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', 'es') : null);
-  return { entry: text(patterns.entry), chunk: text(patterns.chunk), asset: text(patterns.asset), asks: [patterns.entry, patterns.chunk, patterns.asset].some((value) => typeof value === 'function') };
+  const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', rollupFormat(output)) : null);
+  return { css: output.cssFileName, entry: text(patterns.entry), chunk: text(patterns.chunk), asset: text(patterns.asset), asks: [patterns.entry, patterns.chunk, patterns.asset].some((value) => typeof value === 'function') };
 }
 
 /**
@@ -2553,7 +2556,7 @@ const handlers = {
     if (typeof given !== 'function') return null;
     const name = await given(kind === 'asset' ? { type: 'asset', name: file.name, names: [file.name], originalFileName: file.original ?? null, originalFileNames: file.original ? [file.original] : [], source: '' } : file);
     if (typeof name !== 'string') throw new Error(`${kind}FileNames gave no name for "${file.name}"`);
-    return name.replaceAll('[format]', 'es');
+    return name.replaceAll('[format]', rollupFormat(outputGiven));
   },
 
   /** The modules are read and put together, and the files are about to be made. */
@@ -2608,7 +2611,7 @@ const handlers = {
         emitted.set(reference, { fileName, source, name: file.name, owner: 'generate', explicit: true });
         return reference;
       };
-      await callHook(plugin, 'generateBundle', [outputFor(options), bundle, true], context);
+      await callHook(plugin, 'generateBundle', [outputFor(options), bundle, !hosted?.unwritten], context);
     }
     lastBundle = bundle;
     // Files plugins emitted earlier (this.emitFile) join the output.
@@ -2647,7 +2650,7 @@ const handlers = {
   async writeBundle({ options, names }) {
     // The files as the last generateBundle left them; names from before that (a plugin renamed them) are skipped.
     const bundle = Object.fromEntries(names.map((n) => [n, lastBundle[n] ?? { type: 'chunk', fileName: n, code: '' }]));
-    for (const plugin of hooksOf('writeBundle')) await callHook(plugin, 'writeBundle', [outputFor(options), bundle]);
+    for (const plugin of hooksOf('writeBundle')) if (!hosted?.unwritten || plugin === hosted.collector) await callHook(plugin, 'writeBundle', [outputFor(options), bundle]);
     return null;
   },
 

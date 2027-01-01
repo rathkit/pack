@@ -88,6 +88,12 @@ pub struct HostInfo {
     pub format: Option<String>,
     pub global_name: Option<String>,
     pub one_file: bool,
+    /// A default export alone is the value itself (Rollup's `output.exports: 'auto'`).
+    pub default_alone: bool,
+    /// Nobody reads what the entries export (Vite's `preserveEntrySignatures: false`).
+    pub unread_entries: bool,
+    /// The globals that stand for external modules, as `(specifier, global)`.
+    pub globals: Vec<(String, String)>,
     pub one_sheet: bool,
     pub css_minify: Option<bool>,
     /// `worker.rolldownOptions.output.entryFileNames`, and whether workers are minified: they are programs of a page, whatever is built.
@@ -366,9 +372,13 @@ pub fn host_source() -> &'static str {
     HOST
 }
 
-/// The functions of esbuild, a file beside that one (`--plugin-host esbuild`).
-pub fn esbuild_source() -> &'static str {
-    include_str!("plugins/esbuild.mjs")
+/// The functions of another tool, a file beside that one (`--plugin-host esbuild`).
+pub fn functions_source(tool: &str) -> Option<&'static str> {
+    match tool {
+        "esbuild" => Some(include_str!("plugins/esbuild.mjs")),
+        "vite" => Some(include_str!("plugins/vite.mjs")),
+        _ => None,
+    }
 }
 
 /// `rkp exec COMMAND ARGS`: runs a command of the project (`astro build`) with Vite's `createBuilder` and `build` answered by this program.
@@ -386,7 +396,7 @@ pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'stat
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", esbuild_source())] {
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", include_str!("plugins/esbuild.mjs")), ("vite.mjs", include_str!("plugins/vite.mjs"))] {
             std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
         }
     }
@@ -677,7 +687,12 @@ impl PluginHost {
             let text = |key: &str| output.get(key).and_then(Json::as_str).map(str::to_string);
             let is = |key: &str| output.get(key).and_then(Json::as_bool).unwrap_or(false);
             (host.info.format, host.info.global_name) = (text("format"), text("name"));
+            if let Some(Json::Object(globals)) = output.get("globals") {
+                host.info.globals = globals.iter().filter_map(|(spec, name)| Some((spec.clone(), name.as_str()?.to_string()))).collect();
+            }
             (host.info.one_file, host.info.one_sheet) = (is("oneFile"), is("oneSheet"));
+            host.info.default_alone = is("defaultAlone");
+            host.info.unread_entries = is("unreadEntries");
             host.info.css_minify = output.get("cssMinify").and_then(Json::as_bool);
             host.info.worker_names = text("workerNames");
             host.info.worker_chunks = text("workerChunks");

@@ -245,7 +245,7 @@ fn rollup_values_built_in_code_are_read_by_running_the_config() {
     let out = stdout(&rkp(&dir, &["migrate"]));
     assert!(out.contains("build:rkp: rkp bundle src/index.js --outfile dist/sample.js\n"), "{out}");
     assert!(out.contains("build:rkp-2: rkp bundle src/index.js --outfile dist/sample.cjs --format=cjs --sourcemap\n"), "{out}");
-    assert!(out.contains("build:rkp-3: rkp bundle src/index.js --outfile dist/sample.umd.js --format=iife --global-name=Sample\n") , "{out}");
+    assert!(out.contains("build:rkp-3: rkp bundle src/index.js --outfile dist/sample.umd.js --format=umd --exports=auto --global-name=Sample\n") , "{out}");
     assert!(out.contains("rkp bundle src/a.js src/b.js --outdir dist/split --splitting\n"), "{out}");
     assert!(out.contains("note: the values of rollup.config.js were read by running it"), "{out}");
     // Every printed command builds.
@@ -352,8 +352,7 @@ fn vite_build_lib_is_mapped_to_library_commands() {
     assert!(!out.contains("rkp bundle index.html") && !out.contains("dev:rkp"), "{out}");
     assert!(out.contains("build:rkp: rkp bundle src/index.js --outfile lib/sample.js --external vue --config vite.config.js\n"), "{out}");
     assert!(out.contains("build:rkp-2: rkp bundle src/index.js --format=cjs --outfile lib/sample.cjs --external vue --config vite.config.js\n"), "{out}");
-    assert!(out.contains("build:rkp-3: rkp bundle src/index.js --format=iife --global-name=SampleLib --global vue=Vue --outfile lib/sample.umd.cjs --external vue --config vite.config.js\n"), "{out}");
-    assert!(out.contains("note: build.lib format umd: rkp has no UMD wrapper"), "{out}");
+    assert!(out.contains("build:rkp-3: rkp bundle src/index.js --format=umd --exports=auto --global-name=SampleLib --global vue=Vue --outfile lib/sample.umd.cjs --external vue --config vite.config.js\n"), "{out}");
     for line in out.lines().filter_map(|l| l.trim_start().strip_prefix("build:rkp")) {
         let command = line.split_once(": ").unwrap().1;
         let args = words(command);
@@ -431,7 +430,7 @@ fn a_rollup_config_that_is_a_function_gets_its_commands_from_the_script_that_cal
     let dir = project("rollup-driven-by-script", &[("package.json", "{\"scripts\":{\"build\":\"node build\"},\"devDependencies\":{\"rollup\":\"4\"}}"), ("build/rollup.config.js", config), ("build/index.js", driver)]);
     let out = stdout(&rkp(&dir, &["migrate", "--no-run"]));
     // The call whose names are made in a loop is left out; the one with plain strings is the command.
-    assert!(out.contains("build:rkp: rkp bundle src/index.js --outfile lib.min.js --format=iife --global-name=lib --minify\n"), "{out}");
+    assert!(out.contains("build:rkp: rkp bundle src/index.js --outfile lib.min.js --format=umd --exports=auto --global-name=lib --minify\n"), "{out}");
     assert!(!out.contains("locale") && !out.contains("stand-in"), "{out}");
 }
 

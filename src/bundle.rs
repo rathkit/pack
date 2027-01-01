@@ -31,6 +31,7 @@ mod registry;
 mod runner;
 mod scripts;
 mod std_decorators;
+mod universal;
 
 use crate::fxhash::{FastMap as HashMap, FastSet as HashSet};
 use crate::json::Json;
@@ -250,6 +251,7 @@ pub enum Format {
 }
 
 pub use scripts::Scripts;
+pub use universal::Universal;
 
 #[derive(Clone)]
 pub struct Options {
@@ -263,6 +265,12 @@ pub struct Options {
     /// With `splitting` and `Format::Iife`: how the scripts find one another on the page.
     pub scripts: Option<Scripts>,
     pub format: Format,
+    /// With `Format::Cjs`: the one file is written for other loaders too.
+    pub universal: Option<Universal>,
+    /// For `Iife`: an external module that `globals` does not name is read from a global with a name like its own.
+    pub guess_globals: bool,
+    /// Nobody reads what the entries export, so it is left out (but for an entry that is also loaded with `import()`).
+    pub unread_entries: bool,
     /// For `Iife`: the global variable the entry's exports are assigned to.
     pub global_name: Option<String>,
     /// For `Iife`: which global holds each external module, as `(specifier, global)`.
@@ -436,7 +444,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -447,7 +455,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         drop_console, drop_debugger, runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, wrapped, splitting, scripts, script_links,
+        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -1057,6 +1065,8 @@ struct Bundler<'a> {
     format: Format,
     global_name: Option<String>,
     globals: Vec<(String, String)>,
+    universal: Option<Universal>,
+    unread_entries: bool,
     /// ES modules that run when first loaded, not at startup.
     wrapped: HashSet<ModuleId>,
     splitting: bool,
@@ -1584,6 +1594,8 @@ impl<'a> Bundler<'a> {
             format: Format::Esm,
             global_name: None,
             globals: Vec::new(),
+            universal: None,
+            unread_entries: false,
             wrapped: HashSet::default(),
             splitting: false,
             scripts: None,
@@ -1639,6 +1651,8 @@ impl<'a> Bundler<'a> {
         self.global_name = options.global_name.clone();
         self.module_groups = options.module_groups.clone();
         self.globals = options.globals.clone();
+        self.universal = options.universal;
+        self.unread_entries = options.unread_entries;
         let graph = self.graph;
         self.mapping = options.sourcemap != SourceMapMode::None;
         if let Some(name) = &options.file_name {
@@ -1774,7 +1788,9 @@ impl<'a> Bundler<'a> {
                 .collect();
             let mut seen = Vec::new();
             for spec in missing {
-                if !seen.contains(&spec) {
+                if options.guess_globals {
+                    self.globals.push((spec.clone(), universal::guessed(&spec)));
+                } else if !seen.contains(&spec) {
                     self.errors.push(Diagnostic {
                         severity: crate::graph::Severity::Error,
                         message: format!("The iife format needs a global for the external module '{spec}' (--global {spec}=Name)"),
@@ -2322,7 +2338,7 @@ impl<'a> Bundler<'a> {
                 let own_base = chunk.base.rsplit('/').next().unwrap_or(&chunk.base);
                 // (Nor is an extension left in the name of the script, as in Vite: `page.svelte` has the sheet `page.css`.)
                 let own_base = if options.whole_names { own_base.rsplit_once('.').map_or(own_base, |(s, _)| if s.is_empty() { own_base } else { s }) } else { own_base };
-                let own_base = if options.one_sheet { "style" } else { own_base };
+                let own_base = if options.one_sheet { options.css_template.as_deref().filter(|name| !name.contains('[')).and_then(|name| name.rsplit_once('.')).map_or("style", |(stem, _)| stem) } else { own_base };
                 // (A sheet that files import is named after its source: `index.scss` is `index.css`, `button.module.scss` is `button_module.css`.)
                 let beside = options.css_imports.then(|| {
                     let source = graph.module(sheets[0]).path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -4232,6 +4248,8 @@ impl<'a> Bundler<'a> {
         fork.format = self.format;
         fork.global_name = self.global_name.clone();
         fork.globals = self.globals.clone();
+        fork.universal = self.universal;
+        fork.unread_entries = self.unread_entries;
         fork.splitting = self.splitting;
         fork.scripts = self.scripts.clone();
         fork.apart = self.apart.clone();
@@ -4436,13 +4454,18 @@ impl<'a> Bundler<'a> {
         let graph = self.graph;
         (self.original_paths, self.browser, self.hot, self.registry, self.react_refresh, self.drop_console, self.drop_debugger, self.legacy).hash(&mut h);
         (self.preserve, self.preserve_entries, self.splitting, &self.scripts, self.mapping, self.tla_possible, self.nesting, self.only_living).hash(&mut h);
-        format!("{:?}", (self.target, self.cjs_exports, self.format, &self.global_name, &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
+        format!("{:?}", (self.target, self.cjs_exports, self.format, (self.universal, self.unread_entries, &self.global_name), &self.globals, &self.preserve_root, &self.out_extensions, &self.entry_names, &self.entry_bases)).hash(&mut h);
         format!("{:?}", (&graph.jsx, graph.decorator_metadata, graph.experimental_decorators, &graph.defines, &graph.pure_calls)).hash(&mut h);
         // (Which modules have a chunk of their own decides how `import()` of them is written.)
         let mut apart: Vec<&std::path::Path> = self.apart.iter().map(|&m| graph.module(m).path.as_path()).collect();
         apart.sort_unstable();
         apart.hash(&mut h);
         h.finish()
+    }
+
+    /// Whether a module of the output loads `root` with `import()`.
+    fn loaded_later(&self, root: ModuleId) -> bool {
+        self.graph.modules.iter().filter(|m| self.included(m.id)).any(|m| m.record.requests.iter().zip(&m.edges).any(|(request, edge)| request.kind == RequestKind::Dynamic && matches!(edge, Edge::Module(to) if *to == root)))
     }
 
     /// What each root makes available to whoever loads it.
@@ -4455,6 +4478,7 @@ impl<'a> Bundler<'a> {
             match module.kind {
                 // An iife with no global name has nobody to hand its exports to (and the shaker kept none of them).
                 ModuleKind::Esm if self.format == Format::Iife && self.global_name.is_none() => {}
+                ModuleKind::Esm if self.unread_entries && graph.entries.contains(&root) && !self.loaded_later(root) => {}
                 ModuleKind::Esm => {
                     let linked = self.linked;
                     for (name, binding) in linked.exports(graph, root) {
@@ -5777,6 +5801,10 @@ impl Bundler<'_> {
     fn allocate_names(&self) -> std::sync::Arc<Names> {
         let graph = self.graph;
         let mut globals: crate::fxhash::FastSet<&str> = RESERVED.iter().copied().collect();
+        // (A global that an iife reads an external module from is not to be hidden by a name of its own.)
+        if self.format == Format::Iife {
+            globals.extend(self.globals.iter().map(|(_, global)| global.split(['.', '[']).next().unwrap_or(global)));
+        }
         let mut nested: crate::fxhash::FastMap<ModuleId, Nested> = Default::default();
         // What a module uses is worked out once for as long as the module is kept, in text of its own. A build that keeps nothing reads the names
         // where they are, in the trees.
@@ -6802,6 +6830,24 @@ impl Bundler<'_> {
         // directive at the top; a module that has its own keeps it in its wrapper. The ES modules of such a file run sloppy too: the one
         // difference they can notice is a write to a name that was never declared, which makes a global instead of throwing.
         let sloppy_only = format != Format::Esm && self.is_sloppy_chunk(graph, chunk);
+        let universal = self.universal.filter(|_| format == Format::Cjs).map(|kind| {
+            // All that the file may require.
+            let mut externals: Vec<String> = Vec::new();
+            for module in graph.modules.iter().filter(|m| self.included(m.id) && self.in_chunk(m.id, chunk)) {
+                for (request, edge) in module.record.requests.iter().zip(&module.edges) {
+                    if let (Edge::External(spec), RequestKind::Static | RequestKind::Require) = (edge, request.kind) {
+                        if !externals.iter().any(|other| *other == **spec) {
+                            externals.push(spec.to_string());
+                        }
+                    }
+                }
+            }
+            universal::around(kind, self.global_name.as_deref(), &self.globals, &externals)
+        });
+        if let Some((before, _)) = &universal {
+            out.push_str(before);
+            head = out.len();
+        }
         match format {
             Format::Cjs if sloppy_only => {}
             Format::Cjs => out.push_str("\"use strict\";\n"),
@@ -7041,7 +7087,7 @@ impl Bundler<'_> {
             let target = if format == Format::Cjs { "exports" } else { "__exports" };
             // An iife with no global name has nobody to hand its exports to.
             // `Auto`: an entry that only has a default export is the value itself, assigned when the modules have run.
-            default_only = format == Format::Cjs && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && links.exports[chunk].is_empty() && !root_stars && matches!(exports, [(name, _)] if name == "default");
+            default_only = (format == Format::Cjs || format == Format::Iife && self.global_name.is_some()) && self.cjs_exports == CjsExports::Auto && cjs_entry.is_none() && links.exports[chunk].is_empty() && !root_stars && matches!(exports, [(name, _)] if name == "default");
             if default_only {
                 default_value = Some(self.text_of(&exports[0].1, names));
             }
@@ -7435,7 +7481,7 @@ impl Bundler<'_> {
             cuts.push(out.len());
         }
         if let Some(value) = default_value.filter(|_| default_only) {
-            let _ = writeln!(out, "module.exports = {value};");
+            let _ = writeln!(out, "{} {value};", if format == Format::Iife { "return" } else { "module.exports =" });
             cuts.push(out.len());
         }
         // Node finds the names of a CommonJS file by reading it, not by running it; this says them (as other bundlers write it), so
@@ -7466,11 +7512,15 @@ impl Bundler<'_> {
         }
         let mut tail = None;
         if format == Format::Iife {
-            if self.global_name.is_some() && (!exports.is_empty() || root_stars) && cjs_entry.is_none() {
+            if self.global_name.is_some() && (!exports.is_empty() || root_stars) && cjs_entry.is_none() && !default_only {
                 out.push_str("return __exports;\n");
             }
             tail = Some(out.len());
             out.push_str("})();\n");
+        }
+        if let Some((_, after)) = universal {
+            tail = Some(out.len());
+            out.push_str(after);
         }
         if format == Format::Esm && (!exports.is_empty() || !links.exports[chunk].is_empty()) {
             // The root's own exports, then the names other chunks take from this one.

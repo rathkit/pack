@@ -297,21 +297,24 @@ async function serve(options = {}) {
   };
 }
 
-/** The parts of the program that run in this process, written to a folder the first time one is needed: `host` runs plugins, `esbuild` has esbuild's functions. */
+/** The parts of the program that run in this process, written to a folder the first time one is needed: `host` runs plugins, `esbuild` has esbuild's functions, `vite` Vite's. */
 let parts = null;
 function part(name) {
-  if (parts) return require(join(parts, `${name}.mjs`));
+  if (name !== 'host') part('host');
+  if (parts && existsSync(join(parts, `${name}.mjs`))) return require(join(parts, `${name}.mjs`));
   if (typeof require('node:module').registerHooks !== 'function') throw new Error(`rkp: rkp(tool, options) with another tool's options needs Node.js 22.15 or later, and this is ${process.version}`);
   const exe = binaryPath();
-  const made = ['host', 'esbuild'].map((one) => [one, spawnSync(exe, ['--plugin-host', ...(one === 'host' ? [] : [one])], { encoding: 'utf8', maxBuffer: 1 << 26 })]);
-  for (const [, { status, stdout, stderr, error }] of made) if (status !== 0 || !stdout) throw new Error(`rkp: cannot start ${exe}: ${error?.message ?? stderr}`);
-  const dir = mkdtempSync(join(tmpdir(), 'rathkit-host-'));
-  process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
-  for (const [one, { stdout }] of made) writeFileSync(join(dir, `${one}.mjs`), stdout, { mode: 0o600 });
-  process.env.RATHKIT_EXE = exe;
-  globalThis[Symbol.for('rathkit.guest')] = true;
-  parts = dir;
-  return part(name);
+  const { status, stdout, stderr, error } = spawnSync(exe, ['--plugin-host', ...(name === 'host' ? [] : [name])], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  if (status !== 0 || !stdout) throw new Error(`rkp: cannot start ${exe}: ${error?.message ?? stderr}`);
+  if (!parts) {
+    const dir = (parts = mkdtempSync(join(tmpdir(), 'rathkit-host-')));
+    process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
+    process.env.RATHKIT_EXE = exe;
+    globalThis[Symbol.for('rathkit.guest')] = true;
+  }
+  const file = join(parts, `${name}.mjs`);
+  writeFileSync(file, stdout, { mode: 0o600 });
+  return require(file);
 }
 
 const tools = require('./tools.js').tools(part);

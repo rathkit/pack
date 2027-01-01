@@ -17,9 +17,9 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `ENTRY...` | `entries` | The files to build, or html pages (their scripts and style sheets are built and the page is written again). `NAME=ENTRY` names the output of an entry: `pages/home=src/home.js`. |
 | `--outfile FILE` | `outfile` | One output file, for one entry. |
 | `--outdir DIR` | `outdir` | A folder for the output: needed for several entries, pages, `--splitting` and federation. |
-| `--format esm\|cjs\|iife` | `format` | The module format. Default `esm`. `esm,cjs` writes both for a library. The API takes one. |
-| `--global-name NAME` | `globalName` | `iife`: the global that gets the exports (`site.app` too). |
-| `--global SPEC=NAME...` | `globals` | `iife`: the global an external module is read from, `react=React`. |
+| `--format esm\|cjs\|iife\|umd\|amd` | `format` | The module format. Default `esm`. `esm,cjs` writes both for a library. The API takes one. `umd` is for Node, AMD loaders and a plain `<script>`, in one file. |
+| `--global-name NAME` | `globalName` | `iife` and `umd`: the global that gets the exports (`site.app` too). |
+| `--global SPEC=NAME...` | `globals` | `iife` and `umd`: the global an external module is read from, `react=React`. With `umd` it is guessed when it is not given. |
 | `--platform-browser` | `platform` | The program is for browsers: Node's own modules are not left outside. In the API: `platform: 'browser'`. |
 | `--target VERSION` | `target` | The oldest JavaScript the output may need: `es2015` to `es2025`, `esnext` (the default: nothing is rewritten), `es5`, or engines as `chrome80,safari14,node18`. |
 | `--supported NAME=true\|false...` | `supported` | One feature the output may use or not, whatever the target says, by esbuild's name for it: `async-await=false` rewrites `await` for `zone.js`. |
@@ -106,7 +106,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--preserve-modules-root DIR` |  | The folder their paths start from. Turns `--preserve-modules` on. |
 | `--css-imports` |  | With `--preserve-modules`: a file imports the style sheet of its module, which is named after its source (`button.module.scss` is `button_module.css`). Without it nothing imports the sheets. |
 | `--module-names full\|short` |  | With `--preserve-modules`: `Counter.vue` is written as `Counter.vue.js` (the default) or as `Counter.js`. |
-| `--exports auto\|named` |  | `cjs`: with `auto` (the default) a single default export is `module.exports`, with `named` always an object. |
+| `--exports auto\|named` |  | `cjs`, `umd`, `amd`, and `iife` with a global name: with `auto` a single default export is the value itself (`module.exports`), with `named` it is in an object. A list of formats has `auto` when nothing is said. |
 | `--write-exports[=FILE]` |  | Set `main`, `module`, `types` and `exports` of package.json (or FILE) to what was written. |
 
 ## Config files, plugins and environments

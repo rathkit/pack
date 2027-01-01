@@ -104,7 +104,8 @@ const page = existsSync(join(dir, 'out/iframe.html')) ? readFileSync(join(dir, '
 const script = page.match(/<script[^>]*type="module"[^>]*src="\.\/(assets\/[^"]+)"/)?.[1];
 check('the page of the stories loads a script that was built', script && existsSync(join(dir, 'out', script)), `${page.slice(-600)}\n${said}`);
 // (Vite's builds have these names too, from the same package: the files Pack writes are told by the script of the page.)
-check('Pack built it', said.includes('iframe.html  page'), said);
+// (Storybook breaks long lines, and draws a line beside them.)
+check('Pack built it', /iframe\.html[\s│]+page/.test(said), said);
 
 const kind = browserKind();
 const browser = findBrowser(kind);

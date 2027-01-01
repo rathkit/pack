@@ -48,7 +48,7 @@ node tools/test-npm-wrapper.mjs                 # the npm launcher and platform 
 node tools/check-options.mjs                  # the list of options (src/help.txt) against the parser, the API's types and docs/options.md
 node tools/check-types.mjs                    # the types of rkp(tool, …) with each TypeScript, and in a project without the tools
 node tools/run-scripts.mjs                    # pages of plain scripts (--format iife --splitting) in a browser
-node tools/run-in-code.mjs                    # rkp('webpack', …), rkp('rspack', …) and rkp('esbuild', …) against the tools themselves: what the files do, in a browser and Node
+node tools/run-in-code.mjs                    # rkp('webpack', …), rkp('rspack', …), rkp('esbuild', …) and rkp('vite', …) against the tools themselves: what the files do, in a browser and Node
 node tools/run-commands.mjs                   # rkp exec webpack|rspack build|serve against the commands themselves
 node tools/run-examples.mjs                   # the projects of examples/ build and run, and what npm/pack/AGENTS.md states holds
 node tools/scan-secrets.mjs [--history]         # secrets in the files, or in every commit ever (the values are not printed)

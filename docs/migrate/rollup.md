@@ -59,8 +59,9 @@ on this small program: not a benchmark, and not claimed to be smaller.)
 | --- | --- |
 | `input` | the entries after `bundle` (several are fine) |
 | `output.file`, `output.dir` | `--outfile FILE`, `--outdir DIR` |
-| `output.format` `es`, `cjs`, `iife` | `--format esm`, `cjs`, `iife`; a list (`--format esm,cjs`) writes both |
-| `output.format` `umd`, `amd`, `system` | not done: an error (see below) |
+| `output.format` `es`, `cjs`, `iife`, `umd`, `amd` | `--format esm`, `cjs`, `iife`, `umd`, `amd`; a list (`--format esm,cjs`) writes both |
+| `output.format` `system` | not done: an error |
+| `output.globals` | `--global SPEC=NAME` |
 | `output.name` | `--global-name NAME` |
 | `output.sourcemap` | `--sourcemap`, `--sourcemap=inline` |
 | `output.entryFileNames`, `chunkFileNames`, `assetFileNames` | `--entry-names`, `--chunk-names`, `--asset-names` (`[name]`, `[hash]`, `[ext]`) |
@@ -80,7 +81,8 @@ for their notice to go with copies of the code, so for a build you give to other
 
 ## What is different
 
-- **`umd`, `amd` and `system`.** `--format=umd` is an error. Use `iife` with `--global-name` for a page, or write both `esm` and `cjs`.
+- **`umd`.** An external module without a `--global` is read from a global with its name, each character that a name cannot have as `_`: `react-dom` is
+  `react_dom`, as Rolldown guesses it. Rollup guesses `reactDom`.
 - **`@rollup/plugin-commonjs` in the config.** It does not run under `rkp` (the build stops with `[commonjs] Cannot read properties of
   null (reading 'meta')`), and it is not needed: take it out. `@rollup/plugin-node-resolve`, `-terser` and `-replace` load and run, but
   are redundant (replace with `--define` to avoid one more dependency).

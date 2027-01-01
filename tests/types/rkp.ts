@@ -16,6 +16,10 @@ export async function right() {
   await context.serve({ port: 8000 });
   (await rkp.transform('esbuild', 'let a', { loader: 'ts' })).code.length + rkp.transformSync('esbuild', 'let a').map.length;
   (await rkp.formatMessages('esbuild', [{ text: 'a' }], { kind: 'error' })).join() + rkp.analyzeMetafileSync('esbuild', metafile);
+  const made = await rkp('vite', { root: '.', build: { write: false, lib: { entry: 'a.ts', formats: ['es', 'umd'], name: 'Own' } }, plugins: [{ name: 'own', configResolved: (config) => void config.base }] });
+  if (Array.isArray(made)) made.map(({ output }) => output[0].code);
+  const builder = await rkp.createBuilder('vite', { configFile: false });
+  await builder.build(builder.environments.client);
   const { files } = await rkp({ entries: 'src/main.ts', outdir: 'dist' });
   const server = await rkp.serve({ entries: 'src/main.ts', port: 5173 });
   return [files.length, server.url];
@@ -36,6 +40,8 @@ export function wrong() {
   rkp('esbuild', { entryPoint: ['x'] });
   // @ts-expect-error 'loder' does not exist
   rkp.transform('esbuild', 'let a', { loder: 'ts' });
+  // @ts-expect-error 'outdir' does not exist
+  rkp('vite', { build: { outdir: 'x' } });
   // @ts-expect-error '"webpack"' is not assignable
   rkp.context('webpack', { entry: './x' });
   // @ts-expect-error does not exist on type 'Compiler'

@@ -11,12 +11,12 @@ const root = path.dirname(import.meta.dirname);
 const stores = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')].map((dir) => path.join(dir, 'node_modules', '.pnpm')).filter((dir) => fs.existsSync(dir));
 const versions = (name) => stores.flatMap((store) => fs.readdirSync(store).filter((one) => one.startsWith(`${name.replace('/', '+')}@`)).map((one) => path.join(store, one, 'node_modules', name))).filter((dir) => fs.existsSync(dir));
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'types-'));
-const both = ['webpack', '@rspack/core', 'esbuild'];
+const both = ['webpack', '@rspack/core', 'esbuild', 'vite'];
 let failed = 0;
 const fail = (text) => (failed++, console.log(`FAIL types: ${text}`));
 const compilers = new Map(versions('typescript').map((dir) => [JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version, dir]));
 if (compilers.size === 0 || both.some((name) => !versions(name)[0])) {
-  console.log('types: TypeScript, webpack, Rspack or esbuild is not installed (test-deps, test-deps-rsbuild); skipped');
+  console.log('types: TypeScript, webpack, Rspack, esbuild or Vite is not installed (test-deps, test-deps-rsbuild); skipped');
   process.exit(0);
 }
 /** A project with the package of this repository and those `packages`. */
@@ -41,7 +41,7 @@ const marked = project('marked', both, source);
 // Without the marks each wrong line shows its text.
 const wanted = [...source.matchAll(/@ts-expect-error (.*)\r?\n(.*)/g)].map(([, text, line]) => ({ text, line: line.trim() }));
 const plain = project('plain', both, source.replaceAll('// @ts-expect-error', '//'));
-const alone = project('alone', [], "import { build, rkp } from '@rathkit/pack';\nexport const made = [build({ entries: 'a' }), rkp({ entries: 'a' }), rkp('webpack', { anything: 1 }), rkp('esbuild', { anything: 1 }), rkp.transform('esbuild', 'x')];\n");
+const alone = project('alone', [], "import { build, rkp } from '@rathkit/pack';\nexport const made = [build({ entries: 'a' }), rkp({ entries: 'a' }), rkp('webpack', { anything: 1 }), rkp('esbuild', { anything: 1 }), rkp.transform('esbuild', 'x'), rkp('vite', { anything: 1 }), rkp.createBuilder('vite')];\n");
 for (const [version, dir] of compilers) {
   const clean = check(dir, marked);
   if (clean) fail(`TypeScript ${version}:\n${clean}`);
