@@ -892,6 +892,25 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             }
             // --preserve-modules [--preserve-modules-root DIR]: a library written as one file for each module.
             "--preserve-modules" => bundle_options.preserve_modules = true,
+            // --no-bundle: each file by itself, with its imports as they are written.
+            "--no-bundle" => options.alone = true,
+            // --stdin FILE: an entry whose text is on standard input; FILE names it, and says where its imports are looked for.
+            arg if arg == "--stdin" || arg.starts_with("--stdin=") => match arg.split_once('=').map(|(_, file)| file.to_string()).or_else(|| it.next().cloned()) {
+                Some(file) if options.typed.is_none() => {
+                    let mut text = String::new();
+                    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut text) {
+                        eprintln!("error: --stdin: {e}");
+                        return Done::Exit(ExitCode::FAILURE);
+                    }
+                    let path = rathkit_pack::resolve::normalize(&working_dir().join(&file));
+                    entries.push(path.to_string_lossy().into_owned());
+                    options.typed = Some(std::sync::Arc::new((path, text)));
+                }
+                _ => {
+                    eprintln!("error: --stdin needs a file name, once: --stdin src/main.ts");
+                    return Done::Exit(ExitCode::from(2));
+                }
+            },
             // Of such a library: each file imports its own style sheet, and `Counter.vue` becomes `Counter.js`.
             "--css-imports" => bundle_options.css_imports = true,
             arg if arg == "--module-names" || arg.starts_with("--module-names=") => match arg.split_once('=').map(|(_, value)| value).or_else(|| it.next().map(String::as_str)) {
@@ -1191,6 +1210,13 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
                 None => entries.push(arg.clone()),
             },
         }
+    }
+    if options.alone {
+        if serve || watch || bundle_options.preserve_modules {
+            eprintln!("error: --no-bundle compiles files once, each by itself; it does not go with serve, --watch and --preserve-modules");
+            return Done::Exit(ExitCode::from(2));
+        }
+        treeshake = false;
     }
     let cwd = working_dir();
     // No --target: the project's browserslist (a variable, a file, or package.json) says which engines the output must run in.
@@ -2775,7 +2801,10 @@ fn run_build(job: &Job) -> Outcome {
         let label = if d.severity == Severity::Error { failed = true; "error" } else { "warning" };
         let place = match (&d.file, d.pos) {
             (Some(file), Some(pos)) => {
-                let text = std::fs::read_to_string(file).unwrap_or_default();
+                let text = match &options.typed {
+                    Some(typed) if typed.0 == **file => typed.1.clone(),
+                    _ => std::fs::read_to_string(file).unwrap_or_default(),
+                };
                 let before = &text.as_bytes()[..(pos as usize).min(text.len())];
                 let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
                 let col = before.iter().rev().take_while(|&&b| b != b'\n').count() + 1;

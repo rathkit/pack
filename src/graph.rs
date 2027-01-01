@@ -568,6 +568,11 @@ pub struct GraphOptions {
     pub skip_unasked: bool,
     /// A JSON file that is only imported becomes a module of the values asked for (see `json_names`). Not where each module is a function of its own.
     pub json_names: bool,
+    /// `--no-bundle`: each entry is compiled by itself. What it imports is left as written and not looked for, and a file that is not an ES module
+    /// stays the script it is.
+    pub alone: bool,
+    /// `--stdin FILE`: the text of a file that need not exist.
+    pub typed: Option<Arc<(PathBuf, String)>>,
     /// Builds a script on its own as an ES module (for `new Worker(new URL(...))` and `?worker`).
     pub worker_builder: Option<Arc<WorkerBuilder>>,
 }
@@ -577,12 +582,51 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { alone: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+    }
+}
+
+/// The files of the disk, and one that was given as text.
+struct WithTyped {
+    typed: Arc<(PathBuf, String)>,
+    inner: RealFs,
+}
+
+impl FileSystem for WithTyped {
+    fn is_file(&self, path: &Path) -> bool {
+        path == self.typed.0 || self.inner.is_file(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.inner.is_dir(path)
+    }
+
+    fn read_to_string(&self, path: &Path) -> std::io::Result<String> {
+        if path == self.typed.0 { Ok(self.typed.1.clone()) } else { self.inner.read_to_string(path) }
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if path == self.typed.0 { Ok(self.typed.1.clone().into_bytes()) } else { self.inner.read(path) }
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if path == self.typed.0 { Ok(path.to_path_buf()) } else { self.inner.canonicalize(path) }
+    }
+
+    fn may_be_link(&self, path: &Path) -> bool {
+        path != self.typed.0 && self.inner.may_be_link(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        self.inner.read_dir(path)
     }
 }
 
 /// Builds the graph for `entries`, each a path relative to `cwd` or absolute.
 pub fn build(cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
+    if let Some(typed) = &options.typed {
+        return build_with_fs(Box::new(WithTyped { typed: typed.clone(), inner: RealFs::new() }), cwd, entries, options);
+    }
     match &options.federation {
         // The modules the runtime needs exist only in memory, on top of the real files.
         Some(federation) => build_with_fs(Box::new(crate::federation::Overlay { federation: federation.clone(), inner: Box::new(RealFs::new()) }), cwd, entries, options),
@@ -1475,7 +1519,7 @@ impl<'a> Context<'a> {
                 };
                 crate::watch::big_file(text.len());
                 // `new URL(`./img/${name}.png`, import.meta.url)` is one of the files it can name.
-                if !self.options.server && text.contains("import.meta.url") {
+                if !self.options.alone && !self.options.server && text.contains("import.meta.url") {
                     let mut dirs = Vec::new();
                     if let Some(rewritten) = crate::glob::url_templates(&text, path, self.cwd, self.resolver.file_system(), &mut dirs) {
                         self.state.0.lock().unwrap().watch_dirs.extend(dirs);
@@ -1484,7 +1528,7 @@ impl<'a> Context<'a> {
                     }
                 }
                 // `import.meta.glob(...)` becomes the imports of the files it names.
-                if text.contains("import.meta.glob") {
+                if !self.options.alone && text.contains("import.meta.glob") {
                     let mut dirs = Vec::new();
                     let rewritten = crate::glob::rewrite(&text, path, self.cwd, self.resolver.file_system(), &self.options.resolve.alias, &mut dirs).map_err(|m| error(m, None))?;
                     self.state.0.lock().unwrap().watch_dirs.extend(dirs);
@@ -1589,7 +1633,7 @@ impl<'a> Context<'a> {
                 }
                 let (mut parsed, mut as_module) = parse_file(&source, mode, options).map_err(|e| error(e.message.clone(), Some(e.pos)))?;
                 // `import(\`./dir/${name}.js\`)` becomes a choice among imports of the files that fit (the parser noted there is one).
-                if parsed.ast.variable_import {
+                if !self.options.alone && parsed.ast.variable_import {
                     let mut dirs = Vec::new();
                     let mut warnings = Vec::new();
                     let rewritten = crate::glob::rewrite_dynamic_imports(&source, path, self.cwd, &self.options.resolve.alias, self.resolver.file_system(), &mut dirs, &mut warnings);
@@ -1636,7 +1680,9 @@ impl<'a> Context<'a> {
                 record.requests.extend(css_requests);
                 // Whatever needed module rules to parse is an ES module, import or export or not.
                 // `export =` and `import x = require()` are CommonJS written with TypeScript syntax.
-                let kind = if as_module && !parsed.ast.ts_commonjs { ModuleKind::Esm } else { ModuleKind::CommonJs };
+                let as_module = as_module && !parsed.ast.ts_commonjs;
+                record.script = self.options.alone && !as_module;
+                let kind = if as_module || record.script { ModuleKind::Esm } else { ModuleKind::CommonJs };
                 (kind, Some(Tree::from(parsed)), record)
             }
         };
@@ -1775,6 +1821,10 @@ impl<'a> Context<'a> {
 
     /// `told`: what the plugins said already (see `ask_together`).
     fn resolve_told(&self, dir: &Path, file: &Path, request: &Request, relative_first: bool, told: Option<Told>, diagnostics: &mut Vec<Diagnostic>) -> Target {
+        if self.options.alone {
+            let code = matches!(request.kind, RequestKind::WorkerUrl | RequestKind::AssetUrl | RequestKind::Resolve);
+            return if code { Target::Unresolved } else { Target::External(request.specifier.clone()) };
+        }
         if request.kind == RequestKind::WorkerUrl {
             // The script is built on its own: the module is the file with a mark that says so.
             let mut plain = request.clone();

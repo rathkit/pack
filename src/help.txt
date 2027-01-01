@@ -73,6 +73,9 @@ ENTRY... | entries | The files to build, or html pages (their scripts and style 
 --list-files FILE | | The files the build wrote, one absolute path to a line. In the API: the result's `files`.
 --depfile FILE | | The files the build looked at, as JSON, for a build system that caches.
 
+--no-bundle | | Compile each entry by itself: types, JSX, syntax and minifying, with its imports left as they are written.
+--stdin FILE | | An entry whose text comes from standard input. FILE is its name; it need not exist, and its imports are looked for from there.
+
 # Libraries
 --preserve-modules | | One output file for each module.
 --preserve-modules-root DIR | | The folder their paths start from. Turns `--preserve-modules` on.

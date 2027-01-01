@@ -95,6 +95,8 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--metafile FILE` | `metafile` | What went in and what came out, as JSON in the shape of esbuild's. `rkp analyze FILE` makes a page of it. |
 | `--list-files FILE` |  | The files the build wrote, one absolute path to a line. In the API: the result's `files`. |
 | `--depfile FILE` |  | The files the build looked at, as JSON, for a build system that caches. |
+| `--no-bundle` |  | Compile each entry by itself: types, JSX, syntax and minifying, with its imports left as they are written. |
+| `--stdin FILE` |  | An entry whose text comes from standard input. FILE is its name; it need not exist, and its imports are looked for from there. |
 
 ## Libraries
 
