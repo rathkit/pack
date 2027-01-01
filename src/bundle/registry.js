@@ -301,7 +301,12 @@ const __r = (() => {
     },
     i: (id) => load(id).exports,
     c: view,
-    r: (id) => (kinds[id] === 'esm' ? load(id).exports : load(id).exports),
+    // (What `require` gives of an ES module says so, as with the other bundlers.)
+    r: (id) => {
+      const { exports } = load(id);
+      if (kinds[id] === 'esm' && !('__esModule' in exports)) Object.defineProperty(exports, '__esModule', { value: true, configurable: true });
+      return exports;
+    },
     d: (id) =>
       Promise.resolve().then(() => {
         const module = load(id);

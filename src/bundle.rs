@@ -481,7 +481,7 @@ macro_rules! borrow_again {
         param_consts, top_consts, copied, cjs_cuts, used_once, keys, key_refs, code, ns_entries, open_stars, pending_ns, helpers, errors,
         alias_values, original_paths, browser, hot, registry, react_refresh, registry_externals, tla_possible, tla_wrap,
         runner, out_extensions, target, legacy, cjs_exports, preserve, preserve_root, preserve_entries, jsx_tags, sheet_files, apart,
-        emitting, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, interop, wrapped, splitting, scripts, script_links,
+        emitting, required, temps, temp_count, entry_names, federation, ready_calls, hashed, entry_bases, sheets_of, sheets_made, opens_files, format, global_name, globals, universal, unread_entries, marked_default, interop, wrapped, splitting, scripts, script_links,
         module_groups, plan, single_name, single_given, mapping, lines, marks, tags, cuts, nesting, only_living, keep_scans, scan_salt, reach,
         written_digest, journal, scans_to_keep
         )
@@ -1073,6 +1073,8 @@ struct Bundler<'a> {
     apart: HashSet<ModuleId>,
     /// The chunk being written, which a relative `import()` is written from.
     emitting: usize,
+    /// The ES modules that something asks for with `require`: what it gets says `__esModule`, as with the other bundlers and with Node.
+    required: HashSet<ModuleId>,
     /// The temporaries rewritten code uses, each declared once at the top of the chunk of the module that uses it.
     temps: Vec<(ModuleId, String)>,
     temp_count: u32,
@@ -1654,6 +1656,7 @@ impl<'a> Bundler<'a> {
             sheet_files: Vec::new(),
             apart: HashSet::default(),
             emitting: 0,
+            required: required_modules(graph),
             temps: Vec::new(),
             temp_count: 0,
             entry_names: Vec::new(),
@@ -5562,6 +5565,13 @@ impl<'a> Scanner<'_, 'a> {
                     return;
                 }
             }
+            if let NodeKind::VarDeclarator { target: pattern, init: Some(from) } | NodeKind::Assign { target: pattern, value: from, .. } = ast[node].kind {
+                if let Some(object) = self.defines.object_read_by(ast, self.semantic, pattern, from) {
+                    self.walk_in(pattern, wrapped, this_bound);
+                    self.push_ident_edit(from, vec![Piece::Text(object)]);
+                    return;
+                }
+            }
             if matches!(ast[node].kind, NodeKind::Ident(_) | NodeKind::Member { .. } | NodeKind::ImportMeta) && !self.written.contains(&node) {
                 if let Some(define) = self.defines.lookup(ast, self.semantic, node) {
                     let text = define.replacement();
@@ -6429,9 +6439,22 @@ const HELPER_SCRIPT_URL: &str = "var __scriptUrl = typeof document == \"undefine
 const HELPER_SHEETS: &str = "var __withSheets = (script, sheets, base, load) => { if (typeof document == \"undefined\") return load(); var nonce = document.querySelector(\"meta[property=csp-nonce]\"); var add = (rel, href) => { var link = document.createElement(\"link\"); link.rel = rel; if (nonce) link.nonce = nonce.nonce || nonce.content; link.href = href; if (rel == \"stylesheet\") link.__loaded = new Promise((done, fail) => { link.onload = done; link.onerror = () => { link.remove(); fail(new Error(\"Unable to load the style sheet \" + href)); }; }); document.head.appendChild(link); return link.__loaded; }; var has = (rel, href) => [...document.querySelectorAll(\"link[rel=\" + rel + \"]\")].find((link) => link.href == href); var at = (name) => new URL(name, base).href; if (!has(\"modulepreload\", at(script))) add(\"modulepreload\", at(script)); return Promise.all(sheets.map((name) => { var href = at(name), link = has(\"stylesheet\", href); return link ? link.__loaded : add(\"stylesheet\", href); })).then(load); };\n";
 const HELPER_EXPORT: &str = "var __export = (t, all) => { for (var k in all) Object.defineProperty(t, k, { get: all[k], enumerable: true }); return t; };\n";
 const HELPER_ESM: &str = "var __esm = (fn) => { var done; return () => { done || (done = 1, fn()); }; };\n";
+/// `__ns` for a file with a module that is also asked for with `require`.
+const HELPER_MARKED_NS: &str = "var __ns = (all, marked) => { var t = Object.create(null, { [Symbol.toStringTag]: { value: \"Module\" } }); if (marked) Object.defineProperty(t, \"__esModule\", { value: true }); for (let k in all) Object.defineProperty(t, k, { get: all[k], enumerable: true }); return t; };\n";
+
+fn required_modules(graph: &Graph) -> HashSet<ModuleId> {
+    let edges = graph.modules.iter().flat_map(|m| m.record.requests.iter().zip(&m.edges));
+    edges.filter_map(|(request, edge)| if let (RequestKind::Require, Edge::Module(target)) = (request.kind, edge) { Some(*target) } else { None }).filter(|&id| graph.module(id).kind == ModuleKind::Esm).collect()
+}
+
 const HELPER_NS: &str = "var __ns = (all) => { var t = Object.create(null, { [Symbol.toStringTag]: { value: \"Module\" } }); for (let k in all) Object.defineProperty(t, k, { get: all[k], enumerable: true }); return t; };\n";
 
 impl Bundler<'_> {
+    /// (A module may export the name itself.)
+    fn is_marked(&self, id: ModuleId) -> bool {
+        self.required.contains(&id) && !self.ns_entries.get(&id).is_some_and(|names| names.iter().any(|(name, _)| name == "__esModule"))
+    }
+
     fn text_of(&self, pieces: &[Piece], names: &Names) -> String {
         let mut out = String::new();
         for piece in pieces {
@@ -7275,7 +7298,13 @@ impl Bundler<'_> {
             out.push_str(if self.legacy { es5_helpers::STAR } else { HELPER_STAR });
         }
         if has_ns {
-            out.push_str(if self.legacy { es5_helpers::NS } else { HELPER_NS });
+            let marked = self.keys.iter().any(|k| matches!(k, Key::Namespace(id) if self.in_chunk(*id, chunk) && self.is_marked(*id)));
+            out.push_str(match (self.legacy, marked) {
+                (true, true) => es5_helpers::MARKED_NS,
+                (true, false) => es5_helpers::NS,
+                (false, true) => HELPER_MARKED_NS,
+                (false, false) => HELPER_NS,
+            });
         }
         if self.loads_sheets(chunk) {
             if self.scripts.is_some() {
@@ -7502,7 +7531,7 @@ impl Bundler<'_> {
                 let label = if is_identifier_name(name) { name.clone() } else { json_string(name) };
                 fields.push(self.arrow_expr(&format!("{label}: "), "", &self.text_of(pieces, names)));
             }
-            let _ = writeln!(out, "var {} = __ns({{ {} }});", names[key], fields.join(", "));
+            let _ = writeln!(out, "var {} = __ns({{ {} }}{});", names[key], fields.join(", "), if self.is_marked(*id) { ", 1" } else { "" });
             cuts.push(out.len());
         }
         // The names only the running program knows are copied when the module that has them has run: at once for one outside the bundle or in

@@ -1,2 +1,5 @@
 # Nothing runs when packages are installed.
 ignoreScripts: true
+# (A fresh install of Parcel 2.16.4 takes a later one, with which it cannot read a package.json.)
+overrides:
+  '@lezer/lr': 1.4.12

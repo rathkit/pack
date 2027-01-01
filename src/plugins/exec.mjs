@@ -123,6 +123,36 @@ module.exports = (input, options = {}) => {
 };`,
     };
   }
+  // (The other packages of Parcel need the rest of this one.)
+  if (/\/@parcel\/core\/lib\/index\.js$/.test(file)) {
+    return {
+      format: 'commonjs',
+      shortCircuit: true,
+      source: `${fs.readFileSync(new URL(file), 'utf8')}
+globalThis[Symbol.for('rathkit.guest')] = true;
+{
+  const load = () => import(${JSON.stringify(new URL('./parcel-core.mjs', import.meta.url).href)});
+  const real = module.exports;
+  class Parcel {
+    #options;
+    #made;
+    isProfiling = false;
+    constructor(options) { this.#options = options; }
+    #own() { return (this.#made ??= load().then(({ Parcel: Own }) => new Own(this.#options))); }
+    async run() {
+      try { return await (await this.#own()).run(); } catch (error) { throw error.diagnostics && real.BuildError ? new real.BuildError(error.diagnostics) : error; }
+    }
+    async watch(call) { return (await this.#own()).watch(call); }
+    async startProfiling() { this.isProfiling = true; }
+    async stopProfiling() { this.isProfiling = false; }
+    async takeHeapSnapshot() {}
+  }
+  const own = {};
+  for (const name of Object.keys(real)) Object.defineProperty(own, name, { enumerable: true, get: () => (name === 'Parcel' || name === 'default' ? Parcel : real[name]) });
+  module.exports = Object.defineProperty(own, '__esModule', { value: true });
+}`,
+    };
+  }
   // (Rspack 2 is an ES module; Rspack 1 and webpack are CommonJS ones.)
   if (query !== 'rathkit-real' && /\/(?:@rspack\/core\/dist|webpack\/lib)\/index\.js$/.test(file)) {
     const tool = file.endsWith('/webpack/lib/index.js') ? 'webpack' : 'rspack';

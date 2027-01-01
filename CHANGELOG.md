@@ -40,6 +40,7 @@ about stability.
 - `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
+- `rkp('parcel', options)` replaces `new Parcel(options)` of `@parcel/core`, and `rkp exec parcel` its command: pages, targets, libraries, `.env` files, `.parcelrc`, `run()`, `watch()` and the development server. What is different is in [the guide](docs/migrate/parcel.md).
 - `rkp('ncc', file, options)` replaces `ncc(file, options)` of `@vercel/ncc`, and `rkp exec ncc build` its command: a program in one file, with the files it reads by their place and its native addons beside it.
 - `rkp('bun', options)` replaces `Bun.build(options)`, in Bun and in Node: entries, pages, splitting, names, maps, plugins, `define`, `env`, `features`, `files` and the rest. Executables, bytecode and declaration files are not made.
 - `--external ./src/big.js`, a file of the project, leaves that file outside, and the output imports it from where it is.
@@ -70,6 +71,11 @@ about stability.
 
 ### Fixed
 
+- What `require()` gives of an ES module says `__esModule`, as with webpack and esbuild. Until now CommonJS code that looks at it (`m.__esModule ? m.default : m`, what Babel and TypeScript write) got the whole module where it wanted its `default`.
+- `const { NAME } = process.env` gets what `--define:process.env.NAME=…` says.
+- With `--packages external`, plugins are asked before a name is left outside, so `virtual:x` and an alias such as `@/x` are found.
+- A file with an error is reported once. What other files import from it is no longer called missing.
+- In the place of esbuild, Bun, tsup and others built on them, `require('x')` and `import('x')` of something that is nowhere fail the build, unless the program catches the error. Until now this was a warning, as it still is in Pack's own commands.
 - A package that a plugin leaves outside under another name had its old name in `require()` and `import()`.
 - Two different files with one name in the output (`--asset-names '[name]'` with `a/logo.svg` and `b/logo.svg`) were written over each other. That is an error now.
 - Scripts that Rsbuild's, webpack's and Rspack's commands have Pack write carried a loader for style sheets that nothing loads later, and exports that nothing can read. A small script with a style sheet is 46 bytes, and was 675. A file that is loaded later is about 135 bytes smaller.

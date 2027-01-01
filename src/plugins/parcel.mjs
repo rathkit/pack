@@ -438,7 +438,23 @@ const bundleGraphShim = (bundle) => {
   };
 };
 
+/** A transformer may answer plain objects (`{ type, content, uniqueKey }`) in place of assets. */
+const asParcelAsset = (made, from, nth) => {
+  if (made instanceof ParcelAsset) return made;
+  const asset = new ParcelAsset({ id: `${from.id}-${nth}`, filePath: from.filePath, code: made.content ?? '', type: made.type ?? from.type, map: made.map, meta: made.meta, symbols: made.symbols });
+  asset.uniqueKey = made.uniqueKey;
+  asset.pipeline = made.pipeline;
+  asset.sideEffects = made.sideEffects ?? true;
+  asset.bundleBehavior = made.bundleBehavior;
+  asset._dependencies = [...(made.dependencies ?? [])];
+  if (made.ast) asset.setAST(made.ast);
+  return asset;
+};
+
 const parcelAdapter = (pipelines) => {
+  /** The plugins for `name:file`, as in `script:./App.vue`, when the configuration has a pipeline of that name. */
+  const pluginsNamed = (name, file) => Object.entries(pipelines.transformers).filter(([glob]) => glob.startsWith(`${name}:`) && globMatches(glob.slice(name.length + 1), file)).flatMap(([, plugins]) => plugins);
+  const PIPELINE = /\?parcel-pipeline=([\w-]+)$/;
   const reportEvent = async (event) => {
     for (const plugin of pipelines.reporters) {
       if (typeof plugin.report !== 'function') continue;
@@ -459,6 +475,12 @@ const parcelAdapter = (pipelines) => {
     },
     async resolveId(source, importer, options) {
       if (virtualCode.has(source)) return { id: source };
+      const [, pipeline, rest] = /^([\w-]{2,}):(.+)$/.exec(source) ?? [];
+      if (pipeline && importer) {
+        const from = importer.split('?')[0];
+        const file = /^\.{1,2}\//.test(rest) ? path.resolve(path.dirname(from), rest) : (await resolveId(rest, from, { kind: 'import-statement' }, null))?.id;
+        if (file && pluginsNamed(pipeline, file).length) return { id: `${file}?parcel-pipeline=${pipeline}` };
+      }
       if (!pipelines.resolvers.length || source.startsWith('\0')) return null;
       const dependency = { specifier: source, specifierType: options.kind === 'require-call' ? 'commonjs' : 'esm', sourcePath: importer, resolveFrom: importer, isEntry: !!options.isEntry, isOptional: false, needsStableName: false, priority: options.kind === 'dynamic-import' ? 'lazy' : 'sync', pipeline: undefined, meta: {}, symbols: new Map(), env: parcelEnv(), loc: undefined, range: undefined, packageConditions: undefined, bundleBehavior: undefined };
       for (const plugin of pipelines.resolvers) {
@@ -478,15 +500,17 @@ const parcelAdapter = (pipelines) => {
     },
     load(id) {
       const entry = virtualCode.get(id);
-      return entry ? { code: entry.code, resolveDir: entry.dir } : null;
+      if (entry) return { code: entry.code, resolveDir: entry.dir, moduleType: entry.type };
+      return PIPELINE.test(id) ? { code: fs.readFileSync(id.replace(PIPELINE, ''), 'utf8'), resolveDir: path.dirname(id.replace(PIPELINE, '')), moduleType: 'js' } : null;
     },
     async transform(code, id) {
       const file = id.split('?')[0];
       if (id.startsWith('\0') || !path.isAbsolute(file)) return null;
-      const plugins = pluginsFor(pipelines.transformers, file);
+      const pipeline = PIPELINE.exec(id)?.[1];
+      const plugins = pipeline ? pluginsNamed(pipeline, file) : pluginsFor(pipelines.transformers, file);
       if (!plugins.length) return null;
       const type = path.extname(file).slice(1);
-      let asset = new ParcelAsset({ id: crypto.createHash('md5').update(file).digest('hex').slice(0, 16), filePath: file, code, type, query: id.includes('?') ? id.slice(id.indexOf('?')) : '' });
+      let asset = new ParcelAsset({ id: crypto.createHash('md5').update(file).digest('hex').slice(0, 16), filePath: file, code, type, pipeline, query: !pipeline && id.includes('?') ? id.slice(id.indexOf('?')) : '' });
       let changed = false;
       const extras = [];
       for (const plugin of plugins) {
@@ -513,8 +537,11 @@ const parcelAdapter = (pipelines) => {
           if (generated.map) results[0].setMap(generated.map);
         }
         if (typeof plugin.postProcess === 'function') results = (await plugin.postProcess({ assets: results, config: configResult, options, logger })) ?? results;
-        asset = results[0];
-        extras.push(...results.slice(1));
+        results = results.map((one, nth) => asParcelAsset(one, asset, nth));
+        // (What is imported is the script, where there are sheets beside it: `style:./App.vue` has the names of the classes.)
+        const script = pipeline ? results.find((one) => /^[jt]sx?$/.test(one.type)) : results[0];
+        extras.push(...results.filter((one) => one !== script));
+        asset = script ?? new ParcelAsset({ id: asset.id, filePath: file, code: 'export default undefined;', type: 'js' });
         changed = true;
       }
       if (!changed) return null;
@@ -524,11 +551,18 @@ const parcelAdapter = (pipelines) => {
       const type_ = asset.type;
       if (added.length && (type_ === 'js' || type_ === 'jsx' || type_ === 'ts' || type_ === 'tsx')) output = added.map((s) => `import ${JSON.stringify(s)};`).join('') + output;
       // Other assets the transformer made are modules of their own, reached by their unique key.
+      const sheets = [];
       for (const extra of extras) {
         const key = extra.uniqueKey ?? extra.id;
-        virtualCode.set(key, { code: await extra.getCode(), dir: path.dirname(file) });
+        const made = { code: await extra.getCode(), dir: path.dirname(file), type: assetTypeToModuleType(extra.type) };
+        virtualCode.set(key, made);
+        if (pipeline && extra.type === 'css') {
+          virtualCode.set(`${key}.css`, made);
+          sheets.push(`import ${JSON.stringify(`${key}.css`)};`);
+        }
       }
       const map = toSourceMapObject(await asset.getMap());
+      output = sheets.join('') + output;
       return { code: output, map: map ? JSON.stringify(map) : undefined, moduleType: assetTypeToModuleType(asset.type) ?? (asset.type !== type ? asset.type : undefined) };
     },
     async moduleParsed(info) {

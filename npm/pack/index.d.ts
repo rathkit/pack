@@ -365,6 +365,8 @@ export interface ToolOptions {
   // @ts-ignore
   bun: import('bun').BuildConfig;
   ncc: string;
+  // @ts-ignore
+  parcel: ConstructorParameters<typeof import('@parcel/core').Parcel>[0];
   bunchee: string;
   // @ts-ignore
   swc: NonNullable<Parameters<typeof import('@swc/core').bundle>[0]>;
@@ -390,6 +392,7 @@ export interface ToolRest {
   bunchee: Parameters<typeof import('bunchee').bundle> extends [unknown, ...infer Rest] ? Rest : never;
   bun: [];
   ncc: [options?: NccOptions];
+  parcel: [];
   swc: [];
 }
 
@@ -422,6 +425,8 @@ export interface ToolResults<O> {
   // @ts-ignore
   bun: Promise<import('bun').BuildOutput>;
   ncc: Promise<NccResult>;
+  // @ts-ignore
+  parcel: import('@parcel/core').Parcel;
   // @ts-ignore
   swc: ReturnType<typeof import('@swc/core').bundle>;
 }

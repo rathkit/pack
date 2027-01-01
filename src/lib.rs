@@ -20,6 +20,7 @@ pub mod fxhash;
 pub mod legal;
 pub mod lexer;
 pub mod migrate;
+mod missing;
 pub mod minify;
 pub mod browserslist;
 pub mod bundle;

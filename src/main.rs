@@ -773,6 +773,24 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut app = false;
     let mut environment: Option<String> = None;
     let mut cli_defines: Vec<rathkit_pack::define::Define> = Vec::new();
+    // Values of the environment that another tool writes into the program. They may be secret, and every user of a computer can read a command line.
+    if let Some(given) = std::env::var("RATHKIT_DEFINES").ok().filter(|text| !text.is_empty()) {
+        let values = rathkit_pack::json::Json::parse(&given).ok();
+        for (key, value) in values.iter().flat_map(|v| v.as_object().unwrap_or_default()) {
+            if let rathkit_pack::json::Json::String(text) = value {
+                match rathkit_pack::define::Define::parse(key, text) {
+                    Ok(define) => {
+                        cli_defines.push(define.clone());
+                        options.defines.add(define);
+                    }
+                    Err(message) => {
+                        eprintln!("error: {message}");
+                        return Done::Exit(ExitCode::from(2));
+                    }
+                }
+            }
+        }
+    }
     let mut federation_file: Option<String> = None;
     let mut cors_origins: Vec<String> = Vec::new();
     let mut real_federation_plugin = false;
