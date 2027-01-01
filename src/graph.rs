@@ -356,6 +356,8 @@ pub struct Graph {
     pub decorator_metadata: bool,
     /// Decorators are TypeScript's legacy kind (`experimentalDecorators`), not TC39's.
     pub experimental_decorators: bool,
+    /// Fields of the classes in TypeScript files are assigned in the constructor (`useDefineForClassFields: false`).
+    pub assign_fields: bool,
     /// Expressions replaced by constants, and the branches that follow from them.
     pub defines: crate::define::Defines,
     /// Indexed by `ModuleId`. In depth-first order from the entries.
@@ -529,6 +531,8 @@ pub struct GraphOptions {
     pub drop_comments: bool,
     /// Use TypeScript's legacy decorators instead of the standard ones.
     pub experimental_decorators: bool,
+    /// Fields of the classes in TypeScript files are assigned in the constructor (`useDefineForClassFields: false`).
+    pub assign_fields: bool,
     pub strict_null_checks: bool,
     /// Loaders chosen by extension (with the dot, lowercase) before the defaults.
     pub loaders: Vec<(String, Loader)>,
@@ -588,7 +592,7 @@ pub type WorkerBuilder = dyn Fn(&Path, bool) -> Result<Vec<u8>, String> + Send +
 
 impl Default for GraphOptions {
     fn default() -> Self {
-        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
+        GraphOptions { languages: Vec::new(), alone: false, keeps_names: false, typed: None, minify_inline_css: false, worker_names: None, plugins: None, resolve: ResolveOptions::default(), jsx: JsxOptions::default(), decorator_metadata: false, drop_comments: false, experimental_decorators: false, assign_fields: false, strict_null_checks: false, loaders: Vec::new(), asset_names: "[name]-[hash]".to_string(), public_path: "./".to_string(), public_path_given: false, defines: Default::default(), pure_calls: Vec::new(), inject: Vec::new(), external: Vec::new(), node_builtins: true, empty_builtins: false, packages_external: false, server: false, threads: 0, cache: None, federation: None, skip_unasked: false, json_names: false, worker_builder: None }
     }
 }
 
@@ -675,7 +679,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
     }
     let mut modules = vec![module];
     modules.append(&mut stubs);
-    Some(Graph { keeps_names: options.keeps_names, jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() })
+    Some(Graph { keeps_names: options.keeps_names, jsx: options.jsx.clone(), decorator_metadata: options.decorator_metadata, experimental_decorators: options.experimental_decorators, assign_fields: options.assign_fields, defines: options.defines.clone(), modules, entries: vec![ModuleId(0)], diagnostics: Vec::new(), pure_calls: options.pure_calls.clone(), watch_dirs: Vec::new(), keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() })
 }
 
 pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], options: &GraphOptions) -> Graph {
@@ -686,8 +690,8 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     // The plugin host asks for the bundler's own resolution (`this.resolve`, and when no plugin claims a request).
     if let Some(host) = &options.plugins {
         let shared_resolver = resolver.clone();
-        let jsx = options.jsx.clone();
-        host.set_compiler(Some(Arc::new(move |code: &str, id: &str| crate::transpile::for_plugins(code, id, &jsx))));
+        let (jsx, assign_fields) = (options.jsx.clone(), options.assign_fields);
+        host.set_compiler(Some(Arc::new(move |code: &str, id: &str| crate::transpile::for_plugins(code, id, &jsx, assign_fields))));
         let (external, builtins) = (options.external.clone(), options.node_builtins);
         let (server, alias) = (options.server, options.resolve.alias.clone());
         let root = cwd.to_path_buf();
@@ -784,6 +788,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     graph.jsx = options.jsx.clone();
     graph.decorator_metadata = options.decorator_metadata;
     graph.experimental_decorators = options.experimental_decorators;
+    graph.assign_fields = options.assign_fields;
     graph.defines = options.defines.clone();
     graph.pure_calls = options.pure_calls.clone();
     graph.keeps_names = options.keeps_names;
@@ -815,6 +820,7 @@ fn patch_kept(resolver: &Resolver, cwd: &Path, entries: &[String], options: &Gra
             graph.jsx = options.jsx.clone();
             graph.decorator_metadata = options.decorator_metadata;
             graph.experimental_decorators = options.experimental_decorators;
+    graph.assign_fields = options.assign_fields;
             graph.defines = options.defines.clone();
             graph.pure_calls = options.pure_calls.clone();
     graph.keeps_names = options.keeps_names;
@@ -2328,7 +2334,7 @@ fn finish(shared: Shared, entry_slots: &[usize]) -> Graph {
     // Thread timing also shuffles diagnostics; sort them so the output is stable.
     diagnostics.sort_by(|a, b| (&a.file, a.pos, &a.message).cmp(&(&b.file, b.pos, &b.message)));
     diagnostics.dedup_by(|a, b| a.file == b.file && a.pos == b.pos && a.message == b.message);
-    Graph { keeps_names: false, jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() }
+    Graph { keeps_names: false, jsx: JsxOptions::default(), decorator_metadata: false, experimental_decorators: false, assign_fields: false, defines: Default::default(), modules: result, entries, diagnostics, pure_calls: Vec::new(), watch_dirs: { watch_dirs.sort(); watch_dirs.dedup(); watch_dirs }, keeps_modules: false, kept_names: Mutex::new(None), kept_links: Mutex::new(None), kept_shake: Mutex::new(None), kept_settled: Default::default(), built_for: None, json_names: Default::default() }
 }
 
 const NODE_BUILTINS: &[&str] = &[

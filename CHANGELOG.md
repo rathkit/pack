@@ -40,6 +40,9 @@ about stability.
 - `--css-imports`, with `--preserve-modules`: each file imports the style sheet of its module. `--module-names short`: `Counter.vue` is written as `Counter.js`.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
+- `rkp.minify` replaces `minify` of Terser, UglifyJS, swc, `oxc-minify` and csso: `rkp.minify('terser', code, options)`. `rkp.transform('swc', code, options)` replaces `transform` of swc, and `rkp.transpileModule('typescript', code, options)` replaces `ts.transpileModule`.
+- `--interop auto|default|compat` (API: `interop`) says what the default import of an external module is, and `output.interop` of a Rollup or Rolldown configuration is read.
+- `--keep-name`, `--top-level`, `--minify-target`, `--all-comments`, `--charset ascii` and `--inline-script`. See the [options](docs/options.md).
 
 ### Changed
 
@@ -50,6 +53,8 @@ about stability.
 - In a rebuild with plugins, a module whose loaded text is what it was is not sent to the program again, and plugins are asked to load all files that a module brings in at once.
   With this and the change before, a rebuild of `ng serve` takes 0.132 s instead of 0.155, on the same small application. That is as long as with
   Angular's own build (a median of 0.135 s for both, in ten runs of each).
+- In `cjs`, `umd` and `iife` output the default import of an external module that says `__esModule` is its `default`. Until now it was the whole module. Files that Node runs as ES modules (`.mjs`, or a package with `"type": "module"`) still get the whole module, as in Node. `--interop default` gives the old result.
+- Class fields of TypeScript files follow `useDefineForClassFields`, and without it the `target` in `tsconfig.json`, as in TypeScript. With a target older than `es2022` they are assigned in the constructor, after the parameter properties. Until now such a field was set before them, so `url = this.service.url` failed when `service` was a parameter property.
 
 ### Fixed
 
@@ -80,6 +85,9 @@ about stability.
 - Rspack's own `DefinePlugin`, `ProvidePlugin`, `BannerPlugin`, `IgnorePlugin` and `NormalModuleReplacementPlugin` in an `rspack.config.js` are carried out. They did nothing, without a warning, and `BannerPlugin` failed the build.
 - Plugins get the attributes of an import (`with { type: 'text' }`) in `resolveId`. They were always empty.
 - A component (`App.vue`) in a package with `"type": "module"` that imports CommonJS with `__esModule` gets its `default`, as in webpack. Node's rule is for JavaScript and TypeScript files.
+- The `#!` line of an entry was left out of the output.
+- Decorators with `experimentalDecorators` were left in the code of a class in a function, in a namespace, or in a file without `import` and `export`.
+- With `--target es5`, a parameter property of a class with a parent was set on the wrong object, and a constructor that did not end with `;` gave code that does not parse.
 
 ## 0.8.0-beta.0 - 2026-12-31
 

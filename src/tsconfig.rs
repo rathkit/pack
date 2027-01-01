@@ -22,6 +22,10 @@ pub struct TsConfig {
     pub jsx_factory: Option<String>,
     pub jsx_fragment_factory: Option<String>,
     pub experimental_decorators: bool,
+    /// `useDefineForClassFields`.
+    pub define_fields: Option<bool>,
+    /// `target`, in lower case: it decides about the fields where the setting above is not there.
+    pub target: Option<String>,
     pub emit_decorator_metadata: bool,
     pub strict_null_checks: Option<bool>,
     pub strict: bool,
@@ -103,6 +107,8 @@ impl TsConfig {
             if let Some(b) = options.get("experimentalDecorators").and_then(Json::as_bool) {
                 config.experimental_decorators = b;
             }
+            config.define_fields = options.get("useDefineForClassFields").and_then(Json::as_bool).or(config.define_fields);
+            config.target = text_of("target").map(|t| t.to_lowercase()).or(config.target);
             if let Some(b) = options.get("emitDecoratorMetadata").and_then(Json::as_bool) {
                 config.emit_decorator_metadata = b;
             }
@@ -129,9 +135,18 @@ impl TsConfig {
             jsx_fragment_factory: parent.jsx_fragment_factory.or(self.jsx_fragment_factory.take()),
             experimental_decorators: parent.experimental_decorators || self.experimental_decorators,
             emit_decorator_metadata: parent.emit_decorator_metadata || self.emit_decorator_metadata,
+            define_fields: self.define_fields.or(parent.define_fields),
+            target: self.target.take().or(parent.target),
             strict_null_checks: self.strict_null_checks.or(parent.strict_null_checks),
             strict: parent.strict || self.strict,
         };
+    }
+
+    /// Whether a field of a class is assigned in the constructor, as TypeScript did before JavaScript had fields: what `useDefineForClassFields`
+    /// says, and without it a `target` older than es2022.
+    fn assigns_fields(&self) -> bool {
+        let old = |target: &str| matches!(target, "es3" | "es5" | "es6") || target.strip_prefix("es").and_then(|year| year.parse::<u32>().ok()).is_some_and(|year| year < 2022);
+        self.define_fields.map_or_else(|| self.target.as_deref().is_some_and(old), |define| !define)
     }
 
     /// Applies the settings to the options a build uses.
@@ -147,6 +162,7 @@ impl TsConfig {
         }
         options.decorator_metadata |= self.emit_decorator_metadata;
         options.experimental_decorators |= self.experimental_decorators;
+        options.assign_fields = self.assigns_fields();
         options.strict_null_checks |= self.strict_null_checks.unwrap_or(self.strict);
         // (JSX that is kept has no runtime.)
         if options.jsx.preserve {

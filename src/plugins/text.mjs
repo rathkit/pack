@@ -9,7 +9,7 @@ import path from 'node:path';
 // ---- the program --------------------------------------------------------------------------------
 
 /** A folder for the answer to one text, and the command that writes it there. `name` says what kind of text it is. */
-function job(text, { name = 'input.js', args = [], map = false }) {
+function job(text, { name = 'input.js', args = [], map = false, shown }) {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'rathkit-text-')));
   const command = ['bundle', '--stdin', `out=${path.join(dir, name)}`, '--no-bundle', '--no-config', '--no-env-files', '--outdir', path.join(dir, 'out'), ...(map ? ['--sourcemap=external'] : []), ...args];
   const settings = { cwd: dir, env: { ...process.env, RATHKIT_APP: '', RATHKIT_MAP_BASE: dir, NODE_ENV: process.env.NODE_ENV ?? 'production' } };
@@ -19,8 +19,10 @@ function job(text, { name = 'input.js', args = [], map = false }) {
       const errors = messages.filter(({ kind }) => kind === 'error');
       if (status !== 0) return { errors: errors.length ? errors : [{ message: said.trim() || 'rkp ended without a word' }], warnings: [] };
       const read = (ending) => { const file = path.join(dir, 'out', ending); return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined; };
-      const own = fs.existsSync(path.join(dir, 'out', 'out.js')) || !/css$/.test(name) ? 'out.js' : 'out.css';
-      const found = read(own) ?? '';
+      const own = name.endsWith('.css') ? 'out.css' : 'out.js';
+      let found = read(own) ?? '';
+      // (JSX for development says which file it is in.)
+      if (shown && found.includes('jsxDEV')) found = found.replaceAll(JSON.stringify(path.join(dir, name)), JSON.stringify(shown));
       const made = read(`${own}.map`);
       return { code: found.replace(/\n$/, ''), map: made && JSON.parse(made), comments: commentsOf(read(`${own}.LEGAL.txt`) ?? ''), errors: [], warnings: messages };
     } finally {
@@ -165,21 +167,21 @@ function syntaxError(message, filename, line, col, pos) {
   return Object.assign(new SyntaxError(message), { filename, line, col, pos });
 }
 
-/** Which comments the option `comments` keeps, or null for none. */
+/** Which comments the option `comments` keeps, or null for none. `tool` has its own idea of some. */
 function keeping(comments, tool) {
   if (!comments) return null;
   if (typeof comments === 'string' && /^\/.*\/[a-zA-Z]*$/.test(comments)) comments = new RegExp(comments.slice(1, comments.lastIndexOf('/')), comments.slice(comments.lastIndexOf('/') + 1));
   const parts = (comment) => ({ type: comment.startsWith('//') ? 'comment1' : 'comment2', value: comment.startsWith('//') ? comment.slice(2) : comment.slice(2, -2), pos: 0, line: 1, col: 0 });
   if (comments instanceof RegExp) return (comment) => comments.test(parts(comment).value);
   if (typeof comments === 'function') return (comment) => comments({}, parts(comment));
-  if (comments === 'some') return (comment) => (tool === 'terser' ? /@preserve|@copyright|@lic|@cc_on|^\**!/i : /@preserve|@license|@cc_on/i).test(comment.slice(2)) && (tool === 'terser' || comment.startsWith('/*'));
+  if (comments === 'some') return (comment) => (tool === 'uglify-js' ? /@preserve|@license|@cc_on/i : /@preserve|@copyright|@lic|@cc_on|^\**!/i).test(comment.slice(2)) && (tool !== 'uglify-js' || comment.startsWith('/*'));
   return () => true;
 }
 
 /** A call of `minify` of either: the text to read, how, and what to make of the answer. */
 function squeezed(tool, files, options = {}) {
-  const KNOWN = tool === 'terser' ? TERSER : UGLIFY;
-  const unknown = (part, value) => { for (const key of Object.keys(value && typeof value === 'object' ? value : {})) if (!KNOWN[part].has(key)) throw new DefaultsError(`\`${key}\` is not a supported option`); };
+  const KNOWN = { terser: TERSER, 'uglify-js': UGLIFY }[tool];
+  const unknown = (part, value) => { if (KNOWN) for (const key of Object.keys(value && typeof value === 'object' ? value : {})) if (!KNOWN[part].has(key)) throw new DefaultsError(`\`${key}\` is not a supported option`); };
   options = { ...options };
   unknown('', options);
   if (options.format && options.output) throw new Error('Please only specify either output or format option, preferrably format.');
@@ -188,7 +190,7 @@ function squeezed(tool, files, options = {}) {
   for (const [name, value] of Object.entries({ compress, mangle, format, parse, sourceMap: map })) unknown(name, value);
   const rewriting = options.compress !== false;
   const naming = options.mangle !== false;
-  const module = options.module === true || (tool === 'terser' && (compress.module || parse.module || mangle.module));
+  const module = options.module === true || (tool !== 'uglify-js' && (compress.module || parse.module || mangle.module));
 
   // Several files are one program.
   if (typeof files === 'string') files = { 0: files };
@@ -238,7 +240,8 @@ function squeezed(tool, files, options = {}) {
     [].concat(compress.pure_funcs ?? []).forEach((name) => typeof name === 'string' && args.push(`--pure:${name}`));
     args.push(...defines(compress.global_defs));
   }
-  if (format.ascii_only) args.push('--charset=ascii');
+  // (swc writes ASCII for engines before es2015, which it takes for the ones that are meant.)
+  if (format.ascii_only || format.asciiOnly || (tool === 'swc' && ecma < 2015)) args.push('--charset=ascii');
   if (format.inline_script !== false) args.push('--inline-script');
   if (format.preamble) args.push(`--banner:js=${format.preamble}`);
   const keep = keeping('comments' in format ? format.comments : tool === 'terser' && 'some', tool);
@@ -260,6 +263,7 @@ function squeezed(tool, files, options = {}) {
     if (!given(options.sourceMap)) return result;
     if (!traced) found = ofFiles(found, list);
     const { sources, sourcesContent, names, mappings } = found;
+    if (tool === 'swc') map.includeSources = options.inlineSourcesContent !== false;
     const kept = { version: 3, ...(map.filename && { file: map.filename }), ...(map.root && { sourceRoot: map.root }), names, sources, ...(map.includeSources && { sourcesContent }), mappings };
     result.map = tool === 'terser' && map.asObject ? kept : JSON.stringify(kept);
     if (tool === 'terser') result.decoded_map = { ...kept, mappings: decoded(mappings) };
@@ -284,3 +288,260 @@ export const uglify = {
     try { return waited(squeezed('uglify-js', files, options)); } catch (error) { return { error }; }
   },
 };
+
+// ---- swc ----------------------------------------------------------------------------------------
+
+/** What went wrong as swc throws it: the text, and the line it is in. */
+function swcError(error, text, file) {
+  if (error.line === undefined) return error;
+  const number = String(error.line);
+  const line = text.split('\n')[error.line - 1] ?? '';
+  const message = `  x ${error.message}\n   ,-${file ? `[${file}:${error.line}:${error.col + 1}]` : '---'}\n ${number} | ${line}\n   : ${' '.repeat(error.col)}^\n   \`----\n`;
+  return Object.assign(new Error(message), { code: 'GenericFailure' });
+}
+function swcMinify(source, options = {}) {
+  const files = typeof source === 'string' ? { '<anon>': source } : source;
+  const [name, text] = Object.entries(files)[0];
+  if (Object.keys(files).length !== 1) throw new Error('swc.minify does not support concatting multiple files yet');
+  const call = squeezed('swc', files, { ...options, module: options.module === true });
+  return { ...call, finish: (made) => {
+    try {
+      return { ...call.finish(made), diagnostics: [] };
+    } catch (error) {
+      throw swcError(error, text, name === '<anon>' ? '' : name);
+    }
+  } };
+}
+
+/** `.swcrc` of the file's folder or one above it, up to the working folder, with what it says for this file. */
+function swcConfig(options, file) {
+  let found;
+  if (typeof options.configFile === 'string') found = path.resolve(options.cwd ?? '.', options.configFile);
+  else if (file && options.swcrc !== false && options.configFile !== false) {
+    const top = path.resolve(options.root ?? options.cwd ?? '.');
+    for (let dir = path.dirname(path.resolve(options.cwd ?? '.', file)); ; dir = path.dirname(dir)) {
+      if (fs.existsSync(path.join(dir, '.swcrc'))) { found = path.join(dir, '.swcrc'); break; }
+      if (dir === top || dir === path.dirname(dir)) break;
+    }
+  }
+  if (!found) return {};
+  // (Comments and a comma after the last part are allowed in it.)
+  const text = fs.readFileSync(found, 'utf8').replace(/("(?:\\[^]|[^"\\])*")|\/\*[^]*?\*\/|\/\/.*/g, (all, kept) => kept ?? '').replace(/("(?:\\[^]|[^"\\])*")|,(?=\s*[}\]])/g, (all, kept) => kept ?? '');
+  const read = JSON.parse(text);
+  const says = (pattern) => [].concat(pattern ?? []).some((one) => new RegExp(one).test(file ?? ''));
+  return [].concat(read).find((one) => (one.test === undefined || says(one.test)) && !says(one.exclude)) ?? {};
+}
+const merged = (one, two) => {
+  if (!two || typeof two !== 'object' || Array.isArray(two) || !one || typeof one !== 'object' || Array.isArray(one)) return two === undefined ? one : two;
+  return Object.fromEntries([...new Set([...Object.keys(one), ...Object.keys(two)])].map((key) => [key, merged(one[key], two[key])]));
+};
+const notHere = (tool, what) => { throw new Error(`rkp: ${what} of ${tool} is not carried out, and the output would do something else without it`); };
+/** Engines as `{ chrome: '60' }` says them, for `--target`. */
+const engines = (targets) => Object.entries(targets).filter(([name]) => name !== 'browsers' && name !== 'esmodules').map(([name, version]) => `${{ ios_saf: 'ios', samsung: 'chrome', android: 'chrome' }[name] ?? name}${version === true || version === 'current' ? process.versions.node : version}`).join();
+const YEARS = { es3: 'es5', es6: 'es2015' };
+
+function swcTransform(text, options = {}) {
+  const file = options.filename;
+  const { minify, module = {}, env, jsc = {}, sourceMaps, ...own } = merged(swcConfig(options, file), options);
+  if (own.plugin || jsc.experimental?.plugins?.length) notHere('swc', 'the option "plugins"');
+  if (jsc.paths && Object.keys(jsc.paths).length) notHere('swc', 'the option "jsc.paths"');
+  const { parser = {}, transform = {}, minify: squeeze = {} } = jsc;
+  const typed = parser.syntax === 'typescript' || (!parser.syntax && /\.[cm]?tsx?$/.test(file ?? ''));
+  const jsx = typed ? parser.tsx || /\.tsx$/.test(file ?? '') : parser.jsx;
+  const ending = typed ? (jsx ? '.tsx' : '.ts') : jsx ? '.jsx' : '.js';
+  const args = [];
+  // ---- what it is written for
+  if (env) {
+    if (typeof env.targets === 'string' || Array.isArray(env.targets)) args.push(`--browserslist=${[].concat(env.targets).join(', ')}`);
+    else args.push(`--target=${engines(env.targets ?? {}) || 'es5'}`);
+    if (env.mode) leftOut('swc', 'env.mode');
+  } else args.push(`--target=${YEARS[(jsc.target ?? 'es5').toLowerCase()] ?? (jsc.target ?? 'es5').toLowerCase()}`);
+  const type = module.type ?? 'es6';
+  const format = { es6: 'esm', commonjs: 'cjs', umd: 'umd', amd: 'amd', nodenext: /\.cts$|\.cjs$/.test(file ?? '') ? 'cjs' : 'esm' }[type] ?? notHere('swc', `the module type "${type}"`);
+  args.push('--format', format);
+  if (format === 'umd') args.push('--global-name', path.basename(file ?? 'lib').replace(/\.[^.]+$/, '').replace(/[^\w$]+(.)?/g, (all, next = '') => next.toUpperCase()));
+  Object.entries(format === 'umd' ? module.globals ?? {} : {}).forEach(([name, global]) => args.push('--global', `${name}=${global}`));
+  // ---- JSX, decorators, values
+  const react = transform.react ?? {};
+  args.push('--jsx', { automatic: 'automatic', preserve: 'preserve' }[react.runtime] ?? 'classic');
+  if (react.development && react.runtime === 'automatic') args.push('--jsx-dev');
+  if (react.importSource) args.push('--jsx-import-source', react.importSource);
+  if (react.pragma) args.push('--jsx-factory', react.pragma);
+  if (react.pragmaFrag) args.push('--jsx-fragment', react.pragmaFrag);
+  if (react.refresh) leftOut('swc', 'jsc.transform.react.refresh');
+  const config = { target: jsc.target ?? 'es5', experimentalDecorators: !!(transform.legacyDecorator || transform.decoratorMetadata), emitDecoratorMetadata: !!transform.decoratorMetadata };
+  if (transform.useDefineForClassFields !== undefined) config.useDefineForClassFields = transform.useDefineForClassFields;
+  if (transform.verbatimModuleSyntax !== undefined) config.verbatimModuleSyntax = transform.verbatimModuleSyntax;
+  args.push('--tsconfig-raw', JSON.stringify({ compilerOptions: config }));
+  const { vars = {}, envs = {}, typeofs = {} } = transform.optimizer?.globals ?? {};
+  for (const [name, value] of Object.entries(vars)) args.push('--define', `${name}=${value}`);
+  for (const [name, value] of Array.isArray(envs) ? envs.map((name) => [name, JSON.stringify(process.env[name] ?? '')]) : Object.entries(envs)) args.push('--define', `process.env.${name}=${value}`);
+  for (const [name, value] of Object.entries(typeofs)) args.push('--define', `typeof ${name}=${JSON.stringify(value)}`);
+  args.push(jsc.keepClassNames || squeeze.keep_classnames || squeeze.keep_fnames ? '--keep-names' : '--no-keep-names');
+  // ---- how short
+  if (minify) args.push('--minify-whitespace', '--inline-script');
+  if (squeeze.compress) args.push('--minify-syntax');
+  if (squeeze.mangle) args.push('--minify-identifiers');
+  if (squeeze.compress && type !== 'commonjs' && squeeze.toplevel !== false) args.push('--top-level');
+  if (squeeze.compress?.drop_console) args.push('--drop', 'console');
+  if (jsc.output?.charset === 'ascii') args.push('--charset', 'ascii');
+  if (minify && (jsc.preserveAllComments || given(squeeze.format?.comments))) args.push('--legal-comments', 'external', '--all-comments');
+  const wanted = squeeze.format?.comments ?? false;
+  const keep = jsc.preserveAllComments ? () => true : keeping(wanted, 'swc');
+  let source = text;
+  const line = MAP_LINE.exec(text);
+  const before = own.inputSourceMap;
+  if (line && (before === false || typeof before === 'string')) source = text.slice(0, line.index) + text.slice(line.index + line[0].length);
+  if (typeof before === 'string' && before) source += `\n//# sourceMappingURL=${inline(JSON.parse(before))}`;
+  const name = own.sourceFileName ?? file ?? '<anon>';
+  return {
+    text: source,
+    how: { name: `input${ending}`, args, map: given(sourceMaps), shown: file ?? '<anon>' },
+    finish(made) {
+      if (made.errors.length) throw swcError({ message: made.errors[0].message, line: made.errors[0].line, col: made.errors[0].column }, text, file ?? '');
+      const { code, map } = withComments(text, made, minify ? made.comments.filter(keep ?? (() => false)) : []);
+      const result = { code: minify ? code : `${code}\n`, diagnostics: [] };
+      if (map) {
+        const sources = map.sources.map((one) => (one === `input${ending}` ? name : one));
+        const all = { version: 3, sources, ...(own.sourceRoot && { sourceRoot: own.sourceRoot }), ...(own.inlineSourcesContent !== false && { sourcesContent: map.sourcesContent ?? [text] }), names: map.names, mappings: map.mappings };
+        if (sourceMaps === 'inline') result.code += `\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(all)).toString('base64')}`;
+        else result.map = JSON.stringify(all);
+      }
+      return result;
+    },
+  };
+}
+const fileOf = (file, options) => swcTransform(fs.readFileSync(path.resolve(options?.cwd ?? '.', file), 'utf8'), { ...options, filename: path.resolve(options?.cwd ?? '.', file) });
+
+export const swc = {
+  transform: async (source, options) => awaited(swcTransform(source, options)),
+  transformSync: (source, options) => waited(swcTransform(source, options)),
+  transformFile: async (file, options) => awaited(fileOf(file, options)),
+  transformFileSync: (file, options) => waited(fileOf(file, options)),
+  minify: async (source, options) => awaited(swcMinify(source, options)),
+  minifySync: (source, options) => waited(swcMinify(source, options)),
+};
+
+// ---- TypeScript ---------------------------------------------------------------------------------
+
+const TARGETS = { 0: 'es5', 1: 'es5', 2: 'es2015', 3: 'es2016', 4: 'es2017', 5: 'es2018', 6: 'es2019', 7: 'es2020', 8: 'es2021', 9: 'es2022', 10: 'es2023', 11: 'es2024', 12: 'es2025', 99: 'esnext' };
+const MODULES = { 0: 'commonjs', 1: 'commonjs', 2: 'amd', 3: 'umd', 4: 'system', 5: 'es2015', 6: 'es2020', 7: 'es2022', 99: 'esnext', 100: 'node16', 101: 'node18', 102: 'node20', 199: 'nodenext', 200: 'preserve' };
+const JSX = { 1: 'preserve', 2: 'react', 3: 'react-native', 4: 'react-jsx', 5: 'react-jsxdev' };
+/** A setting as its word: the numbers are those of TypeScript's enums. */
+const word = (value, words) => (typeof value === 'number' ? words[value] : value?.toLowerCase());
+
+function transpiled(text, { compilerOptions = {}, fileName, reportDiagnostics, transformers } = {}) {
+  if (Object.values(transformers ?? {}).some((list) => list?.length)) notHere('typescript', 'the option "transformers"');
+  const target = word(compilerOptions.target, TARGETS) ?? 'es5';
+  const module = word(compilerOptions.module, MODULES) ?? (target === 'es5' || target === 'es3' ? 'commonjs' : 'es2015');
+  const jsx = word(compilerOptions.jsx, JSX);
+  const file = fileName ?? (jsx ? 'module.tsx' : 'module.ts');
+  const ending = /\.[cm]?[jt]sx?$/.exec(file)?.[0] ?? '.ts';
+  const format = { commonjs: 'cjs', amd: 'amd', umd: 'umd', system: null }[module] ?? (module === 'system' ? notHere('typescript', 'the module kind "System"') : /^node/.test(module) && !ending.startsWith('.m') ? 'cjs' : 'esm');
+  const { experimentalDecorators, emitDecoratorMetadata, useDefineForClassFields, verbatimModuleSyntax, strictNullChecks, strict, preserveValueImports, importsNotUsedAsValues, jsxFactory, jsxFragmentFactory, jsxImportSource } = compilerOptions;
+  const raw = { target, experimentalDecorators, emitDecoratorMetadata, useDefineForClassFields, verbatimModuleSyntax, strictNullChecks, strict, preserveValueImports, importsNotUsedAsValues, jsxFactory, jsxFragmentFactory, jsxImportSource, jsx: jsx === 'react-native' ? 'preserve' : jsx ?? 'preserve' };
+  const args = ['--format', format, `--target=${YEARS[target] ?? target}`, '--tsconfig-raw', JSON.stringify({ compilerOptions: raw }), '--no-keep-names', ...(raw.jsx === 'preserve' ? ['--jsx', 'preserve'] : [])];
+  const inlined = given(compilerOptions.inlineSourceMap);
+  const short = path.posix.basename(file.replaceAll('\\', '/'));
+  const out = short.replace(/\.([cm]?)[jt]sx?$/, (all, kind) => `.${kind}js${raw.jsx === 'preserve' && /x$/.test(all) ? 'x' : ''}`);
+  return {
+    text,
+    how: { name: `input${ending}`, args, map: inlined || given(compilerOptions.sourceMap), shown: file },
+    finish(made) {
+      const diagnostics = made.errors.map(({ message, line, column }) => ({ category: 1, code: 0, messageText: message, file: { fileName: file, text }, start: line === undefined ? undefined : text.split('\n').slice(0, line - 1).reduce((n, one) => n + one.length + 1, 0) + column, length: line === undefined ? undefined : 1, source: 'rkp' }));
+      if (diagnostics.length) {
+        // (TypeScript writes something for a text that is none. Without the messages nobody would hear of it.)
+        if (!reportDiagnostics) throw syntaxError(made.errors[0].message, file, made.errors[0].line, made.errors[0].column, diagnostics[0].start);
+        return { outputText: '', diagnostics, sourceMapText: undefined };
+      }
+      const result = { outputText: `${made.code}\n`, diagnostics, sourceMapText: undefined };
+      if (made.map) {
+        const map = { version: 3, file: out, sourceRoot: compilerOptions.sourceRoot ?? '', sources: [short], names: made.map.names, mappings: made.map.mappings, ...(compilerOptions.inlineSources && { sourcesContent: [text] }) };
+        result.outputText += inlined ? `//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString('base64')}` : `//# sourceMappingURL=${out}.map`;
+        if (!inlined) result.sourceMapText = JSON.stringify(map);
+      }
+      return result;
+    },
+  };
+}
+
+export const typescript = { transpileModule: (text, options) => waited(transpiled(text, options)) };
+
+// ---- Oxc ----------------------------------------------------------------------------------------
+
+function oxcMinify(file, text, options) {
+  const part = (value) => (value && typeof value === 'object' ? value : {});
+  options = part(options);
+  const [compress, mangle, codegen] = [part(options.compress), part(options.mangle), part(options.codegen)];
+  const ending = options.module === true ? '.mjs' : /\.[cm]js$/.exec(file)?.[0] ?? '.js';
+  const args = ['--no-tsconfig', '--inline-script'];
+  if (options.codegen !== false && codegen.removeWhitespace !== false) args.push('--minify-whitespace');
+  if (options.mangle !== false) args.push('--minify-identifiers');
+  if (options.compress !== false) {
+    args.push('--minify-syntax');
+    if (compress.dropDebugger !== false) args.push('--drop', 'debugger');
+    if (compress.dropConsole) args.push('--drop', 'console');
+    if (compress.target) args.push('--minify-target', [].concat(compress.target).join());
+    if (compress.dropLabels?.length) leftOut('oxc-minify', 'compress.dropLabels');
+  }
+  const named = [mangle.keepNames, compress.keepNames].some((keep) => keep === true || keep?.function || keep?.class);
+  args.push(named ? '--keep-names' : '--no-keep-names');
+  if (options.mangle !== false && (mangle.toplevel ?? ending === '.mjs')) args.push('--top-level');
+  for (const name of mangle.reserved ?? []) args.push('--keep-name', name);
+  if (codegen.asciiOnly) args.push('--charset', 'ascii');
+  if (options.mangleProps) leftOut('oxc-minify', 'mangleProps');
+  const where = codegen.legalComments ?? 'none';
+  if (where !== 'none') args.push('--legal-comments', 'external');
+  return {
+    text,
+    how: { name: `input${ending}`, args, map: options.sourcemap === true },
+    finish(made) {
+      if (made.errors.length) {
+        const errors = made.errors.map(({ message, line, column }) => {
+          const start = line === undefined ? 0 : text.split('\n').slice(0, line - 1).reduce((n, one) => n + one.length + 1, 0) + column;
+          return { severity: 'Error', message, labels: line === undefined ? [] : [{ message: null, start, end: start + 1 }], helpMessage: null, codeframe: line === undefined ? null : `\n${swcError({ message, line, col: column }, text, file).message}` };
+        });
+        return { code: '', errors, legalComments: [] };
+      }
+      const apart = where === 'external' || typeof where === 'object';
+      const { code, map } = withComments(text, made, apart ? [] : made.comments);
+      return {
+        code: typeof where === 'object' && made.comments.length ? `${code}\n/*! For license information please see ${where.linked} */` : code,
+        errors: [], legalComments: apart ? made.comments : [],
+        ...(map && { map: { mappings: map.mappings, names: map.names, sources: [file], version: 3, sourcesContent: [text] } }),
+      };
+    },
+  };
+}
+
+export const oxc = {
+  minify: async (file, text, options) => awaited(oxcMinify(file, text, options)),
+  minifySync: (file, text, options) => waited(oxcMinify(file, text, options)),
+};
+
+// ---- csso ---------------------------------------------------------------------------------------
+
+function cssoMinify(text, options = {}) {
+  if (options.usage) leftOut('csso', 'usage');
+  const file = options.filename || '<unknown>';
+  const { comments = 'exclamation' } = options;
+  // A comment that begins with `!`, and not one in a string.
+  const found = [...text.matchAll(/"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'|\/\*[^]*?\*\//g)].map(([one]) => one).filter((one) => one.startsWith('/*!'));
+  const kept = !comments || comments === 'none' ? [] : comments === 'first-exclamation' ? found.slice(0, 1) : found;
+  return {
+    text,
+    how: { name: 'input.css', args: ['--minify'], map: given(options.sourceMap) },
+    finish(made) {
+      if (made.errors.length) throw Object.assign(new SyntaxError(made.errors[0].message), { line: made.errors[0].line, column: made.errors[0].column });
+      const { map } = made;
+      // (Those stay where they are in what the program writes.)
+      const left = [...kept];
+      const code = made.code.replace(/("(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*')|\/\*[^]*?\*\/\n?/g, (all, string) => string ?? (left[0] === all.trim() ? (left.shift(), all) : ''));
+      if (!map) return { css: code, map: null };
+      const json = { version: 3, sources: [file], names: map.names, mappings: map.mappings, file, sourcesContent: [text] };
+      return { css: code, map: { toJSON: () => json, toString: () => JSON.stringify(json) } };
+    },
+  };
+}
+
+export const csso = { minify: (text, options) => waited(cssoMinify(String(text), options)) };

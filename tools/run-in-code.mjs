@@ -20,31 +20,32 @@ process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2] ?? process.env.RATHK
 const { rkp } = createRequire(import.meta.url)(path.join(root, 'npm/pack/index.js'));
 const deps = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')];
 /** A package of the test projects, also one that only another package there depends on. */
-function find(name) {
+function find(name, version = '') {
   for (const dir of deps) {
     const store = path.join(dir, 'node_modules', '.pnpm');
-    const places = [path.join(dir, 'node_modules', name), ...(fs.existsSync(store) ? fs.readdirSync(store).filter((one) => one.startsWith(`${name.replace('/', '+')}@`)).map((one) => path.join(store, one, 'node_modules', name)) : [])];
+    const places = [path.join(dir, 'node_modules', name), ...(fs.existsSync(store) ? fs.readdirSync(store).filter((one) => one.startsWith(`${name.replace('/', '+')}@${version}`)).map((one) => path.join(store, one, 'node_modules', name)) : [])];
     const found = places.find((place) => fs.existsSync(place));
     if (found) return fs.realpathSync(found);
   }
   return null;
 }
-const load = async (name, part = '.') => {
-  const dir = find(name);
+const load = async (name, part = '.', version = '') => {
+  const dir = find(name, version);
   if (!dir) return null;
   const { main, exports = {} } = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
   const start = exports[part]?.import ?? exports[part]?.default ?? exports[part] ?? main ?? 'index.js';
-  const module = await import(pathToFileURL(path.join(dir, typeof start === 'string' ? start : main)).href);
+  const file = path.join(dir, typeof start === 'string' ? start : main);
+  const module = await import(pathToFileURL(fs.existsSync(file) ? file : `${file}.js`).href);
   return module.rspack ?? module.default ?? module;
 };
 const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core'), esbuild: await load('esbuild'), vite: await load('vite'), rollup: await load('rollup'), rolldown: await load('rolldown') };
-for (const name of textTools) tools[name] = await load(name);
+for (const name of textTools) tools[name] = name === 'swc' ? await load('@swc/core') : name === 'typescript' ? await load(name, '.', '5.') : name === 'oxc-minify' ? (await load(name)) ?? (await load('rolldown', './utils')) : await load(name);
 /** Tools that are several functions: the one that `rkp(name, …)` stands for. */
 const main = { esbuild: 'build', vite: 'build', rollup: 'rollup', rolldown: 'rolldown', ...Object.fromEntries(textTools.map((name) => [name, 'no build function'])) };
 /** The file that the command of a tool is. */
 const commandOf = (name) => {
-  const { bin } = JSON.parse(fs.readFileSync(path.join(find(name), 'package.json'), 'utf8'));
-  return path.join(find(name), bin?.[name] ?? (typeof bin === 'string' ? bin : ''));
+  const { bin } = find(name) ? JSON.parse(fs.readFileSync(path.join(find(name), 'package.json'), 'utf8')) : {};
+  return path.join(find(name) ?? '', bin?.[name] ?? (typeof bin === 'string' ? bin : ''));
 };
 const Html = await load('html-webpack-plugin');
 const Css = await load('mini-css-extract-plugin');

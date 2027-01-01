@@ -51,7 +51,7 @@ impl Scanner<'_, '_> {
         self.source_between(s, e).to_string()
     }
 
-    fn is_private_key(&self, key: NodeId) -> bool {
+    pub(super) fn is_private_key(&self, key: NodeId) -> bool {
         matches!(self.ast[key].kind, NodeKind::PrivateName(_))
     }
 
@@ -307,6 +307,7 @@ impl Scanner<'_, '_> {
             }
         };
 
+        let assign = self.assigns_fields();
         let mut brand_adds: Vec<Vec<Piece>> = Vec::new();
         let mut instance_inits: Vec<Vec<Piece>> = Vec::new();
         let mut group1: Vec<Vec<Piece>> = Vec::new();
@@ -342,6 +343,21 @@ impl Scanner<'_, '_> {
                             }
                         }
                     };
+                    // `this.x = 1` in place of a definition, and nothing for a field without a value.
+                    if assign && private.is_none() {
+                        let (_, key_repeat, once) = key_pieces(self);
+                        group1.extend(once);
+                        if value.is_some() {
+                            let mut item = if is_static { class_ref.clone() } else { vec![text("this")] };
+                            item.extend(self.member_text(key, computed, key_repeat));
+                            item.push(text(" = "));
+                            let wrapped = if is_static { self.static_value(value, &class_ref, &mut group2, name, holder.as_deref()) } else { None };
+                            item.extend(wrapped.unwrap_or_else(|| value_pieces(self, value, None)));
+                            if is_static { group2.push(item) } else { instance_inits.push(item) }
+                        }
+                        deletions.push(self.span(m));
+                        continue;
+                    }
                     if is_static {
                         let wrapped = self.static_value(value, &class_ref, &mut group2, name, holder.as_deref());
                         let mut item = Vec::new();
@@ -443,6 +459,9 @@ impl Scanner<'_, '_> {
 
         // The constructor runs the instance initializers.
         let mut inits: Vec<Vec<Piece>> = brand_adds;
+        if assign {
+            inits.extend(self.parameter_assignments(&member_ids));
+        }
         inits.extend(instance_inits);
         if !inits.is_empty() {
             self.inject_constructor(class, name, superclass, &member_ids, &inits);
@@ -553,7 +572,7 @@ impl Scanner<'_, '_> {
     }
 
     /// The `{` that opens a class body.
-    fn class_body_open(&self, class: NodeId, name: Option<NodeId>, superclass: Option<NodeId>) -> Option<u32> {
+    pub(super) fn class_body_open(&self, class: NodeId, name: Option<NodeId>, superclass: Option<NodeId>) -> Option<u32> {
         let ast = self.ast;
         let from = [name.map(|n| ast[n].span.end), superclass.map(|s| ast[s].span.end), Some(ast[class].span.start + 5)].into_iter().flatten().max()?;
         let end = ast[class].span.end;
@@ -575,7 +594,7 @@ impl Scanner<'_, '_> {
 
     /// Makes the constructor run `inits` once the object exists: after `super()` in a derived class, at the start otherwise (and writes a
     /// constructor when the class has none).
-    fn inject_constructor(&mut self, class: NodeId, name: Option<NodeId>, superclass: Option<NodeId>, members: &[NodeId], inits: &[Vec<Piece>]) {
+    pub(super) fn inject_constructor(&mut self, class: NodeId, name: Option<NodeId>, superclass: Option<NodeId>, members: &[NodeId], inits: &[Vec<Piece>]) {
         let ast = self.ast;
         let target = self.bundler.target.name();
         let constructor = members.iter().copied().find_map(|m| match ast[m].kind {
@@ -600,6 +619,19 @@ impl Scanner<'_, '_> {
                     let calls = self.super_calls(body);
                     if calls.is_empty() {
                         self.lower_error_message(class, format!("a constructor that does not call super() cannot get class fields for the target {target} yet"));
+                        return;
+                    }
+                    // (A call that is a statement gets them behind it.)
+                    let alone = match (ast[body].kind, calls.as_slice()) {
+                        (NodeKind::Block(statements), &[call]) if self.assigns_fields() => ast.list(statements).iter().copied().find(|&s| matches!(ast[s].kind, NodeKind::ExprStmt(e) if e == call)),
+                        _ => None,
+                    };
+                    if let Some(statement) = alone {
+                        let at = ast[statement].span.end;
+                        let mut pieces = vec![text("; ")];
+                        pieces.extend(list("; "));
+                        pieces.push(text(";"));
+                        self.edits.push(Edit { start: at, end: at, pieces, shorthand: None, transparent: false });
                         return;
                     }
                     for call in calls {
@@ -660,6 +692,14 @@ impl Scanner<'_, '_> {
 
     /// A field's initializer runs inside the constructor now, where the constructor's own parameters could hide a name it uses.
     fn check_constructor_names(&mut self, params: List, _inits: &[Vec<Piece>], members: &[NodeId]) {
+        if let Some((member, word)) = self.hidden_name(params, members) {
+            let target = self.bundler.target.name();
+            self.lower_error_message(member, format!("a field initializer uses the name {word}, which a parameter of the constructor would hide once the field is rewritten for the target {target}"));
+        }
+    }
+
+    /// A field whose value reads a name of the module or of the page that a parameter of the constructor has too, and that name.
+    pub(super) fn hidden_name(&self, params: List, members: &[NodeId]) -> Option<(NodeId, String)> {
         let ast = self.ast;
         let mut names: Vec<String> = Vec::new();
         let mut stack: Vec<NodeId> = ast.list(params).to_vec();
@@ -670,7 +710,7 @@ impl Scanner<'_, '_> {
             ast.for_each_child(node, |c| stack.push(c));
         }
         if names.is_empty() {
-            return;
+            return None;
         }
         for &m in members {
             let NodeKind::ClassField { value: Some(value), .. } = ast[m].kind else { continue };
@@ -681,15 +721,13 @@ impl Scanner<'_, '_> {
             while let Some(node) = stack.pop() {
                 if let NodeKind::Ident(a) = ast[node].kind {
                     if self.semantic.symbol_of(node).is_none_or(|s| self.semantic.symbol(s).scope == self.semantic.root_scope()) && names.iter().any(|n| n == ast.atom(a)) {
-                        let target = self.bundler.target.name();
-                        let word = ast.atom(a).to_string();
-                        self.lower_error_message(m, format!("a field initializer uses the name {word}, which a parameter of the constructor would hide once the field is rewritten for the target {target}"));
-                        return;
+                        return Some((m, ast.atom(a).to_string()));
                     }
                 }
                 ast.for_each_child(node, |c| stack.push(c));
             }
         }
+        None
     }
 
     // ---- uses of private names ----

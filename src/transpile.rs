@@ -23,14 +23,26 @@ struct Edit {
 }
 
 /// The code and its source map. `None` when the text does not parse, or has what only the bundler writes: decorators, a namespace with
-/// values, an enum with a member that is not a constant.
-pub fn transpile(source: &str, path: &str, options: ParseOptions, jsx: &JsxOptions) -> Option<(String, String)> {
+/// values, an enum with a member that is not a constant, and with `assign_fields` a class that sets fields and parameter properties.
+pub fn transpile(source: &str, path: &str, options: ParseOptions, jsx: &JsxOptions, assign_fields: bool) -> Option<(String, String)> {
     let parsed = crate::parser::parse(source, options).ok()?;
+    // (Fields that are assigned are set after the parameter properties, which are in the constructor already in what this writes.)
+    if assign_fields && options.ts && crate::compress::walk(&parsed.ast).order.iter().any(|&node| sets_both(&parsed.ast, node)) {
+        return None;
+    }
     let own = if parsed.ast.uses_jsx { jsx.of_file(source) } else { None };
     let jsx = own.as_ref().unwrap_or(jsx);
     let mut work = Work { source, path, parsed: &parsed, ast: &parsed.ast, jsx, ts: options.ts, edits: Vec::new(), runtime: Vec::new(), lines: Positions::new(source) };
     work.collect()?;
     Some(work.write())
+}
+
+/// A class whose constructor has parameter properties and that gives a field a value.
+fn sets_both(ast: &Ast, class: NodeId) -> bool {
+    let NodeKind::Class { members, .. } = ast[class].kind else { return false };
+    let members = ast.list(members);
+    members.iter().any(|&m| matches!(ast[m].kind, NodeKind::ClassField { value: Some(_), .. }) && !ast[m].has(crate::ast::flags::STATIC))
+        && members.iter().any(|&m| matches!(ast[m].kind, NodeKind::ClassMethod { value, kind: crate::ast::MethodKind::Constructor, .. } if !ast.param_props_of(value).is_empty()))
 }
 
 struct Work<'a> {
@@ -413,7 +425,7 @@ impl Out {
 }
 
 /// The compiled form of module `id` for plugins, or `None` when it is JavaScript already.
-pub fn for_plugins(source: &str, id: &str, jsx: &JsxOptions) -> Option<(String, String)> {
+pub fn for_plugins(source: &str, id: &str, jsx: &JsxOptions, assign_fields: bool) -> Option<(String, String)> {
     let file = id.split('?').next().unwrap_or(id);
     let language = |name: &str| match name.rsplit('.').next()? {
         "ts" | "mts" => Some(ParseOptions::new(true).typescript()),
@@ -423,7 +435,7 @@ pub fn for_plugins(source: &str, id: &str, jsx: &JsxOptions) -> Option<(String, 
     };
     // (A block of a component is a module of its own: `Page.vue?vue&type=script&lang.ts`.)
     let options = language(file).or_else(|| language(id))?;
-    transpile(source, file, options, jsx)
+    transpile(source, file, options, jsx, assign_fields)
 }
 
 #[cfg(test)]
@@ -431,7 +443,7 @@ mod tests {
     use super::*;
 
     fn to_js(source: &str) -> String {
-        for_plugins(source, "/a/b.tsx?x", &JsxOptions::default()).expect("compiles").0
+        for_plugins(source, "/a/b.tsx?x", &JsxOptions::default(), false).expect("compiles").0
     }
 
     #[test]
@@ -463,12 +475,12 @@ mod tests {
         }
         assert!(for_plugins("a", "a.js", &JsxOptions::default()).is_none());
         // (Two words stay two.)
-        assert_eq!(for_plugins("const f=(x)=>{return<any>x}", "a.ts", &JsxOptions::default()).unwrap().0, "const f=(x)=>{return x}");
+        assert_eq!(for_plugins("const f=(x)=>{return<any>x}", "a.ts", &JsxOptions::default(), false).unwrap().0, "const f=(x)=>{return x}");
     }
 
     #[test]
     fn the_map_leads_to_the_source() {
-        let (code, map) = for_plugins("type A = 1;\nconst one: A = two;", "/a.ts", &JsxOptions::default()).unwrap();
+        let (code, map) = for_plugins("type A = 1;\nconst one: A = two;", "/a.ts", &JsxOptions::default(), false).unwrap();
         assert_eq!(code, "\nconst one = two;");
         // Line 2: `const` and `one` where they were, `two` 3 columns further on in the source.
         assert!(map.contains("\"sources\":[\"/a.ts\"]") && map.contains(";AACA,MAAM,MAAS\""), "{map}");

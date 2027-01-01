@@ -24,5 +24,9 @@ exports.tools = (load) => {
     rolldown: { main: (...args) => load('rollup').rolldown.rolldown(...args), functions: rolldown, only: [] },
     terser: text('terser', ['minify', 'minify_sync']),
     'uglify-js': text('uglify', ['minify']),
+    swc: text('swc', ['transform', 'transformSync', 'transformFile', 'transformFileSync', 'minify', 'minifySync']),
+    typescript: text('typescript', ['transpileModule']),
+    'oxc-minify': text('oxc', ['minify', 'minifySync']),
+    csso: text('csso', ['minify']),
   };
 };

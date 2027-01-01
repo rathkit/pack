@@ -113,6 +113,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--css-imports` |  | With `--preserve-modules`: a file imports the style sheet of its module, which is named after its source (`button.module.scss` is `button_module.css`). Without it nothing imports the sheets. |
 | `--module-names full\|short` |  | With `--preserve-modules`: `Counter.vue` is written as `Counter.vue.js` (the default) or as `Counter.js`. |
 | `--exports auto\|named` |  | `cjs`, `umd`, `amd`, and `iife` with a global name: with `auto` a single default export is the value itself (`module.exports`), with `named` it is in an object. A list of formats has `auto` when nothing is said. |
+| `--interop auto\|default\|compat` | `interop` | `cjs`, `umd`, `iife`: what the default import of an external module is. `auto`: its `default` if it says `__esModule`, but the whole module for a file that Node runs as an ES module. `default`: always the whole. `compat`: by `__esModule` everywhere. |
 | `--write-exports[=FILE]` |  | Set `main`, `module`, `types` and `exports` of package.json (or FILE) to what was written. |
 
 ## Config files, plugins and environments

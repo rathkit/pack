@@ -1,6 +1,8 @@
 // Programs that use the functions of tools that take a text and give one back (Terser's `minify` and its like), for tools/run-in-code.mjs: each is run with
 // the tool itself and with `rkp.NAME(tool, …)`, and has to say the same: what the code does, which names and comments are left, where a map leads to.
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
 /** What Node prints when it runs a text. */
 const run = (text, more = []) => {
@@ -108,6 +110,121 @@ const programs = {
     'without waiting': async (t) => [run(t.minify_sync(script, {}).code), names(t.minify_sync(script).code, all), await caught(() => t.minify_sync('var ;'))],
   },
   'uglify-js': squeezing((t, text, options) => t.minify(text, options), false),
+};
+
+programs.swc = {
+  'minify: the names that change': async (t) => {
+    const of = async (options, text = script) => { const { code, diagnostics } = await t.minify(text, options); return [run(code), names(code, ['api', 'firstName', 'secondName', 'argument', 'debugger']), diagnostics]; };
+    return [await of(), await of({ toplevel: true }), await of({ mangle: false }), await of({ compress: false }), await of({ mangle: { reserved: ['firstName'] } }), await of({ compress: { drop_console: true } }), run((await t.minify(module, { module: true })).code, ['--input-type=module']), run(t.minifySync(script).code)];
+  },
+  'minify: comments, text and maps': async (t) => {
+    const code = async (options, text = marked) => (await t.minify(text, options)).code;
+    const mapped = await t.minify({ 'a.js': '\n\nvar before = function (x) {\n  return x.property;\n};' }, { sourceMap: true });
+    const { version, sources, sourcesContent } = JSON.parse(mapped.map);
+    return [
+      comments(await code()), comments(await code({ format: { comments: 'some' } })).sort(), comments(await code({ format: { comments: 'all' } })).length, /<\/script|é/.test(await code({}, script)), /é/.test(await code({ ecma: 2020 }, script)), (await code({ format: { preamble: '/* mine */' } })).startsWith('/* mine */'),
+      Object.keys(mapped).sort(), version, sources, sourcesContent, origin(mapped.code, mapped.map, 'property'),
+    ];
+  },
+  'minify: errors': async (t) => [await t.minify('let a = 1;\nlet b = ;').then(() => 0, (error) => [error.name, error.code, / 2 \| let b = ;\n {3}: {9}\^/.test(error.message)])],
+};
+/** What CommonJS code gives to others, run with these modules to require. */
+const given = (code, modules = {}) => run(`const given = ${JSON.stringify(modules)}; const module = { exports: {} }; (function (module, exports, require) { ${code}\n})(module, module.exports, (name) => given[name] ?? require(name)); Promise.resolve(module.exports.default).then(() => { const { ...all } = module.exports; console.log(module.exports.__esModule, Object.keys(all).sort().map((key) => [key, typeof all[key] === 'function' ? all[key].name : all[key]])); });`);
+const typed = `import a, { b, type T } from 'x';\nimport unused from 'unused';\nexport enum E { A = 2, B }\nexport const sum: number = a + b + E.B;\nexport class K { static p: number = 1; #q = 3; get q() { return this.#q; } }\nconst fallback = (o?: { v?: T }) => o?.v ?? 'none';\nexport const list = [fallback(), fallback({ v: 1 } as any), new K().q, K.p, 2 ** 3, { ...{ z: 1 } }].map((v) => JSON.stringify(v)).join();\nexport default async function named() {}\n`;
+const React = 'const React = { createElement: (...all) => JSON.stringify(all), Fragment: "F" };';
+Object.assign(programs.swc, {
+  'transform: TypeScript to each module kind': async (t) => {
+    const of = async (type, target) => (await t.transform(typed, { filename: 'my-file.ts', jsc: { parser: { syntax: 'typescript' }, target }, module: { type } })).code;
+    const x = { x: { __esModule: true, default: 1, b: 2 } };
+    const umd = await of('umd', 'es2022');
+    return [
+      given(await of('commonjs'), x), given(await of('commonjs', 'es2022'), x), given(umd, x), run(`globalThis.x = { __esModule: true, default: 1, b: 2 };\n(function (module, exports, require) { ${umd}\n}).call(globalThis); console.log(myFile.sum, myFile.list)`),
+      run(`${await of('amd', 'es2022')}\nfunction define(names, make) { const all = { exports: {}, x: { __esModule: true, default: 1, b: 2 } }; make(...names.map((name) => all[name])); console.log(all.exports.sum) }`),
+      /=>|\bconst\b|\?\./.test((await of('es6')).replace(/"[^"\n]*"/g, '')), /class K/.test(await of('es6', 'es2022')), /unused/.test(await of('es6', 'es2022')), /from ["']x["']/.test(await of('es6', 'es2022')),
+    ];
+  },
+  'transform: JSX, decorators and values': async (t) => {
+    const code = async (text, options) => (await t.transform(text, options)).code;
+    const jsx = { parser: { syntax: 'ecmascript', jsx: true }, target: 'es2022' };
+    const decorated = '(globalThis.Reflect ??= {}).metadata = (key, value) => () => key === "design:type" && value === Function || console.log(key, [].concat(value).map((one) => one?.name));\nconst d = (t, k) => console.log(typeof t, k); class B {} @d class A { @d x: string = "1"; constructor(b: B) {} @d m(n: number): void {} } console.log(new A().x)';
+    return [
+      run(React + await code('console.log(<b x="1">{2}<i/></b>, <>a</>)', { jsc: jsx })), run(`const h = (...all) => all.join(), F = 'f';${await code('console.log(<b>{2}</b>, <>a</>)', { jsc: { ...jsx, transform: { react: { pragma: 'h', pragmaFrag: 'F' } } } })}`),
+      /from ["']preact\/jsx-runtime["']/.test(await code('a = <b/>', { jsc: { ...jsx, transform: { react: { runtime: 'automatic', importSource: 'preact' } } } })), /<b/.test(await code('a = <b/>', { jsc: { ...jsx, transform: { react: { runtime: 'preserve' } } } })),
+      run(await code(decorated, { jsc: { parser: { syntax: 'typescript', decorators: true }, target: 'es2022', transform: { legacyDecorator: true, decoratorMetadata: true } } })),
+      run(await code('console.log(FOO, process.env.MODE)', { jsc: { target: 'es2022', transform: { optimizer: { globals: { vars: { FOO: '1 + 1' }, envs: { MODE: '"test"' } } } } } })),
+      /\?\./.test(await code('a?.b', { env: { targets: 'chrome 60' } })), /\?\./.test(await code('a?.b', { env: { targets: { chrome: '100' } } })),
+    ];
+  },
+  'transform: shorter, with maps and a file': async (t, dir) => {
+    fs.writeFileSync(path.join(dir, '.swcrc'), '{ // a comment\n "jsc": { "parser": { "syntax": "typescript" }, "target": "es2022", }, "module": { "type": "commonjs" } }');
+    fs.writeFileSync(path.join(dir, 'a.ts'), 'export const a: number = 1;\nexport const b = a?.toFixed();\n');
+    const file = path.join(dir, 'a.ts');
+    const short = await t.transform('/* gone */ function f(longName) { return longName + 1 } console.log(f(1)) // gone', { minify: true, jsc: { target: 'es2022', minify: { mangle: true } } });
+    const mapped = await t.transform('let first = 1;\nlet second: number = first;', { filename: 'dir/a.ts', jsc: { parser: { syntax: 'typescript' }, target: 'es2022' }, sourceMaps: true });
+    const inline = (await t.transform('a', { jsc: { target: 'es2022' }, sourceMaps: 'inline' })).code;
+    return [
+      run(short.code), names(short.code, ['longName']), comments(short.code), short.code.split('\n').length, Object.keys(mapped).sort(), JSON.parse(mapped.map).sources, JSON.parse(mapped.map).sourcesContent, origin(mapped.code, mapped.map, 'second'), /\n\/\/# sourceMappingURL=data:application\/json;base64,\S+$/.test(inline),
+      given((await t.transformFile(file, { cwd: dir, root: dir })).code), given(t.transformFileSync(file, { cwd: dir, root: dir, jsc: { target: 'es5' } }).code), /require|exports/.test(t.transformSync('export let a = 1', { jsc: { target: 'es2022' } }).code), await t.transform('let a = ;', {}).then(() => 0, (error) => [error.name, error.code]),
+    ];
+  },
+});
+programs.typescript = {
+  'each module kind and target': async (t) => {
+    const of = (module, target, more) => t.transpileModule(typed, { fileName: 'dir/a.ts', compilerOptions: { module, target, ...more } }).outputText;
+    const x = { x: { __esModule: true, default: 1, b: 2 } };
+    return [
+      given(t.transpileModule(typed, {}).outputText, x), given(of(1, 9), x), given(of('commonjs', 'es2017'), x), given(of(3, 9), x), /\bexport\b/.test(of(99, 99)), /\bconst\b/.test(of(99, 1)), /unused/.test(of(99, 99)),
+      /\bexport\b/.test(t.transpileModule('export const a = 1', { fileName: 'a.ts', compilerOptions: { module: 199, target: 9 } }).outputText), /\bexport\b/.test(t.transpileModule('export const a = 1', { fileName: 'a.mts', compilerOptions: { module: 199, target: 9 } }).outputText),
+      given(t.transpileModule('import fs = require("x"); export = fs.b', { compilerOptions: { target: 9, module: 1 } }).outputText, { x: { b: { v: 5 } } }),
+    ];
+  },
+  'JSX and decorators': async (t) => {
+    const code = (text, compilerOptions, fileName = 'a.tsx') => t.transpileModule(text, { fileName, compilerOptions: { target: 9, module: 99, ...compilerOptions } }).outputText;
+    return [
+      run(React + code('console.log(<b x="1">{2}</b>, <>a</>)', { jsx: 2 })), /<b/.test(code('a = <b />', {})), /<b/.test(code('a = <b />', { jsx: 1 })), /from "react\/jsx-runtime"/.test(code('a = <b />', { jsx: 4 })), /from "preact\/jsx-dev-runtime"/.test(code('a = <b />', { jsx: 5, jsxImportSource: 'preact' })), /"a\.tsx"/.test(code('a = <b />', { jsx: 5 })),
+      run(code('const d = (t, k) => console.log(typeof t, k); @d class A { @d x = "1" } console.log(new A().x)', { experimentalDecorators: true }, 'a.ts')), run(code('class A { x?: number } console.log("x" in new A())', { useDefineForClassFields: false }, 'a.ts')), run(code('class A { x?: number } console.log("x" in new A())', {}, 'a.ts')),
+    ];
+  },
+  'maps and messages': async (t) => {
+    const text = 'let first = 1;\nlet second: number = first;';
+    const mapped = t.transpileModule(text, { fileName: 'dir/a.ts', compilerOptions: { target: 99, module: 99, sourceMap: true } });
+    const inline = t.transpileModule(text, { compilerOptions: { target: 99, module: 99, inlineSourceMap: true, inlineSources: true } });
+    const { version, file, sources, sourcesContent } = JSON.parse(mapped.sourceMapText);
+    const wrong = t.transpileModule('let a = ;', { reportDiagnostics: true });
+    return [
+      version, file, sources, sourcesContent, origin(mapped.outputText, mapped.sourceMapText, 'second'), mapped.outputText.endsWith('\n//# sourceMappingURL=a.js.map'), /\n\/\/# sourceMappingURL=data:application\/json;base64,\S+$/.test(inline.outputText), inline.sourceMapText, mapped.diagnostics,
+      wrong.diagnostics.map((one) => [one.category, one.start, one.length, one.file.fileName]),
+    ];
+  },
+};
+programs['oxc-minify'] = {
+  'the names that change': async (t) => {
+    const of = async (file, options, text = script) => { const { code, errors, legalComments } = await t.minify(file, text, options); return [run(code, text === module ? ['--input-type=module'] : []), names(code, ['api', 'helper', 'firstName', 'secondName', 'argument', 'debugger']), errors, legalComments]; };
+    return [
+      await of('a.js'), await of('a.js', { mangle: { toplevel: true } }), await of('a.js', { mangle: false }), await of('a.js', { compress: false }), await of('a.js', { mangle: { reserved: ['firstName'] } }), await of('a.js', { compress: { dropConsole: true } }), await of('a.mjs', {}, module).then(([ran]) => ran), await of('a.js', { module: true }, module).then(([ran]) => ran),
+      run(t.minifySync('a.js', script).code), run((await t.minify('a.js', 'console.log(function () { class Inner {} return Inner.name }())', { mangle: { keepNames: true }, compress: { keepNames: { function: true, class: true } } })).code),
+    ];
+  },
+  'comments, text and maps': async (t) => {
+    const of = async (codegen, text = marked) => (await t.minify('a.js', text, { codegen })).code;
+    const mapped = await t.minify('dir/a.js', '\n\nvar before = function (x) {\n  return x.property;\n};', { sourcemap: true });
+    return [
+      comments(await of({})), comments(await of({ legalComments: 'eof' })).sort(), (await t.minify('a.js', marked, { codegen: { legalComments: 'external' } })).legalComments.sort(), /^[\x00-\x7f]*$/.test(await of({ asciiOnly: true }, script)), /<\/script/.test(await of({}, script)),
+      mapped.map.version, mapped.map.sources, mapped.map.sourcesContent, origin(mapped.code, mapped.map, 'property'),
+    ];
+  },
+  'errors': async (t) => { const { code, errors } = await t.minify('a.js', 'let a = 1;\nlet b = ;'); return [code, errors.map((error) => [error.severity, error.labels])]; },
+};
+programs.csso = {
+  'style sheets': async (t) => {
+    const text = '/*! first */\n.a { color: #ff0000; margin: 0px 0px 0px 0px }\n/* plain */ .b::before { content: "/*! no */" }\n@media (min-width: 10px) { .c { color: red } }\n/*! last */';
+    const { css, map } = t.minify(text, { sourceMap: true, filename: 'dir/a.css' });
+    const { version, sources, sourcesContent, file } = JSON.parse(map.toString());
+    return [
+      t.minify('.a { color: #ff0000; }\n\n.b { margin: 0 0 0 0 }'), comments(t.minify(text).css.replace('"/*! no */"', '')), comments(t.minify(text, { comments: false }).css.replace('"/*! no */"', '')), comments(t.minify(text, { comments: 'first-exclamation' }).css.replace('"/*! no */"', '')),
+      css.startsWith('/*! first */'), css.includes('"/*! no */"'), version, sources, file, sourcesContent[0] === text, origin(css, map.toJSON(), '.b'),
+    ];
+  },
 };
 
 /** The programs of a tool, by their names. */

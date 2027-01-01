@@ -1219,6 +1219,17 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--no-env-files" => env_files = false,
             "--decorator-metadata" => options.decorator_metadata = true,
             "--experimental-decorators" => options.experimental_decorators = true,
+            "--interop" => {
+                bundle_options.interop = match it.next().map(String::as_str) {
+                    Some("auto") => rathkit_pack::bundle::Interop::Auto,
+                    Some("default") => rathkit_pack::bundle::Interop::Default,
+                    Some("compat") => rathkit_pack::bundle::Interop::Compat,
+                    _ => {
+                        eprintln!("error: --interop is `auto`, `default` or `compat`");
+                        return Done::Exit(ExitCode::from(2));
+                    }
+                };
+            }
             "--strict-null-checks" => options.strict_null_checks = true,
             "--alias" => {
                 // NAME=PATH: the name, and anything below it, resolves to the path.
