@@ -67,12 +67,29 @@ const send = (message) => {
   return true;
 };
 const waiting = new Map();
+
+/**
+ * Vite writes the ids of modules with `/` on Windows too, and its plugins look for that. With one of its configs, every path that comes in from the
+ * program is written so, and every one that goes out as the system writes it. (Only what begins with a drive is a path there, `C:`.)
+ */
+const DRIVE = /^\0?[a-z]:[\\/][^\n]*$/i;
+const rewritten = (value, from, to) => {
+  if (typeof value === 'string') return DRIVE.test(value) ? value.replace(/^[^?]*/, (file) => file.replaceAll(from, to)) : value;
+  if (Array.isArray(value)) return value.map((one) => rewritten(one, from, to));
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [rewritten(key, from, to), key === 'code' ? one : rewritten(one, from, to)]));
+};
+const windows = process.platform === 'win32';
+const inward = (value) => (windows && isVite ? rewritten(value, '\\', '/') : value);
+const outward = (value) => (windows && isVite ? rewritten(value, '/', '\\') : value);
+/** The requests whose answers are paths. */
+const ANSWERS_WITH_PATHS = ['resolveId', 'emittedChunks', 'watchFiles', 'hotUpdate'];
 let nextId = 1;
 const ask = (method, params) =>
   new Promise((resolve, reject) => {
     const id = `h${nextId++}`;
     waiting.set(id, { resolve, reject });
-    send({ id, method, params });
+    send({ id, method, params: outward(params) });
   });
 const log = (level, message, extra = {}) => send({ log: level, message: String(message), ...extra });
 
@@ -243,7 +260,8 @@ const createContext = (plugin, owner = 'build', skips = []) => {
     },
     getModuleInfo: (id) => moduleInfo.get(id) ?? null,
     getModuleIds: () => moduleInfo.keys(),
-    addWatchFile: (id) => {
+    addWatchFile: (file) => {
+      const id = inward(file);
       watchFiles.add(id);
       if (owner !== 'build') {
         if (!watchDeps.has(id)) watchDeps.set(id, new Set());
@@ -507,7 +525,7 @@ async function resolveId(source, importer, options, skip) {
       const result = await callHook(plugin, 'resolveDynamicImport', [source, importer], createContext(plugin, 'build', skips));
       if (result === null || result === undefined) continue;
       if (result === false) return { id: source, external: true, resolvedBy: plugin.name };
-      const object = typeof result === 'string' ? { id: result } : result;
+      const object = typeof result === 'string' ? { id: inward(result) } : { ...result, id: inward(result.id) };
       return { ...object, resolvedBy: plugin.name };
     }
   }
@@ -523,7 +541,7 @@ async function resolveId(source, importer, options, skip) {
     const result = await callHook(plugin, 'resolveId', [source, importer, { ...options, ssr: environment.server }], createContext(plugin, 'build', skips));
     if (result === null || result === undefined) continue;
     if (result === false) return { id: source, external: true, resolvedBy: plugin.name };
-    const object = typeof result === 'string' ? { id: result } : result;
+    const object = typeof result === 'string' ? { id: inward(result) } : { ...result, id: inward(result.id) };
     if (object.external === 'relative' && importer) object.id = path.resolve(path.dirname(importer), object.id);
     if (object.external === 'absolute' || object.external === 'relative') object.external = true;
     if (object.moduleSideEffects !== undefined || object.meta || object.resolveDir) {
@@ -2515,7 +2533,7 @@ const handlers = {
       bytes: result.bytes,
       map: result.map ? JSON.stringify(parseMap(result.map)) : undefined,
       moduleType: result.moduleType,
-      resolveDir: result.resolveDir,
+      resolveDir: outward(result.resolveDir),
       jsFace: result.jsFace,
       sideEffects: info?.moduleSideEffects === false && !staysAsSheet(id) ? false : undefined,
     };
@@ -2704,16 +2722,16 @@ rl.on('line', (line) => {
     Promise.resolve()
       .then(() => {
         if (!handler) throw new Error(`unknown request ${message.method}`);
-        return handler(message.params ?? {});
+        return handler(message.method === 'init' ? message.params : inward(message.params ?? {}));
       })
-      .then((result) => send({ id: message.id, result: result ?? null }))
+      .then((result) => send({ id: message.id, result: (ANSWERS_WITH_PATHS.includes(message.method) ? outward(result) : result) ?? null }))
       .catch((error) => send({ id: message.id, error: { message: error?.message ?? String(error), stack: error?.stack, plugin: error?.plugin, hook: error?.hook, id: error?.id, loc: error?.loc } }));
   } else {
     const slot = waiting.get(message.id);
     if (!slot) return;
     waiting.delete(message.id);
     if (message.error) slot.reject(new Error(message.error.message ?? message.error));
-    else slot.resolve(message.result);
+    else slot.resolve(inward(message.result));
   }
 });
 if (!hosted && !guest) {
