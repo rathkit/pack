@@ -786,7 +786,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         None => Resolver::with_fs(Box::new(RealFs::new()), options.resolve.clone()),
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), effectless: Default::default(), limit: 1 };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), with_effects: Default::default(), limit: 1 };
     let Processed { mut module, targets, diagnostics } = context.process(0, path, None).ok()?;
     if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
         return None;
@@ -895,7 +895,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     }
     let threads = if options.threads == 0 { crate::par::workers() } else { options.threads };
     let state = (Mutex::new(shared), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), effectless: Default::default(), limit: threads.max(1) };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), with_effects: Default::default(), limit: threads.max(1) };
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
@@ -988,7 +988,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         slots.push(at);
     }
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), effectless: Default::default(), limit: 1 };
+    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), with_effects: Default::default(), limit: 1 };
     let mut fresh = Vec::with_capacity(slots.len());
     for &at in &slots {
         let old = &graph.modules[at];
@@ -1128,8 +1128,8 @@ struct Context<'a> {
     ready: std::sync::atomic::AtomicUsize,
     /// Whether `as_assets` has anything. It is set with the lock held, before the file is queued, so who takes that file from the queue sees it.
     any_assets: std::sync::atomic::AtomicBool,
-    /// Files whose plugin said, when it resolved them, that they do nothing when they are only loaded (`moduleSideEffects: false`).
-    effectless: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// Files whose plugin said, when it resolved them, whether they do something when they are only loaded (`moduleSideEffects`).
+    with_effects: std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>,
     /// The most workers there are.
     limit: usize,
 }
@@ -1480,8 +1480,8 @@ impl<'a> Context<'a> {
                 js_face = loaded.js_face;
             }
         }
-        if plugin_side_effects.is_none() && host.is_some() && self.effectless.lock().unwrap().contains(module_path) {
-            plugin_side_effects = Some(false);
+        if plugin_side_effects.is_none() && host.is_some() {
+            plugin_side_effects = self.with_effects.lock().unwrap().get(module_path).copied();
         }
         // `Page.vue?vue&type=script&lang.ts` is TypeScript: the language named in the query wins over the file's own extension (as in Vite).
         let extension = lang_extension(&query).map(str::to_ascii_lowercase).or_else(|| path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase));
@@ -2046,7 +2046,9 @@ impl<'a> Context<'a> {
         }
         // A script is not a copied file; `new URL("./worker.js", import.meta.url)` stays as written.
         match target {
-            Target::Path(p) if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "json")) => Target::Unresolved,
+            Target::Path(p) if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts")) => Target::Unresolved,
+            // A text, a sheet or JSON is something else when it is imported, so its address is a module of its own.
+            Target::Path(p) if !relative_first && !p.to_string_lossy().contains('?') && (p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) || self.language_of(&p).is_some() || self.loader_for(&p).is_some_and(|l| l.is_css() || matches!(l, Loader::Text))) => Target::Asset(PathBuf::from(format!("{}?url", p.display()))),
             Target::Path(p) => Target::Asset(p),
             Target::External(_) => Target::Unresolved,
             other => other,
@@ -2078,8 +2080,8 @@ impl<'a> Context<'a> {
                 Ok(Some(found)) if found.external => return Target::External(found.id),
                 Ok(Some(found)) => {
                     let path = PathBuf::from(found.id);
-                    if found.side_effects == Some(false) {
-                        self.effectless.lock().unwrap().insert(path.clone());
+                    if let Some(has) = found.side_effects {
+                        self.with_effects.lock().unwrap().insert(path.clone(), has);
                     }
                     return Target::Path(path);
                 }

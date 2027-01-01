@@ -167,7 +167,7 @@ Pack in place of the other tools, from their configurations, their commands and 
 - [x] [6.6](https://github.com/rathkit/pack/issues/54) tsup, tsdown and unbuild configurations `P1`
 - [x] [6.7](https://github.com/rathkit/pack/issues/55) Rolldown configuration and its options `P1`
 - [x] [6.8](https://github.com/rathkit/pack/issues/56) Parcel: the plugin set and configuration that projects use `P1`
-- [ ] [6.9](https://github.com/rathkit/pack/issues/57) Farm configuration `P2`
+- [x] [6.9](https://github.com/rathkit/pack/issues/57) Farm configuration `P2`
 - [x] [6.10](https://github.com/rathkit/pack/issues/58) Bun.build API shape `P2`
 
 ### 0.10.0-beta.0

@@ -776,7 +776,7 @@ const adaptEsbuild = async (plugin) => {
           const id = result.external ? result.path : idOf(result.namespace, result.path);
           if (result.pluginData !== undefined) pluginData.set(id, result.pluginData);
           if (result.namespace && result.namespace !== 'file' && importer) resolveDirs.set(id, resolveDir);
-          return { id, external: !!result.external, moduleSideEffects: result.sideEffects === false ? false : undefined };
+          return { id, external: !!result.external, moduleSideEffects: result.sideEffects === false ? false : result.mustRun || undefined };
         }
         return null;
       },
@@ -1421,6 +1421,33 @@ const loadPostcssPlugins = async (found, ctx) => {
 };
 
 /**
+ * What a style sheet at `from` names as `address`, as the sheet at `to` has to name it that `from` was put in. Null when it can stay: nothing of that name is
+ * beside `from` (some write the path for the sheet that imports theirs), or it is no path.
+ */
+const addressFrom = (address, from, to) => {
+  if (!address || path.dirname(from) === path.dirname(to) || /^(?:[a-z][\w+.-]*:|[/#~@$])/i.test(address)) return null;
+  const [, bare, rest] = /^([^?#]*)(.*)$/s.exec(address);
+  const place = path.resolve(path.dirname(from), bare);
+  // (`./@{name}.png` of Less: the folder is what can be looked at.)
+  const open = bare.indexOf('@{');
+  if (!fs.existsSync(open < 0 ? place : path.resolve(path.dirname(from), bare.slice(0, open).replace(/[^/]*$/, '') || '.'))) return null;
+  const moved = path.relative(path.dirname(to), place).split(path.sep).join('/');
+  return (moved.startsWith('.') ? moved : `./${moved}`) + rest;
+};
+
+/** The sheet that Sass made of `file` and what it imports, with each `url()` as `file` has to name it. Sass leaves them as they were written. */
+const withMovedAddresses = (css, map, file) => {
+  const from = (map?.sources ?? []).map((source) => (source.startsWith('file:') ? fileURLToPath(source) : null));
+  if (!css.includes('url(') || from.every((source) => !source || path.dirname(source) === path.dirname(file))) return css;
+  const lines = decodeMappings(map.mappings);
+  return css.split('\n').map((line, nth) => line.replace(/\burl\(\s*(?:"([^"\\]*)"|'([^'\\]*)'|([^\s"'()\\]+))\s*\)/g, (all, double, single, bare, at) => {
+    const source = from[lines[nth]?.findLast(([column, source]) => column <= at && source !== undefined)?.[1]];
+    const moved = source && addressFrom(double ?? single ?? bare, source, file);
+    return moved ? `url(${/[\s"'()]/.test(moved) || bare === undefined ? JSON.stringify(moved) : moved})` : all;
+  })).join('\n');
+};
+
+/**
  * Style sheets, as Vite handles them. Less, Sass and Stylus files are compiled to CSS when the project has the compiler installed (`less`,
  * `sass-embedded` or `sass`, `stylus`); then PostCSS runs over every style sheet when the project has a PostCSS configuration (a config file, a
  * `postcss` field in `package.json`, or `css.postcss` in the config) and `postcss` is installed. `css.preprocessorOptions` of the config
@@ -1511,6 +1538,15 @@ const stylePlugin = async (projectRoot, cssConfig = {}, mode = 'production', com
             }
           }
           pluginManager.addFileManager(new AliasManager());
+          if (others.rewriteUrls || others.relativeUrls) return;
+          // (A sheet names its pictures from where it is, as for Sass below.)
+          const visitor = new lessInstance.visitors.Visitor({
+            visitUrl({ value, _fileInfo }) {
+              const moved = typeof value?.value === 'string' && _fileInfo?.filename && addressFrom(value.value, path.resolve(_fileInfo.filename), file);
+              if (moved) value.value = moved;
+            },
+          });
+          pluginManager.addVisitor({ isPreEvalVisitor: true, run: (root) => visitor.visit(root) });
         },
       };
       const out = await less.render(await withData(code, file, options), { ...others, plugins: [aliases, ...plugins], filename: file, paths: [path.dirname(file), ...paths] });
@@ -1542,8 +1578,8 @@ const stylePlugin = async (projectRoot, cssConfig = {}, mode = 'production', com
         },
       };
       const { loadPaths = [], includePaths = [], importers = [], ...others } = rest(options);
-      const out = await sass.compileStringAsync(await withData(code, file, options), { ...others, url: pathToFileURL(file), syntax: named.endsWith('.sass') ? 'indented' : 'scss', loadPaths: [path.dirname(file), ...loadPaths, ...includePaths], importers: [packages, ...importers] });
-      return { css: out.css, deps: (out.loadedUrls ?? []).filter((u) => u.protocol === 'file:').map(fileURLToPath) };
+      const out = await sass.compileStringAsync(await withData(code, file, options), { ...others, url: pathToFileURL(file), syntax: named.endsWith('.sass') ? 'indented' : 'scss', loadPaths: [path.dirname(file), ...loadPaths, ...includePaths], importers: [packages, ...importers], sourceMap: true });
+      return { css: withMovedAddresses(out.css, out.sourceMap, file), deps: (out.loadedUrls ?? []).filter((u) => u.protocol === 'file:').map(fileURLToPath) };
     },
     async stylus(code, file) {
       const options = optionsFor('stylus');
@@ -2138,7 +2174,7 @@ async function init(params) {
     styleOnly: !params.config,
     serve: !cli.serve ? null : hosted?.dev ? { ...serverSettings({ hmr: settings.server?.hmr, publicDirs: [] }), behind: hosted.dev.open({ send, moduleGraph, transformIndexHtml }) } : serverSettings(settings.server),
     server: environment.server,
-    markedDefault: readsCommonjs,
+    markedDefault: readsCommonjs || config.markedDefault === true,
     emitAssets: environment.server && own.build?.emitAssets === true,
     packageRules: environment.server && (own.resolve?.external === true || own.resolve?.noExternal === true || toArray(own.resolve?.external ?? []).length + toArray(own.resolve?.noExternal ?? []).length > 0),
     hooks,

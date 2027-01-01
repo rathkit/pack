@@ -60,6 +60,7 @@ const allowed = {
   'src/federation/dts.mjs': 'federation type fetching, when remote types are configured',
   'src/plugins/page.mjs': 'text of vite/modulepreload-polyfill, which runs in the page and fetches files that page links to',
   'src/plugins/esbuild.mjs': 'the server of `context.serve()`, when a program asks for it',
+  'src/plugins/farm.mjs': 'text that runs in a page of Farm\'s development server, and talks to that server',
   'src/plugins/parcel-server.mjs': 'the development server of a program that gives Parcel\'s `serveOptions`, and the targets that its `.proxyrc` names',
   'src/plugins/rollup.mjs': 'the line to the program on this machine, over which it asks the plugins of a `rollup()` or `rolldown()` call',
   'src/plugins/vite.mjs': 'the development server of a program that calls `createServer()`, and the line to it on this machine',

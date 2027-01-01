@@ -41,6 +41,7 @@ about stability.
 - `builtin:swc-loader`, `builtin:lightningcss-loader`, `CssExtractRspackPlugin` and `CopyRspackPlugin` in the configuration of Rspack. The loaders failed the build, and the plugins were skipped with a warning.
 - `rkp bundle --config rsbuild.config.ts` builds Rsbuild projects: their settings, their plugins and the framework plugins for React, Vue, Svelte and Solid. What is different is listed in `docs/plugins.md`.
 - `rkp('parcel', options)` replaces `new Parcel(options)` of `@parcel/core`, and `rkp exec parcel` its command: pages, targets, libraries, `.env` files, `.parcelrc`, `run()`, `watch()` and the development server. What is different is in [the guide](docs/migrate/parcel.md).
+- `rkp('farm', config)` replaces `build(config)` of `@farmfe/core`, `rkp.start`, `rkp.watch` and `rkp.preview` its other functions, and `rkp exec farm` its command: pages, libraries, plugins written in JavaScript, and the development server. What is different is in [the guide](docs/migrate/farm.md).
 - `rkp('ncc', file, options)` replaces `ncc(file, options)` of `@vercel/ncc`, and `rkp exec ncc build` its command: a program in one file, with the files it reads by their place and its native addons beside it.
 - `rkp('bun', options)` replaces `Bun.build(options)`, in Bun and in Node: entries, pages, splitting, names, maps, plugins, `define`, `env`, `features`, `files` and the rest. Executables, bytecode and declaration files are not made.
 - `--external ./src/big.js`, a file of the project, leaves that file outside, and the output imports it from where it is.
@@ -71,6 +72,9 @@ about stability.
 
 ### Fixed
 
+- `new URL('./note.txt', import.meta.url)` copies the file and points at the copy, as for pictures. So it does for Markdown, HTML, CSS and JSON. Until now the address stayed as written, and led nowhere from the output.
+- `url()` in a Sass or Less file that another one imports is looked for beside the file it is written in, when it is there. Until now only beside the importing one.
+- A plugin that answers `moduleSideEffects: true` keeps a module whose package says `"sideEffects": false`.
 - What `require()` gives of an ES module says `__esModule`, as with webpack and esbuild. Until now CommonJS code that looks at it (`m.__esModule ? m.default : m`, what Babel and TypeScript write) got the whole module where it wanted its `default`.
 - `const { NAME } = process.env` gets what `--define:process.env.NAME=…` says.
 - With `--packages external`, plugins are asked before a name is left outside, so `virtual:x` and an alias such as `@/x` are found.

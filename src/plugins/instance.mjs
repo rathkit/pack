@@ -10,15 +10,16 @@ const part = (name) => JSON.stringify(new URL(`./${name}.mjs`, import.meta.url).
 /** What the files of such a copy have behind their address. Who imports the package otherwise, as its plugins do, gets the real one. */
 const MARK = '?rathkit-pack';
 /** The packages a copy is made of. */
-const COPIED = /\/node_modules\/(?:@(?:rsbuild|rslib)\/core|tsdown|tsup|unbuild|bunchee)\/(?!node_modules\/)[^?]*\.m?js$/;
+const COPIED = /\/node_modules\/(?:@(?:rsbuild|rslib|farmfe)\/core|tsdown|tsup|unbuild|bunchee)\/(?!node_modules\/)[^?]*\.m?js$/;
 /** Those of them that have no function of their own to start from in a command. */
-const ABOVE = /\/node_modules\/(?:tsdown|tsup|unbuild|bunchee)\/(?!node_modules\/)[^?]*\.m?js$/;
+const ABOVE = /\/node_modules\/(?:@farmfe\/core|tsdown|tsup|unbuild|bunchee)\/(?!node_modules\/)[^?]*\.m?js$/;
 /** The files that are another tool, and what stands in for them: everything of the real one but these names. */
 const BELOW = [
   // (Rspack 2 is an ES module, and Rspack 1 a CommonJS one, whose names Node finds.)
   [/\/@rspack\/core\/dist\/index\.js$/, (real) => `import { rspack as real } from ${real};\nimport { packOf } from ${JSON.stringify(host)};\nexport const rspack = packOf(real, 'rspack');\nexport { rspack as default };`],
   [/\/rolldown\/dist\/index\.mjs$/, (real) => `import * as real from ${real};\nimport { rolldown as pack } from ${part('rollup')};\nimport { besideTypes } from ${part('instance')};\nexport const { rolldown, build, watch } = besideTypes(real, pack);`],
   [/\/rollup\/dist\/es\/rollup\.js$/, (real) => `import * as real from ${real};\nimport { rollup as pack } from ${part('rollup')};\nimport { besideDeclarations } from ${part('instance')};\nexport const { rollup, watch } = besideDeclarations(real, pack);`],
+  [/\/@farmfe\/core\/binding\/index\.js$/, (real) => `import { Compiler as Real } from ${real};\nimport { below } from ${part('farm')};\nexport const Compiler = below(Real);`],
   [/\/esbuild\/lib\/main\.js$/, (real) => `import * as real from ${real};\nimport { esbuild as pack } from ${part('esbuild')};\nexport const { build, context, transform, buildSync, transformSync } = pack;\nexport default { ...real, ...pack };`],
 ];
 
@@ -155,6 +156,8 @@ export const rsbuild = { createRsbuild: async (options = {}) => (await copyOf('@
 export const tsdown = { build: async (options = {}) => (await copyOf('tsdown', options.cwd)).build(options) };
 export const tsup = { build: async (options) => (await copyOf('tsup')).build(options) };
 export const unbuild = { build: async (folder, ...rest) => (await copyOf('unbuild', folder)).build(folder, ...rest) };
+const farmOf = (name) => async (options = {}, ...rest) => (await copyOf('@farmfe/core', options.root))[name](options, ...rest);
+export const farm = Object.fromEntries(['build', 'start', 'watch', 'preview'].map((name) => [name, farmOf(name)]));
 export const bunchee = { bundle: async (file, options = {}) => (await copyOf('bunchee', options.cwd)).bundle(file, options) };
 
 /** Rslib's settings for Rspack are about its own output. What a library is made of is said to Pack instead, as for `rkp bundle --config rslib.config.ts`. */
