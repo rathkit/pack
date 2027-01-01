@@ -186,7 +186,6 @@ async function run(bundle, { output = {}, list, dir, isWritten = false }) {
       if (!thrown) throw errorOf(tool, cwd, said);
       const error = thrown instanceof Error ? thrown : failure(tool, String(thrown?.message ?? thrown));
       if (tool === 'rolldown') throw Object.assign(new Error(`Build failed with 1 error:\n\n[plugin ${error.plugin}] ${error.stack ?? error.message}`), { errors: [error] });
-      if (error.plugin && !error.message.startsWith('[plugin ')) error.message = `[plugin ${error.plugin}] ${error.message}`;
       throw Object.assign(error, { code: error.code && error.code !== 'PLUGIN_ERROR' ? error.code : 'PLUGIN_ERROR' });
     }
     // (What is to be said of the modules was said when they were read.)
@@ -348,8 +347,9 @@ function watch(tool, given) {
   const build = async (task) => {
     const startedAt = Date.now();
     const dirs = task.outputs.map((output) => path.resolve(task.input.cwd ?? '.', output.file ?? output.dir ?? 'dist'));
-    const about = tool === 'rollup' ? { input: task.input.input } : {};
-    await emitter.emit('event', { code: 'BUNDLE_START', ...about, output: dirs });
+    // (Rolldown says less when a build begins, and names the folder when it ends.)
+    const about = tool === 'rollup' ? { input: task.input.input, output: dirs } : {};
+    await emitter.emit('event', { code: 'BUNDLE_START', ...about });
     let result = null;
     let inner;
     task.isStale = false;
@@ -359,7 +359,7 @@ function watch(tool, given) {
       task.cache = result.cache;
       if (!task.settings.skipWrite) for (const output of task.outputs) await result.write(output);
       follow(task, filesOf(inner), startedAt);
-      await emitter.emit('event', { code: 'BUNDLE_END', duration: Date.now() - startedAt, ...about, output: dirs, result });
+      await emitter.emit('event', { code: 'BUNDLE_END', duration: Date.now() - startedAt, output: task.outputs.map((output, at) => (output.file ? path.dirname(dirs[at]) : dirs[at])), ...about, result });
     } catch (error) {
       if (isClosed) return;
       const entries = [task.input.input ?? []].flat().flatMap((one) => (typeof one === 'string' ? one : Object.values(one))).map((one) => path.resolve(task.input.cwd ?? '.', one));
@@ -398,8 +398,10 @@ function watch(tool, given) {
     clearTimeout(timer);
     clearTimeout(looking);
     for (const watcher of folders.values()) watcher.close();
+    const tell = async () => { for (const task of tasks) for (const plugin of inOrder(task.plugins ?? [], 'closeWatcher')) await handlerOf(plugin.closeWatcher).call(task.context(plugin)); };
+    if (tool === 'rolldown') await tell();
     await emitter.emit('close');
-    for (const task of tasks) for (const plugin of inOrder(task.plugins ?? [], 'closeWatcher')) await handlerOf(plugin.closeWatcher).call(task.context(plugin));
+    if (tool === 'rollup') await tell();
   };
   process.nextTick(() => run().catch((error) => { throw error; }));
   return emitter;

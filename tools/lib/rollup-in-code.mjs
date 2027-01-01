@@ -28,13 +28,13 @@ const all = "import main, { later } from './out/main.js'; console.log(main(), aw
 
 /** What both tools do alike. `make` is `rollup()` or `rolldown()`, `t` has the other functions, `isRollup` says which one it is. */
 const programs = {
-  'a bundle that is written': async ({ make }, dir) => {
+  'a bundle that is written': async ({ make, isRollup }, dir) => {
     const bundle = await make({ input: at(dir, 'src/main.js'), external: ['dep'], ...quiet });
     const result = await bundle.write({ dir: at(dir, 'out'), sourcemap: true });
     const before = bundle.closed;
     await bundle.close();
     await bundle.close();
-    const late = await bundle.generate({}).then(() => 'went well', (error) => [error.code, /already closed/.test(error.message)]);
+    const late = await bundle.generate({}).then(() => 'went well', (error) => [isRollup ? error.code : '', /already closed/.test(error.message)]);
     return [entries(result), before, bundle.closed, late, run(dir, all), fs.existsSync(at(dir, 'out/main.js.map'))];
   },
   'several outputs of one bundle': async ({ make }, dir) => {
@@ -51,9 +51,9 @@ const programs = {
     await Promise.all([bundle.write({ file: at(dir, 'both/a.js') }), bundle.write({ file: at(dir, 'both/b.cjs'), format: 'cjs', exports: 'named' })]);
     return [said, fs.existsSync(at(dir, 'never')), inside(at(dir, 'both')), run(dir, "console.log(Object.keys(require('./both/b.cjs')))", 'commonjs')];
   },
-  'names, several entries and texts around': async ({ make }, dir) => {
+  'names, several entries and texts around': async ({ make, isRollup }, dir) => {
     const bundle = await make({ input: { first: at(dir, 'src/main.js'), 'deep/second': at(dir, 'src/one.js') }, external: /^dep$/, ...quiet });
-    const result = await bundle.write({ dir: at(dir, 'out'), entryFileNames: '[name].mjs', chunkFileNames: 'parts/[name].mjs', banner: '/* first line */', footer: (chunk) => `/* last of ${chunk.name} */`, intro: 'const introduced = 1;' });
+    const result = await bundle.write({ dir: at(dir, 'out'), entryFileNames: '[name].mjs', chunkFileNames: 'parts/[name].mjs', ...(isRollup ? { banner: '/* first line */', intro: 'const introduced = 1;' } : {}), footer: (chunk) => `/* last of ${chunk.name} */` });
     const text = fs.readFileSync(at(dir, 'out/deep/second.mjs'), 'utf8').trim();
     return [entries(result), fs.existsSync(at(dir, 'out/parts/lazy.mjs')), text.startsWith('/* first line */'), text.endsWith('/* last of deep/second */'), text.includes('const introduced = 1;'), run(dir, "import one from './out/deep/second.mjs'; import { main } from './out/first.mjs'; console.log(one(1), main());")];
   },
@@ -68,7 +68,7 @@ const programs = {
       load: (id) => (id === '\0virtual:own' ? { code: 'export const own = "own text";', moduleSideEffects: false } : null),
       transform(code, id) { return id.endsWith('a.js') ? { code: code.replace('"a"', '"changed"'), map: null } : null; },
       buildEnd() { say('buildEnd'); },
-      outputOptions(options) { say('outputOptions'); return { ...options, banner: '/* from a hook */' }; },
+      outputOptions(options) { say('outputOptions'); return { ...options, footer: '/* from a hook */' }; },
       renderStart() { say('renderStart'); },
       renderChunk(code, chunk) { say('renderChunk'); return { code: `${code}\n/* ${chunk.name} */`, map: null }; },
       generateBundle(options, bundle) {

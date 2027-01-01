@@ -2119,6 +2119,8 @@ async function init(params) {
   // (who is given the finished files; the hooks of a page are given them beside the page)
   hooks.wholeBundle = hooks.generateBundle || hooks.writeBundle || plugins.some((p) => p.transformIndexHtml);
   hooks.moduleGraph ||= codeGroups.some((g) => g.tags?.length > 0);
+  // (`watchFiles` of a bundle of Rollup are its modules.)
+  hooks.moduleGraph ||= !!memory;
   federationOptions ??= config.federation ?? config.moduleFederation ?? null;
   return {
     // Functions and promises cannot be carried out of the host (a regular expression goes as its source and flags); what is left is plain data.
@@ -2639,6 +2641,13 @@ const handlers = {
     // (Vite's plugins read these as sets.)
     for (const item of Object.values(bundle)) if (item.type === 'chunk') item.viteMetadata = { importedCss: new Set(item.viteMetadata?.importedCss), importedAssets: new Set(item.viteMetadata?.importedAssets) };
     const before = new Map(Object.entries(bundle).map(([k, v]) => [k, v.type === 'chunk' ? v.code : v.source]));
+    // Files that plugins gave while the modules were read are in the bundle already, as in Rollup: a hook may change them, or take them out.
+    const given = new Set();
+    for (const file of emitted.values()) {
+      if (file.source === undefined || file.fileName in bundle) continue;
+      given.add(file.fileName);
+      bundle[file.fileName] = { type: 'asset', fileName: file.fileName, name: file.name, names: file.name ? [file.name] : [], originalFileName: null, originalFileNames: [], source: file.source, needsCodeReference: false };
+    }
     for (const plugin of hooksOf('generateBundle')) {
       const context = createContext(plugin);
       context.emitFile = (file) => {
@@ -2656,7 +2665,7 @@ const handlers = {
     lastBundle = bundle;
     // Files plugins emitted earlier (this.emitFile) join the output.
     for (const file of emitted.values()) {
-      if (file.source !== undefined && !(file.fileName in bundle) && !before.has(file.fileName)) bundle[file.fileName] = { type: 'asset', fileName: file.fileName, name: file.name, source: file.source };
+      if (file.source !== undefined && !(file.fileName in bundle) && !before.has(file.fileName) && !given.has(file.fileName)) bundle[file.fileName] = { type: 'asset', fileName: file.fileName, name: file.name, source: file.source };
     }
     const result = [];
     for (const [fileName, item] of Object.entries(bundle)) {

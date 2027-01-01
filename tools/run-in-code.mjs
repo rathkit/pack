@@ -242,6 +242,7 @@ shown.visit = async (url) => {
 };
 
 let failed = 0;
+const shownLength = process.env.RATHKIT_WIDE ? 9000 : 900;
 let count = 0;
 for (const [name, tool] of Object.entries(tools)) {
   if (!tool) {
@@ -272,7 +273,7 @@ for (const [name, tool] of Object.entries(tools)) {
     if (process.env.RATHKIT_SHOW) console.log(`${title}\n${said[1]}`);
     if (said[0] === said[1] && said[0].trim()) continue;
     failed++;
-    console.log(`FAIL ${name}: ${title}\n--- ${name}\n${said[0].slice(0, 900)}\n--- Pack\n${said[1].slice(0, 900)}`);
+    console.log(`FAIL ${name}: ${title}\n--- ${name}\n${said[0].slice(0, shownLength)}\n--- Pack\n${said[1].slice(0, shownLength)}`);
   }
 }
 await page?.close();
