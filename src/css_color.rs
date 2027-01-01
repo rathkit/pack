@@ -1,6 +1,7 @@
 //! Colors of style sheets as numbers: what a color function says, in the colors every screen has (sRGB), for browsers that do not read the
 //! function. From the definitions and the sample code of CSS Color 4 and 5.
 
+use crate::pow::{atan2, pow, sin_cos};
 use crate::css::{named_color, split_at_top};
 
 /// A color, with its channels in linear-light sRGB (outside of 0 to 1 when sRGB does not have it).
@@ -31,12 +32,12 @@ const OKLAB_TO_LMS: [[f64; 3]; 3] = [[1.0, 0.3963377773761749, 0.215803757309913
 
 fn encode(v: f64) -> f64 {
     let a = v.abs();
-    if a <= 0.0031308 { 12.92 * v } else { v.signum() * (1.055 * a.powf(1.0 / 2.4) - 0.055) }
+    if a <= 0.0031308 { 12.92 * v } else { v.signum() * (1.055 * pow(a, 1.0 / 2.4) - 0.055) }
 }
 
 fn decode(v: f64) -> f64 {
     let a = v.abs();
-    if a <= 0.04045 { v / 12.92 } else { v.signum() * ((a + 0.055) / 1.055).powf(2.4) }
+    if a <= 0.04045 { v / 12.92 } else { v.signum() * pow((a + 0.055) / 1.055, 2.4) }
 }
 
 fn lab_to_xyz50([l, a, b]: Triple) -> Triple {
@@ -52,18 +53,18 @@ fn xyz50_to_lab(xyz: Triple) -> Triple {
     let white = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
     let f = [0, 1, 2].map(|i| {
         let v = xyz[i] / white[i];
-        if v > e { v.cbrt() } else { (k * v + 16.0) / 116.0 }
+        if v > e { pow(v, 1.0 / 3.0) } else { (k * v + 16.0) / 116.0 }
     });
     [116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])]
 }
 
 fn from_polar([l, c, h]: Triple) -> Triple {
-    let (sin, cos) = h.to_radians().sin_cos();
+    let (sin, cos) = sin_cos(h.to_radians());
     [l, c * cos, c * sin]
 }
 
 fn to_polar([l, a, b]: Triple) -> Triple {
-    [l, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)]
+    [l, (a * a + b * b).sqrt(), atan2(b, a).to_degrees().rem_euclid(360.0)]
 }
 
 fn hsl_to_srgb([h, s, l]: Triple) -> Triple {
@@ -306,9 +307,9 @@ impl Color {
                 match space {
                     "srgb" | "srgb-linear" | "xyz" | "xyz-d65" | "xyz-d50" => (Space::of(space)?, v),
                     "display-p3" => (Space::Xyz, times(&P3_TO_XYZ, v.map(decode))),
-                    "a98-rgb" => (Space::Xyz, times(&A98_TO_XYZ, v.map(|x| x.signum() * x.abs().powf(563.0 / 256.0)))),
-                    "prophoto-rgb" => (Space::Xyz50, times(&PROPHOTO_TO_XYZ50, v.map(|x| if x.abs() <= 16.0 / 512.0 { x / 16.0 } else { x.signum() * x.abs().powf(1.8) }))),
-                    "rec2020" => (Space::Xyz, times(&REC2020_TO_XYZ, v.map(|x| x.signum() * x.abs().powf(2.4)))),
+                    "a98-rgb" => (Space::Xyz, times(&A98_TO_XYZ, v.map(|x| x.signum() * pow(x.abs(), 563.0 / 256.0)))),
+                    "prophoto-rgb" => (Space::Xyz50, times(&PROPHOTO_TO_XYZ50, v.map(|x| if x.abs() <= 16.0 / 512.0 { x / 16.0 } else { x.signum() * pow(x.abs(), 1.8) }))),
+                    "rec2020" => (Space::Xyz, times(&REC2020_TO_XYZ, v.map(|x| x.signum() * pow(x.abs(), 2.4)))),
                     _ => return None,
                 }
             }

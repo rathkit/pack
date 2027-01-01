@@ -324,13 +324,6 @@ pub fn lower(text: &str, places: &[(usize, u32)], engines: &Engines) -> Option<(
     Some((w.out, w.to))
 }
 
-/// The declarations of a rule given as a list (`style="..."`), for the browsers.
-pub fn lower_list(text: &str, engines: &Engines) -> Option<String> {
-    let wrapped = format!("a{{{text}}}");
-    let (lowered, _) = lower(&wrapped, &[], engines)?;
-    Some(lowered[lowered.find('{')? + 1..lowered.find('}')?].trim().to_string())
-}
-
 /// Says of each node whether it changes.
 fn mark(text: &str, node: &mut Node, engines: &Engines, in_style: bool, names: &[&str]) -> bool {
     let changes = match &mut node.kind {

@@ -136,9 +136,52 @@ pub fn pow(a: f64, b: f64) -> f64 {
     sign * exp(log.times(Two(b, 0.0)))
 }
 
+/// The sine and the cosine of an angle, for the colors of style sheets: right to some fifteen digits.
+pub fn sin_cos(angle: f64) -> (f64, f64) {
+    use std::f64::consts::FRAC_PI_2;
+    // (To an eighth of a turn at the most: there the series below are as good as a number can be.)
+    let quarter = (angle / FRAC_PI_2).round();
+    let x = angle - quarter * FRAC_PI_2;
+    let (mut sin, mut cos) = (0.0, 0.0);
+    for n in (0..10).rev() {
+        let n = f64::from(2 * n);
+        cos = 1.0 - x * x / ((n + 1.0) * (n + 2.0)) * cos;
+        sin = 1.0 - x * x / ((n + 2.0) * (n + 3.0)) * sin;
+    }
+    let sin = x * sin;
+    match quarter.rem_euclid(4.0) as u8 {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    }
+}
+
+/// The angle of the point `(x, y)`, from -π to π.
+pub fn atan2(y: f64, x: f64) -> f64 {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    // (Halved three times, which leaves less than a tenth, and then the series.)
+    let (low, high) = if x.abs() > y.abs() { (y.abs(), x.abs()) } else { (x.abs(), y.abs()) };
+    let mut t = low / high;
+    for _ in 0..3 {
+        t /= 1.0 + (1.0 + t * t).sqrt();
+    }
+    let mut series = 0.0;
+    for n in (0..12).rev() {
+        series = 1.0 / f64::from(2 * n + 1) - t * t * series;
+    }
+    let angle = 8.0 * t * series;
+    let angle = if x.abs() > y.abs() { angle } else { FRAC_PI_2 - angle };
+    let angle = if x < 0.0 { PI - angle } else { angle };
+    if y < 0.0 { -angle } else { angle }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pow;
+    use super::{atan2, pow, sin_cos};
 
     #[test]
     fn whole_powers_are_exact() {
@@ -236,6 +279,20 @@ mod tests {
             let (ours, theirs) = (pow(a, b), a.powf(b));
             let close = ours == theirs || (ours - theirs).abs() <= theirs.abs() * 1e-12 + f64::MIN_POSITIVE || ours.is_nan() && theirs.is_nan();
             assert!(close, "{a:?} ** {b:?}: {ours:?}, {theirs:?}");
+        }
+    }
+
+    #[test]
+    fn angles_are_close_to_the_library_functions() {
+        for i in -7200..7200 {
+            let angle = f64::from(i) * 0.0123;
+            let ((sin, cos), (s, c)) = (sin_cos(angle), angle.sin_cos());
+            assert!((sin - s).abs() < 2e-14 && (cos - c).abs() < 2e-14, "{angle}: {sin} {cos}, {s} {c}");
+            let (y, x) = (s * 0.3, c * 0.3);
+            assert!((atan2(y, x) - y.atan2(x)).abs() < 2e-15 * 4.0, "{y} {x}: {}, {}", atan2(y, x), y.atan2(x));
+        }
+        for (y, x) in [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0), (1.0, 1.0), (-1.0, -1.0), (0.0, 0.0)] {
+            assert!((atan2(y, x) - f64::atan2(y, x)).abs() < 1e-15, "{y} {x}");
         }
     }
 }
