@@ -89,6 +89,50 @@ const programs = {
     const text = fs.readFileSync(at(dir, 'out/entry.js'), 'utf8');
     return [said, inside(at(dir, 'out')), fs.readFileSync(at(dir, 'out/list.json'), 'utf8'), /from a hook/.test(text), /\/\* entry \*\//.test(text), run(dir, "import './out/entry.js'")];
   },
+  'groups of modules': async ({ make, isRollup }, dir) => {
+    fs.writeFileSync(at(dir, 'src/two.js'), "import { d } from 'dep';\nimport { a } from './a.js';\nexport const two = d + a;\n");
+    const said = [];
+    const groups = { byFunction: { manualChunks: (id) => (id.includes('node_modules') ? 'vendor' : undefined) }, ...(isRollup ? { byList: { manualChunks: { vendor: ['dep'], own: [at(dir, 'src/a.js')] } } } : { byGroup: { codeSplitting: { groups: [{ name: 'vendor', test: /node_modules/ }] } } }) };
+    for (const [name, output] of Object.entries(groups)) {
+      const bundle = await make({ input: [at(dir, 'src/two.js')], external: [], plugins: isRollup ? [{ name: 'finds', resolveId: (id) => (id === 'dep' ? at(dir, 'node_modules/dep/index.js') : null) }] : [], ...quiet });
+      const result = await bundle.write({ dir: at(dir, name), ...output });
+      said.push(result.output.some((file) => file.name === 'vendor'), result.output.length, run(dir, `import { two } from './${name}/two.js'; console.log(two)`));
+    }
+    return said;
+  },
+  'modules that stay files of their own': async ({ make }, dir) => {
+    const bundle = await make({ input: at(dir, 'src/main.js'), external: ['dep'], ...quiet });
+    await bundle.write({ dir: at(dir, 'out'), preserveModules: true, preserveModulesRoot: at(dir, 'src') });
+    return [inside(at(dir, 'out')), run(dir, all)];
+  },
+  'globals, and a map in the file': async ({ make }, dir) => {
+    fs.writeFileSync(at(dir, 'src/uses.js'), "import { d } from 'dep';\nimport thing from 'a-thing';\nexport const uses = () => d + thing;\n");
+    const bundle = await make({ input: at(dir, 'src/uses.js'), external: ['dep', 'a-thing'], ...quiet });
+    const said = [];
+    for (const globals of [{ dep: 'Dep', 'a-thing': 'Thing' }, (id) => (id === 'dep' ? 'Dep' : 'Thing')]) for (const format of ['iife', 'umd']) {
+      const { output: [file] } = await bundle.generate({ format, name: 'my.Uses', globals, sourcemap: 'inline' });
+      fs.writeFileSync(at(dir, 'uses.cjs'), `${file.code}\n;console.log(globalThis.my.Uses.uses())`);
+      said.push(/sourceMappingURL=data:application\/json/.test(file.code), file.map.sources.length, run(dir, "const vm = require('vm'), c = { Dep: { d: 'd' }, Thing: 'thing', console }; c.globalThis = c; vm.runInNewContext(require('fs').readFileSync('uses.cjs', 'utf8'), c)", 'commonjs'));
+    }
+    return said;
+  },
+  'files and entries that plugins add': async ({ make }, dir) => {
+    fs.writeFileSync(at(dir, 'src/worker.js'), "import { a } from './a.js';\nconsole.log('worker', a);\n");
+    fs.writeFileSync(at(dir, 'src/entry.js'), "import url from 'asset:words';\nimport { readFileSync } from 'node:fs';\nimport worker from 'chunk:worker';\nconsole.log(readFileSync(new URL(url), 'utf8'), new URL(worker).pathname.split('/').pop().replace(/-[\\w-]{8}\\./, '-HASH.'));\n");
+    const plugin = {
+      name: 'adds',
+      resolveId: (id) => (/^(asset|chunk):/.test(id) ? `\0${id}` : null),
+      load(id) {
+        if (id === '\0asset:words') return `export default import.meta.ROLLUP_FILE_URL_${this.emitFile({ type: 'asset', name: 'words.txt', source: 'some words' })};`;
+        if (id === '\0chunk:worker') return `export default import.meta.ROLLUP_FILE_URL_${this.emitFile({ type: 'chunk', id: at(dir, 'src/worker.js'), fileName: 'worker.js' })};`;
+        return null;
+      },
+    };
+    const bundle = await make({ input: at(dir, 'src/entry.js'), external: [/^node:/], plugins: [plugin], ...quiet });
+    await bundle.write({ dir: at(dir, 'first') });
+    await bundle.write({ dir: at(dir, 'second'), assetFileNames: 'other/[name][extname]' });
+    return ['first', 'second'].map((name) => [inside(at(dir, name)).filter((file) => !/^a-HASH|^a\.js/.test(file)), run(dir, `import './${name}/entry.js'`), run(dir, `import './${name}/worker.js'`)]);
+  },
   'what goes wrong': async ({ make, isRollup }, dir) => {
     const said = [];
     const attempt = async (title, options, output = {}) => said.push([title, await make({ ...quiet, ...options }).then((bundle) => bundle.generate(output)).then(() => 'went well', (error) => (isRollup ? [error.name, error.code, error.plugin, error.hook, error.id && path.basename(error.id), error.loc?.line, error.loc?.column] : [error instanceof Error, /^Build failed with 1 error/.test(error.message), error.errors?.length, error.errors?.[0].code]))]);

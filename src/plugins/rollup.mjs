@@ -133,6 +133,11 @@ async function render(bundle, given, isWritten) {
     output.dir = 'dist';
   }
   if (output.file && output.dir) throw failure(tool, 'Invalid value for option "output.dir" - you must set either "output.file" for a single-file builds or "output.dir" when generating multiple chunks.', { code: 'INVALID_OPTION' });
+  if (output.manualChunks && typeof output.manualChunks === 'object') {
+    // (A list of modules for each name: files, or packages.)
+    const named = Object.entries(output.manualChunks).flatMap(([name, list]) => list.map((one) => [name, path.resolve(cwd, one), `/node_modules/${one}/`]));
+    output = { ...output, manualChunks: (id) => named.find(([, file, folder]) => id === file || id.replace(/\.\w+$/, '') === file || id.split(path.sep).join('/').includes(folder))?.[0] };
+  }
   const dir = path.resolve(cwd, output.file ? path.dirname(output.file) : output.dir ?? '.');
   const names = { entryFileNames: output.file ? path.basename(output.file) : '[name].js', chunkFileNames: '[name]-[hash].js', assetFileNames: 'assets/[name]-[hash][extname]' };
   const shown = { ...names, ...output, ...(output.file ? { entryFileNames: names.entryFileNames } : {}) };
