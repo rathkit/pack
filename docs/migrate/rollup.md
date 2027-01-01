@@ -53,6 +53,60 @@ rkp bundle src/main.js --outfile dist/main.js --define:__APP_VERSION__='"1.2.3"'
 Both programs print `hello world 42 aliased from a text file 1.2.3 production`. (The `rkp` file was 361 bytes and the Rollup and terser file 267
 on this small program: not a benchmark, and not claimed to be smaller.)
 
+## In code
+
+A program that calls `rollup(options)` or `rolldown(options)` can call `rkp('rollup', options)` or `rkp('rolldown', options)` of `@rathkit/pack`. Everything else
+in the program stays:
+
+```js
+import { rkp } from '@rathkit/pack';
+
+const bundle = await rkp('rollup', { input: 'src/main.js', plugins: [own()] });
+await bundle.write({ dir: 'dist', format: 'es' });
+await bundle.write({ file: 'dist/main.cjs', format: 'cjs' });
+await bundle.close();
+```
+
+| Rollup, Rolldown | With Pack |
+| --- | --- |
+| `rollup(options)` | `rkp('rollup', options)` |
+| `watch(options)` of Rollup | `rkp.watch('rollup', options)` |
+| `rolldown(options)` | `rkp('rolldown', options)` |
+| `build(options)` of Rolldown | `rkp.build('rolldown', options)` |
+| `watch(options)` of Rolldown | `rkp.watch('rolldown', options)` |
+
+The hooks of your plugins run in the order that the tool has. With Rollup the modules are read once, and each output is made from that. Rolldown reads them for
+each output. As with Rollup, a package that no plugin finds stays outside, with a warning.
+
+What is different:
+
+- `format: 'system'` stops with an error. `interop`, `extend`, `noConflict`, `sanitizeFileName`, `context`, `moduleContext`, `shimMissingExports`, `inject` and the
+  `sourcemap…` options other than `sourcemap` and `sourcemapExcludeSources` have no effect, and a warning says so.
+- The `augmentChunkHash` hook is not called, and the code of a single module in `chunk.modules` is `null`.
+- `intro` and `outro` of an `iife`, `umd` or `amd` file are written outside the function.
+- `bundle.cache` is for another `rkp('rollup', …)` in the same process. It cannot be written to a file.
+- JSON, TypeScript and CommonJS files are read without a plugin. With a plugin for them, the plugin does it, except for `@rollup/plugin-commonjs`, which is left out.
+- Errors have the codes of the tool. The text of a syntax error is Pack's.
+
+Of Rolldown's own parts:
+
+- `meta.ast` and `meta.magicString` in a hook are made by the Rolldown that your project has, when the plugin asks for them.
+- `process.env.NODE_ENV` has the value that Rolldown gives it: `"development"`, or `"production"` with `minify`, unless the platform is `node` or `neutral`.
+- `transform.plugins` (styled-components), `experimental.chunkImportMap` and plugins that are compiled into Rolldown and have no hooks to call
+  (`bundleAnalyzerPlugin`) have no effect, and a warning says so. `replacePlugin` works.
+
+## The command
+
+`rkp exec` runs the command of either tool with its builds made by Pack. It reads the same configuration file and takes the same arguments:
+
+```sh
+rkp exec rollup -c
+rkp exec rollup -c --watch
+rkp exec rolldown -c
+```
+
+The report at the end is the tool's own. `rkp bundle --config rollup.config.js` builds without the tool's command.
+
 ## Options
 
 | Rollup | `rkp` |
@@ -71,7 +125,7 @@ on this small program: not a benchmark, and not claimed to be smaller.)
 | `external` | `--external:NAME` (a name covers what is inside the package; one `*` is allowed) |
 | `treeshake: false` | `--no-treeshake` |
 | `watch` / `rollup -w` | `--watch` |
-| `output.manualChunks` | not done (dynamic `import()` makes chunks with `--splitting`) |
+| `output.manualChunks` | no flag; the one of a configuration file is used |
 
 ## License comments
 
@@ -83,8 +137,8 @@ for their notice to go with copies of the code, so for a build you give to other
 
 - **`umd`.** An external module without a `--global` is read from a global with its name, each character that a name cannot have as `_`: `react-dom` is
   `react_dom`, as Rolldown guesses it. Rollup guesses `reactDom`.
-- **`@rollup/plugin-commonjs` in the config.** It does not run under `rkp` (the build stops with `[commonjs] Cannot read properties of
-  null (reading 'meta')`), and it is not needed: take it out. `@rollup/plugin-node-resolve`, `-terser` and `-replace` load and run, but
+- **`@rollup/plugin-commonjs` in the config.** It is left out, since Pack reads CommonJS itself: you can take it out of the config too. A default import of a
+  compiled package (`__esModule`) is its `default`, as with the plugin. `@rollup/plugin-node-resolve`, `-terser` and `-replace` load and run, but
   are redundant (replace with `--define` to avoid one more dependency).
 - **Library mode.** `--format esm,cjs`, `--write-exports` (sets `main`, `module`, `types` and the `exports` map in `package.json`) and
   `--dts` for declaration files replace the usual `rollup-plugin-dts` and a hand-written `exports` map.

@@ -1569,6 +1569,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         eprintln!("error: --environment names an environment of a Vite config: give the config with --config");
         return Done::Exit(ExitCode::from(2));
     }
+    bundle_options.marked_default = plugin_host.as_ref().is_some_and(|h| h.info.marked_default);
     // A program for a server (`--ssr`, or an environment that is one): Node's exports of a package, and nothing for a page.
     options.server = plugin_host.as_ref().filter(|h| !h.info.style_only).map_or(ssr, |h| h.info.server);
     if options.server {
@@ -2887,6 +2888,11 @@ fn run_build(job: &Job) -> Outcome {
         if let Some(cache) = &job.options.cache {
             cache.store(graph);
         }
+        return outcome;
+    }
+    // (A bundle of Rollup's function is read first, and written later by other runs.)
+    if plugin_host.is_some() && std::env::var_os("RATHKIT_READ_ONLY").is_some_and(|on| on == "1") {
+        outcome.ok = true;
         return outcome;
     }
     let shake_at = Instant::now();

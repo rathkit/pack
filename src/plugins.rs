@@ -109,6 +109,8 @@ pub struct HostInfo {
     pub server: bool,
     /// `build.ssrEmitAssets` (or an environment's `build.emitAssets`): a server build writes its style sheets and copied files too.
     pub emit_assets: bool,
+    /// The configuration has Rollup's plugin for CommonJS, which is left out: what `import x` of such a module means is as it says.
+    pub marked_default: bool,
     /// The config has something to say about which packages a server build bundles (see `server_package`).
     package_rules: bool,
 }
@@ -377,6 +379,7 @@ pub fn functions_source(tool: &str) -> Option<&'static str> {
     match tool {
         "esbuild" => Some(include_str!("plugins/esbuild.mjs")),
         "vite" => Some(include_str!("plugins/vite.mjs")),
+        "rollup" => Some(include_str!("plugins/rollup.mjs")),
         _ => None,
     }
 }
@@ -396,7 +399,7 @@ pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'stat
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", include_str!("plugins/esbuild.mjs")), ("vite.mjs", include_str!("plugins/vite.mjs"))] {
+        for (name, text) in [("host.mjs", HOST), ("exec.mjs", include_str!("plugins/exec.mjs")), ("runner.mjs", include_str!("plugins/runner.mjs")), ("rollup.mjs", include_str!("plugins/rollup.mjs")), ("angular.mjs", include_str!("plugins/angular.mjs")), ("esbuild.mjs", include_str!("plugins/esbuild.mjs")), ("vite.mjs", include_str!("plugins/vite.mjs"))] {
             std::fs::write(dir.join(name), text).map_err(|e| format!("cannot write {name} to {}: {e}", dir.display()))?;
         }
     }
@@ -664,6 +667,7 @@ impl PluginHost {
             host.info.asks_names = names.get("asks").and_then(Json::as_bool).unwrap_or(false);
         }
         let flag = |key: &str| result.get(key).and_then(Json::as_bool).unwrap_or(false);
+        host.info.marked_default = flag("markedDefault");
         (host.info.server, host.info.emit_assets, host.info.package_rules) = (flag("server"), flag("emitAssets"), flag("packageRules"));
         host.info.builds_urls = flag("buildsUrls");
         host.info.for_browser = flag("forBrowser");

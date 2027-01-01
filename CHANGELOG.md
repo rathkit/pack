@@ -24,9 +24,13 @@ about stability.
 - `rkp('esbuild', options)` replaces `build(options)` of esbuild, and `rkp.transform('esbuild', code, options)` its `transform`. So do `context`, `formatMessages`, `analyzeMetafile` and the functions that end in `Sync`. The options, the results and the messages are esbuild's. What is different is listed in `docs/esbuild-conformance.md`.
 - `rkp('vite', config)` replaces `build(config)` of Vite, and `rkp.createBuilder('vite', config)` its `createBuilder`. Your project's own Vite reads the configuration. Libraries in several formats, builds in memory, builds for a server and watching work. What is different is listed in `docs/migrate/vite.md`.
 - `rkp.createServer('vite', config)` and `rkp.preview('vite', config)` replace `createServer` and `preview` of Vite. The server is Vite's, and what the pages load is bundled by Pack with the same plugins. Hot updates, `middlewareMode` and `ssrLoadModule` work.
+- `rkp('rollup', options)` replaces `rollup(options)` and `rkp('rolldown', options)` replaces `rolldown(options)`: a bundle with `generate`, `write` and `close`, and with the hooks of your plugins in their order. `rkp.watch` replaces `watch` of both, and `rkp.build('rolldown', options)` replaces `build` of Rolldown. What is different is listed in `docs/migrate/rollup.md`.
+- `treeshake.moduleSideEffects` in a Rollup, Rolldown or Vite configuration.
 - `--format umd` and `--format amd`, for a library that Node, an AMD loader and a plain `<script>` can load. `rkp migrate` writes them for a Rollup or Vite library.
 - `--no-bundle` compiles each file by itself and leaves its imports as they are. `--stdin FILE` reads the text of an entry from standard input.
 - `--loader` takes `js`, `jsx`, `ts`, `tsx`, `json`, `global-css` and `default`, for files with other endings.
+- `rkp exec rollup` and `rkp exec rolldown` run those commands with the builds made by Pack.
+- Plugins for Rolldown get `meta.magicString` and `meta.ast`, and can return the edited text as `code`.
 - `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build` and `rkp exec rspack serve` run those commands with the builds made by Pack.
 - `--splitting` works with `--format cjs` and `--format iife`. With `iife` the files are plain scripts that find one another by a global (`--chunk-global`), so a page needs no `type="module"`.
 - `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands with the builds made by Pack.
@@ -49,10 +53,14 @@ about stability.
 
 ### Fixed
 
+- With `--minify`, names inside `with (object) { … }` were shortened or replaced by their value, although the object may have a property of that name. They stay as they are written.
+- `--no-bundle` and `rkp.transform('esbuild', …)` without a format: a script that starts with `"use strict"` keeps it.
 - Two words could become one where the source has no space between them, as code that was minified before often has none: `return"production"===process.env.NODE_ENV?x:y` became `returnx`. It happened with definitions, type casts (`return<T>x`), JSX, lowered syntax and members of a namespace, mostly without `--minify`.
 - `rkp serve --hmr`: a style sheet that a plugin's `handleHotUpdate` names, or that changes together with another file, is swapped in the page. The page was loaded again.
 - `rkp exec` passes a signal to stop on to the command that it runs.
 - A page of `rkp serve` that loaded while a file changed could miss the change, and stayed as it was until the next one. It now hears of it when it connects.
+- A file that a plugin resolves with `moduleSideEffects: false` is left out when nothing of it is used. It stayed unless the plugin loaded it as well.
+- Plugins see the files that they gave with `this.emitFile` while modules were read in the `bundle` of `generateBundle`, as with Rollup.
 - In an `iife`, a variable of the program could hide the global that an external module is read from.
 - With a Vite configuration on Windows, plugins get the ids of modules with `/`, as Vite gives them. A plugin that looked for `/src/` in an id found nothing.
 - `rkp serve` shows the page that a plugin of the configuration makes (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), and not one of its own; with several entries, each page loads its own script. `publicDir` of a Vite config is used.

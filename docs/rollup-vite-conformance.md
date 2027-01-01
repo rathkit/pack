@@ -19,7 +19,7 @@ name, as far as I know it; the order is rough. A plugin not listed may work.
 | # | Plugin | Status | What the fixture does | Fixture |
 |---|---|---|---|---|
 | 1 | `@rollup/plugin-node-resolve` | works | a bare import from `node_modules` | `rollup-node-resolve` |
-| 2 | `@rollup/plugin-commonjs` | works | a `.cjs` module; redundant under rkp, which reads CommonJS itself, but a shared config runs | `rollup-commonjs` |
+| 2 | `@rollup/plugin-commonjs` | works | a `.cjs` module; the plugin is left out, since rkp reads CommonJS itself, and `import x` of such a module means what the plugin says | `rollup-commonjs` |
 | 3 | `@rollup/plugin-json` | works | default and named imports | `rollup-json` |
 | 4 | `@rollup/plugin-typescript` | works | `tsconfig.json`, type annotations | `rollup-typescript` |
 | 5 | `@rollup/plugin-babel` | works | `@babel/preset-env` to ES5 | `rollup-babel` |
@@ -128,6 +128,13 @@ Vite's own plugins (the CSS, asset, JSON and `import.meta.glob` ones) are built 
 | 48 | `vite-plugin-vuetify` | works | with `@vitejs/plugin-vue` | `vite-vuetify` |
 | 49 | `vite-plugin-vue-layouts` | works | `virtual:generated-layouts` | `vite-vue-layouts` |
 | 50 | `vite-plugin-banner` | works |  | `vite-banner` |
+
+## Rolldown's examples
+
+The [examples in Rolldown's repository](https://github.com/rolldown/rolldown/tree/v1.2.19/examples) were built with their own configuration, once by `rolldown -c` and once by
+`rkp exec rolldown -c`, and what the files print was compared. `basic-typescript`, `basic-vue`, `bundle-analyzer-demo`, `chunk-import-map`, `isolated-decl`,
+`native-magic-string`, `rollup-plugin-esbuild`, `styled-components-native` and `watch` build and do the same. The report of `bundle-analyzer-demo` and the import map of
+`chunk-import-map` are not written. Not tried: `hmr-raw` and `lazy-compilation` (they start Rolldown's own development engine), `par-plugin` and `yarn-pnp`.
 
 ## Found and fixed while writing the suite
 

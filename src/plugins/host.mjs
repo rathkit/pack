@@ -113,15 +113,21 @@ const inHookOrder = (list, name) => {
   const place = (plugin) => ({ pre: 0, post: 2 })[plugin[name]?.order] ?? 1;
   return [...list].sort((a, b) => place(a) - place(b));
 };
-const emitted = new Map(); // reference -> { fileName, source, owner }
-const emittedChunks = []; // { reference, id, importer, fileName, owner, resolved }
-const usedChunkNames = new Set();
+/**
+ * A bundle of Rollup is read once and written as often as wanted, each time by a program of its own: what the plugins said while it was read.
+ * (`isRead`: this build only writes. It has copies of what plugins may add to.)
+ */
+const memory = hosted?.memory;
+const fromReading = (name, make, copy = (kept) => kept) => (memory?.isRead ? copy(memory[name]) : memory ? (memory[name] ??= make()) : make());
+const emitted = fromReading('emitted', () => new Map(), (kept) => new Map([...kept].map(([reference, file]) => [reference, { ...file }]))); // reference -> { fileName, source, owner }
+const emittedChunks = fromReading('emittedChunks', () => [], (kept) => kept.map((chunk) => ({ ...chunk }))); // { reference, id, importer, fileName, owner, resolved }
+const usedChunkNames = fromReading('usedChunkNames', () => new Set(), (kept) => new Set(kept));
 /** Modules whose `moduleParsed` has run in this build, as each was read. */
-const parsedEarly = new Set();
-const watchDeps = new Map(); // watched file -> ids of the modules that asked for it
+const parsedEarly = fromReading('parsedEarly', () => new Set());
+const watchDeps = fromReading('watchDeps', () => new Map()); // watched file -> ids of the modules that asked for it
 let watchMode = false;
-const moduleInfo = new Map(); // id -> info
-const watchFiles = new Set();
+const moduleInfo = fromReading('moduleInfo', () => new Map()); // id -> info
+const watchFiles = fromReading('watchFiles', () => new Set());
 let outputOptionsSeen = {};
 let outputGiven = {};
 /** The output options hooks read: those of the config, with what this build does about each file's name. */
@@ -497,11 +503,13 @@ const callHook = async (plugin, name, args, context = createContext(plugin)) => 
       error.plugin ??= plugin.name;
       error.hook ??= name;
     }
+    hosted?.rolled?.failed(error);
     throw error;
   }
 };
 
-const resolveCache = new Map();
+/** The answers to the program, for the builds that write what another one read. */
+const resolveCache = fromReading('resolveCache', () => new Map());
 
 /** The bundler's own resolution. In a server build, a package that is left to the server is external under its name, as Vite's resolver says. */
 async function ownResolution(source, importer, options) {
@@ -2080,12 +2088,18 @@ async function init(params) {
   // (Plugins of esbuild's do that themselves.)
   const preprocessors = hosted?.object && !hosted.compiler ? null : await stylePlugin(root, config.css ?? {}, cli.mode, !ownPreprocessor);
   plugins = [...(externals.length ? [externalPlugin(externals)] : []), ...(preprocessors ? [preprocessors] : []), ...pre, ...compilerPlugins, ...parcelPlugins, ...list, ...post];
+  // (Rollup's plugin for CommonJS turns such modules into ES modules with names that only Rollup can look up. The program reads CommonJS itself.)
+  const isForCommonjs = (plugin) => plugin.name === 'commonjs' && handlerOf(plugin.transform);
+  const readsCommonjs = plugins.some(isForCommonjs);
+  plugins = plugins.filter((plugin) => !isForCommonjs(plugin));
   if (hosted?.collector) plugins.push(hosted.collector);
   const { manifest } = environment.options.build ?? {};
   // An environment of a Vite config is built (`--environment NAME`, or `--ssr`, which is `ssr`): its files are named and referred to as the config says.
   const named = !!(cli.environment || cli.ssr);
   if (named && (manifest ?? settings.build?.manifest)) plugins.push(manifestPlugin(manifest ?? settings.build.manifest));
   const hooks = {};
+  shaking = config.treeshake;
+  if (shakingRule() !== undefined) plugins.push(shakingPlugin);
   for (const name of HOOKS) hooks[name] = hooksOf(name).length > 0;
   hooks.transform = hooksOf('transform').length > 0;
   // (what asks for the graph of the build: the development server's hooks read it as `server.moduleGraph`)
@@ -2111,6 +2125,8 @@ async function init(params) {
   // (who is given the finished files; the hooks of a page are given them beside the page)
   hooks.wholeBundle = hooks.generateBundle || hooks.writeBundle || plugins.some((p) => p.transformIndexHtml);
   hooks.moduleGraph ||= codeGroups.some((g) => g.tags?.length > 0);
+  // (`watchFiles` of a bundle of Rollup are its modules.)
+  hooks.moduleGraph ||= !!memory;
   federationOptions ??= config.federation ?? config.moduleFederation ?? null;
   return {
     // Functions and promises cannot be carried out of the host (a regular expression goes as its source and flags); what is left is plain data.
@@ -2119,6 +2135,7 @@ async function init(params) {
     styleOnly: !params.config,
     serve: !cli.serve ? null : hosted?.dev ? { ...serverSettings({ hmr: settings.server?.hmr, publicDirs: [] }), behind: hosted.dev.open({ send, moduleGraph, transformIndexHtml }) } : serverSettings(settings.server),
     server: environment.server,
+    markedDefault: readsCommonjs,
     emitAssets: environment.server && own.build?.emitAssets === true,
     packageRules: environment.server && (own.resolve?.external === true || own.resolve?.noExternal === true || toArray(own.resolve?.external ?? []).length + toArray(own.resolve?.noExternal ?? []).length > 0),
     hooks,
@@ -2133,7 +2150,7 @@ async function init(params) {
     sourcemap: devtoolMode(config.devtool),
     groupsTakeAll: codeGroups.length > 0,
     splitGroups: codeGroups.length > 0 ? codeGroups.map((g) => g.spec) : readSplitGroups(config, config.mode ?? cli.mode ?? 'production'),
-    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife', umd: 'umd', amd: 'amd' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, defaultAlone: !!hosted?.target && !hosted.compiler && ownOutput.exports !== 'named', unreadEntries: !!hosted?.target && !hosted.compiler && !environment.server && !own.build?.lib && !(own.build?.rolldownOptions?.preserveEntrySignatures ?? own.build?.rollupOptions?.preserveEntrySignatures), globals: typeof ownOutput.globals === 'function' ? Object.fromEntries(toArray(own.build?.rolldownOptions?.external ?? own.build?.rollupOptions?.external).filter((name) => typeof name === 'string').map((name) => [name, ownOutput.globals(name)])) : ownOutput.globals ?? null, oneSheet: own.build?.cssCodeSplit === false || !!hosted?.output?.cssFileName, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
+    output: named ? { format: { es: 'esm', esm: 'esm', module: 'esm', cjs: 'cjs', commonjs: 'cjs', iife: 'iife', umd: 'umd', amd: 'amd' }[ownOutput.format] ?? null, name: typeof ownOutput.name === 'string' ? ownOutput.name : null, oneFile, defaultAlone: !!hosted?.target && !hosted.compiler && ownOutput.exports !== 'named', unreadEntries: hosted?.rolled ? own.build.rolldownOptions.preserveEntrySignatures === false : !!hosted?.target && !hosted.compiler && !environment.server && !own.build?.lib && !(own.build?.rolldownOptions?.preserveEntrySignatures ?? own.build?.rollupOptions?.preserveEntrySignatures), globals: typeof ownOutput.globals === 'function' ? Object.fromEntries(toArray(own.build?.rolldownOptions?.external ?? own.build?.rollupOptions?.external).filter((name) => typeof name === 'string').map((name) => [name, ownOutput.globals(name)])) : ownOutput.globals ?? null, oneSheet: own.build?.cssCodeSplit === false || !!hosted?.output?.cssFileName, cssMinify: own.build?.cssMinify === undefined ? (environment.server ? true : null) : !!own.build.cssMinify, workerNames: workerNames(), workerChunks: workerChunks(), workerMinify: hosted?.minifyWorkers ?? null } : null,
     // (An app's pages and lazy files have the addresses that the `base` of its Vite config gives them.)
     publicPath: typeof config.output?.publicPath === 'string' && config.output.publicPath !== 'auto' ? config.output.publicPath : hosted?.target && !hosted.compiler && !environment.server ? settings.base ?? '/' : null,
     input: input ? (typeof input === 'string' ? [input] : Array.isArray(input) ? input : Object.values(input)) : [],
@@ -2198,6 +2215,8 @@ function namePatterns(output) {
   const chunk = output.chunkFileNames ?? inAssets('.js');
   patterns = { entry: output.entryFileNames ?? (startsFromPage ? inAssets('.js') : undefined), chunk, asset: output.assetFileNames ?? inAssets('[extname]'), paths: output.paths };
   if (patterns.asset) cli.assetFileNames = patterns.asset;
+  // (The files that plugins gave while the modules were read have the names of this output.)
+  if (memory?.isRead) for (const file of emitted.values()) if (!file.chunk && !file.prebuilt && !file.explicit && file.source !== undefined) file.fileName = fileNameOf(file.name ?? 'asset', file.source, cli.assetFileNames);
   outputGiven = output;
   const text = (value) => (typeof value === 'string' ? value.replaceAll('[format]', rollupFormat(output)) : null);
   return { css: output.cssFileName, entry: text(patterns.entry), chunk: text(patterns.chunk), asset: text(patterns.asset), asks: [patterns.entry, patterns.chunk, patterns.asset].some((value) => typeof value === 'function') };
@@ -2240,11 +2259,12 @@ function matchCodeGroups(paths) {
   codeGroups.forEach(({ test, name }, g) => {
     const named = new Map();
     paths.forEach((path, index) => {
+      // (A pattern is written with `/`. A function is given the id that its tool has: with `\` on Windows, but for Vite.)
       const id = path.replaceAll('\\', '/');
       if (test instanceof RegExp) test.lastIndex = 0;
       if (test !== undefined && test !== null && !(typeof test === 'function' ? test(id) : test instanceof RegExp ? test.test(id) : id.includes(test))) return;
       if (typeof name === 'string') return void matches[index].push(g);
-      const given = name(id, { getModuleInfo: (of) => moduleInfo.get(of) ?? null });
+      const given = name(isVite ? id : path, { getModuleInfo: (of) => moduleInfo.get(of) ?? null });
       if (typeof given !== 'string') return;
       if (!named.has(given)) named.set(given, groups.push({ ...groups[g], key: given, name: given }) - 1);
       matches[index].push(named.get(given));
@@ -2278,7 +2298,7 @@ const encodeCode = (code) => (typeof code === 'string' ? code : code === undefin
 
 
 // Plugins may ask for a module (this.load) before the bundler gets to it; both see the same work.
-const loadCache = new Map();
+const loadCache = fromReading('loadCache', () => new Map());
 /** The text of each module as the program got it last, with a number of its own (`again`: when more builds follow). */
 const sentTexts = new Map();
 let sentCount = 0;
@@ -2286,7 +2306,7 @@ const cachedLoad = (id) => {
   if (!loadCache.has(id)) loadCache.set(id, loadModule(id));
   return loadCache.get(id);
 };
-const transformCache = new Map();
+const transformCache = fromReading('transformCache', () => new Map());
 const cachedTransform = (code, id, moduleType) => {
   moduleType = moduleType ?? null;
   const cached = transformCache.get(id);
@@ -2296,6 +2316,8 @@ const cachedTransform = (code, id, moduleType) => {
   return promise;
 };
 
+/** (A style sheet that is imported for itself is wanted, whatever its package says.) */
+const isSheet = (id) => /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss)(?:$|\?)/.test(id);
 /** Vite keeps every style sheet that is imported for itself, whatever a plugin said of its side effects (Nuxt says there are none). */
 const staysAsSheet = (id) => isVite && /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss)(?:$|\?)/.test(id) && !/\.module\.\w+(?:$|\?)|[?&](?:inline|raw|url)\b/.test(id);
 
@@ -2309,6 +2331,13 @@ const typeByName = (id) => {
   const extension = /\.(\w+)$/.exec(id.split('?')[0])?.[1].toLowerCase();
   return { jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', json: 'json', css: 'css', txt: 'text' }[extension] ?? 'js';
 };
+
+/** What a hook returned, when its code is one of the texts that can be edited in place (`meta.magicString` of Rolldown). */
+function written(result, id) {
+  const text = typeof result?.generateMap === 'function' ? result : typeof result?.code?.generateMap === 'function' ? result.code : null;
+  if (!text) return result;
+  return { map: text.generateMap({ hires: true, source: id, includeContent: true }), ...(text === result ? {} : result), code: text.toString() };
+}
 
 async function transformModule(code, id, moduleType) {
   // Rollup knows the module (`getModuleInfo`) while its transform hooks run; @rollup/plugin-commonjs reads its `meta`.
@@ -2335,7 +2364,8 @@ async function transformModule(code, id, moduleType) {
     if (hook.filter && (!matchesFilter(hook.filter.id, id) || !matchesFilter(hook.filter.code, current))) continue;
     const context = createContext(plugin, id);
     context.getCombinedSourcemap = () => composeAll(maps) ?? { version: 3, sources: [id], names: [], mappings: '' };
-    const result = await callHook(plugin, 'transform', [current, id, { ssr: environment.server, moduleType: type ?? (source ? 'js' : typeByName(id)) }], context);
+    const meta = { ssr: environment.server, moduleType: type ?? (source ? 'js' : typeByName(id)) };
+    const result = written(await callHook(plugin, 'transform', [current, id, hosted?.rolled?.metaOf ? hosted.rolled.metaOf(meta, current, id) : meta], context), id);
     if (result === null || result === undefined) continue;
     const object = typeof result === 'string' ? { code: result } : result;
     if (debug) console.error(`[host]   transform ${JSON.stringify(id.slice(-45))} => ${JSON.stringify(object.code ?? null)?.slice(0, 500)} meta=${JSON.stringify(object.meta)?.slice(0, 200)}`);
@@ -2357,7 +2387,8 @@ async function transformModule(code, id, moduleType) {
       type = type === moduleType ? 'js' : type;
     }
   }
-  const withUrls = await replaceFileUrls(current, id);
+  // (Each output has names of its own: see `transform` below.)
+  const withUrls = memory ? current : await replaceFileUrls(current, id);
   if (withUrls !== current) {
     current = withUrls;
     changed = true;
@@ -2370,6 +2401,41 @@ async function transformModule(code, id, moduleType) {
 
 let lastBundle = {};
 
+/**
+ * `treeshake.moduleSideEffects`: whether a module that nobody uses anything of has to stay. `true` or `false` for all, `'no-external'`, a list of the
+ * modules that have to, a function, or the rules of Rolldown. Nothing when it does not say.
+ */
+function shakingRule() {
+  const build = environment.options?.build ?? {};
+  const given = (build.rolldownOptions ?? build.rollupOptions ?? {}).treeshake ?? shaking;
+  const rule = given === 'smallest' ? false : given?.moduleSideEffects;
+  return rule === true ? undefined : rule;
+}
+function sideEffectsOf(id, external) {
+  const rule = shakingRule();
+  if (rule === undefined) return undefined;
+  if (rule === false) return false;
+  if (rule === 'no-external') return !external;
+  if (typeof rule === 'function') return rule(id, external) ?? undefined;
+  if (!Array.isArray(rule)) return undefined;
+  if (rule.every((one) => typeof one === 'string')) return rule.includes(id);
+  const found = rule.find((one) => (one.test === undefined || one.test.test(id)) && (one.external === undefined || one.external === external));
+  return found?.sideEffects;
+}
+let shaking;
+/** The modules that no other plugin has an answer for. */
+const shakingPlugin = {
+  name: 'rathkit:tree-shaking',
+  resolveId: {
+    order: 'post',
+    async handler(source, importer, options) {
+      const found = importer ? await this.resolve(source, importer, { ...options, skipSelf: true }) : null;
+      const moduleSideEffects = found ? sideEffectsOf(found.id, !!found.external) : undefined;
+      return moduleSideEffects === undefined ? null : { ...found, moduleSideEffects };
+    },
+  },
+};
+
 const handlers = {
   init,
 
@@ -2380,11 +2446,13 @@ const handlers = {
     const code = (t && (await t.promise)?.code) ?? (await loadCache.get(id))?.code ?? null;
     moduleInfoFor(id, { id, code: typeof code === 'string' ? code : null, importedIds, dynamicallyImportedIds, importedIdResolutions: importedIds.map(resolution), dynamicallyImportedIdResolutions: dynamicallyImportedIds.map(resolution), moduleSideEffects: sideEffects, isEntry: !!isEntry || (moduleInfo.get(id)?.isEntry ?? false), exports, exportedBindings: { '.': exports }, hasDefaultExport: esm ? hasDefaultExport : null, isIncluded: true });
     parsedEarly.add(id);
+    if (memory?.isRead) return null;
     for (const plugin of hooksOf('moduleParsed')) await callHook(plugin, 'moduleParsed', [moduleInfo.get(id)]);
     return null;
   },
 
   async buildStart() {
+    if (memory?.isRead) return null;
     parsedEarly.clear();
     // A new build forgets what the last one's own hooks emitted; what its modules emitted stays with their cached results.
     for (const [reference, file] of emitted) if (file.owner === 'build' || file.owner === 'generate') emitted.delete(reference);
@@ -2394,6 +2462,7 @@ const handlers = {
   },
 
   async buildEnd({ error }) {
+    if (memory?.isRead) return null;
     for (const plugin of hooksOf('buildEnd')) await callHook(plugin, 'buildEnd', error ? [new Error(error)] : []);
     return null;
   },
@@ -2447,7 +2516,7 @@ const handlers = {
     }
     for (const id of externals) moduleInfoFor(id, { id, isExternal: true, isEntry: false, importers: modules.filter((m) => m.importedIds.includes(id)).map((m) => m.id), dynamicImporters: modules.filter((m) => m.dynamicallyImportedIds.includes(id)).map((m) => m.id), hasDefaultExport: null });
     if (wp.active) await wpModules(modules);
-    for (const m of modules) if (!parsedEarly.has(m.id)) for (const plugin of hooksOf('moduleParsed')) await callHook(plugin, 'moduleParsed', [moduleInfo.get(m.id)]);
+    if (!memory?.isRead) for (const m of modules) if (!parsedEarly.has(m.id)) for (const plugin of hooksOf('moduleParsed')) await callHook(plugin, 'moduleParsed', [moduleInfo.get(m.id)]);
     return null;
   },
 
@@ -2494,7 +2563,10 @@ const handlers = {
   },
 
   async resolveId({ source, importer, isEntry, kind, attributes, onlyPlugins }) {
-    const result = await resolveId(source, importer ?? undefined, { isEntry: !!isEntry, kind: kind ?? 'import-statement', attributes: attributes ?? {}, custom: {}, onlyPlugins: !!onlyPlugins }, null);
+    const answer = () => resolveId(source, importer ?? undefined, { isEntry: !!isEntry, kind: kind ?? 'import-statement', attributes: attributes ?? {}, custom: {}, onlyPlugins: !!onlyPlugins }, null);
+    const key = memory && JSON.stringify([source, importer ?? null, !!isEntry, kind ?? null, attributes ?? null, !!onlyPlugins]);
+    if (memory && !resolveCache.has(key)) resolveCache.set(key, answer());
+    const result = await (memory ? resolveCache.get(key) : answer());
     // `false`: no hook will ever be asked about this name, so the program need not ask for it again.
     if (!result) return hooksOf('resolveDynamicImport').length || hooksOf('resolveId').some((plugin) => mayResolve(plugin, source)) ? null : false;
     if (isEntry) moduleInfoFor(result.id, { isEntry: true });
@@ -2502,7 +2574,7 @@ const handlers = {
     // `output.paths`: what the output imports in place of a module that stays outside.
     const { paths } = patterns;
     const written = result.external && !isEntry ? (typeof paths === 'function' ? paths(result.id) : paths?.[result.id]) : undefined;
-    return { id: written ?? result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: result.moduleSideEffects };
+    return { id: written ?? result.id, external: !!result.external, byPlugin: result.resolvedBy !== 'rathkit', sideEffects: isSheet(result.id) ? undefined : result.moduleSideEffects ?? (isEntry ? undefined : sideEffectsOf(result.id, !!result.external)) };
   },
 
   /** A package of a server build: `external` or `bundle` when the config names it, `linked` when linked packages stay outside too. */
@@ -2540,7 +2612,10 @@ const handlers = {
   },
 
   async transform({ code, id, moduleType }) {
-    return cachedTransform(code, id, moduleType);
+    const result = await cachedTransform(code, id, moduleType);
+    if (!memory) return result;
+    const withUrls = await replaceFileUrls(result?.code ?? code, id);
+    return withUrls === (result?.code ?? code) ? result : { moduleType, ...result, code: withUrls };
   },
 
   /** What the config's `build.assetsInlineLimit` function says of a file: a data URL (`true`), a file of its own (`false`), or as its size has it. */
@@ -2593,7 +2668,8 @@ const handlers = {
     let combined = parseMap(map);
     let changed = false;
     for (const plugin of hooksOf('renderChunk')) {
-      const result = await callHook(plugin, 'renderChunk', [current, renderedChunks[chunk.fileName] ?? chunk, outputFor(options), { chunks: renderedChunks }]);
+      const meta = { chunks: renderedChunks };
+      const result = written(await callHook(plugin, 'renderChunk', [current, renderedChunks[chunk.fileName] ?? chunk, outputFor(options), hosted?.rolled?.metaOf ? hosted.rolled.metaOf(meta, current, chunk.fileName) : meta]), chunk.fileName);
       if (result === null || result === undefined) continue;
       const object = typeof result === 'string' ? { code: result } : result;
       current = encodeCode(object.code);
@@ -2617,6 +2693,13 @@ const handlers = {
     // (Vite's plugins read these as sets.)
     for (const item of Object.values(bundle)) if (item.type === 'chunk') item.viteMetadata = { importedCss: new Set(item.viteMetadata?.importedCss), importedAssets: new Set(item.viteMetadata?.importedAssets) };
     const before = new Map(Object.entries(bundle).map(([k, v]) => [k, v.type === 'chunk' ? v.code : v.source]));
+    // Files that plugins gave while the modules were read are in the bundle already, as in Rollup: a hook may change them, or take them out.
+    const given = new Set();
+    for (const file of emitted.values()) {
+      if (file.source === undefined || file.fileName in bundle) continue;
+      given.add(file.fileName);
+      bundle[file.fileName] = { type: 'asset', fileName: file.fileName, name: file.name, names: file.name ? [file.name] : [], originalFileName: null, originalFileNames: [], source: file.source, needsCodeReference: false };
+    }
     for (const plugin of hooksOf('generateBundle')) {
       const context = createContext(plugin);
       context.emitFile = (file) => {
@@ -2634,7 +2717,7 @@ const handlers = {
     lastBundle = bundle;
     // Files plugins emitted earlier (this.emitFile) join the output.
     for (const file of emitted.values()) {
-      if (file.source !== undefined && !(file.fileName in bundle) && !before.has(file.fileName)) bundle[file.fileName] = { type: 'asset', fileName: file.fileName, name: file.name, source: file.source };
+      if (file.source !== undefined && !(file.fileName in bundle) && !before.has(file.fileName) && !given.has(file.fileName)) bundle[file.fileName] = { type: 'asset', fileName: file.fileName, name: file.name, source: file.source };
     }
     const result = [];
     for (const [fileName, item] of Object.entries(bundle)) {

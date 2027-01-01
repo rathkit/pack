@@ -649,7 +649,7 @@ pub fn build_one(cwd: &Path, path: &Path, options: &GraphOptions, is_esm: &dyn F
         None => Resolver::with_fs(Box::new(RealFs::new()), options.resolve.clone()),
     };
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: 1 };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), effectless: Default::default(), limit: 1 };
     let Processed { mut module, targets, diagnostics } = context.process(0, path, None).ok()?;
     if !diagnostics.is_empty() || module.kind != ModuleKind::Esm || module.css.is_some() || module.asset.is_some() {
         return None;
@@ -758,7 +758,7 @@ pub fn build_with_fs(fs: Box<dyn FileSystem>, cwd: &Path, entries: &[String], op
     }
     let threads = if options.threads == 0 { crate::par::workers() } else { options.threads };
     let state = (Mutex::new(shared), Condvar::new());
-    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: threads.max(1) };
+    let context = Context { cwd, resolver: &resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), effectless: Default::default(), limit: threads.max(1) };
     // One worker to begin with: the others are started as files queue up that no one is waiting for. A small project is done before
     // sixteen threads have been started, and a chain of imports never has work for more than a few.
     state.0.lock().unwrap().spawned = 1;
@@ -843,7 +843,7 @@ fn patch(graph: &mut Graph, resolver: &Resolver, cwd: &Path, entries: &[String],
         slots.push(at);
     }
     let state = (Mutex::new(Shared::default()), Condvar::new());
-    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), limit: 1 };
+    let context = Context { cwd, resolver, options, state: &state, ready: Default::default(), any_assets: Default::default(), effectless: Default::default(), limit: 1 };
     let mut fresh = Vec::with_capacity(slots.len());
     for &at in &slots {
         let old = &graph.modules[at];
@@ -983,6 +983,8 @@ struct Context<'a> {
     ready: std::sync::atomic::AtomicUsize,
     /// Whether `as_assets` has anything. It is set with the lock held, before the file is queued, so who takes that file from the queue sees it.
     any_assets: std::sync::atomic::AtomicBool,
+    /// Files whose plugin said, when it resolved them, that they do nothing when they are only loaded (`moduleSideEffects: false`).
+    effectless: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// The most workers there are.
     limit: usize,
 }
@@ -1331,6 +1333,9 @@ impl<'a> Context<'a> {
                 plugin_side_effects = loaded.side_effects;
                 js_face = loaded.js_face;
             }
+        }
+        if plugin_side_effects.is_none() && host.is_some() && self.effectless.lock().unwrap().contains(module_path) {
+            plugin_side_effects = Some(false);
         }
         // `Page.vue?vue&type=script&lang.ts` is TypeScript: the language named in the query wins over the file's own extension (as in Vite).
         let extension = lang_extension(&query).map(str::to_ascii_lowercase).or_else(|| path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase));
@@ -1889,7 +1894,13 @@ impl<'a> Context<'a> {
         if let Some(host) = &self.options.plugins {
             match told.unwrap_or_else(|| host.resolve_ids(&[(specifier, plugin_kind(request.kind), &request.attrs)], Some(&file.to_string_lossy()), false).pop().expect("an answer")) {
                 Ok(Some(found)) if found.external => return Target::External(found.id),
-                Ok(Some(found)) => return Target::Path(PathBuf::from(found.id)),
+                Ok(Some(found)) => {
+                    let path = PathBuf::from(found.id);
+                    if found.side_effects == Some(false) {
+                        self.effectless.lock().unwrap().insert(path.clone());
+                    }
+                    return Target::Path(path);
+                }
                 Ok(None) => {}
                 Err(message) => {
                     diagnostics.push(Diagnostic { severity: Severity::Error, message, file: Some(file.to_path_buf()), pos: Some(request.span.start) });

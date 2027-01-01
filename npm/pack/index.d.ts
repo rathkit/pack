@@ -295,6 +295,10 @@ export interface ToolOptions {
   esbuild: import('esbuild').BuildOptions;
   // @ts-ignore
   vite: import('vite').InlineConfig;
+  // @ts-ignore
+  rollup: import('rollup').RollupOptions;
+  // @ts-ignore
+  rolldown: import('rolldown').InputOptions;
 }
 
 /** The arguments after that one. */
@@ -305,6 +309,8 @@ export interface ToolRest {
   rspack: [callback?: (error: Error | null, stats?: import('@rspack/core').Stats & import('@rspack/core').MultiStats) => void];
   esbuild: [];
   vite: [];
+  rollup: [];
+  rolldown: [];
 }
 
 /** What the tool's own function returns for the options `O`. */
@@ -317,6 +323,10 @@ export interface ToolResults<O> {
   esbuild: Promise<import('esbuild').BuildResult<O>>;
   // @ts-ignore
   vite: ReturnType<typeof import('vite').build>;
+  // @ts-ignore
+  rollup: Promise<import('rollup').RollupBuild>;
+  // @ts-ignore
+  rolldown: Promise<import('rolldown').RolldownBuild>;
 }
 
 /** The tools that `rkp(tool, …)` takes the place of. */
@@ -368,6 +378,18 @@ export interface Rkp {
   createServer(tool: 'vite', config?: import('vite').InlineConfig | import('vite').ResolvedConfig): Promise<import('vite').ViteDevServer>;
   // @ts-ignore
   preview(tool: 'vite', config?: import('vite').InlineConfig): Promise<import('vite').PreviewServer>;
+}
+
+/** The functions of Rollup and Rolldown: `rkp.watch('rollup', options)` in place of `watch(options)`. */
+export interface Rkp {
+  // @ts-ignore
+  watch(tool: 'rollup', options: import('rollup').RollupWatchOptions | import('rollup').RollupWatchOptions[]): import('rollup').RollupWatcher;
+  // @ts-ignore
+  watch(tool: 'rolldown', options: import('rolldown').WatchOptions | import('rolldown').WatchOptions[]): import('rolldown').RolldownWatcher;
+  // @ts-ignore
+  build(tool: 'rolldown', options: import('rolldown').BuildOptions[]): Promise<import('rolldown').RolldownOutput[]>;
+  // @ts-ignore
+  build(tool: 'rolldown', options: import('rolldown').BuildOptions): Promise<import('rolldown').RolldownOutput>;
 }
 export const rkp: Rkp;
 
