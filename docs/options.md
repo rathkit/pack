@@ -24,7 +24,8 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--target VERSION` | `target` | The oldest JavaScript the output may need: `es2015` to `es2025`, `esnext` (the default: nothing is rewritten), `es5`, or engines as `chrome80,safari14,node18`. |
 | `--supported NAME=true\|false...` | `supported` | One feature the output may use or not, whatever the target says, by esbuild's name for it: `async-await=false` rewrites `await` for `zone.js`. |
 | `--browserslist QUERIES` |  | The browsers when there is no `--target`, `'chrome >= 80, ie 11'`. Without it, the browserslist of the project is read. |
-| `--splitting` | `splitting` | Code that entries share, and code loaded with `import()`, goes to files of its own (`esm` only). |
+| `--splitting` | `splitting` | Code that entries share, and code loaded with `import()`, goes to files of its own. With `--format iife` they are plain scripts, for `<script src>`. |
+| `--chunk-global NAME` | `chunkGlobal` | With `--splitting` and `--format iife`: the global that the scripts find one another by, `rkpChunks` without it. Two programs of one page need two names. |
 | `--watch` |  | Build again when a file changes, until stopped. |
 
 ## Size
@@ -40,7 +41,7 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
 | `--no-treeshake` | `treeShaking` | Keep code that is not used. In the API: `treeShaking: false`. |
 | `--pure NAME...` | `pure` | Calls of this name have no effect, so an unused one is removed: `styled.div`. |
 | `--drop console\|debugger...` | `drop` | Remove every `console.*(...)` call, or every `debugger` statement. |
-| `--legal-comments WHERE` | `legalComments` | License comments when minifying: `eof` (at the end of the file, the default), `none`, `linked` or `external` (a file beside it, with and without a comment that names it). |
+| `--legal-comments WHERE` | `legalComments` | License comments when minifying: `none` (left out, the default), `eof` (at the end of the file), `linked` or `external` (a file beside it, with and without a comment that names it). |
 
 ## Modules
 
@@ -160,6 +161,8 @@ the name of the option in the JavaScript API (`build({ ... })`, `serve({ ... })`
   It is for frameworks that start Vite themselves and have no Vite config to build from. The rest of `vite` is the installed one, development servers included, and `build` with `watch`
   is left to it. It ends with the exit code of the command.
 - `rkp exec vite build` is `rkp bundle --app` with the options of Vite's command line. (`--watch` is left to Vite.)
+- `rkp exec webpack build`, `webpack serve`, `rspack build` and `rspack serve` run those commands with the builds made by rkp.
+- `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands, with the builds that they ask `@rspack/core` for made by rkp.
 - `rkp exec storybook build` builds a Storybook that uses its Vite builder. (`rkp exec storybook dev` runs too, with Vite's server; the webpack builder is left as it is.)
 - `rkp exec ng build` and `rkp exec ng serve` build Angular applications (the `application` builder) with rkp in place of esbuild. Angular compiles the templates; the style sheets of components stay with esbuild.
 - `rkp exec vitest` runs Vitest with the project's modules and test files made ready by Pack, together, where Vite does them one by one. The configuration, the plugins, mocks and

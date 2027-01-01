@@ -50,7 +50,7 @@ class BuildError extends Error {
   }
 }
 
-const KEYS = new Set(['entries', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'supported', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
+const KEYS = new Set(['entries', 'cwd', 'env', 'signal', 'outfile', 'outdir', 'format', 'globalName', 'globals', 'chunkGlobal', 'minify', 'keepNames', 'sourcemap', 'sourcesContent', 'splitting', 'treeShaking', 'platform', 'ssr', 'environment', 'external', 'conditions', 'mainFields', 'alias', 'define', 'loader', 'assetNames', 'publicPath', 'jsx', 'jsxImportSource', 'jsxFactory', 'jsxFragment', 'decoratorMetadata', 'experimentalDecorators', 'strictNullChecks', 'tsconfig', 'config', 'mode', 'envDir', 'envPrefix', 'envFiles', 'banner', 'footer', 'drop', 'packages', 'resolveExtensions', 'preserveSymlinks', 'allowOverwrite', 'metafile', 'pure', 'entryNames', 'chunkNames', 'outExtension', 'legalComments', 'supported', 'inject', 'jsxDev', 'tsconfigRaw', 'target', 'dts', 'dtsDir', 'dtsBundle', 'hmr', 'reactRefresh', 'https', 'plugins', 'federation', 'originalPaths', 'corsOrigins', 'port', 'host']);
 
 /**
  * esbuild's spellings of options that mean what this program's do: `entryPoints` (file names, `{ name: file }`, `{ in, out }`),
@@ -150,6 +150,7 @@ function toArgs(options, cleanups) {
   Object.entries(options.supported ?? {}).forEach(([name, value]) => args.push(`--supported:${name}=${value}`));
   add('--entry-names', options.entryNames);
   add('--chunk-names', options.chunkNames);
+  add('--chunk-global', options.chunkGlobal);
   Object.entries(options.outExtension ?? {}).forEach(([from, to]) => args.push(`--out-extension:${from}=${to}`));
   (options.pure ?? []).forEach((name) => args.push(`--pure:${name}`));
   add('--packages', options.packages);
@@ -296,6 +297,52 @@ async function serve(options = {}) {
   };
 }
 
+/** The part of the program that runs plugins, loaded into this process the first time it is needed. */
+let host = null;
+function pluginHost() {
+  if (host) return host;
+  if (typeof require('node:module').registerHooks !== 'function') throw new Error(`rkp: rkp(tool, options) with another tool's options needs Node.js 22.15 or later, and this is ${process.version}`);
+  const exe = binaryPath();
+  const made = spawnSync(exe, ['--plugin-host'], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  if (made.status !== 0 || !made.stdout) throw new Error(`rkp: cannot start ${exe}: ${made.error?.message ?? made.stderr}`);
+  const dir = mkdtempSync(join(tmpdir(), 'rathkit-host-'));
+  process.once('exit', () => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'host.mjs');
+  writeFileSync(file, made.stdout, { mode: 0o600 });
+  process.env.RATHKIT_EXE = exe;
+  globalThis[Symbol.for('rathkit.guest')] = true;
+  return (host = require(file));
+}
+
+const tools = require('./tools.js').tools(pluginHost);
+const names = () => Object.keys(tools).map((name) => `'${name}'`).join(', ');
+
+/** The entry of a tool in the list, or a TypeError that says what is there. */
+function toolOf(name) {
+  if (Object.prototype.hasOwnProperty.call(tools, name)) return tools[name];
+  throw new TypeError(`rkp: '${name}' is not a tool that rkp takes the place of. Those are ${names()}. (Options of Pack itself come without a name: rkp({ entries, outdir }).)`);
+}
+
+/**
+ * With an object: builds, with Pack's own options (`build`). With the name of a tool first: what that tool's build function does with the arguments after
+ * it, `rkp('webpack', options, callback)` for `webpack(options, callback)`, made by Pack. The answer is what the tool's function answers.
+ */
+function rkp(first, ...rest) {
+  if (typeof first === 'string') {
+    const { main } = toolOf(first);
+    if (rest.length === 0) throw new TypeError(`rkp: rkp('${first}', …) needs the arguments of ${first}'s own function after the name`);
+    return main(...rest);
+  }
+  if (!first || typeof first !== 'object') throw new TypeError(`rkp: give options, or the name of a tool (${names()}) and what its own function takes`);
+  const foreign = Array.isArray(first) ? [] : Object.keys(first).filter((key) => !KEYS.has(key));
+  const [name] = Object.entries(tools).find(([, tool]) => foreign.some((key) => tool.only.includes(key))) ?? [];
+  if (name) throw new TypeError(`rkp: "${foreign.find((key) => tools[name].only.includes(key))}" is an option of ${name}, not of Pack: write rkp('${name}', options)`);
+  if (Array.isArray(first)) throw new TypeError(`rkp: a list of configurations is for another tool's options: write rkp('webpack', options), or another name (${names()})`);
+  return build(first);
+}
+rkp.serve = (options) => serve(options);
+
+exports.rkp = rkp;
 exports.binaryPath = binaryPath;
 exports.version = version;
 exports.run = run;

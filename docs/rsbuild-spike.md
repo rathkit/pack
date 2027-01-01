@@ -76,6 +76,6 @@ Errors in the support for webpack's configuration, with or without Rsbuild. All 
    further work.
 2. **#51 as planned.** Each of Rspack's native loaders and plugins is either Pack's own work (compiling, CSS, minifying) or small (`copy`, `define`).
 3. **#52: read `rslib.config.*` directly**, as options of `rkp bundle`. The configuration it makes for Rspack is no use here.
-4. **#53, a stand-in for `@rspack/core`: not now.** It would let `rsbuild build` and `rsbuild dev` run unchanged with `rkp exec`, but it needs the
-   compiler, watching, statistics and the development server in the shape Rspack has them, and the first two points reach all the examples
-   without it. To be looked at again when #50 is done and it is known what the development server needs.
+4. **#53, a stand-in for `@rspack/core`: yes.** Pack is to replace the tools it is compared with, without changes to a project, from the command line and in
+   code. `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands with compilers that Pack builds for, and `rkp('rspack', options)`
+   replaces `rspack(options)` in a program. (The first answer was "not now", as the first two points reach all the examples.)

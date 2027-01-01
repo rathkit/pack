@@ -7,7 +7,8 @@ import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 
@@ -28,9 +29,9 @@ const check = (name, ok, detail = '') => {
   failed++;
   console.log(`FAIL ${name}${detail ? `: ${detail}` : ''}`);
 };
-const run = (cwd, command, args) => new Promise((done) => {
+const run = (cwd, command, args, more = {}) => new Promise((done) => {
   const { NODE_ENV: _, ...env } = process.env;
-  const child = spawn(command, args, { cwd, env: { ...env, NO_COLOR: '1' } });
+  const child = spawn(command, args, { cwd, env: { ...env, NO_COLOR: '1', ...more } });
   let output = '';
   child.stdout.setEncoding('utf8').on('data', (t) => (output += t));
   child.stderr.setEncoding('utf8').on('data', (t) => (output += t));
@@ -155,6 +156,11 @@ const build = async (name) => {
   check(`${name}: Pack builds it`, packed.code === 0 && !/warning/.test(packed.output), packed.output);
   if (wanted) check('the hooks around a build', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
   check(`${name}: nothing is deleted`, existsSync(join(root, 'dist/kept.txt')));
+  // Rsbuild's own command, with the builds that it asks Rspack for made by Pack.
+  if (wanted) rmSync(order, { force: true });
+  const through = await run(root, bin, ['exec', 'rsbuild', 'build', '--dist-path', 'exec']);
+  check(`${name}: Rsbuild's own command builds it with Pack`, through.code === 0 && !/warn|error/.test(through.output) && existsSync(join(root, 'exec')), through.output);
+  if (wanted) check('the hooks around a build of its own command', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
 };
 
 // Rspack's own configuration: its native loaders alone and between others, and the plugins it has in Rust.
@@ -165,7 +171,8 @@ import { pathToFileURL } from 'node:url';
 const core = createRequire(import.meta.url).resolve('@rsbuild/core/package.json');
 export const { rspack } = await import(pathToFileURL(createRequire(core).resolve('@rspack/core')).href);`,
   'rspack.config.mjs': `import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rspack } from './rspack.mjs';
 const here = (file) => fileURLToPath(new URL(file, import.meta.url));
 const swc = () => ({ loader: 'builtin:swc-loader', options: { jsc: { parser: { syntax: 'typescript', tsx: true }, transform: { react: { runtime: 'classic', pragma: 'h' } } } } });
@@ -346,7 +353,7 @@ const state = `(() => { if (!globalThis.ready) return null; const h = document.q
 for (const name of show ? Object.keys(projects) : []) {
   for (const page of pagesOf[name] ?? ['/']) {
     const said = [];
-    for (const who of ['own', 'pack']) {
+    for (const who of ['own', 'pack', 'exec']) {
       served = join(dir, name, who);
       errors.length = 0;
       await show.navigate(`http://127.0.0.1:${server.address().port}${page}`);
@@ -356,11 +363,12 @@ for (const name of show ? Object.keys(projects) : []) {
       check(`${name}${page}: the page of ${who} works`, got !== null && errors.length === 0, errors.join('\n'));
     }
     check(`${name}${page}: the pages are the same`, said[0] === said[1], `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
+    check(`${name}${page}: the page of its own command is the same`, said[0] === said[2], `\n--- Rsbuild\n${said[0]}\n--- rkp exec\n${said[2]}`);
   }
 }
 
 // The development server: the same pages as Rsbuild's own, a change that reaches the page, and the settings and hooks of the server.
-const ports = await Promise.all(Array.from({ length: 2 * Object.keys(projects).length + 2 }, () => new Promise((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); })));
+const ports = await Promise.all(Array.from({ length: 3 * Object.keys(projects).length + 2 }, () => new Promise((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); }); })));
 const started = [];
 const start = async (cwd, command, args, port) => {
   const { NODE_ENV: _, ...env } = process.env;
@@ -377,10 +385,11 @@ const start = async (cwd, command, args, port) => {
 const serving = new Map();
 await Promise.all(Object.keys(projects).map(async (name) => {
   const chosen = name === 'environments' ? ['--environment', 'web'] : [];
-  const [a, b] = [ports.pop(), ports.pop()];
+  const [a, b, c] = [ports.pop(), ports.pop(), ports.pop()];
   // (Not at the same time: hooks of a project write the same file.)
   const own = await start(join(dir, name), process.execPath, [rsbuild, 'dev', '--port', String(a), ...chosen], a);
-  serving.set(name, [own, await start(join(dir, name), bin, ['serve', '--config', 'rsbuild.config.mjs', '--port', String(b), ...chosen], b)]);
+  const pack = await start(join(dir, name), bin, ['serve', '--config', 'rsbuild.config.mjs', '--port', String(b), ...chosen], b);
+  serving.set(name, [own, pack, await start(join(dir, name), bin, ['exec', 'rsbuild', 'dev', '--port', String(c), ...chosen], c)]);
 }));
 const seen = async (expression, wanted = (value) => value !== null) => {
   let got = null;
@@ -395,13 +404,17 @@ for (const name of show ? Object.keys(projects) : []) {
       await show.navigate(`http://localhost:${port}${page}`);
       said.push((await seen(state)) ?? `nothing\n${errors.join('\n')}\n${output}`);
     }
-    check(`${name}${page}: the pages of the development servers are the same`, !said[0].startsWith('nothing') && said[0] === said[1].replaceAll('rgb(4,5,6)', '#040506'), `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}`);
+    check(`${name}${page}: the pages of the development servers are the same`, !said[0].startsWith('nothing') && said.every((one) => one.replaceAll('rgb(4,5,6)', '#040506') === said[0]), `\n--- Rsbuild\n${said[0]}\n--- Pack\n${said[1]}\n--- rkp exec\n${said[2]}`);
   }
   const style = Object.keys(projects[name]).find((file) => projects[name][file] === base);
   if (!style) continue;
-  writeFileSync(join(dir, name, style), base.replace('1, 2, 3', '3, 2, 1'));
-  const color = await seen('getComputedStyle(document.body).color', (value) => value === 'rgb(3, 2, 1)');
-  check(`${name}: a change reaches the page`, color === 'rgb(3, 2, 1)', `${color}\n${serving.get(name)[1].output}`);
+  for (const [who, wanted] of [['rkp exec', '3, 2, 1'], ['rkp serve', '4, 2, 1']]) {
+    const { port, output } = serving.get(name)[who === 'rkp exec' ? 2 : 1];
+    if (who === 'rkp serve') await show.navigate(`http://localhost:${port}/`), await seen(state);
+    writeFileSync(join(dir, name, style), base.replace('1, 2, 3', wanted));
+    const color = await seen('getComputedStyle(document.body).color', (value) => value === `rgb(${wanted})`);
+    check(`${name}: a change reaches the page of ${who}`, color === `rgb(${wanted})`, `${color}\n${output}`);
+  }
 }
 {
   const root = join(dir, 'server');
@@ -436,8 +449,10 @@ export default { plugins: [plugin], server: { port: ${given}, headers: { 'x-own'
   check('the hooks around the server', called.join('\n') === wanted.join('\n'), own.output);
   behind.close();
 }
+// (`rkp exec` ends the command it runs when it is ended itself: one that stays would hold the output open.)
 for (const { child } of started) child.kill();
-await Promise.all(started.map(({ closed }) => closed));
+const over = await Promise.race([Promise.all(started.map(({ closed }) => closed)).then(() => true), new Promise((done) => setTimeout(done, 30000, false))]);
+check('every server ends when it is told to', over);
 await show?.close();
 server.close();
 console.log(failed ? `${failed} of ${checks} checks failed (${dir})` : `all ${checks} Rsbuild checks pass`);

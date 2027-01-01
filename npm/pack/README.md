@@ -63,7 +63,31 @@ await server.close();
   declarations into one file.
 - `target` is a year (`es2020`, `esnext`) or engines (`chrome80,safari14,node18`); syntax an engine lacks is lowered.
 
-Node 22.15 or later is needed only when a config lists plugins.
+### In place of `webpack(options)` or `rspack(options)`
+
+Put the tool's name first and leave everything else as it is:
+
+```js
+import { rkp } from '@rathkit/pack';
+
+webpack(options, callback); // before
+rkp('webpack', options, callback); // after
+```
+
+`rkp('rspack', …)` does the same for Rspack. You get the same kind of compiler back (`run`, `watch`, `close`, `hooks`), with the types of the
+`webpack` or `@rspack/core` that your project has. The files are plain scripts, CommonJS or ES modules, as your configuration asks.
+
+The commands work too: `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build`, `rkp exec rspack serve`.
+
+This is meant for the move. Without a name, `rkp(options)` takes Pack's own options and is the same as `build(options)`.
+
+What is different:
+
+- A change reloads the page. Hot updates that keep its state do not work yet.
+- License comments are in `main.js.LEGAL.txt`, not `main.js.LICENSE.txt`.
+- `lazyCompilation` does nothing: every file is built before it is asked for.
+
+This, and a config that lists plugins, needs Node 22.15 or later.
 
 What works and what is tested: https://github.com/rathkit/pack#readme. How to check a release:
 https://github.com/rathkit/pack/blob/main/docs/verifying.md.

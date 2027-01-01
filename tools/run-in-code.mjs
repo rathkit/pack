@@ -1,0 +1,232 @@
+// `rkp` in place of another tool in a program: the same options are built with the tool and with Pack, and what the files do is compared, in a
+// browser and in Node.js.
+//
+//   RATHKIT_RSBUILD_DEPS=DIR RATHKIT_TEST_DEPS=DIR node tools/run-in-code.mjs [PATH OF rkp] [CASE]
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
+
+const root = path.dirname(import.meta.dirname);
+process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2] ?? process.env.RATHKIT_PACK_BIN ?? path.join(root, 'target', 'release', process.platform === 'win32' ? 'rkp.exe' : 'rkp'));
+const { rkp } = createRequire(import.meta.url)(path.join(root, 'npm/pack/index.js'));
+const deps = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')];
+/** A package of the test projects, also one that only another package there depends on. */
+function find(name) {
+  for (const dir of deps) {
+    const store = path.join(dir, 'node_modules', '.pnpm');
+    const places = [path.join(dir, 'node_modules', name), ...(fs.existsSync(store) ? fs.readdirSync(store).filter((one) => one.startsWith(`${name.replace('/', '+')}@`)).map((one) => path.join(store, one, 'node_modules', name)) : [])];
+    const found = places.find((place) => fs.existsSync(place));
+    if (found) return fs.realpathSync(found);
+  }
+  return null;
+}
+const load = async (name) => {
+  const dir = find(name);
+  if (!dir) return null;
+  const { main, exports = {} } = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  const start = exports['.']?.import ?? exports['.']?.default ?? exports['.'] ?? main ?? 'index.js';
+  const module = await import(pathToFileURL(path.join(dir, typeof start === 'string' ? start : main)).href);
+  return module.rspack ?? module.default ?? module;
+};
+const tools = { webpack: await load('webpack'), rspack: await load('@rspack/core') };
+const Html = await load('html-webpack-plugin');
+const Css = await load('mini-css-extract-plugin');
+const cssLoader = find('css-loader') && createRequire(import.meta.url).resolve(find('css-loader'));
+
+const lib = { 'src/index.js': "import dep from 'dep';\nexport const x = dep.v + 1;\nexport default { inner: 'inner' };\nexport const later = () => import('./later.js').then((m) => m.default);\n", 'src/later.js': "export default 'later';\n" };
+const dep = "<script>globalThis.Dep = { v: 1 };</script>";
+const say = (what) => `<script>Promise.resolve(${what}).then((value) => log.push(value));</script>`;
+/** `page`: the body of a page of one's own; without it the first page that the build wrote. `node`: a program that Node.js runs beside the files. */
+const cases = {
+  'the compiler in a program': {
+    use: used,
+    files: { 'src/index.js': "import text from './t.txt';\nimport('./later.js').then((m) => (globalThis.ready = [NAME, text, m.default].join()));\n", 'src/later.js': 'export default 5;\n', 'src/first.js': 'globalThis.first = 1;\n', 'src/t.txt': 'text', 'src/bad.js': "import './nothing.js';\n" },
+  },
+  'a page with a script tag': {
+    files: { 'src/index.js': "import { x } from './x.js';\nlog.push(x);\nimport('./later.js').then((m) => log.push(m.default));\n", 'src/x.js': 'export const x = 1;\n', 'src/later.js': "import { x } from './x.js';\nexport default 'later' + x;\n" },
+    page: '<script src="main.js"></script>',
+  },
+  'files in a folder, found from the script': {
+    files: { 'src/index.js': "import image from './p.png';\nimport('./later.js').then((m) => { log.push(m.default); return fetch(image); }).then((r) => log.push(r.status, new URL(image, location).pathname));\n", 'src/later.js': "export default 'later';\n", 'src/p.png': 'x'.repeat(9000) },
+    options: { output: { filename: 'js/[name].js', chunkFilename: 'js/lazy/[name].js', assetModuleFilename: 'img/[name][ext]' }, module: { rules: [{ test: /\.png$/, type: 'asset/resource' }] } },
+    page: '<script src="js/main.js"></script>',
+  },
+  'pages and style sheets of plugins': {
+    needs: () => Html && Css && cssLoader,
+    files: { 'src/index.js': "import './a.css';\nimport('./later.js').then((m) => log.push(m.default()));\n", 'src/a.css': 'body { color: rgb(1, 2, 3) }\n', 'src/later.js': "import './l.css';\nexport default () => [getComputedStyle(document.body).color, getComputedStyle(document.body).backgroundColor].join();\n", 'src/l.css': 'body { background: rgb(4, 5, 6) }\n', 'src/t.html': '<!doctype html><head><script>globalThis.log = [];</script></head><body></body>' },
+    options: (tool) => ({ module: { rules: [{ test: /\.css$/, use: [(tool.CssExtractRspackPlugin ?? Css).loader, cssLoader] }] }, plugins: [new Html({ template: './src/t.html' }), new (tool.CssExtractRspackPlugin ?? Css)({ filename: '[name].css' })] }),
+    tags: true,
+  },
+  'two entries with shared files': {
+    needs: () => Html,
+    files: { 'src/a.js': "import { next } from './shared.js';\nlog.push('a' + next());\n", 'src/b.js': "import { next } from './shared.js';\nlog.push('b' + next());\n", 'src/shared.js': `let n = 0;\nexport const next = () => ++n;\nexport const long = '${'long '.repeat(6000)}';\n`, 'src/t.html': '<!doctype html><head><script>globalThis.log = [];</script></head><body></body>' },
+    options: () => ({ entry: { a: './src/a.js', b: './src/b.js' }, optimization: { splitChunks: { chunks: 'all', minSize: 0 } }, plugins: [new Html({ template: './src/t.html' })] }),
+  },
+  'two entries with one runtime': {
+    needs: () => Html,
+    files: { 'src/a.js': "import { next } from './shared.js';\nlog.push('a' + next());\n", 'src/b.js': "import { next } from './shared.js';\nlog.push('b' + next());\n", 'src/shared.js': `let n = 0;\nexport const next = () => ++n;\nexport const long = '${'long '.repeat(6000)}';\n`, 'src/t.html': '<!doctype html><head><script>globalThis.log = [];</script></head><body></body>' },
+    options: () => ({ entry: { a: './src/a.js', b: './src/b.js' }, optimization: { runtimeChunk: 'single', splitChunks: { chunks: 'all', minSize: 0 } }, plugins: [new Html({ template: './src/t.html' })] }),
+  },
+  'a program for Node.js': {
+    files: { 'src/index.js': "import fs from 'fs';\nimport os from 'node:os';\nimport given from 'given';\nconsole.log(typeof fs.readFileSync, typeof os.cpus, given.v, typeof require);\nimport('./later.js').then((m) => console.log(m.default));\n", 'src/later.js': "export default 'later';\n", 'node_modules/given/index.js': 'exports.v = 5;\n' },
+    options: { target: 'node', externals: { given: 'commonjs given' } }, node: "require('./main.js')",
+  },
+  'a library: var': { files: lib, options: { externals: { dep: 'Dep' }, output: { library: 'Lib' } }, page: `${dep}<script src="main.js"></script>${say('[Lib.x, Lib.default.inner]')}${say('Lib.later()')}` },
+  'a library: a part of it, under two names': { files: lib, options: { externals: { dep: 'Dep' }, output: { library: { name: ['My', 'Lib'], type: 'window', export: 'default' } } }, page: `${dep}<script src="main.js"></script>${say('window.My.Lib.inner')}` },
+  'a library: all exports as globals': { files: lib, options: { externals: { dep: ['Deep', 'dep'] }, output: { library: { type: 'window' } } }, page: `<script>var Deep = { dep: { v: 2 } };</script><script src="main.js"></script>${say('window.x')}` },
+  'a library: UMD in a page': { files: lib, options: { externals: { dep: { root: 'Dep', commonjs: 'dep', commonjs2: 'dep', amd: 'dep' } }, output: { library: { name: 'Lib', type: 'umd' }, globalObject: 'this' } }, page: `${dep}<script src="main.js"></script>${say('Lib.x')}` },
+  'a library: UMD for AMD': { files: lib, options: { externals: { dep: { root: 'Dep', commonjs: 'dep', commonjs2: 'dep', amd: 'dep' } }, output: { library: { name: 'Lib', type: 'umd' } } }, page: `<script>function define(names, make) { log.push(names.join(), make({ v: 8 }).x, typeof Lib); } define.amd = {};</script><script src="main.js"></script>` },
+  'a library: UMD in Node.js': { files: { ...lib, 'out/node_modules/dep/index.js': 'exports.v = 3;\n' }, options: { externals: { dep: { root: 'Dep', commonjs: 'dep', commonjs2: 'dep', amd: 'dep' } }, output: { publicPath: '', library: { name: 'Lib', type: 'umd' }, globalObject: 'this' } }, node: "console.log(require('./main.js').x, require('./main.js').default.inner)" },
+  'a library: AMD': { files: lib, options: { externals: ['dep'], output: { library: { type: 'amd' } } }, page: `<script>function define(names, make) { log.push(names.join(), make({ v: 8 }).x); } define.amd = {};</script><script src="main.js"></script>` },
+  'a library: CommonJS': { files: { ...lib, 'out/node_modules/dep/index.js': 'exports.v = 3;\n' }, options: { target: 'node', externals: ['dep'], output: { library: { type: 'commonjs2' } } }, node: "const lib = require('./main.js'); console.log(lib.x, Object.keys(lib).sort().join()); lib.later().then(console.log)" },
+  'a library: a part of a CommonJS one': { files: { 'src/index.js': "export default () => 'called';\n" }, options: { target: 'node', output: { library: { type: 'commonjs2', export: 'default' } } }, node: "console.log(require('./main.js')())" },
+  'a library: an ES module': { files: { 'src/index.js': 'export const x = 1;\nexport default 2;\n' }, options: { experiments: { outputModule: true }, output: { module: true, filename: 'main.mjs', library: { type: 'module' } } }, node: "import(require('path').resolve('main.mjs')).then((m) => console.log(m.x, m.default))" },
+  'external modules by pattern and function': {
+    files: { 'src/index.js': "import a from 'pkg-a';\nimport b from 'made/b';\nimport c from 'c';\nlog.push(a.v, b.v, c.v);\n" },
+    options: { externals: [{ 'pkg-a': 'PkgA' }, ({ request }, callback) => (/^made\//.test(request) ? callback(null, `var Made.${request.slice(5)}`) : callback()), { c: 'window C' }] },
+    page: '<script>var PkgA = { v: 1 }, Made = { b: { v: 2 } }, C = { v: 3 };</script><script src="main.js"></script>',
+  },
+  'names of lazy files': {
+    files: { 'src/index.js': "Promise.all([import(/* webpackChunkName: \"first\" */ './x.js'), import(/* webpackPrefetch: false */ /* webpackChunkName: 'deep/second' */ './y.js')]).then(([x, y]) => log.push(x.default + y.default));\n", 'src/x.js': 'export default 1;\n', 'src/y.js': 'export default 2;\n' },
+    options: { output: { chunkFilename: 'lazy/[name].js' } }, page: '<script src="main.js"></script>', lists: true,
+  },
+  'an import() that is left alone': { files: { 'src/index.js': "import(/* webpackIgnore: true */ './own.js').then((m) => log.push(m.default));\n", 'out/own.js': "export default 'own';\n" }, page: '<script src="main.js"></script>', lists: true },
+  'the query of a module': { files: { 'src/index.js': "import a from './x.js?a=1';\nimport b from './x.js';\nlog.push(a, '|' + b + '|');\n", 'src/x.js': 'export default __resourceQuery;\n' }, page: '<script src="main.js"></script>' },
+  'license comments': {
+    files: { 'src/index.js': "/*! a license */\nimport './x.js';\nconsole.log('ran');\n", 'src/x.js': "/** @license MIT x */\nmodule.exports = 1;\n" }, options: { target: 'node' },
+    node: "const all = fs.readdirSync('.').filter((name) => /^main/.test(name)).map((name) => fs.readFileSync(name, 'utf8')); console.log(['! a license', '@license MIT x', 'For license information'].map((text) => all.some((one) => one.includes(text))).join())",
+  },
+  'await at the top': { files: { 'src/index.js': "import { v } from './w.js';\nlog.push(v);\n", 'src/w.js': "export const v = await Promise.resolve('waited');\n" }, page: '<script src="main.js"></script>' },
+  'a worker': { files: { 'src/index.js': "const worker = new Worker(new URL('./worker.js', import.meta.url));\nworker.onmessage = (event) => log.push(event.data);\n", 'src/worker.js': "import('./later.js').then((m) => postMessage(m.default));\n", 'src/later.js': "export default 'from a worker';\n" }, page: '<script src="main.js"></script>' },
+};
+
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'in-code-'));
+let here = '';
+const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' };
+const server = createServer((request, response) => {
+  const file = path.join(here, new URL(request.url, 'http://x').pathname.slice(1) || 'index.html');
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch { return response.writeHead(404).end(); }
+  response.writeHead(200, { 'content-type': types[path.extname(file)] ?? 'application/octet-stream' }).end(bytes);
+});
+await new Promise((done) => server.listen(0, '127.0.0.1', done));
+const kind = browserKind();
+const binary = findBrowser(kind);
+const page = binary && (await openBrowser(kind, binary));
+if (!page) console.log(`in code: no ${kind} browser found (see tools/lib/browsers.mjs); only the programs for Node.js are compared`);
+let uncaught = [];
+page?.onEvent((event) => { if (event.type === 'exception') uncaught.push(event.text); });
+
+/** What the files do that `call(options)` makes: what the page or the program says, and the errors of the build. */
+async function outcome(call, test, dir, expected) {
+  const out = path.join(dir, 'out');
+  const options = typeof test.options === 'function' ? test.options(call.tool) : test.options ?? {};
+  const compiler = call({ mode: 'production', context: dir, ...options, output: { path: out, ...options.output } });
+  const stats = await new Promise((resolve, reject) => compiler.run((error, stats) => (error ? reject(error) : resolve(stats))));
+  await new Promise((done) => compiler.close(done));
+  if (stats.hasErrors()) return `build: ${stats.toString({ all: false, errors: true })}`;
+  const listed = test.lists ? `\nfiles: ${fs.readdirSync(out, { recursive: true }).map((file) => file.replaceAll('\\', '/')).filter((file) => file.endsWith('.js')).sort().join(' ')}` : '';
+  if (test.node) {
+    const run = spawnSync(process.execPath, ['-e', test.node], { cwd: out, encoding: 'utf8' });
+    return run.stdout + run.stderr;
+  }
+  here = out;
+  uncaught = [];
+  if (test.page) fs.writeFileSync(path.join(out, 'index.html'), `<!doctype html><script>globalThis.log = [];</script><body>${test.page}</body>`);
+  await page.navigate(`http://127.0.0.1:${server.address().port}/`);
+  let log = '';
+  // The page of the tool itself is given a while; Pack's is done when it says the same.
+  for (const end = Date.now() + (expected === undefined ? 400 : 2500); Date.now() < end; await new Promise((done) => setTimeout(done, 15))) {
+    log = String(await page.evaluate('globalThis.log ? log.join(" ") : ""')) + uncaught.map((text) => `\nuncaught: ${text}`).join('');
+    if (expected !== undefined && expected.startsWith(log) && log.length === expected.split(/\n(?:tags|files):/)[0].length) break;
+  }
+  const tags = test.tags ? `\ntags: ${(fs.readFileSync(path.join(out, 'index.html'), 'utf8').match(/<(?:script|link)[^>]*>/gi) ?? []).join('').replace(/="defer"|"/g, '')}` : '';
+  return log + tags + listed;
+}
+
+/** What a program sees that uses the compiler: the order of the hooks, results, an error, several configurations and watching. */
+async function used(call, dir) {
+  const { tool } = call;
+  const said = [];
+  const say = (name, ...what) => said.push(`${name} ${JSON.stringify(what)}`);
+  const run = (compiler) => new Promise((done, fail) => compiler.run((error, stats) => (error ? fail(error) : done(stats))));
+  const one = (more) => ({ mode: 'production', context: dir, entry: './src/later.js', ...more, output: { path: path.join(dir, 'out'), ...more?.output } });
+  const own = {
+    apply(compiler) {
+      say('the plugin sees', compiler.options.mode, typeof compiler.webpack.sources.RawSource, compiler.outputPath === path.join(dir, 'out'));
+      compiler.hooks.thisCompilation.tap('own', (compilation) => compilation.hooks.processAssets.tap('own', () => compilation.emitAsset('own.txt', new compiler.webpack.sources.RawSource('own'))));
+    },
+  };
+  const compiler = call(one({
+    entry: { main: './src/index.js', two: ['./src/first.js', './src/later.js'] }, output: { filename: 'js/[name].[contenthash:8].js' },
+    module: { rules: [{ test: /\.txt$/, type: 'asset/source' }] }, plugins: [new tool.DefinePlugin({ NAME: '"name"' }), new tool.BannerPlugin('a banner'), own],
+  }));
+  const order = [];
+  for (const name of ['beforeRun', 'run', 'compile', 'thisCompilation', 'make', 'afterCompile', 'emit', 'afterEmit', 'done', 'afterDone', 'shutdown']) compiler.hooks[name].tap('test', () => void (order.at(-1) !== name && order.push(name)));
+  const stats = await run(compiler);
+  await new Promise((done) => compiler.close(done));
+  say('hooks', order);
+  const json = stats.toJson({ all: true });
+  const assets = stats.compilation.getAssets().map((asset) => asset.name);
+  // (webpack moves a banner to the file with the licenses; Pack leaves it at the top of the script.)
+  say('result', stats.hasErrors(), stats.hasWarnings(), Object.keys(json.entrypoints), assets.map((name) => name.replace(/\.\w{8}\./, '.')).filter((name) => /main|two|own/.test(name) && !name.endsWith('.LICENSE.txt')).sort());
+  say('written', assets.every((name) => fs.existsSync(path.join(dir, 'out', name))));
+  const failing = await run(call(one({ entry: './src/bad.js', mode: 'development' })));
+  say('an error', failing.hasErrors(), failing.toJson({ all: true }).errors.length, /nothing/.test(failing.toJson({ all: true }).errors[0].message));
+  await new Promise((done) => call([one({ name: 'a', output: { path: path.join(dir, 'a') } }), one({ name: 'b', dependencies: ['a'], output: { path: path.join(dir, 'b') } })], (error, both) => {
+    say('two', !error, both.stats.map((each) => each.compilation.compiler.name), both.toJson({ all: true }).children.map((child) => child.assets.map((asset) => asset.name)));
+    done();
+  }));
+  const watched = path.join(dir, 'src', 'watched.js');
+  fs.writeFileSync(watched, 'console.log("first")');
+  const watcher = call(one({ entry: watched, mode: 'development', output: { path: path.join(dir, 'w') } }));
+  let told = 0;
+  let wrong = 0;
+  // (How often it is told may differ: a file that was just written may be built twice.)
+  const writes = async (word) => {
+    for (const stop = Date.now() + 8000; Date.now() < stop; await new Promise((done) => setTimeout(done, 20))) if (told > 0 && fs.readFileSync(path.join(dir, 'w', 'main.js'), 'utf8').includes(word)) return true;
+    return false;
+  };
+  const watching = watcher.watch({}, (error, result) => { told++; if (error || result.hasErrors()) wrong++; });
+  const first = await writes('first');
+  fs.writeFileSync(watched, 'console.log("second")');
+  say('watched', first, await writes('second'), wrong);
+  await new Promise((done) => watching.close(done));
+  await new Promise((done) => watcher.close(done));
+  return said.join('\n');
+}
+
+let failed = 0;
+let count = 0;
+for (const [name, tool] of Object.entries(tools)) {
+  if (!tool) {
+    console.log(`in code: ${name} is not installed; it is not compared`);
+    continue;
+  }
+  for (const [title, test] of Object.entries(cases)) {
+    if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && !test.node && !test.use) || (test.needs && !test.needs())) continue;
+    count++;
+    const said = [];
+    for (const call of [Object.assign((...args) => tool(...args), { tool }), Object.assign((...args) => rkp(name, ...args), { tool })]) {
+      const dir = fs.mkdtempSync(path.join(work, 'case-'));
+      for (const [file, text] of Object.entries(test.files)) {
+        fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        fs.writeFileSync(path.join(dir, file), text);
+      }
+      said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
+    }
+    if (said[0] === said[1] && said[0].trim()) continue;
+    failed++;
+    console.log(`FAIL ${name}: ${title}\n--- ${name}\n${said[0].slice(0, 900)}\n--- Pack\n${said[1].slice(0, 900)}`);
+  }
+}
+await page?.close();
+server.close();
+fs.rmSync(work, { recursive: true, force: true });
+console.log(failed === 0 ? `all ${count} programs do the same with Pack` : `${failed} of ${count} programs do something else with Pack`);
+process.exit(failed === 0 ? 0 : 1);

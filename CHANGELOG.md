@@ -20,6 +20,10 @@ about stability.
 
 ### Added
 
+- `rkp('webpack', options, callback)` replaces `webpack(options, callback)` in a program, and `rkp('rspack', …)` replaces `rspack(…)`: the same options, the same kind of compiler, and the types of the tool that is installed. `rkp(options)` takes Pack's own options, as `build` does.
+- `rkp exec webpack build`, `rkp exec webpack serve`, `rkp exec rspack build` and `rkp exec rspack serve` run those commands with the builds made by Pack.
+- `--splitting` works with `--format cjs` and `--format iife`. With `iife` the files are plain scripts that find one another by a global (`--chunk-global`), so a page needs no `type="module"`.
+- `rkp exec rsbuild build` and `rkp exec rsbuild dev` run Rsbuild's own commands with the builds made by Pack.
 - `rkp serve --config rsbuild.config.ts` shows the pages of an Rsbuild project, with its server settings, middlewares, proxy rules and hooks.
 - `rkp bundle --config rslib.config.ts` builds the libraries of an Rslib project. What is different is listed in `docs/plugins.md`.
 - `--jsx preserve` keeps JSX as it is written, for libraries whose users compile it.
@@ -39,6 +43,7 @@ about stability.
 
 ### Fixed
 
+- `rkp exec` passes a signal to stop on to the command that it runs.
 - `rkp serve` shows the page that a plugin of the configuration makes (`HtmlWebpackPlugin`, `HtmlRspackPlugin`), and not one of its own; with several entries, each page loads its own script. `publicDir` of a Vite config is used.
 - webpack's `done` and `afterEmit` hooks are called under `rkp serve`.
 - `--preserve-modules` with a webpack configuration for Vue: the files for the parts of a component had the whole request of their loaders in the name, which could be longer than a file system allows.

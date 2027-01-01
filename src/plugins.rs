@@ -21,7 +21,7 @@ use crate::graph::{Edge, Graph};
 use crate::json::Json;
 use crate::loader::quote;
 
-const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"), "\n", include_str!("plugins/rsbuild.mjs"), "\n", include_str!("plugins/rslib.mjs"));
+const HOST: &str = concat!(include_str!("plugins/host.mjs"), "\n", include_str!("plugins/webpack.mjs"), "\n", include_str!("plugins/parcel.mjs"), "\n", include_str!("plugins/server.mjs"), "\n", include_str!("plugins/proxy.mjs"), "\n", include_str!("plugins/app.mjs"), "\n", include_str!("plugins/page.mjs"), "\n", include_str!("plugins/rsbuild.mjs"), "\n", include_str!("plugins/compiler.mjs"), "\n", include_str!("plugins/rslib.mjs"));
 
 /// The JSX settings a Vite config names (`esbuild` or `oxc`); what it leaves out is `None`.
 #[derive(Debug, Default, Clone)]
@@ -361,9 +361,16 @@ fn string_list(values: &[String]) -> String {
     format!("[{}]", values.iter().map(|s| quote(s)).collect::<Vec<_>>().join(","))
 }
 
+/// The program that runs plugins, for `rkp(options)` of the npm package, which runs it in the process of its caller.
+pub fn host_source() -> &'static str {
+    HOST
+}
+
 /// `rkp exec COMMAND ARGS`: runs a command of the project (`astro build`) with Vite's `createBuilder` and `build` answered by this program.
 /// The command is one of `node_modules/.bin`, or a file for Node.
-pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
+///
+/// `interrupted` starts to listen for a signal to stop, which the command is told of.
+pub fn exec(command: &str, args: &[String], interrupted: impl FnOnce() -> &'static std::sync::atomic::AtomicBool) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     // (On Windows a package manager writes a script for each shell, and the one without an extension is not for this.)
     let file_name = if cfg!(windows) { format!("{command}.cmd") } else { command.to_string() };
@@ -392,9 +399,100 @@ pub fn exec(command: &str, args: &[String]) -> Result<i32, String> {
             return Err(format!("there is no {command} in node_modules/.bin, and no such file"));
         }
     };
-    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).env("RATHKIT_VERSION", env!("CARGO_PKG_VERSION")).status();
+    #[cfg(windows)]
+    let together = job::Together::new();
+    let status = child.args(args).env("NODE_OPTIONS", options).env("RATHKIT_EXE", std::env::current_exe().unwrap_or_default()).env("RATHKIT_VERSION", env!("CARGO_PKG_VERSION")).spawn().and_then(|mut running| {
+        let stop = interrupted();
+        let id = running.id();
+        // (It is over when the command is: the thread ends with this program.)
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            end_program(id);
+        });
+        running.wait()
+    });
+    #[cfg(windows)]
+    together.release();
     let _ = std::fs::remove_dir_all(&dir);
     status.map(|s| s.code().unwrap_or(1)).map_err(|e| format!("cannot run {command}: {e}"))
+}
+
+/// On Windows, ending a program leaves those it started running. `rkp exec` and its command are one job, which the system ends when this program is
+/// ended from outside; what the command leaves running when it is over by itself (a browser it opened) stays.
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, information: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    /// Ctrl-C and Ctrl-Break reach the command too: this program waits for it to end. (Programs that are started do not inherit a handler.)
+    unsafe extern "system" fn wait_for_command(event: u32) -> i32 {
+        i32::from(event <= 1)
+    }
+
+    pub struct Together(*mut c_void);
+
+    impl Together {
+        /// Puts this program in a job, before it starts the command: what it starts is in the job from its first moment.
+        pub fn new() -> Together {
+            // SAFETY: calls of the system's, with a job that was just made. The handle stays open until this program ends, which is what ends the job.
+            unsafe {
+                SetConsoleCtrlHandler(Some(wait_for_command), 1);
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                let together = Together(job);
+                if !job.is_null() && together.end_with_this(true) {
+                    AssignProcessToJobObject(job, GetCurrentProcess());
+                }
+                together
+            }
+        }
+
+        /// The command is over: nothing ends with this program any more.
+        pub fn release(&self) {
+            if !self.0.is_null() {
+                self.end_with_this(false);
+            }
+        }
+
+        fn end_with_this(&self, yes: bool) -> bool {
+            // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9), 144 bytes: the flags are at byte 16, and 0x2000 is JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            #[cfg(target_pointer_width = "64")]
+            {
+                let mut limits = [0u64; 18];
+                limits[2] = if yes { 0x2000 } else { 0 };
+                // SAFETY: the system reads as many bytes as are said, of an array of that size.
+                unsafe { SetInformationJobObject(self.0, 9, limits.as_ptr().cast(), 144) != 0 }
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                let _ = yes;
+                false
+            }
+        }
+    }
+}
+
+/// Asks a program to end. (One in a terminal was told by the terminal; it hears it a second time.)
+fn end_program(id: u32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signum: i32) -> i32;
+        }
+        // SAFETY: a call of the system's, with the id of a program that this one started and has not waited for yet.
+        unsafe { kill(id as i32, 15) };
+    }
+    #[cfg(not(unix))]
+    let _ = id;
 }
 
 /// A path as a `file:` address without what an option of Node's cannot hold.

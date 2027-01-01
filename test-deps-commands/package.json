@@ -1,0 +1,14 @@
+{
+  "name": "rathkit-pack-test-deps-commands",
+  "private": true,
+  "description": "webpack, Rspack and their commands, for tools/run-commands.mjs",
+  "dependencies": {
+    "@rspack/cli": "2.4.0",
+    "@rspack/core": "2.4.0",
+    "@rspack/dev-server": "2.2.5",
+    "webpack": "5.112.2",
+    "webpack-cli": "8.0.0",
+    "webpack-dev-server": "6.4.1"
+  },
+  "packageManager": "pnpm@12.14.0"
+}

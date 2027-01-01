@@ -2,6 +2,7 @@
 // Pack answers: `createBuilder` and `build`. The server that `createServer` gives Vitest has its modules made ready by Pack (runner.mjs). Everything else (the dev server, `mergeConfig`, the parsers) is Vite's own.
 import fs from 'node:fs';
 import * as nodeModule from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 if (typeof nodeModule.registerHooks !== 'function') {
   process.stderr.write(`error: rkp exec needs Node.js 22.15 or later, and this is ${process.version}.\n`);
@@ -19,6 +20,35 @@ function loaded(url, context, next) {
     if (error?.code !== 'ERR_INVALID_RETURN_PROPERTY_VALUE' || context.format || !url.startsWith('file:')) throw error;
     return { format: 'commonjs', shortCircuit: true, source: fs.readFileSync(new URL(url)) };
   }
+}
+
+/**
+ * Before Node 24 a CommonJS file that is imported while there are hooks gets a `require` that fails for ES modules and for Node's own. There it is loaded
+ * with the `require` of every other CommonJS file, and the module that is imported has its exports.
+ */
+const requireFails = Number(process.versions.node.split('.')[0]) < 24;
+function asModule(url) {
+  const file = fileURLToPath(url);
+  const require = nodeModule.createRequire(file);
+  // (`import('./config.js?' + Date.now())` asks for the file as it is now.)
+  if (url.includes('?')) delete require.cache[file];
+  const main = process.argv[1] !== undefined && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === file;
+  let names = [];
+  if (!main) {
+    const own = require(file);
+    const parts = own !== null && (typeof own === 'object' || typeof own === 'function') ? Object.entries(Object.getOwnPropertyDescriptors(own)) : [];
+    // (A getter only where the file names it in quotes, as Node finds it: those of webpack load a part of webpack each.)
+    const text = fs.readFileSync(file, 'utf8');
+    names = parts.filter(([name, part]) => part.enumerable && ('value' in part || own.__esModule || text.includes(`"${name}"`) || text.includes(`'${name}'`)) && /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(name) && name !== 'default').map(([name]) => name);
+  }
+  return {
+    format: 'module',
+    shortCircuit: true,
+    source: `import * as loader from 'node:module';
+const own = ${main ? `loader.Module._load(${JSON.stringify(file)}, null, true)` : `loader.createRequire(${JSON.stringify(file)})(${JSON.stringify(file)})`};
+export { own as default, own as 'module.exports' };
+${names.map((name, i) => `const own${i} = own[${JSON.stringify(name)}];\nexport { own${i} as ${name} };`).join('\n')}`,
+  };
 }
 
 /** Vite's own command line. It takes `createBuilder` from a file inside Vite: here it gets the one that Pack answers. (`--watch` stays Vite's.) */
@@ -43,18 +73,35 @@ async function createBuilder(config, ...rest) {
 
 nodeModule.registerHooks({
   load(url, context, next) {
-    const [file, query] = url.split('?');
-    if (/\/vite\/dist\/node\/cli\.js$/.test(file)) return { format: 'module', shortCircuit: true, source: commandLine(file) };
-    if (/\/@angular\/build\/src\/tools\/esbuild\/bundler-context\.js$/.test(file)) {
-      const source = fs.readFileSync(new URL(file), 'utf8').replace(/require\("esbuild"\)/, `((real) => ({ ...real, build: async (options) => (await import(${JSON.stringify(angular)})).build(real, options), context: async (options) => (await import(${JSON.stringify(angular)})).context(real, options) }))(require("esbuild"))`);
-      return { format: 'commonjs', shortCircuit: true, source };
-    }
-    if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return loaded(url, context, next);
+    const made = answer(url, context, next);
+    // (The conditions are a list or a set.)
+    return requireFails && made.format === 'commonjs' && url.startsWith('file:') && !url.endsWith('?rathkit-real') && [...(context.conditions ?? [])].includes('import') ? asModule(url) : made;
+  },
+});
+
+/** What is loaded for an address: the file, or what stands in for it. */
+function answer(url, context, next) {
+  const [file, query] = url.split('?');
+  if (/\/vite\/dist\/node\/cli\.js$/.test(file)) return { format: 'module', shortCircuit: true, source: commandLine(file) };
+  if (/\/@angular\/build\/src\/tools\/esbuild\/bundler-context\.js$/.test(file)) {
+    const source = fs.readFileSync(new URL(file), 'utf8').replace(/require\("esbuild"\)/, `((real) => ({ ...real, build: async (options) => (await import(${JSON.stringify(angular)})).build(real, options), context: async (options) => (await import(${JSON.stringify(angular)})).context(real, options) }))(require("esbuild"))`);
+    return { format: 'commonjs', shortCircuit: true, source };
+  }
+  // (Rspack 2 is an ES module; Rspack 1 and webpack are CommonJS ones.)
+  if (query !== 'rathkit-real' && /\/(?:@rspack\/core\/dist|webpack\/lib)\/index\.js$/.test(file)) {
+    const tool = file.endsWith('/webpack/lib/index.js') ? 'webpack' : 'rspack';
+    const own = `${host}?app=rspack`;
+    const text = fs.readFileSync(new URL(file), 'utf8');
+    if (!/^export\b/m.test(text)) return { format: 'commonjs', shortCircuit: true, source: `${text}\nglobalThis[Symbol.for('rathkit.guest')] = true;\nmodule.exports = require(${JSON.stringify(fileURLToPath(host))}).packOf(module.exports, ${JSON.stringify(tool)});\n` };
     const real = JSON.stringify(`${file}?rathkit-real`);
-    return {
-      format: 'module',
-      shortCircuit: true,
-      source: `export * from ${real};
+    return { format: 'module', shortCircuit: true, source: `export * from ${real};\nimport { rspack as real } from ${real};\nimport { packOf } from ${JSON.stringify(own)};\nexport const rspack = packOf(real, ${JSON.stringify(tool)});\nexport { rspack as default, rspack as 'module.exports' };\n` };
+  }
+  if (query === 'rathkit-real' || !/\/vite\/dist\/node\/index\.js$/.test(file)) return loaded(url, context, next);
+  const real = JSON.stringify(`${file}?rathkit-real`);
+  return {
+    format: 'module',
+    shortCircuit: true,
+    source: `export * from ${real};
 import * as vite from ${real};
 let count = 0;
 const open = async (config) => (await import(${JSON.stringify(host)} + '?app=' + process.pid + '-' + ++count + '-' + Date.now())).openBuilder(vite, config ?? {});
@@ -72,6 +119,5 @@ export const build = async (config) => {
   return builder.build(builder.environments[builder.config.build.ssr ? 'ssr' : 'client']);
 };
 `,
-    };
-  },
-});
+  };
+}

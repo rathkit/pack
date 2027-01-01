@@ -25,6 +25,7 @@
     "bin",
     "index.js",
     "bridge.js",
+    "tools.js",
     "index.d.ts",
     "client.d.ts",
     "README.md",

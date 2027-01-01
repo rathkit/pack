@@ -1152,6 +1152,16 @@ class Compilation {
       chunk.auxiliaryFiles.delete(file);
     }
   }
+  // (What Rsbuild asks of Rspack's compilations.)
+  __internal__getAssetFilenames() {
+    return Object.keys(this.assets);
+  }
+  __internal__getAssetSource(name) {
+    return this.assets[name];
+  }
+  getAssetBuffer(name) {
+    return this.assets[name] && sourceBytes(this.assets[name]);
+  }
   getAssets() {
     return Object.keys(this.assets).map((name) => ({ name, source: this.assets[name], info: this.assetsInfo.get(name) ?? {} }));
   }
@@ -1212,6 +1222,7 @@ const outputFileSystem = Object.assign(Object.create(fs), {
  * `__internal__registerBuiltinPlugin`. The ones here are carried out in JavaScript; any other is named in a warning.
  */
 const builtinPlugins = {
+  ProvidePlugin: (_compiler, options) => new ProvidePlugin(options).apply(),
   /** The page for the entries: the template (or a default one) with a `<script>` for each initial chunk, as `HtmlRspackPlugin` writes it. */
   HtmlRspackPlugin(compiler, options) {
     const names = options.filename?.length ? options.filename : ['index.html'];
@@ -1333,7 +1344,7 @@ const builtinPlugins = {
 };
 
 /** What Pack does itself, with its own options (`--minify`). */
-const ownWork = new Set(['SwcJsMinimizerRspackPlugin', 'LightningCssMinimizerRspackPlugin']);
+const ownWork = new Set(['HotModuleReplacementPlugin', 'SwcJsMinimizerRspackPlugin', 'LightningCssMinimizerRspackPlugin']);
 
 class Compiler {
   __internal__registerBuiltinPlugin(plugin) {
@@ -1341,6 +1352,13 @@ class Compiler {
     if (make) make(this, plugin.options || {});
     else if (ownWork.has(plugin.name)) return;
     else log('warn', `Rspack's built-in plugin ${plugin.name} is not carried out`);
+  }
+  /** Checks options of a plugin or of the development server with the function that comes with them, as webpack 5.106 and later do. */
+  validate(_schema, value, options, check) {
+    if (this.options.validate === false || !check || check(value)) return;
+    const { name = 'The plugin', baseDataPath = 'options' } = options ?? {};
+    const what = (check.errors ?? []).map(({ instancePath = '', message, params }) => ` - ${baseDataPath}${instancePath.replaceAll('/', '.')} ${message}${params?.additionalProperty ? `: '${params.additionalProperty}'` : ''}`);
+    throw Object.assign(new Error(`Invalid ${baseDataPath} object. ${name} has been initialized using ${/^[aeiou]/.test(baseDataPath) ? 'an' : 'a'} ${baseDataPath} object that does not match the API schema.\n${[...new Set(what)].join('\n')}`), { name: 'ValidationError' });
   }
   constructor(context, options) {
     this.hooks = tolerant(compilerHookTable());
@@ -1363,6 +1381,10 @@ class Compiler {
     this.fsStartTime = undefined;
     this.options = options;
     this.context = context;
+    const targets = toArray(options.target).map(String);
+    const isFor = (pattern) => targets.some((target) => pattern.test(target));
+    this.platform = { web: isFor(/^(?:web|browserslist|es\d+$)/) && !isFor(/^(?:async-)?node|^webworker/), browser: isFor(/^(?:web$|browserslist)/), webworker: isFor(/^webworker/), node: isFor(/^(?:async-)?node/), nwjs: isFor(/^(?:nwjs|node-webkit)/), electron: isFor(/^electron/) };
+    options.output.environment = { document: this.platform.web, ...options.output.environment };
     this.requestShortener = { shorten: (s) => relativeId(String(s)) };
     this.cache = { hooks: { shutdown: new AsyncSeriesHook([]), beginIdle: new SyncHook([]), endIdle: new AsyncSeriesHook([]), storeBuildDependencies: new AsyncSeriesHook(['deps']) }, get: (i, e, cb) => cb(null, undefined), store: (i, e, d, cb) => cb?.(null), beginIdle() {}, endIdle(cb) { cb?.(); }, shutdown(cb) { cb?.(); } };
     this.compilerPath = '';
@@ -1559,7 +1581,8 @@ class ProvidePlugin {
   constructor(definitions) {
     this.definitions = definitions;
   }
-  apply() {
+  apply(compiler) {
+    if (compiler?.[FRONT] && !Object.hasOwn(compiler, '__internal__registerBuiltinPlugin')) return void compiler[FRONT].added.push({ name: 'ProvidePlugin', options: this.definitions });
     wp.provide = { ...(wp.provide ?? {}), ...this.definitions };
   }
 }
@@ -1648,6 +1671,18 @@ const noopPlugins = Object.fromEntries(
   }),
 );
 
+const isColorSupported = () => !process.env.NO_COLOR && process.env.TERM !== 'dumb' && !!process.stdout.isTTY;
+/** `webpack.cli.createColors()`: functions that put a color around a text, or give it back as it is. */
+const createColors = ({ useColor = isColorSupported() } = {}) => {
+  const colors = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'];
+  const upper = (name) => name[0].toUpperCase() + name.slice(1);
+  const codes = {
+    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29], gray: [90, 39], bgGray: [100, 49],
+    ...Object.fromEntries(colors.flatMap((name, i) => [[name, [30 + i, 39]], [`bg${upper(name)}`, [40 + i, 49]], [`${name}Bright`, [90 + i, 39]], [`bg${upper(name)}Bright`, [100 + i, 49]]])),
+  };
+  return { isColorSupported: useColor, ...Object.fromEntries(Object.entries(codes).map(([name, [on, off]]) => [name, (text) => (useColor && text !== '' ? `\x1b[${on}m${text}\x1b[${off}m` : String(text))])) };
+};
+
 class EntryPlugin {
   constructor(context, entry, options) {
     this.context = context;
@@ -1655,6 +1690,8 @@ class EntryPlugin {
     this.options = typeof options === 'string' ? { name: options } : options ?? {};
   }
   apply(compiler) {
+    // (Added to a compiler of a program before its first build, by a development server for example: it is an entry like those of the configuration.)
+    if (compiler[FRONT] && !Object.hasOwn(compiler, '__internal__registerBuiltinPlugin')) return void compiler[FRONT].entries.push({ entry: this.entry, options: this.options });
     compiler.hooks.make.tapAsync('EntryPlugin', (compilation, callback) => {
       if (compiler._entries) {
         compiler._entries.push({ context: this.context, request: this.entry, name: this.options.name });
@@ -1671,6 +1708,13 @@ class EntryPlugin {
   }
   static createDependency(entry, options) {
     return { request: entry, options };
+  }
+}
+
+/** An entry that is a part of every other one, before it. */
+class RuntimeEntryPlugin extends EntryPlugin {
+  constructor(context, entry) {
+    super(context, entry, { name: undefined });
   }
 }
 
@@ -1719,6 +1763,8 @@ const webpackNamespace = {
   RuntimeModule: class RuntimeModule { constructor(name) { this.name = name; } },
   DefinePlugin,
   EnvironmentPlugin,
+  cli: { createColors, isColorSupported },
+  RuntimeEntryPlugin,
   ProvidePlugin,
   BannerPlugin,
   IgnorePlugin,
@@ -1799,7 +1845,7 @@ const wpOptions = () => {
 
 const getCompiler = () => {
   if (!wp.compiler) {
-    wp.compiler = new Compiler(root, wpOptions());
+    wp.compiler = hosted?.compiler ? takeOver(hosted.compiler) : new Compiler(root, wpOptions());
     wp.compilation = new Compilation(wp.compiler, { normalModuleFactory: makeNormalModuleFactory(), contextModuleFactory: { hooks: tolerant({}) } });
   }
   return wp.compiler;
@@ -1826,6 +1872,9 @@ const makeNormalModuleFactory = () => {
 /** `apply` for every plugin, and the hooks that webpack runs when the compiler is created. */
 async function wpInit() {
   const compiler = getCompiler();
+  // (webpack gives the compiler its output folder after the plugins were applied.)
+  const folder = compiler.outputPath;
+  compiler.outputPath = '';
   for (const plugin of wp.plugins) {
     if (typeof plugin === 'function') plugin.call(compiler, compiler);
     else plugin.apply(compiler);
@@ -1843,10 +1892,12 @@ async function wpInit() {
   }
   compiler.hooks.environment.call();
   compiler.hooks.afterEnvironment.call();
+  compiler.outputPath = folder;
   compiler.hooks.entryOption.call(root, wp.config.entry ?? cli.entries ?? []);
   compiler.hooks.afterPlugins.call(compiler);
   compiler.hooks.afterResolvers.call(compiler);
   compiler.hooks.initialize.call();
+  if (hosted?.compiler) addAgain(compiler);
 }
 
 /** The start of a build: everything up to `make`, with a fresh compilation. */
@@ -1865,6 +1916,7 @@ async function wpBuildStart() {
   c.hooks.compile.call(params);
   const compilation = new Compilation(c, params);
   wp.compilation = compilation;
+  if (hosted?.compiler) hosted.compilation = compilation;
   c.hooks.thisCompilation.call(compilation, params);
   c.hooks.compilation.call(compilation, params);
   await c.hooks.make.promise(compilation);
@@ -2050,8 +2102,14 @@ async function wpSeal(bundle) {
   h.beforeRuntimeRequirements.call();
   h.afterRuntimeRequirements.call();
   h.beforeHash.call();
-  compilation.hash = hashText([...chunks].map((k) => k.hash).join(''), 20);
+  compilation.hash = hashText([...[...chunks].map((k) => k.hash), ...Object.values(bundle).filter((item) => item.type !== 'chunk' && item.source !== undefined).map((item) => hashText(item.source, 20))].join(''), 20);
   compilation.fullHash = compilation.hash;
+  // A program may ask which build it is of.
+  for (const [fileName, item] of Object.entries(bundle)) {
+    if (item.type !== 'chunk' || !item.code.includes(HASH_STANDS)) continue;
+    item.code = item.code.replaceAll(HASH_STANDS, compilation.hash);
+    compilation.assets[fileName] = new RawSource(item.code);
+  }
   h.fullHash.call({ digest: () => compilation.hash, update() {} });
   for (const chunk of chunks) h.contentHash.call(chunk);
   h.afterHash.call();
@@ -2072,6 +2130,9 @@ async function wpSeal(bundle) {
   await h.afterSeal.promise();
   await c.hooks.afterCompile.promise(compilation);
 }
+
+/** What stands for the hash of the build in a program that asks for it, until that is known: as long as the hash is. */
+const HASH_STANDS = '__rathkit_hash______';
 
 /** What `emit` hands over: whether to write at all, and the assets plugins left. */
 async function wpEmit() {
@@ -2123,6 +2184,8 @@ async function wpAfterEmit(names, bundle) {
   }
   await c.hooks.afterEmit.promise(compilation);
   compilation.endTime = Date.now();
+  // (The program that made the compiler tells of the end, once the files are there.)
+  if (hosted?.compiler) return;
   const stats = new Stats(compilation);
   for (const warning of compilation.warnings) log('warn', warning?.message ?? String(warning));
   for (const error of compilation.errors) log('error', error?.message ?? String(error));
@@ -2155,7 +2218,7 @@ const wpAdapter = () => ({
     return id.startsWith('\0rathkit:ignored:') ? { code: 'module.exports = {};', moduleType: 'js' } : null;
   },
   async buildEnd(error) {
-    if (error) wp.compiler.hooks.failed.call(error);
+    if (error && !hosted?.compiler) wp.compiler.hooks.failed.call(error);
   },
   async generateBundle(options, bundle) {
     await wpSeal(bundle);
@@ -2169,9 +2232,10 @@ const wpAdapter = () => ({
     await wpAfterEmit(Object.keys(bundle), bundle);
   },
   async closeBundle() {
-    if (!watchMode) await wp.compiler.hooks.shutdown.promise();
+    if (!watchMode && !hosted?.compiler) await wp.compiler.hooks.shutdown.promise();
   },
   async closeWatcher() {
+    if (hosted?.compiler) return;
     wp.compiler.hooks.watchClose.call();
     await wp.compiler.hooks.shutdown.promise();
   },
@@ -2179,6 +2243,31 @@ const wpAdapter = () => ({
     wp.compiler.hooks.invalid.call(id, Date.now());
     wp.compiler.modifiedFiles = new Set(event === 'delete' ? [] : [id]);
     wp.compiler.removedFiles = new Set(event === 'delete' ? [id] : []);
+  },
+});
+
+/** `__resourceQuery` and `__resourceFragment` in a module: what its request had after the file (`./client.js?port=80#now`). */
+const resourceAdapter = () => ({
+  name: 'webpack-resource',
+  transform(code, id) {
+    if (!code.includes('__resource') || id.startsWith('\0')) return null;
+    const [, query, fragment] = /^[^?#]*(\?[^#]*)?(#.*)?$/s.exec(id) ?? [];
+    const own = code.replace(/(?<![\w$.])__resource(Query|Fragment)(?![\w$])/g, (_, which) => JSON.stringify((which === 'Query' ? query : fragment) ?? ''));
+    return own === code ? null : { code: own, map: null };
+  },
+});
+
+/**
+ * The parts of the development servers of webpack and Rspack that run in the page ask the runtime for an update when a file has changed. Here there is none to
+ * find, which each of them answers as it does with webpack: it loads the page again.
+ */
+const devClientAdapter = () => ({
+  name: 'webpack-dev-client',
+  transform(code, id) {
+    if (!/[\\/](?:webpack[\\/]hot|@rspack[\\/]core[\\/]hot|webpack-dev-middleware[\\/]client)[\\/]/.test(id)) return null;
+    const own = code.replace(/\b(?:module\.hot|import\.meta\.webpackHot)\b/g, '__hot');
+    if (own === code) return null;
+    return { code: `const __hot = { check: () => Promise.resolve(null), apply: () => Promise.resolve(null), status: () => 'idle', addStatusHandler() {}, removeStatusHandler() {}, accept() {}, decline() {}, dispose() {} }; ${own}`, map: null };
   },
 });
 

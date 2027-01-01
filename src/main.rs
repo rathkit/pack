@@ -106,13 +106,18 @@ fn real_main() -> ExitCode {
         // Which tool a project builds with, and the equivalent commands: `rkp migrate [DIR] [--write]` (src/migrate.rs).
         Some((cmd, rest)) if cmd == "migrate" => migrate_command(rest),
         // A framework's own command, with the builds it asks Vite for done here: `rkp exec astro build` (src/plugins/exec.mjs).
-        Some((cmd, rest)) if cmd == "exec" && !rest.is_empty() => match rathkit_pack::plugins::exec(&rest[0], &rest[1..]) {
+        Some((cmd, rest)) if cmd == "exec" && !rest.is_empty() => match rathkit_pack::plugins::exec(&rest[0], &rest[1..], || {
+            catch_interrupt();
+            &INTERRUPTED
+        }) {
             Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
             Err(message) => {
                 eprintln!("error: rkp exec: {message}");
                 ExitCode::FAILURE
             }
         },
+        // For `rkp(options)` of the npm package.
+        Some((cmd, [])) if cmd == "--plugin-host" => help(rathkit_pack::plugins::host_source()),
         // For Vitest under `rkp exec` (src/plugins/exec.mjs): the modules that its tests need, made ready for Vite's module runner.
         Some((cmd, [])) if cmd == "--runner-modules" => {
             let mut request = String::new();
@@ -769,6 +774,7 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
     let mut env_prefixes: Vec<String> = Vec::new();
     let mut env_files = true;
     let mut public_path_given = false;
+    let mut chunk_global: Option<String> = None;
     let mut metafile: Option<String> = None;
     let mut list_files: Option<String> = None;
     let mut dts = false;
@@ -835,6 +841,8 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
             "--tsconfig" => tsconfig_path = it.next().cloned(),
             "--no-tsconfig" => use_tsconfig = false,
             "--splitting" => bundle_options.splitting = true,
+            "--chunk-global" => chunk_global = it.next().cloned(),
+            arg if arg.starts_with("--chunk-global=") => chunk_global = Some(arg["--chunk-global=".len()..].to_string()),
             "--federation" => federation_file = it.next().cloned(),
             "--cors-origin" => cors_origins.extend(it.next().cloned()),
             "--real-federation-plugin" => real_federation_plugin = true,
@@ -1805,8 +1813,23 @@ fn bundle_once(args: &[String], serve: bool) -> Done {
         state.allow_origins(origins);
     }
     // Workers are scripts built on their own; the files they read and the files they copy are noted for the build that asked.
+    // How a library of a webpack configuration gives out its exports (see `libraryAround` in compiler.mjs): the text before them and after them, or,
+    // for CommonJS, a line at the end of the file.
+    let around = std::env::var("RATHKIT_LIBRARY").ok().and_then(|text| rathkit_pack::json::Json::parse(&text).ok());
+    let part = |name: &str| around.as_ref().and_then(|json| json.get(name)).and_then(|value| value.as_str()).map(str::to_string);
+    bundle_options.entry_footer = part("footer");
+    bundle_options.chunk_comments = around.is_some();
+    if bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.splitting {
+        bundle_options.scripts = Some(rathkit_pack::bundle::Scripts {
+            name: chunk_global.unwrap_or_else(|| "rkpChunks".to_string()),
+            base: Some(options.public_path.clone()).filter(|path| path.starts_with('/') || path.contains("://")),
+            apart: around.as_ref().is_some_and(|json| json.get("apart").is_some()),
+            around: part("before").zip(part("after")),
+        });
+    }
     let workers = std::sync::Arc::new(WorkerLog::default());
     let (mut for_workers, mut worker_bundle) = (options.clone(), bundle_options.clone());
+    worker_bundle.entry_footer = None;
     if let Some((defines, mut conditions)) = worker_options {
         conditions.extend(options.resolve.conditions.iter().filter(|c| *c == "production" || *c == "development").cloned());
         conditions.dedup();
@@ -2477,7 +2500,9 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
         let linked = rathkit_pack::link::link(&graph);
         let shaken = if treeshake { rathkit_pack::shake::shake(&graph, &linked) } else { rathkit_pack::shake::keep_everything(&graph) };
         let mut o = bundle_options.clone();
-        o.format = rathkit_pack::bundle::Format::Esm;
+        // Where the page has plain scripts a worker is started as one: a script by itself, which works as a module too.
+        let script = o.scripts.take().is_some();
+        o.format = if script { rathkit_pack::bundle::Format::Iife } else { rathkit_pack::bundle::Format::Esm };
         o.global_name = None;
         o.splitting = false;
         o.sourcemap = rathkit_pack::bundle::SourceMapMode::None;
@@ -2495,7 +2520,7 @@ fn worker_builder(cwd: std::path::PathBuf, options: rathkit_pack::graph::GraphOp
         // What the worker loads with `import()` can be files of its own. No file imports from the worker's script, whose name is not known yet:
         // what both need is a file as well.
         let loads = graph.modules.iter().any(|m| m.record.requests.iter().any(|r| r.kind == rathkit_pack::module::RequestKind::Dynamic));
-        if let Some(names) = chunks.as_ref().filter(|_| !alone && loads) {
+        if let Some(names) = chunks.as_ref().filter(|_| !alone && loads && !script) {
             let mut o = o.clone();
             o.splitting = true;
             o.entry_names = vec![Some(o.file_name.take().unwrap_or_else(|| "worker.js".to_string()))];
@@ -2691,15 +2716,11 @@ fn run_build(job: &Job) -> Outcome {
                 Err(message) => eprintln!("warning: optimization.splitChunks.cacheGroups: {message}; the chunks are made without them"),
             }
         } else if !host.info.split_groups.is_empty() {
-            eprintln!("warning: optimization.splitChunks.cacheGroups only shape the chunks with --splitting (the esm format); this build makes one file");
+            eprintln!("warning: optimization.splitChunks.cacheGroups only shape the chunks with --splitting ; this build makes one file");
         }
     }
     if entries.len() > job.entries.len() {
         // Every chunk a plugin asked for is a file of its own.
-        if bundle_options.format != rathkit_pack::bundle::Format::Esm {
-            eprintln!("error: a plugin emitted chunks, which need the esm format (--format esm)");
-            return outcome;
-        }
         bundle_options.splitting = true;
     }
     // `--preserve-modules`: every module of the project is an entry too, so each keeps all its exports and has a file of its own.
@@ -2777,7 +2798,7 @@ fn run_build(job: &Job) -> Outcome {
         return outcome;
     }
     let shake_at = Instant::now();
-    let entry_exports = !(bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none());
+    let entry_exports = !(bundle_options.format == rathkit_pack::bundle::Format::Iife && bundle_options.global_name.is_none() && bundle_options.scripts.as_ref().is_none_or(|scripts| scripts.around.is_none()));
     let shaken = if job.treeshake { rathkit_pack::shake::shake_entries(&graph, &linked, entry_exports) } else { rathkit_pack::shake::keep_everything(&graph) };
     if timing {
         eprintln!("  shake: {:.1} ms{}", shake_at.elapsed().as_secs_f64() * 1000.0, rathkit_pack::par::memory_note());
@@ -3187,7 +3208,8 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
     if let Some(host) = &job.host {
         host.set_watch_mode(true);
     }
-    let config_path = job.config_file.as_ref().map(|f| job.cwd.join(f));
+    // (The plugins of a program that runs this one are in no file.)
+    let config_path = job.config_file.as_ref().filter(|f| *f != "rathkit:plugins").map(|f| job.cwd.join(f));
     // Kept for as long as the server runs: dropping it ends the HTTPS proxy.
     let mut _proxy = None;
     // Where the server is, once it is listening: the address of the page and its port.

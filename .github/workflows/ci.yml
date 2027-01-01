@@ -114,6 +114,11 @@ jobs:
       - run: node tools/run-angular.mjs
       - run: pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts
       - run: node tools/run-rsbuild.mjs
+      - run: pnpm install --dir test-deps-commands --frozen-lockfile --ignore-scripts
+      - run: node tools/run-commands.mjs
+      - run: node tools/run-scripts.mjs
+      - run: node tools/run-in-code.mjs
+      - run: node tools/check-types.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
@@ -289,6 +294,11 @@ jobs:
       - run: node tools/run-angular.mjs
       - run: pnpm install --dir test-deps-rsbuild --frozen-lockfile --ignore-scripts
       - run: node tools/run-rsbuild.mjs
+      - run: pnpm install --dir test-deps-commands --frozen-lockfile --ignore-scripts
+      - run: node tools/run-commands.mjs
+      - run: node tools/run-scripts.mjs
+      - run: node tools/run-in-code.mjs
+      - run: node tools/check-types.mjs
       - run: node tools/run-hot-update.mjs
       - run: node tools/run-assets.mjs
       - run: node tools/run-webpack-conformance.mjs
