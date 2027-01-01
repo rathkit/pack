@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
 const files = {
@@ -138,11 +139,68 @@ const programs = {
     const style = await look("getComputedStyle(document.body).color + globalThis.kept", '255');
     fs.writeFileSync(path.join(dir, 'src/main.js'), "document.title = 'third';\n");
     const third = await look("document.title + globalThis.kept", 'third');
-    const others = [await get('/robots.txt'), await get('/after'), (await get('/nothing.txt'))[0], (await get('/src/server.js'))[2].includes('render')];
+    const others = [await get('/robots.txt'), (await get('/after'))[2].includes('<i>/index.html /after function</i>'), (await get('/nothing.txt'))[0], (await get('/src/server.js'))[2].includes('render')];
     const { render } = await server.ssrLoadModule('/src/server.js');
     const made = [render(), server.resolvedUrls.local[0] === `${at}/`, server.config.root === dir];
     await server.close();
     return [first, hello, back, second, style, third, others, made, said];
+  },
+  'what plugins do with the server': async (v, dir, { visit }) => {
+    const data = path.join(dir, 'data.txt');
+    const other = path.join(dir, 'other.txt');
+    fs.writeFileSync(data, 'one');
+    fs.writeFileSync(other, 'a');
+    fs.writeFileSync(path.join(dir, 'src/main.js'), "import data from 'virtual:data';\nimport { name } from './name.ts';\nimport other from 'virtual:other';\nglobalThis.first ??= data;\ndocument.title = [data, name, other].join();\nif (import.meta.hot) import.meta.hot.accept('virtual:other', (m) => { document.title = [data, name, m.default, globalThis.kept].join(); });\n");
+    let server;
+    const plugin = {
+      name: 'own', resolveId: (id) => (/^virtual:/.test(id) ? `\0${id}` : null), load: (id) => (/^\0virtual:/.test(id) ? `export default ${JSON.stringify(fs.readFileSync(id.endsWith('data') ? data : other, 'utf8'))}` : null),
+      configureServer(made) {
+        server = made;
+        made.watcher.on('change', (file) => {
+          if (path.basename(file) !== 'data.txt') return;
+          made.moduleGraph.invalidateModule(made.moduleGraph.getModuleById('\0virtual:data'));
+          made.ws.send({ type: 'full-reload' });
+        });
+      },
+      handleHotUpdate({ file, server: own }) { if (path.basename(file) === 'other.txt') { const module = own.moduleGraph.getModuleById('\0virtual:other'); own.moduleGraph.invalidateModule(module); return [module]; } },
+    };
+    await v.createServer({ root: dir, configFile: false, define: { NAME: '1' }, plugins: [plugin], server: { port: 0, host: '127.0.0.1' }, ...quiet });
+    await server.listen();
+    const look = await visit(`http://127.0.0.1:${server.httpServer.address().port}/`);
+    const said = [await look('document.title', 'one,name,a')];
+    await look('globalThis.kept = 1');
+    await new Promise((done) => setTimeout(done, 300));
+    fs.writeFileSync(other, 'b');
+    said.push(await look('document.title', ',b'));
+    fs.writeFileSync(data, 'two');
+    said.push(await look('document.title + globalThis.kept', 'two'));
+    fs.writeFileSync(data, 'three');
+    await server.reloadModule(server.moduleGraph.getModuleById('\0virtual:data'));
+    said.push(await look('document.title', 'three'));
+    fs.writeFileSync(path.join(dir, 'src/name.ts'), 'export const name = ;\n');
+    await look('String(!!document.querySelector("vite-error-overlay") || /Build error/.test(document.body.innerText))', 'true');
+    fs.writeFileSync(path.join(dir, 'src/name.ts'), "export const name = 'good';\n");
+    said.push(await look('document.title', 'good'));
+    await server.close();
+    return said;
+  },
+  'React with its plugin': async (v, dir, { visit, install }) => {
+    if (!install(dir, ['react', 'react-dom', '@vitejs/plugin-react'])) return ['not installed'];
+    const { default: react } = await import(pathToFileURL(path.join(fs.realpathSync(path.join(dir, 'node_modules/@vitejs/plugin-react')), 'dist/index.js')).href);
+    fs.writeFileSync(path.join(dir, 'src/main.js'), "import { createElement } from 'react';\nimport { createRoot } from 'react-dom/client';\nimport App from './App.tsx';\nconst root = document.createElement('div');\ndocument.body.append(root);\ncreateRoot(root).render(createElement(App));\n");
+    const app = (text) => `import { useState } from 'react';\nexport default function App() {\n  const [count, set] = useState<number>(0);\n  return <button onClick={() => set(count + 1)}>${text} {count}</button>;\n}\n`;
+    fs.writeFileSync(path.join(dir, 'src/App.tsx'), app('one'));
+    const server = await v.createServer({ root: dir, configFile: false, plugins: [react()], server: { port: 0, host: '127.0.0.1' }, ...quiet });
+    await server.listen();
+    const look = await visit(`http://127.0.0.1:${server.httpServer.address().port}/`);
+    const said = [await look('document.body.innerText.trim()', 'one 0')];
+    await look("document.querySelector('button').click()");
+    said.push(await look('document.body.innerText.trim()', 'one 1'));
+    await new Promise((done) => setTimeout(done, 300));
+    fs.writeFileSync(path.join(dir, 'src/App.tsx'), app('two'));
+    said.push(await look('document.body.innerText.trim()', 'two'));
+    await server.close();
+    return said;
   },
   'a server as a middleware': async (v, dir, { visit }) => {
     const server = await v.createServer({ root: dir, configFile: false, base: '/app/', appType: 'custom', define: { NAME: '1' }, server: { middlewareMode: true, ws: false }, ...quiet });
@@ -172,7 +230,7 @@ const programs = {
     const first = [await title(address(one), 'one'), await title(address(two), 'one'), await title(`${address(one)}about.html`, 'about')];
     await two.close();
     fs.writeFileSync(path.join(dir, 'vite.config.js'), "export default { define: { NAME: '\"other\"' }, server: { host: '127.0.0.1' } };\n");
-    await until(() => one.config.define.NAME === '"other"');
+    await until(() => one.config.define.NAME === '"other"' && one.httpServer.address());
     const second = await title(address(one), 'other');
     await one.close();
     return [first, second];

@@ -358,12 +358,16 @@ export interface Rkp {
   analyzeMetafileSync(tool: 'esbuild', metafile: import('esbuild').Metafile | string, options?: import('esbuild').AnalyzeMetafileOptions): string;
 }
 
-/** The functions of Vite: `rkp.createBuilder('vite', config)` in place of `createBuilder(config)`. */
+/** The functions of Vite: `rkp.createServer('vite', config)` in place of `createServer(config)`. */
 export interface Rkp {
   // @ts-ignore
   build(tool: 'vite', config?: import('vite').InlineConfig): ReturnType<typeof import('vite').build>;
   // @ts-ignore
   createBuilder(tool: 'vite', config?: import('vite').InlineConfig): Promise<import('vite').ViteBuilder>;
+  // @ts-ignore
+  createServer(tool: 'vite', config?: import('vite').InlineConfig | import('vite').ResolvedConfig): Promise<import('vite').ViteDevServer>;
+  // @ts-ignore
+  preview(tool: 'vite', config?: import('vite').InlineConfig): Promise<import('vite').PreviewServer>;
 }
 export const rkp: Rkp;
 

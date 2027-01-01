@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -63,6 +64,24 @@ function behind(server, known) {
   let ready = null;
   let closed = false;
 
+  // Plugins say that a module is out of date, which no file tells Pack of: it is asked for a build (`signal` is a file that it watches). What is
+  // said at the same time is one build, and what is sent to the pages waits for it.
+  const signal = path.join(fs.realpathSync.native(os.tmpdir()), `rathkit-again-${key}`);
+  let asked = null;
+  const again = (ids = []) => {
+    if (!ready || closed) return;
+    if (!asked) {
+      const made = { ids: new Set() };
+      made.done = new Promise((resolve) => { made.end = resolve; });
+      asked = made;
+      setTimeout(() => {
+        fs.writeFileSync(signal, String(++count));
+        setTimeout(made.end, 3000).unref();
+      }, 5);
+    }
+    for (const id of ids) asked.ids.add(id);
+  };
+
   const user = config.plugins.filter(({ name }) => !known.has(name) && !name.startsWith('rathkit:'));
   const list = user.map((plugin) => Object.create(plugin, Object.fromEntries(CALLED.map((name) => [name, { value: undefined, enumerable: true }]))));
   const asksHot = user.some((plugin) => plugin.hotUpdate || plugin.handleHotUpdate);
@@ -84,6 +103,7 @@ function behind(server, known) {
       return config.base.startsWith('/') ? config.base : '/';
     },
     async hotUpdate(file) {
+      if (file.endsWith(path.basename(signal))) return [...(asked?.ids ?? [])];
       if (!asksHot) return null;
       const [{ said }, name] = verdict(file);
       // (A file that Vite does not watch is never spoken of.)
@@ -97,10 +117,12 @@ function behind(server, known) {
     const builds = (globalThis[Symbol.for('rathkit.hosted-builds')] ??= new Map());
     const alias = config.resolve.alias.filter(({ replacement }) => typeof replacement !== 'string' || !/[\\/]vite[\\/]dist[\\/]client[\\/]/.test(replacement));
     const { plugins: _plugins, ...rest } = config;
-    const shared = { config: rest, list, hookExternals: [], settings: Object.fromEntries(SETTINGS.map((name) => [name, config[name]])), configOptions: { define: { ...config.define }, alias }, resolved: config };
+    // (What Vite says of the surroundings: which files it read them from, and whether this is for production, is its to say.)
+    const define = { ...Object.fromEntries(Object.entries(config.env).map(([name, value]) => [`import.meta.env.${name}`, JSON.stringify(value)])), ...config.define };
+    const shared = { config: rest, list, hookExternals: [], settings: Object.fromEntries(SETTINGS.map((name) => [name, config[name]])), configOptions: { define, alias }, resolved: config };
     const own = config.environments.client;
-    const environment = { name: 'client', server: false, options: { ...own, define: { ...config.define, ...own.define } } };
-    const target = { name: 'client', config: { ...config, ...own, define: { ...config.define, ...own.define } } };
+    const environment = { name: 'client', server: false, options: { ...own, define: { ...define, ...own.define } } };
+    const target = { name: 'client', config: { ...config, ...own, define: { ...define, ...own.define } } };
     line = net.createServer({ noDelay: true }, (socket) => {
       sockets.add(socket);
       socket.on('error', () => {});
@@ -110,15 +132,19 @@ function behind(server, known) {
       import(`${host}?build=${copy}`).catch((error) => { config.logger.error(String(error?.stack ?? error)); socket.destroy(); });
     });
     await new Promise((resolve, reject) => line.once('error', reject).listen(0, '127.0.0.1', resolve));
+    fs.writeFileSync(signal, '');
     const file = config.configFile ?? path.join(config.root, 'vite.config.mjs');
-    const args = ['serve', ...pages, '--config', file, '--mode', config.mode, '--platform-browser', '--host', '127.0.0.1', '--port', '0', ...(config.server.hmr === false ? [] : ['--hmr'])];
-    child = spawn(process.env.RATHKIT_EXE, args, { cwd: config.root, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${line.address().port}:${token}` } });
+    const args = ['serve', ...pages, '--config', file, '--mode', config.mode, '--platform-browser', '--host', '127.0.0.1', '--port', '0', ...(config.server.hmr === false ? [] : ['--hmr', ...(config.isProduction ? ['--no-react-refresh'] : [])])];
+    child = spawn(process.env.RATHKIT_EXE, args, { cwd: config.root, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${line.address().port}:${token}`, RATHKIT_REBUILD_FILE: signal } });
     const stop = () => child.kill();
     process.once('exit', stop);
     let said = '';
     child.stderr.setEncoding('utf8').on('data', (text) => {
       said = (said + text).slice(-10000);
-      if (text.trim()) config.logger[/(?:^|\n)(?:\S+: )?error: /.test(text) ? 'error' : 'warn'](text.trimEnd());
+      // (A build is done, or has failed.)
+      if (asked && /^(?:rebuilt in |(?:\S+: )?error: )/m.test(text)) { asked.end(); asked = null; }
+      const shown = text.replace(/^(?:watching \d+ files? .*|rebuilt in \d.*)\n?/gm, '').trimEnd();
+      if (shown) config.logger[/^(?:\S+: )?error: /m.test(shown) ? 'error' : /^(?:\S+: )?warning: /m.test(shown) ? 'warn' : 'info'](shown);
     });
     return new Promise((resolve, reject) => {
       let out = '';
@@ -149,7 +175,12 @@ function behind(server, known) {
     isNeeded: pages.length > 0,
     start,
     listeners,
-    send(payload) { inside?.send({ event: 'ws', payload: JSON.stringify(payload) }); },
+    again,
+    send(payload) {
+      const send = () => inside?.send({ event: 'ws', payload: JSON.stringify(payload) });
+      if (asked) asked.done.then(send);
+      else send();
+    },
     /** `null`: a page with a script that Pack does not have. */
     async page(url, html, originalUrl) {
       await start();
@@ -191,12 +222,16 @@ function behind(server, known) {
       const all = [...(inside?.moduleGraph.getModulesByFile(file) ?? [])];
       const same = all.length === modules.length && all.every((module) => modules.some(({ id }) => id === module.id));
       const [{ tell }, name] = verdict(file);
-      tell(same ? null : modules.map(({ id }) => id).filter(Boolean));
+      const ids = modules.map(({ id }) => id).filter(Boolean);
+      tell(same ? null : ids);
+      // (A file that Pack has not read: nothing but the hook says what it means.)
+      if (all.length === 0 && ids.length > 0) again(ids);
       setTimeout(() => waiting.delete(name), 1000).unref();
     },
     graph: () => inside?.moduleGraph,
     async close() {
       closed = true;
+      fs.rmSync(signal, { force: true });
       const builds = globalThis[Symbol.for('rathkit.hosted-builds')];
       const ended = child && child.exitCode === null && child.signalCode === null ? new Promise((resolve) => child.once('close', resolve)) : null;
       child?.kill('SIGINT');
@@ -211,6 +246,8 @@ function behind(server, known) {
 /** The two plugins that put Pack behind a server of Vite's: one before all others, and one after them. */
 function serverPlugins(known) {
   let pack = null;
+  // (Vite makes the new server before it closes the old one when it starts again, with these same plugins.)
+  const open = [];
   const first = {
     name: 'rathkit:before',
     enforce: 'pre',
@@ -223,6 +260,7 @@ function serverPlugins(known) {
       order: 'pre',
       handler(server) {
         pack = behind(server, known);
+        open.push(pack);
         if (!pack.isNeeded) return;
         const own = pack;
         // What plugins and programs send to the pages goes to those of Pack too, and they hear what these say.
@@ -254,7 +292,11 @@ function serverPlugins(known) {
         for (const name of ['invalidateModule', 'invalidateAll']) {
           const byVite = graph[name].bind(graph);
           graph[name] = (...args) => {
-            own.graph()?.[name](...args);
+            const ours = own.graph();
+            if (ours && (name === 'invalidateAll' || ours.getModuleById(args[0]?.id))) {
+              ours[name](...args);
+              own.again();
+            }
             if (name === 'invalidateAll' || graph.idToModuleMap.get(args[0]?.id) === args[0]) byVite(...args);
           };
         }
@@ -264,6 +306,13 @@ function serverPlugins(known) {
         client.listen = async () => void client.hot.listen?.();
         const byVite = client.transformRequest.bind(client);
         client.transformRequest = async (...args) => (await (listening ??= listen(server)), byVite(...args));
+        const { reloadModule } = server;
+        server.reloadModule = async (module) => {
+          const ours = own.graph()?.getModuleById(module.id);
+          if (!ours) return reloadModule(module);
+          own.graph().invalidateModule(ours);
+          own.again([module.id]);
+        };
         const page = server.transformIndexHtml;
         server.transformIndexHtml = async (url, html, originalUrl) => (await own.page(url, html, originalUrl)) ?? page(url, html, originalUrl);
       },
@@ -291,7 +340,7 @@ function serverPlugins(known) {
         return modules.filter((module) => !byPack.includes(module));
       },
     },
-    closeServer: () => pack?.close(),
+    closeServer: () => open.shift()?.close(),
   };
   return { first, last };
 }

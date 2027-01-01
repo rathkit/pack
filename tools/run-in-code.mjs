@@ -214,6 +214,13 @@ async function shown(dir, expression, word) {
   return said + uncaught.join();
 }
 
+/** Puts packages of the test projects into the project; `false` when one is not installed. */
+shown.install = (dir, names) => names.every((name) => {
+  const from = find(name);
+  const to = path.join(dir, 'node_modules', name);
+  if (from) fs.mkdirSync(path.dirname(to), { recursive: true }), fs.symlinkSync(from, to, 'junction');
+  return !!from;
+});
 /** Opens an address, and gives what asks the page: the value of an expression once all the words are in it. */
 shown.visit = async (url) => {
   if (!page) return async () => 'no browser';
@@ -254,6 +261,7 @@ for (const [name, tool] of Object.entries(tools)) {
       }
       said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
     }
+    if (process.env.RATHKIT_SHOW) console.log(`${title}\n${said[1]}`);
     if (said[0] === said[1] && said[0].trim()) continue;
     failed++;
     console.log(`FAIL ${name}: ${title}\n--- ${name}\n${said[0].slice(0, 900)}\n--- Pack\n${said[1].slice(0, 900)}`);

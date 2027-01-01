@@ -20,6 +20,10 @@ export async function right() {
   if (Array.isArray(made)) made.map(({ output }) => output[0].code);
   const builder = await rkp.createBuilder('vite', { configFile: false });
   await builder.build(builder.environments.client);
+  const front = await rkp.createServer('vite', { server: { middlewareMode: true }, appType: 'custom' });
+  front.middlewares.use((_req, _res, next) => next());
+  await front.transformIndexHtml('/', '<html></html>');
+  (await rkp.preview('vite', { preview: { port: 1 } })).printUrls();
   const { files } = await rkp({ entries: 'src/main.ts', outdir: 'dist' });
   const server = await rkp.serve({ entries: 'src/main.ts', port: 5173 });
   return [files.length, server.url];

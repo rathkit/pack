@@ -3303,7 +3303,11 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         host.set_watch_mode(true);
     }
     // (The plugins of a program that runs this one are in no file.)
-    let config_path = job.config_file.as_ref().filter(|f| *f != "rathkit:plugins").map(|f| job.cwd.join(f));
+    // (The process that hosts the plugins has read the configuration, and starts us again when it changes.)
+    let is_hosted = std::env::var_os("RATHKIT_BUILD_HOST").is_some();
+    // It asks for a build of its own accord by writing this file: a plugin has said that a module is out of date.
+    let asks = std::env::var_os("RATHKIT_REBUILD_FILE").map(std::path::PathBuf::from);
+    let config_path = job.config_file.as_ref().filter(|f| *f != "rathkit:plugins" && !is_hosted).map(|f| job.cwd.join(f));
     // Kept for as long as the server runs: dropping it ends the HTTPS proxy.
     let mut _proxy = None;
     // Where the server is, once it is listening: the address of the page and its port.
@@ -3392,7 +3396,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
         let read: std::collections::HashSet<_> = if outcome.optional.is_empty() { Default::default() } else { outcome.watched.iter().collect() };
         let optional = outcome.optional.iter().chain(job.restart_files.iter()).filter(|p| !read.contains(p)).collect();
         let pages = job.served_pages.iter().map(|page| &page.file);
-        let paths = outcome.watched.iter().chain(outcome.optional.iter()).chain(config_path.iter()).chain(job.restart_files.iter()).chain(pages);
+        let paths = outcome.watched.iter().chain(outcome.optional.iter()).chain(config_path.iter()).chain(asks.iter()).chain(job.restart_files.iter()).chain(pages);
         let mut fresh = std::collections::HashSet::new();
         *stamps = carry_stamps(paths, stamps, &optional, began, &mut fresh);
         eprintln!("watching {} files (Ctrl-C to stop)", stamps.len());
@@ -3552,7 +3556,7 @@ fn watch_loop(job: std::sync::Arc<Job>) -> Done {
             restart = true;
             break;
         }
-        for (path, _) in &changed {
+        for (path, _) in changed.iter().filter(|(path, _)| asks.as_ref() != Some(path)) {
             eprintln!("changed: {}", path.strip_prefix(&job.cwd).unwrap_or(path).display());
         }
         let looked_again = resolutions_dirty || changed.iter().any(|(p, e)| *e != "update" || p.extension().is_some_and(|x| x == "json"));
