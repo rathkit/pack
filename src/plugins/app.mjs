@@ -299,15 +299,13 @@ async function buildOutput(target, ownOutput, { mayBeNone, isFirst, watch }) {
     // somebody else it goes to the logger of the configuration, as Vite's own messages do, and what is wrong is in the error.
     const child = spawn(process.env.RATHKIT_EXE, args, { cwd: root, stdio: guest ? ['ignore', 'pipe', 'pipe'] : ['ignore', 2, 2], env: { ...process.env, RATHKIT_APP: '', RATHKIT_BUILD_HOST: `${server.address().port}:${token}`, ...(isWritten ? {} : { RATHKIT_MAP_BASE: outdirOf(target) }) } });
     let said = '';
-    let rest = '';
+    let told = '';
     child.stderr?.setEncoding('utf8').on('data', (text) => { said += text; });
-    child.stdout?.setEncoding('utf8').on('data', (text) => {
-      const lines = (rest + text).split(/\r?\n/);
-      rest = lines.pop();
-      if (isWritten) for (const line of lines) target.logger.info(line);
-    });
+    child.stdout?.setEncoding('utf8').on('data', (text) => { told += text; });
     const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
     if (code !== 0) throw failureOf(name, said);
+    // (One message: a program may draw a box around each, as Storybook does.)
+    if (isWritten && told.trim()) target.logger.info(told.trimEnd());
     if (said.trim()) target.logger.warn(said.trimEnd());
     // The pages and the source maps are files of the result too.
     const there = new Set(output.map((file) => file.fileName));

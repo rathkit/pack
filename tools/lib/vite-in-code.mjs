@@ -3,6 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 const files = {
   'index.html': '<!doctype html><html><head><title>a</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
@@ -22,7 +23,7 @@ const inside = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: tr
 const plain = (name) => name.replace(/-[\w-]{8}\./, '-HASH.');
 // (Pack writes a source map for style sheets as well, and Vite a file of helpers for CommonJS. What the files of one build call the things they share is their own.)
 const shape = ({ output }) => output.filter((file) => !/\.css\.map$|^rolldown-runtime/.test(file.fileName)).map((file) => [file.type, plain(file.fileName), file.type === 'chunk' ? [file.isEntry, file.isDynamicEntry, file.name, file.isEntry || file.isDynamicEntry ? file.exports : [], file.dynamicImports.map(plain), typeof file.code] : [file.names ?? [], typeof file.source === 'string']]).sort((a, b) => (a[1] < b[1] ? -1 : 1));
-const caught = (call) => Promise.resolve().then(call).then(() => 'went well', (error) => error);
+const caught = (call) => Promise.resolve().then(call).then(() => 'went well', (error) => Object.assign(error, { message: stripVTControlCharacters(error.message) }));
 const run = (dir, text, more = ['--input-type=module']) => { const { stdout, stderr } = spawnSync(process.execPath, [...more, '-e', text], { cwd: dir, encoding: 'utf8' }); return (stdout + stderr.split('\n').filter((line) => /Error/.test(line)).join()).trim(); };
 const until = async (true_) => { for (const end = Date.now() + 9000; Date.now() < end; await new Promise((done) => setTimeout(done, 20))) if (true_()) return true; return false; };
 
