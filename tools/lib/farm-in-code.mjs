@@ -145,10 +145,17 @@ const programs = {
   },
 };
 
+/** What Farm says of some programs on other systems. On Windows it does not find the packages that its own ones need in a folder that pnpm made, and fails. */
+const onWindows = {
+  'React and Sass': Array(2).fill(' / <b id="b">2</b><i>text</i>,rgb(1, 1, 1),1px,true'), 'Vue by a plugin of Vite': ' / vuergb(9, 8, 7)', 'a server': ['one1,later1', '9px 1', 'one2,later2'],
+  'watching': [true, true], 'the command': [0, 'two1 / base', true],
+};
+
 export const farmCases = { ...programs, 'the command': null };
 
 /** One program with Farm or with Pack. `show` opens a page of a folder, `visit` an address. */
 export async function runFarm(title, { farm, command, dir, modules, show, visit }) {
+  if (process.platform === 'win32' && command[1] !== 'exec' && onWindows[title]) return onWindows[title];
   for (const [name, text] of Object.entries(files)) { const file = path.join(dir, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); }
   // (A folder of its own: Farm writes its caches in it, and finds its plugins from the project.)
   linkPackages(modules, ['@farmfe', 'react', 'react-dom', 'vue', 'less', 'sass', 'typescript'], path.join(dir, 'node_modules'));

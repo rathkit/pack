@@ -17,7 +17,8 @@ const wrong = (message) => Object.assign(new Error(message), { code: 'GenericFai
 
 /** What a plugin in Rust does that Pack does itself, or that there is no need for. */
 const KNOWN = { 'plugin-react': 'react', 'plugin-sass': 'sass', 'plugin-replace-dirname': 'dirname', 'plugin-progress': 'nothing', 'plugin-dts': undefined };
-const nameOfPlugin = (file) => file.match(/plugin-[a-z][a-z-]*/g)?.at(-1).replace(/-(?:darwin|linux|win32|freebsd).*$|-$/, '') ?? path.basename(file);
+/** (The file of one is in `plugin-react-linux-x64-gnu` or `plugin-react-win32-x64-msvc`.) */
+const nameOfPlugin = (file) => file.match(/plugin-[a-z][a-z-]*/g)?.at(-1).replace(/-(?:darwin|linux|win|freebsd)(?:-.*)?$|-$/, '') ?? path.basename(file);
 
 /** The kind a file has before a plugin says another: the ending of its name. */
 const TYPES = { mjs: 'js', cjs: 'js', js: 'js', jsx: 'jsx', ts: 'ts', mts: 'ts', cts: 'ts', tsx: 'tsx', css: 'css', html: 'html', htm: 'html', json: 'json' };
@@ -322,7 +323,8 @@ export class Compiler {
       this.told = true;
       const { groups, enforceResources } = config.partialBundling ?? {};
       if (groups?.length || enforceResources?.length) console.warn('[ Farm ] The rules of partialBundling are not followed: Pack decides which files share code.');
-      if (config.runtime?.plugins?.length) console.warn('[ Farm ] runtime.plugins are not loaded: the output of Pack has no runtime of Farm.');
+      // (Farm adds two of its own.)
+      if (config.runtime?.plugins?.some((file) => !/@farmfe[\\/+]runtime-plugin-/.test(file))) console.warn('[ Farm ] runtime.plugins are not loaded: the output of Pack has no runtime of Farm.');
     }
     const engines = config.presetEnv ? this.engines(config.presetEnv.options?.targets) : [];
     const sheetEngines = this.engines(css.prefixer?.targets);
@@ -498,7 +500,7 @@ export class Compiler {
       const page = { name, file, html, scripts: [], sheets: [], publics: [] };
       const isOwn = (address) => address && !/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(address);
       const place = (address) => { const bare = address.split(/[?#]/)[0]; const own = path.resolve(path.dirname(file), bare.replace(/^\//, `${this.root}/`)); return isFile(own) ? own : undefined; };
-      for (const found of html.matchAll(/<!--[^]*?-->|<(script)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([^]*?)<\/script\s*>|<(link)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
+      for (const found of html.matchAll(/<!--[^]*?-->|<(script)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([^]*?)<\/script\b[^>]*>|<(link)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi)) {
         const [all, tag = found[4], attributes = found[5] ?? ''] = found;
         if (!tag) continue;
         const body = found[3];
