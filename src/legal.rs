@@ -20,6 +20,29 @@ pub enum LegalComments {
     External,
 }
 
+/// Where every comment of a source is.
+pub(crate) fn every(source: &str) -> Vec<(u32, u32)> {
+    use crate::parser::{ParseOptions, parse};
+    let plain = [ParseOptions::new(true), ParseOptions::new(false)];
+    let typed = plain.map(|o| ParseOptions { ts: true, ..o });
+    let jsx = plain.map(|o| ParseOptions { jsx: true, ..o });
+    let all = plain.into_iter().chain(jsx).chain(typed).chain(typed.map(|o| ParseOptions { jsx: true, ..o }));
+    let Some(parsed) = all.into_iter().find_map(|o| parse(source, ParseOptions { record_tokens: true, comments: true, ..o }).ok()) else { return Vec::new() };
+    // What stands between two tokens is white space and comments.
+    let (mut found, mut from) = (Vec::new(), if source.starts_with("#!") { source.find('\n').unwrap_or(source.len()) } else { 0 });
+    let ends = parsed.tokens.iter().filter(|t| t.end > t.start).map(|t| (t.start as usize, t.end as usize)).chain([(source.len(), source.len())]);
+    for (start, end) in ends {
+        while let Some(at) = source.get(from..start).and_then(|gap| gap.find('/')) {
+            let start = from + at;
+            let rest = &source[start..];
+            from = start + if rest.starts_with("//") { rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len()) } else if rest.starts_with("/*") { rest.find("*/").map_or(rest.len(), |n| n + 2) } else { break };
+            found.push((start as u32, from as u32));
+        }
+        from = from.max(end);
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use crate::parser::{ParseOptions, parse};
@@ -33,6 +56,13 @@ mod tests {
     fn the_comments_that_say_who_wrote_it() {
         let src = "/*! (c) Someone 2020\n * MIT */\nfunction a() {}\n/** @license ISC\n * terms */\nconst b = 1; // @preserve keep me\n//! one\n//! two\n/* not legal */\n// not legal either\n";
         assert_eq!(legal(src), ["/*! (c) Someone 2020\n * MIT */", "/** @license ISC\n * terms */", "// @preserve keep me", "//! one", "//! two"]);
+    }
+
+    #[test]
+    fn every_comment() {
+        let src = "/* a */ let x = '/* no */' / 2; // b /* still b */\nf(/* c */ /\\/*d/, `// ${/* e */ 1} //`);\n// f";
+        let texts: Vec<&str> = super::every(src).iter().map(|&(s, e)| &src[s as usize..e as usize]).collect();
+        assert_eq!(texts, ["/* a */", "// b /* still b */", "/* c */", "/* e */", "// f"]);
     }
 
     #[test]

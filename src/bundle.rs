@@ -358,6 +358,12 @@ pub struct Options {
     pub out_extensions: Vec<(String, String)>,
     /// What becomes of the legal comments (`/*! ... */`, `@license`, `@preserve`) of the modules when the output is minified.
     pub legal_comments: crate::legal::LegalComments,
+    /// Every comment counts as one of those.
+    pub all_comments: bool,
+    /// What the finished text of scripts is not to hold.
+    pub escape: crate::escape::Escape,
+    /// The engines that the minifier may write newer syntax for, when they are not `target` (which also rewrites what the sources have).
+    pub minify_target: Option<crate::target::Target>,
     /// The version of JavaScript the output may use; newer syntax is rewritten (or refused).
     pub target: crate::target::Target,
     /// For `Cjs`: how an entry's exports are written. `Auto` makes an entry whose only export is `default` the `module.exports` itself.
@@ -446,7 +452,7 @@ pub enum SourceMapMode {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
+        Options { all_comments: false, escape: Default::default(), minify_target: None, first_template: None, css_later_template: None, splitting: false, scripts: None, entry_footer: None, chunk_comments: false, format: Format::Esm, universal: None, guess_globals: false, marked_default: false, unread_entries: false, global_name: None, globals: Vec::new(), original_paths: false, emit_assets: true, opens_files: false, browser: false, minify: crate::minify::Options::default(), keep_scans: false, on_modules: None, sourcemap: SourceMapMode::None, map_later: false, sources_content: true, map_base: None, map_file: None, hash_later: false, file_name: None, hot: false, hmr: false, runner: false, react_refresh: false, entry_names: Vec::new(), federation: None, banner_js: None, footer_js: None, banner_css: None, footer_css: None, drop_console: false, drop_debugger: false, entry_template: None, chunk_template: None, css_template: None, css_namer: None, load_sheets: false, css_minify: None, one_sheet: false, whole_names: false, namer: None, entry_bases: Vec::new(), out_extensions: Vec::new(), legal_comments: crate::legal::LegalComments::default(), target: crate::target::Target::ESNEXT, cjs_exports: CjsExports::Named, preserve_modules: false, preserve_root: None, preserve_entries: 0, css_imports: false, short_files: false, module_groups: ModuleGroups::default() }
     }
 }
 
@@ -1969,7 +1975,8 @@ impl<'a> Bundler<'a> {
         // Frameworks that use decorators read class names at run time (Nest builds its module
         // tokens from them), so shortening them breaks those programs unless asked for.
         let keep_names = options.minify.keep_names.unwrap_or(graph.decorator_metadata || graph.experimental_decorators);
-        let settings = crate::minify::Options { keep_top_level: self.format == Format::Iife || graph.modules.iter().any(|m| m.record.script), keep_names: Some(keep_names), legacy: !self.target.supports(crate::target::Feature::Template) || !self.target.supports(crate::target::Feature::OptionalCatch), old_assign: !self.target.supports(crate::target::Feature::LogicalAssignment), old_null: !self.target.supports(crate::target::Feature::OptionalChain) || !self.target.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
+        let written_for = options.minify_target.as_ref().unwrap_or(&self.target);
+        let settings = crate::minify::Options { keep_top_level: !options.minify.top_level && (self.format == Format::Iife || graph.modules.iter().any(|m| m.record.script)), keep_names: Some(keep_names), legacy: !written_for.supports(crate::target::Feature::Template) || !written_for.supports(crate::target::Feature::OptionalCatch), old_assign: !written_for.supports(crate::target::Feature::LogicalAssignment), old_null: !written_for.supports(crate::target::Feature::OptionalChain) || !written_for.supports(crate::target::Feature::NullishCoalescing), strict: self.format == Format::Esm || self.format == Format::Cjs && !(0..self.plan.chunks.len()).any(|chunk| self.is_sloppy_chunk(graph, chunk)), ..options.minify };
         if !self.keep_scans {
             // The chunks' text is made; the scans of the modules (their edits, and what the namespaces list) are not read again, and the
             // minifier is about to want the memory. With `keep_scans` they go back to their modules instead, for the next build.
@@ -2581,12 +2588,13 @@ impl<'a> Bundler<'a> {
 
     /// The legal comments of the modules in chunk `c`, one after another, that are not already in `code` (text that is not minified keeps
     /// the comments inside what it copies, and loses only those between statements at the top of a module, which is where licenses are).
-    fn legal_text(&self, c: usize, code: &str) -> String {
+    fn legal_text(&self, c: usize, code: &str, every: bool) -> String {
         let mut all: Vec<String> = Vec::new();
         for &m in &self.plan.chunks[c].modules {
             let module = self.graph.module(m);
+            let every = if every { crate::legal::every(&module.source) } else { Vec::new() };
             // The parser noted where they are; a module it did not parse (a sheet, JSON) has none worth keeping.
-            for &(start, end) in module.parsed.as_ref().and_then(|tree| tree.held()).map_or(&module.legal, |parsed| &parsed.legal) {
+            for &(start, end) in module.parsed.as_ref().and_then(|tree| tree.held()).map_or(&module.legal, |parsed| &parsed.legal).iter().filter(|_| every.is_empty()).chain(&every) {
                 let comment = module.source[start as usize..end as usize].trim_end().to_string();
                 if !all.contains(&comment) && !code.contains(&comment) {
                     all.push(comment);
@@ -2602,7 +2610,7 @@ impl<'a> Bundler<'a> {
         if options.legal_comments == LegalComments::None || options.legal_comments == LegalComments::External {
             return code;
         }
-        let text = self.legal_text(c, &code);
+        let text = self.legal_text(c, &code, options.all_comments);
         if text.is_empty() {
             return code;
         }
@@ -2630,7 +2638,7 @@ impl<'a> Bundler<'a> {
         let mut out = Vec::new();
         for (c, chunk) in self.plan.chunks.iter().enumerate() {
             let text = match files.iter().find(|f| f.name == chunk.file) {
-                Some(file) => self.legal_text(c, &file.code),
+                Some(file) => self.legal_text(c, &file.code, options.all_comments),
                 None => continue,
             };
             if !text.is_empty() {
@@ -2643,7 +2651,10 @@ impl<'a> Bundler<'a> {
     /// The minifier on a chunk's text. A build that is not kept for the next one (no watch, no dev server) keeps its answer in the
     /// persistent cache instead (`cache.rs`); one that is kept reuses the pieces it still holds.
     fn minify_text(&self, text: &str, layout: &crate::minify::Layout, settings: &crate::minify::Options, anchors: Option<&mut crate::minify::Anchors>) -> Result<String, String> {
-        if self.graph.modules.iter().any(|m| m.record.script) {
+        if !settings.reserved.is_empty() && !self.graph.modules.iter().any(|m| m.record.script) {
+            // (The pieces of a big text choose the names of the top level in another place.)
+            crate::minify::minify_script(text, &crate::minify::Options { top_level: true, ..settings.clone() }, anchors)
+        } else if self.graph.modules.iter().any(|m| m.record.script) {
             crate::minify::minify_script(text, settings, anchors)
         } else if self.keep_scans {
             crate::minify::minify_chunk(text, layout, settings, anchors)
@@ -2703,6 +2714,7 @@ impl<'a> Bundler<'a> {
         };
         if !self.mapping {
             let code = if settings.any() { self.minify_text(&raw, &layout, settings, None).map_err(fail)? } else { raw };
+            let code = options.escape.apply(code, None);
             let code = self.with_legal_comments(code, c, &file, options, settings);
             let mut code = wrap_text(code, options.banner_js.as_deref(), options.footer_js.as_deref());
             if options.map_later {
@@ -2771,8 +2783,8 @@ impl<'a> Bundler<'a> {
             }
         };
         let (minified, (((lines, inputs, shown), written), escaped)) = crate::par::join(minify, || if much { crate::par::join(index, escape) } else { (index(), escape()) });
-        let (code, anchors) = minified?;
-        let mut code = code.unwrap_or(text);
+        let (code, mut anchors) = minified?;
+        let mut code = options.escape.apply(code.unwrap_or(text), Some(&mut anchors));
         let mut prep = SourcePrep { escaped, lines, inputs, written, shown };
         if timing {
             eprintln!("  minify with the sources made ready beside it: {:.1} ms", preparing.elapsed().as_secs_f64() * 1000.0);

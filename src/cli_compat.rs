@@ -67,10 +67,11 @@ pub fn esbuild_spellings(args: &[String]) -> Result<Vec<String>, String> {
                 other => return Err(format!("--sources-content is true or false, not '{other}'")),
             },
             ("keep-names", '=') => out.push(if value == "false" { "--no-keep-names" } else { "--keep-names" }.to_string()),
-            // The output keeps non-ASCII text as it is (esbuild's `utf8`); escaping it (`ascii`, esbuild's default) is not done.
+            // The output keeps non-ASCII text as it is (esbuild's `utf8`) unless it is asked to escape it (`ascii`, esbuild's default).
             ("charset", '=') => match value {
                 "utf8" => {}
-                other => return Err(format!("--charset={other}: the output always keeps non-ASCII characters as they are (--charset=utf8)")),
+                "ascii" => out.push(arg.clone()),
+                other => return Err(format!("--charset is utf8 or ascii, not '{other}'")),
             },
             // Settings of how messages are shown: nothing in the output depends on them.
             ("log-level" | "color" | "log-limit", '=') => {}
@@ -109,7 +110,8 @@ mod tests {
         assert_eq!(run(&["--jsx=preserve"]).unwrap(), ["--jsx", "preserve"]);
         assert!(run(&["--platform=deno"]).is_err());
         assert!(run(&["--bundle=false"]).is_err());
-        assert!(run(&["--charset=ascii"]).is_err());
+        assert_eq!(run(&["--charset=ascii"]).unwrap(), ["--charset=ascii"]);
+        assert!(run(&["--charset=latin1"]).is_err());
         assert!(run(&["--charset=utf8"]).unwrap().is_empty());
     }
 }

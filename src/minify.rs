@@ -56,6 +56,10 @@ pub struct Options {
     pub old_assign: bool,
     /// The output may not use `?.` and `??` (es2020).
     pub old_null: bool,
+    /// Names that stay as they are, wherever they are declared, and that no other name is changed to.
+    pub reserved: &'static [String],
+    /// The top level is that of this program alone, also in a script.
+    pub top_level: bool,
 }
 
 impl Options {
@@ -171,7 +175,7 @@ pub(crate) fn run_text(source: &str, options: &Options, anchors: Option<&mut Vec
 /// name. It may also be a CommonJS module, which can `return` at its top.
 pub fn minify_script(source: &str, options: &Options, anchors: Option<&mut Anchors>) -> Result<String, String> {
     let mut found = anchors.is_some().then(Vec::new);
-    let out = run_text(source, options, found.as_mut(), Some(&crate::compress::Outside::default()), false)?;
+    let out = if options.top_level { run(source, options, found.as_mut(), &[], None, false, None)? } else { run_text(source, options, found.as_mut(), Some(&crate::compress::Outside::default()), false)? };
     if let (Some(anchors), Some(found)) = (anchors, found) {
         *anchors = found.into();
     }
@@ -355,6 +359,8 @@ struct Prep {
     /// Names given to an anonymous function by an assignment (`f = function () {}`) to a name that
     /// nothing in this text declares: in a bundle, the declaration is in another piece.
     inferred_outer: Vec<Atom>,
+    /// See `Options::reserved`.
+    reserved: &'static [String],
 }
 
 /// Names no new name may be.
@@ -608,6 +614,7 @@ impl Facts {
         }
         // Which symbols keep their names.
         let mut fixed = vec![false; symbol_count];
+        let is_kept = |name: &str| options.reserved.iter().any(|one| one == name);
         let root = sem.root_scope();
         let inferred: HashSet<SymbolId> = self.names_inferred.iter().filter_map(|&n| sem.symbol_of(n)).collect();
         for (id, sym) in sem.symbols() {
@@ -615,6 +622,7 @@ impl Facts {
             let keep = sym.kind == SymbolKind::Arguments
                 || sym.decl.is_none()
                 || scope.flags & scope_flags::HAS_EVAL != 0
+                || is_kept(ast.atom(sym.name))
                 || (options.keep_top_level && sym.scope == root)
                 || sym.decl.is_some_and(|d| self.fixed_by_export.contains(&d))
                 || (options.keep_names == Some(true)
@@ -647,12 +655,12 @@ impl Facts {
                 }
             }
         }
-        Prep { canon, uses, fixed, kept, inferred_outer }
+        Prep { canon, uses, fixed, kept, inferred_outer, reserved: options.reserved }
     }
 
     /// The names a candidate may not be: those that stay as they are, and globals.
     fn avoid<'a>(&self, ast: &'a Ast, prep: &Prep) -> Avoid<'a> {
-        let kept = prep.kept.iter().map(|&a| ast.atom(a)).collect();
+        let kept = prep.kept.iter().map(|&a| ast.atom(a)).chain(prep.reserved.iter().map(String::as_str)).collect();
         let mut atoms: HashSet<Atom> = HashSet::default();
         for &(node, _) in &self.unresolved {
             if let NodeKind::Ident(a) = ast[node].kind {
@@ -3376,8 +3384,8 @@ mod tests {
         }
     }
 
-    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
-    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false };
+    const ALL: Options = Options { whitespace: true, identifiers: true, syntax: false, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false, reserved: &[], top_level: false };
+    const SYNTAX: Options = Options { whitespace: true, identifiers: true, syntax: true, keep_top_level: false, keep_names: None, legacy: false, strict: false, sloppy: false, old_assign: false, old_null: false, reserved: &[], top_level: false };
 
     fn min(source: &str) -> String {
         verify(source, &ALL).unwrap_or_else(|e| panic!("{e}\n{source}"));
