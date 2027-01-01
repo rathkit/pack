@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { browserKind, findBrowser, openBrowser } from './lib/browsers.mjs';
 
 const root = path.dirname(import.meta.dirname);
-if (process.argv[2]) process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2]);
+process.env.RATHKIT_PACK_BIN = path.resolve(process.argv[2] ?? process.env.RATHKIT_PACK_BIN ?? path.join(root, 'target', 'release', process.platform === 'win32' ? 'rkp.exe' : 'rkp'));
 const { rkp } = createRequire(import.meta.url)(path.join(root, 'npm/pack/index.js'));
 const deps = [process.env.RATHKIT_TEST_DEPS ?? path.join(root, 'test-deps'), process.env.RATHKIT_RSBUILD_DEPS ?? path.join(root, 'test-deps-rsbuild')];
 /** A package of the test projects, also one that only another package there depends on. */
@@ -110,8 +110,9 @@ let here = '';
 const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' };
 const server = createServer((request, response) => {
   const file = path.join(here, new URL(request.url, 'http://x').pathname.slice(1) || 'index.html');
-  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return response.writeHead(404).end();
-  response.writeHead(200, { 'content-type': types[path.extname(file)] ?? 'application/octet-stream' }).end(fs.readFileSync(file));
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch { return response.writeHead(404).end(); }
+  response.writeHead(200, { 'content-type': types[path.extname(file)] ?? 'application/octet-stream' }).end(bytes);
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const kind = browserKind();
@@ -144,7 +145,7 @@ async function outcome(call, test, dir, expected) {
     log = String(await page.evaluate('globalThis.log ? log.join(" ") : ""')) + uncaught.map((text) => `\nuncaught: ${text}`).join('');
     if (expected !== undefined && expected.startsWith(log) && log.length === expected.split(/\n(?:tags|files):/)[0].length) break;
   }
-  const tags = test.tags ? `\ntags: ${(fs.readFileSync(path.join(out, 'index.html'), 'utf8').match(/<(?:script|link)[^>]*>/g) ?? []).join('').replace(/="defer"|"/g, '')}` : '';
+  const tags = test.tags ? `\ntags: ${(fs.readFileSync(path.join(out, 'index.html'), 'utf8').match(/<(?:script|link)[^>]*>/gi) ?? []).join('').replace(/="defer"|"/g, '')}` : '';
   return log + tags + listed;
 }
 

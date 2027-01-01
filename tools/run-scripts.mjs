@@ -81,8 +81,9 @@ const server = createServer((request, response) => {
     return response.writeHead(500, { 'cache-control': 'no-store' }).end();
   }
   const file = path.join(here, name || 'index.html');
-  if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return response.writeHead(404).end();
-  response.writeHead(200, { 'content-type': file.endsWith('.html') ? 'text/html' : file.endsWith('.css') ? 'text/css' : 'text/javascript' }).end(fs.readFileSync(file));
+  let bytes;
+  try { bytes = fs.readFileSync(file); } catch { return response.writeHead(404).end(); }
+  response.writeHead(200, { 'content-type': file.endsWith('.html') ? 'text/html' : file.endsWith('.css') ? 'text/css' : 'text/javascript' }).end(bytes);
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const page = await openBrowser(kind, binary);
