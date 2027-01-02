@@ -31,6 +31,8 @@ overrides:
   # Advisories (GitHub Dependabot, 2026-12-30), same rule; those of glob, minimatch, tar and ws above were raised too.
   "js-yaml@>=4 <4.3.3": ">=4.3.3 <5"
   "@isaacs/nonrecursive-glob-match@<1.1.11": ">=1.1.11"
+  # Advisories (GitHub Dependabot, 2026-12-22), same rule.
+  "domutils@<4.1.0": ">=4.1.0"
 
 # Our own packages skip the release-age wait, so we can move to a release of ours the day it is made. Everything else still waits.
 minimumReleaseAgeExclude:
