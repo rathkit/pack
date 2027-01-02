@@ -112,7 +112,7 @@ const programs = {
     const asked = [];
     const context = await e.context({ entryPoints: ['src/types.ts'], bundle: true, outdir: 'www/js', absWorkingDir: dir, ...quiet });
     const { port, hosts } = await context.serve({ servedir: path.join(dir, 'www'), host: '127.0.0.1', onRequest: ({ method, path: name, status }) => void asked.push([method, name, status]) });
-    const get = async (name) => { const response = await fetch(`http://127.0.0.1:${port}${name}`, { redirect: 'manual' }); return [name, response.status, response.headers.get('content-type'), name.endsWith('.js') ? run(await response.text()) : (await response.text()).slice(0, 9)]; };
+    const get = async (name) => { const response = await fetch(`http://127.0.0.1:${port}${name}`, { redirect: 'manual' }).catch((error) => { throw new Error(`${name} on port ${port}: ${error.message}`, { cause: error.cause }); }); return [name, response.status, response.headers.get('content-type'), name.endsWith('.js') ? run(await response.text()) : (await response.text()).slice(0, 9)]; };
     const said = [hosts, await get('/'), await get('/js/types.js'), await get('/none')];
     fs.writeFileSync(path.join(dir, 'src/types.ts'), 'console.log("changed" as string)');
     // (A build that is not a quarter of a second old is served again.)

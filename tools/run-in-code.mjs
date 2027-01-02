@@ -225,9 +225,14 @@ async function outcome(call, test, dir, expected) {
   if (test.page) fs.writeFileSync(path.join(out, 'index.html'), `<!doctype html><script>globalThis.log = [];</script><body>${test.page}</body>`);
   await page.navigate(`http://127.0.0.1:${server.address().port}/`);
   let log = '';
-  // The page of the tool itself is given a while; Pack's is done when it says the same.
-  for (const end = Date.now() + (expected === undefined ? 400 : 2500); Date.now() < end; await new Promise((done) => setTimeout(done, 15))) {
+  // The page of the tool itself is done when it has said something and then nothing else for a while; Pack's is done when it says the same. (A slow
+  // machine needs more than a moment for a file that is loaded later, and what is still loading fails when the next page is opened.)
+  let since = Date.now();
+  for (const end = Date.now() + (expected === undefined ? 5000 : 2500); Date.now() < end; await new Promise((done) => setTimeout(done, 15))) {
+    const before = log;
     log = String(await page.evaluate('globalThis.log ? log.join(" ") : ""')) + uncaught.map((text) => `\nuncaught: ${text}`).join('');
+    if (log !== before) since = Date.now();
+    if (expected === undefined && log && Date.now() - since > 400) break;
     if (expected !== undefined && expected.startsWith(log) && log.length === expected.split(/\n(?:tags|files):/)[0].length) break;
   }
   const tags = test.tags ? `\ntags: ${(fs.readFileSync(path.join(out, 'index.html'), 'utf8').match(/<(?:script|link)[^>]*>/gi) ?? []).join('').replace(/="defer"|"/g, '')}` : '';
@@ -374,7 +379,7 @@ for (const [name, tool] of Object.entries(tools)) {
           fs.symlinkSync(find(`@${one}/core`), path.join(dir, 'node_modules', `@${one}`, 'core'), 'junction');
         }
       }
-      said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}`));
+      said.push(await (test.use ? test.use(call, dir) : outcome(call, test, dir, said[0])).catch((error) => `threw: ${error.stack}${error.cause ? `\ncause: ${error.cause.code} ${error.cause.stack ?? error.cause}` : ''}`));
       clearTimeout(late);
     }
     if (process.env.RATHKIT_SHOW) console.log(`${title}\n${said[1]}`);
