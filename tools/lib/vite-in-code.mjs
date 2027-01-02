@@ -119,6 +119,17 @@ const programs = {
     await builder.buildApp();
     return [names, builder.config.root === dir, Object.values(builder.environments).map((one) => one.isBuilt), inside(path.join(dir, 'dist')), run(dir, "import { render } from './dist/ssr/server.mjs'; console.log(render())")];
   },
+  // (`rollupOptions` and `rolldownOptions` are one setting. A framework says the names of its files by the older name, in a project that says something by the newer.)
+  'options of Rollup and of Rolldown together': async (v, dir) => {
+    fs.writeFileSync(path.join(dir, 'vite.config.mjs'), "export default { build: { rolldownOptions: { onwarn() {} } } };\n");
+    const framework = { name: 'framework', config: () => ({ environments: { client: { build: { rollupOptions: { input: 'src/lazy.js', output: { entryFileNames: 'own/[name].js' } } } }, ssr: { build: { outDir: 'dist/ssr', rollupOptions: { input: 'src/server.js', output: { entryFileNames: 'index.js' } } } } } }) };
+    // (How often the hooks are called is not compared: Vite reads the configuration again for each environment.)
+    const seen = new Set();
+    const later = { name: 'later', config: (config) => { seen.add(['config', typeof config.build.rollupOptions?.onwarn, typeof config.build.rolldownOptions?.onwarn].join()); config.build.rollupOptions = { ...config.build.rollupOptions, treeshake: true }; }, configResolved: ({ build }) => void seen.add(['resolved', typeof build.rollupOptions.onwarn, build.rollupOptions.treeshake, build.rolldownOptions.treeshake].join()) };
+    const builder = await v.createBuilder({ root: dir, plugins: [framework, later], ...quiet });
+    await builder.buildApp();
+    return [[...seen], inside(path.join(dir, 'dist')), run(dir, "import { render } from './dist/ssr/index.js'; console.log(render())")];
+  },
   'watching': async (v, dir) => {
     fs.writeFileSync(path.join(dir, 'src/lazy.js'), "document.body.append('lazy');\n");
     const watcher = await v.build({ root: dir, configFile: false, publicDir: false, build: { watch: {}, minify: false, rolldownOptions: { input: 'src/lazy.js', output: { entryFileNames: 'o.js' } } }, ...quiet });

@@ -23,6 +23,8 @@ const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'rsbuild-')));
 symlinkSync(realpathSync(modules), join(dir, 'node_modules'), 'junction');
 let failed = 0;
 let checks = 0;
+/** What Node itself says of a package that is compiled to WebAssembly (on Windows for ARM, where there is no other): not a warning of a build. */
+const nodeNotice = /^\(node:\d+\) ExperimentalWarning: WASI .*\r?\n(?:\(Use `node --trace-warnings .*\r?\n)?/gm;
 const check = (name, ok, detail = '') => {
   checks++;
   if (ok) return;
@@ -159,7 +161,7 @@ const build = async (name) => {
   // Rsbuild's own command, with the builds that it asks Rspack for made by Pack.
   if (wanted) rmSync(order, { force: true });
   const through = await run(root, bin, ['exec', 'rsbuild', 'build', '--dist-path', 'exec']);
-  check(`${name}: Rsbuild's own command builds it with Pack`, through.code === 0 && !/warn|error/.test(through.output) && existsSync(join(root, 'exec')), through.output);
+  check(`${name}: Rsbuild's own command builds it with Pack`, through.code === 0 && !/warn|error/.test(through.output.replace(nodeNotice, '')) && existsSync(join(root, 'exec')), through.output);
   if (wanted) check('the hooks around a build of its own command', existsSync(order) && readFileSync(order, 'utf8') === wanted, `${existsSync(order) && readFileSync(order, 'utf8')}\nwanted ${wanted}`);
 };
 

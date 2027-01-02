@@ -374,6 +374,9 @@ const environmentOf = () => {
   return { name: environment.name, mode: cli.serve ? 'dev' : 'build', config, logger: config.logger, plugins, getTopLevelConfig: () => config };
 };
 
+/** `rollupOptions` is another name of `rolldownOptions`, as in Vite's own configurations: what is written to the one is in the other. */
+const linkOptions = (section) => (section.rolldownOptions ? Object.defineProperty(section, 'rollupOptions', { get: () => section.rolldownOptions, set: (value) => { section.rolldownOptions = value; }, configurable: true, enumerable: true }) : section);
+
 /** Vite's `mergeConfig` for plain data: objects are merged, lists are joined, and anything else replaces what was there. */
 const mergeSettings = (a, b) => {
   if (b === undefined || b === null) return a;
@@ -382,8 +385,12 @@ const mergeSettings = (a, b) => {
   const plain = (v) => Object.prototype.toString.call(v) === '[object Object]';
   if (!plain(a) || !plain(b)) return b;
   const merged = { ...a };
-  for (const key of Object.keys(b)) merged[key] = mergeSettings(merged[key], b[key]);
-  return merged;
+  // (Two names of one setting: one side may say it by the older, the other by the newer.)
+  const isLinked = a.rolldownOptions || b.rolldownOptions;
+  for (const key of Object.keys(b)) if (!isLinked || !/^roll(?:up|down)Options$/.test(key)) merged[key] = mergeSettings(merged[key], b[key]);
+  if (!isLinked) return merged;
+  merged.rolldownOptions = mergeSettings(a.rolldownOptions ?? a.rollupOptions, b.rolldownOptions ?? b.rollupOptions);
+  return linkOptions(merged);
 };
 
 const viteConfig = () => {
@@ -1975,7 +1982,7 @@ async function init(params) {
       const so = { ...config, ...Object.fromEntries(MERGED.filter((key) => settings[key] !== undefined).map((key) => [key, settings[key]])) };
       const { define, alias } = configOptions;
       const resolve = { ...(config.resolve ?? {}), ...(alias ? { alias } : {}) };
-      const given = { ...so, root, ...(define && Object.keys(define).length ? { define: { ...define } } : {}), ...(config.resolve || alias ? { resolve } : {}), build: { ...(so.build ?? {}) }, server: { ...(so.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
+      const given = { ...so, root, ...(define && Object.keys(define).length ? { define: { ...define } } : {}), ...(config.resolve || alias ? { resolve } : {}), build: linkOptions({ ...(so.build ?? {}) }), server: { ...(so.server ?? {}) }, preview: { ...(config.preview ?? {}) }, optimizeDeps: { ...(config.optimizeDeps ?? {}), esbuildOptions: { ...(config.optimizeDeps?.esbuildOptions ?? {}) } } };
       const { conditions, mainFields } = resolve;
       const returned = await hook.call(createContext(plugin), given, { command, mode, isSsrBuild: !!cli.ssr });
       // A hook may write to the config it is given, instead of returning what it changes or as well (Storybook sets the page to build this way).
