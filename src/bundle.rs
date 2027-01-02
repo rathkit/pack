@@ -2810,7 +2810,9 @@ impl<'a> Bundler<'a> {
         };
         // The minifier takes out what never runs, and Node reads the names of a CommonJS file from such a line.
         let listed;
-        let options = match raw.rfind(CJS_NAMES).filter(|&at| settings.syntax && self.format == Format::Cjs && self.plan.chunks[c].is_entry && (at == 0 || raw.as_bytes()[at - 1] == b'\n')) {
+        // (Asked first: the search reads the whole file, which takes longer than a rebuild of a large program.)
+        let has_names = settings.syntax && self.format == Format::Cjs && self.plan.chunks[c].is_entry;
+        let options = match has_names.then(|| raw.rfind(CJS_NAMES)).flatten().filter(|&at| at == 0 || raw.as_bytes()[at - 1] == b'\n') {
             Some(at) => {
                 let names: String = raw[at + CJS_NAMES.len()..].lines().next().unwrap_or_default().split(' ').collect();
                 let mut changed = options.clone();
