@@ -16,7 +16,11 @@ What an alpha or beta does promise, and checks on every change (`tools/check-pro
 scripts in any package, a build that needs no network, provenance and checksums on every release. It promises nothing
 about stability.
 
-## Unreleased
+## 0.9.0-beta.0 - 2027-01-02
+
+Pack takes the place of other tools in your own programs, not only on the command line: write `rkp('webpack', options)` where `webpack(options)` was, and the rest of the program stays.
+This works for webpack, Rspack, esbuild, Vite, Rollup, Rolldown, Rsbuild, Rslib, tsdown, tsup, unbuild, bunchee, Parcel, Farm, `Bun.build` and ncc, and for the minifiers and compilers Terser, UglifyJS, swc,
+oxc-minify, csso, Lightning CSS and TypeScript's `transpileModule`. Each has the types of the tool that is installed. CSS is rewritten for older browsers.
 
 ### Added
 
