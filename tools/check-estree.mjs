@@ -2,7 +2,8 @@
 // usage: node tools/check-estree.mjs [--limit N] FILE_OR_DIR...
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, existsSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { testModules } from './lib/test-deps.mjs';
@@ -80,6 +81,10 @@ const diff = (a, b, at = '') => {
 };
 
 let checked = 0, agree = 0, skipped = 0;
+// The text is handed over as a file, not as `input`. On macOS Node now and then stops in the middle of that and waits for good, with the program still
+// reading: seen in one of some thousand runs, mostly with long texts (docs/ci-failures.md).
+const folder = mkdtempSync(path.join(os.tmpdir(), 'rkp-estree-'));
+process.on('exit', () => rmSync(folder, { recursive: true, force: true }));
 const reasons = new Map();
 for (const file of files) {
   if (checked >= limit) break;
@@ -90,7 +95,11 @@ for (const file of files) {
     try { sourceType = 'script'; want = acorn.parse(text, { ...opts, sourceType, allowReturnOutsideFunction: true }); } catch { skipped++; continue; }
   }
   checked++;
-  const run = spawnSync(exe, ['--estree', ...(sourceType === 'script' ? ['--script'] : []), '-'], { input: text, maxBuffer: 1 << 30, encoding: 'utf8', timeout: 60000 });
+  const typed = path.join(folder, 'text');
+  writeFileSync(typed, text);
+  const from = openSync(typed);
+  const run = spawnSync(exe, ['--estree', ...(sourceType === 'script' ? ['--script'] : []), '-'], { stdio: [from, 'pipe', 'pipe'], maxBuffer: 1 << 30, encoding: 'utf8', timeout: 60000 });
+  closeSync(from);
   let got;
   // A run that hangs (seen once on a macOS runner, where it held the job for 45 minutes) is a failure that names the file.
   try { got = run.error ? { error: `${run.error.code ?? run.error.message} (no answer in 60 seconds)` } : JSON.parse(run.stdout); } catch { got = { error: 'unparsable output' }; }
