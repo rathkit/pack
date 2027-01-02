@@ -2,6 +2,7 @@
 // say the same. What they say is what the files do and what the result has in it: the text of the files is each tool's own.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 
 const files = {
@@ -112,7 +113,12 @@ const programs = {
     const asked = [];
     const context = await e.context({ entryPoints: ['src/types.ts'], bundle: true, outdir: 'www/js', absWorkingDir: dir, ...quiet });
     const { port, hosts } = await context.serve({ servedir: path.join(dir, 'www'), host: '127.0.0.1', onRequest: ({ method, path: name, status }) => void asked.push([method, name, status]) });
-    const get = async (name) => { const response = await fetch(`http://127.0.0.1:${port}${name}`, { redirect: 'manual' }).catch((error) => { throw new Error(`${name} on port ${port}: ${error.message}`, { cause: error.cause }); }); return [name, response.status, response.headers.get('content-type'), name.endsWith('.js') ? run(await response.text()) : (await response.text()).slice(0, 9)]; };
+    // (Each request has a connection of its own. `fetch` keeps them for the next request to the same port, and esbuild's server had it just before.)
+    const get = (name) => new Promise((done, failed) => http.get({ host: '127.0.0.1', port, path: name, agent: false }, async (response) => {
+      let text = '';
+      for await (const part of response.setEncoding('utf8')) text += part;
+      done([name, response.statusCode, response.headers['content-type'], name.endsWith('.js') ? run(text) : text.slice(0, 9)]);
+    }).on('error', (error) => failed(new Error(`${name} on port ${port}: ${error.message}`, { cause: error }))));
     const said = [hosts, await get('/'), await get('/js/types.js'), await get('/none')];
     fs.writeFileSync(path.join(dir, 'src/types.ts'), 'console.log("changed" as string)');
     // (A build that is not a quarter of a second old is served again.)

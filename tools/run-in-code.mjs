@@ -355,6 +355,11 @@ for (const [name, tool] of Object.entries(tools)) {
     continue;
   }
   if (process.argv[4] && process.argv[4] !== name) continue;
+  // (`@parcel/source-map` is published without a file for it.)
+  if (name === 'parcel' && process.platform === 'win32' && process.arch === 'arm64') {
+    console.log('in code: parcel does not run on Windows for ARM; it is not compared');
+    continue;
+  }
   for (const [title, test] of Object.entries(name === 'esbuild' ? esbuildCases : name === 'vite' ? viteCases(shown) : /^rs(?:build|lib)$/.test(name) ? rsbuildCases(name, shown) : libraryTools[name] ? libraryCases(name) : name === 'ncc' ? nccCases : name === 'parcel' ? Object.fromEntries(Object.keys(parcelCases).map((title) => [title, parcelCase(title)])) : name === 'farm' ? Object.fromEntries(Object.keys(farmCases).map((title) => [title, farmCase(title)])) : textTools.includes(name) ? textCases(name) : main[name] ? rollupCases(name, load) : cases)) {
     if ((process.argv[3] && !title.includes(process.argv[3])) || (!page && (test.page || (!test.node && !test.use))) || (test.needs && !test.needs())) continue;
     count++;

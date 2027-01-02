@@ -209,6 +209,19 @@ pub fn file_stamp(path: &Path) -> Option<Stamp> {
     std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))
 }
 
+/// The stamp to keep with a module that is read now: `found` is what its file has, looked up after the files' clock said `clock`. A file that was written
+/// in this very tick may be written again and have the same time and size. It gets a stamp that no file has and no other module, so that the next build
+/// reads it again and takes nothing from this one that was made of its text.
+fn stamp_to_keep(found: Stamp, clock: std::time::SystemTime) -> Stamp {
+    static DOUBTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (A file from the future, by a clock that was wrong, is not from this tick.)
+    if found.0.duration_since(clock).is_ok_and(|ahead| ahead < std::time::Duration::from_secs(1)) {
+        (found.0, u64::MAX - DOUBTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    } else {
+        found
+    }
+}
+
 /// What the text of a module is read as: by which rules, and in which language if that is not told by its name.
 type ReadAs = (Mode, Option<&'static str>);
 
@@ -1391,6 +1404,7 @@ impl<'a> Context<'a> {
         // What a file without side effects asks for may not be read at all (see `unasked`).
         let ahead = ahead.filter(|_| !self.options.skip_unasked || package.as_ref().is_none_or(|p| p.file_has_side_effects(path)));
         // Without plugins a module is a function of its file: one that has not changed is taken from the last build.
+        let clock = self.options.cache.as_ref().map(|_| crate::watch::file_clock());
         let stamp = if self.options.plugins.is_none() && self.options.cache.is_some() && query.is_empty() { self.options.cache.as_ref().and_then(|c| c.trusted_stamp(path)).or_else(|| file_stamp(path)) } else { None };
         if let (Some(cache), Some(stamp)) = (&self.options.cache, stamp) {
             if let Some(mut module) = cache.take(path, stamp) {
@@ -1412,6 +1426,7 @@ impl<'a> Context<'a> {
                 return Ok(Processed { module, targets, diagnostics });
             }
         }
+        let stamp = stamp.zip(clock).map(|(found, clock)| stamp_to_keep(found, clock));
         let id = module_path.to_string_lossy().into_owned();
         let plugin_error = |message: String| error(message, None);
         // What plugins make of the module: `load` replaces reading the file, `transform` changes the text.

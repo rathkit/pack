@@ -85,6 +85,7 @@ oxc-minify, csso, Lightning CSS and TypeScript's `transpileModule`. Each has the
 - `const { NAME } = process.env` gets what `--define:process.env.NAME=…` says.
 - With `--packages external`, plugins are asked before a name is left outside, so `virtual:x` and an alias such as `@/x` are found.
 - Settings that a project gives as `rolldownOptions` and a plugin as `rollupOptions`, or the other way around, are merged, as in Vite. Only one of the two was used.
+- A file that was changed twice within a few milliseconds, to a text of the same length, could stay as it was in a rebuild that a program asks for (`context.rebuild()` of esbuild). File times do not tell the two apart.
 - A file with an error is reported once. What other files import from it is no longer called missing.
 - In the place of esbuild, Bun, tsup and others built on them, `require('x')` and `import('x')` of something that is nowhere fail the build, unless the program catches the error. Until now this was a warning, as it still is in Pack's own commands.
 - A package that a plugin leaves outside under another name had its old name in `require()` and `import()`.
