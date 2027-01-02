@@ -754,7 +754,12 @@ function runNow(plan, use) {
       const metafile = path.join(place, 'meta.json');
       fs.mkdirSync(place);
       const typed = entries.find((entry) => entry.text !== undefined);
-      const { status, stderr, error } = spawnSync(process.env.RATHKIT_EXE, [...commandOf(plan, entries, place, metafile), '--no-config'], { cwd: plan.root, encoding: 'utf8', input: typed?.text, maxBuffer: 1 << 28, env: environmentOf(plan, { RATHKIT_BUILD_HOST: '' }) });
+      // (A file, and not `input`: on macOS Node now and then stops in the middle of handing a text over, and both programs wait for good.)
+      const text = path.join(dir, `${i}.text`);
+      if (typed) fs.writeFileSync(text, typed.text);
+      const from = typed && fs.openSync(text);
+      const { status, stderr, error } = spawnSync(process.env.RATHKIT_EXE, [...commandOf(plan, entries, place, metafile), '--no-config'], { cwd: plan.root, encoding: 'utf8', stdio: [from ?? 'ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28, env: environmentOf(plan, { RATHKIT_BUILD_HOST: '' }) });
+      if (typed) fs.closeSync(from);
       const said = saidBy(plan, error ? `error: ${error.message}` : stderr);
       warnings.push(...said.warnings);
       if (status === 0) return void parts.push(filesOf(plan, entries, place, metafile));

@@ -33,13 +33,18 @@ function job(text, { name = 'input.js', args = [], map = false, shown, entry, cw
       fs.rmSync(dir, { recursive: true, force: true });
     }
   };
-  return { command, settings, end };
+  return { dir, command, settings, end };
 }
 
 /** Runs a text through the program while the caller waits. */
 function now(text, how) {
-  const { command, settings, end } = job(text, how);
-  const { status, stderr, error } = spawnSync(process.env.RATHKIT_EXE, command, { ...settings, input: text, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const { dir, command, settings, end } = job(text, how);
+  // (A file, and not `input`: on macOS Node now and then stops in the middle of handing a text over, and both programs wait for good.)
+  const typed = path.join(dir, '.text');
+  fs.writeFileSync(typed, text ?? '');
+  const from = fs.openSync(typed);
+  const { status, stderr, error } = spawnSync(process.env.RATHKIT_EXE, command, { ...settings, stdio: [from, 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 28 });
+  fs.closeSync(from);
   return end(error ? 1 : status, error ? `error: ${error.message}` : stderr);
 }
 
